@@ -4066,7 +4066,8 @@ async fn subgroup_auto_joins_and_cascades_parent_removal() {
     assert_eq!(trio.joined.len(), 2);
     eventually("Alice is in trio subgroup", || alice.node.groups().contains(&trio.group)).await;
     eventually("Bob is in trio subgroup", || bob.node.groups().contains(&trio.group)).await;
-    eventually("trio has 3 members", || bob.node.members(&trio.group.0).unwrap().len() == 3).await;
+    eventually("Alice sees 3 members in trio", || alice.node.members(&trio.group.0).unwrap().len() == 3).await;
+    eventually("Bob sees 3 members in trio", || bob.node.members(&trio.group.0).unwrap().len() == 3).await;
 
     // Remove Carol (the subgroup creator!) from parent -> Alice & Bob both stay in trio (neither spuriously exits) and remove Carol.
     assert!(alice.node.remove(&parent.0, &[carol.node.key()]).await.unwrap());
