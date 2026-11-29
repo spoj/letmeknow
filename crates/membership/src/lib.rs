@@ -2,6 +2,7 @@
 
 pub mod chain;
 pub mod client;
+pub mod quota;
 pub mod service;
 pub mod store;
 

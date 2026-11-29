@@ -21,7 +21,6 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-iroh = { workspace = true, features = ["tls-ring"] }
 tempfile.workspace = true
 rcgen = "0.14"
 tokio = { workspace = true, features = ["full"] }

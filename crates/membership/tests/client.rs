@@ -291,3 +291,23 @@ async fn at_most_three_requests_are_in_flight_to_a_service() {
     }
     assert_eq!(peak.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn per_request_timeout_bounds_hanging_posts() {
+    let membership = Membership::new();
+    let hanging: Post = Arc::new(|_: String, _: &'static str, _: Vec<u8>| -> BoxFuture<anyhow::Result<Vec<u8>>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Vec::new())
+        })
+    });
+    let client = ServeClient::for_service(hanging, &membership.wire("membership.example"), false)
+        .unwrap()
+        .with_timeout(Duration::from_millis(50));
+    let error = client.heads(&[log(1)]).await.unwrap_err();
+    assert!(error.to_string().contains("timed out"), "{error}");
+
+    let fast = membership.client().with_timeout(Duration::from_secs(5));
+    let moved = fast.heads(&[log(1)]).await.unwrap();
+    assert_eq!(moved.len(), 1);
+}

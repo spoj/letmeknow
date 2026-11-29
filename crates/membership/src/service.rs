@@ -1,6 +1,6 @@
 //! Bounded membership work. Only capabilities cross the service request boundary.
 
-use std::{collections::HashMap, net::{IpAddr, Ipv4Addr}, sync::{Arc, Mutex}, time::Duration};
+use std::{net::IpAddr, sync::{Arc, Mutex}, time::Duration};
 
 use anyhow::{Result, ensure};
 use ed25519_dalek::Signer;
@@ -9,16 +9,17 @@ use n0_future::task::AbortOnDropHandle;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::Semaphore, time::timeout};
 
-use crate::{Expired, Refused, store::{DAY_MS, DISK_BYTES, Log, Store}};
+pub use crate::quota::Admission;
+use crate::{
+    Expired, Refused,
+    quota::{InFlightGate, Quota, Source},
+    store::{DAY_MS, DISK_BYTES, Log, Store},
+};
 
 /// How long a request waits for a slot of `Policy::db_work` before it is refused as busy. Work that started runs to its end: a
 /// refusal tells the client the work was not done.
 const DB_WAIT: Duration = Duration::from_secs(2);
 const MINUTE: u64 = 60_000;
-/// A /48's budget, in /64s.
-const WIDE: u64 = 16;
-/// /64s a /48 tracks in one window of a quota: past them, its /64s are charged to the /48 alone.
-const NETS: u64 = 16;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -84,83 +85,9 @@ struct Inner {
     store: Store,
     policy: Policy,
     budgets: Mutex<Budgets>,
-    in_flight: Mutex<InFlight>,
+    in_flight: InFlightGate,
     work: Arc<Semaphore>,
     expiry: Mutex<Option<AbortOnDropHandle<()>>>,
-}
-
-/// What each key spent in the current window of `period` milliseconds, against `limit` times its scale.
-struct Quota {
-    period: u64,
-    limit: u64,
-    sources: usize,
-    window: u64,
-    spent: HashMap<Source, u64>,
-    /// The /64s each /48 tracks in `spent`.
-    nets: HashMap<u64, u64>,
-}
-
-impl Quota {
-    fn new(period: u64, limit: u64, sources: usize) -> Self { Self { period, limit, sources, window: 0, spent: HashMap::new(), nets: HashMap::new() } }
-
-    fn tracks(&self, key: &Source) -> bool {
-        self.spent.contains_key(key) || key.net48().is_none_or(|net| self.nets.get(&net).copied().unwrap_or(0) < NETS)
-    }
-
-    fn fits(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) -> bool {
-        self.roll(at);
-        let full = self.spent.len() >= self.sources;
-        keys.iter().filter(|(key, _)| self.tracks(key)).all(|(key, scale)| {
-            (!full || self.spent.contains_key(key)) && self.spent.get(key).copied().unwrap_or(0) + amount <= self.limit * scale
-        })
-    }
-
-    fn charge(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) {
-        self.roll(at);
-        let full = self.spent.len() >= self.sources;
-        for (key, _) in keys {
-            if !self.tracks(key) || (full && !self.spent.contains_key(key)) { continue; }
-            if let Some(net) = key.net48().filter(|_| !self.spent.contains_key(key)) { *self.nets.entry(net).or_default() += 1; }
-            *self.spent.entry(*key).or_default() += amount;
-        }
-    }
-
-    fn take(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) -> bool {
-        let fits = self.fits(at, keys, amount);
-        if fits { self.charge(at, keys, amount); }
-        fits
-    }
-
-    fn roll(&mut self, at: u64) {
-        if at / self.period > self.window {
-            self.window = at / self.period;
-            self.spent.clear();
-            self.nets.clear();
-        }
-    }
-}
-
-/// What an address's budgets are drawn from: an IPv4 address, mapped or not; an IPv6 address's /64, and its /48.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Source { V4(Ipv4Addr), Net64(u64), Net48(u64) }
-
-impl Source {
-    fn net48(&self) -> Option<u64> {
-        match self { Source::Net64(net) => Some(net >> 16), _ => None }
-    }
-}
-
-fn sources(from: IpAddr) -> Vec<(Source, u64)> {
-    match from {
-        IpAddr::V4(v4) => vec![(Source::V4(v4), 1)],
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => vec![(Source::V4(v4), 1)],
-            None => {
-                let bits = u128::from(v6);
-                vec![(Source::Net64((bits >> 64) as u64), 1), (Source::Net48((bits >> 80) as u64), WIDE)]
-            }
-        },
-    }
 }
 
 struct Budgets {
@@ -183,39 +110,6 @@ impl Budgets {
     }
 }
 
-#[derive(Default)]
-struct InFlight { bytes: u64, sources: HashMap<Source, Held> }
-
-#[derive(Default, Clone, Copy)]
-struct Held { requests: u64, bytes: u64 }
-
-/// A request and its bytes, counted in flight from its sources until it is dropped.
-pub struct Admission { sources: Vec<(Source, u64)>, bytes: u64, service: Arc<Inner> }
-
-impl Admission {
-    /// Keeps `bytes` of those admitted, once only the answer is left.
-    pub fn keep(&mut self, bytes: usize) {
-        let freed = self.bytes - bytes as u64;
-        self.bytes = bytes as u64;
-        let mut in_flight = self.service.in_flight.lock().unwrap();
-        in_flight.bytes -= freed;
-        for (source, _) in &self.sources { in_flight.sources.get_mut(source).unwrap().bytes -= freed; }
-    }
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        let mut in_flight = self.service.in_flight.lock().unwrap();
-        in_flight.bytes -= self.bytes;
-        for (source, _) in &self.sources {
-            let held = in_flight.sources.get_mut(source).unwrap();
-            held.requests -= 1;
-            held.bytes -= self.bytes;
-            if held.requests == 0 { in_flight.sources.remove(source); }
-        }
-    }
-}
-
 impl std::fmt::Debug for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Service") }
 }
@@ -227,8 +121,9 @@ impl Service {
             tracing::warn!("membership expiry deferred");
             false
         }) {}
+        let in_flight = InFlightGate::new(policy.requests_at_once, policy.bytes_at_once, policy.bytes_at_once_in_all);
         let service = Self(Arc::new(Inner {
-            store, budgets: Mutex::new(Budgets::new(&policy)), in_flight: Mutex::default(),
+            store, budgets: Mutex::new(Budgets::new(&policy)), in_flight,
             work: Arc::new(Semaphore::new(policy.db_work)), expiry: Mutex::default(), policy,
         }));
         let weak = Arc::downgrade(&service.0);
@@ -267,28 +162,14 @@ impl Service {
     /// Counts a request from `from` to `route` in flight, with a body of `body` bytes and its answer, unless that is
     /// more than the service or one of its sources has room for.
     pub fn admit(&self, from: IpAddr, route: Route, body: usize) -> Option<Admission> {
-        let sources = sources(from);
-        let bytes = 2 * body as u64 + route.answer_bytes();
-        let policy = &self.0.policy;
-        let mut in_flight = self.0.in_flight.lock().unwrap();
-        let full = |(source, scale): &(Source, u64)| {
-            let held = in_flight.sources.get(source).copied().unwrap_or_default();
-            held.requests >= policy.requests_at_once as u64 * scale || held.bytes + bytes > policy.bytes_at_once * scale
-        };
-        if in_flight.bytes + bytes > policy.bytes_at_once_in_all || sources.iter().any(full) { return None; }
-        in_flight.bytes += bytes;
-        for (source, _) in &sources {
-            let held = in_flight.sources.entry(*source).or_default();
-            held.requests += 1;
-            held.bytes += bytes;
-        }
-        Some(Admission { sources, bytes, service: self.0.clone() })
+        let bytes = (body as u64).saturating_mul(2).saturating_add(route.answer_bytes());
+        self.0.in_flight.admit(from, bytes)
     }
 
     /// Answers one request on the HTTPS routes: the body is the route's, and the answer is an `Answer` as JSON. An error
     /// is the service's own failure, which is no answer.
     pub async fn post(&self, route: Route, admission: &Admission, body: &[u8]) -> Result<Vec<u8>> {
-        let sources = &admission.sources;
+        let sources = admission.sources();
         let at = now();
         let answer = match route {
             Route::Append => self.answer(body, self.append(sources, at, body).await),
@@ -370,41 +251,10 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
-
-    #[test]
-    fn a_quota_refuses_new_keys_past_its_capacity() {
-        let mut quota = Quota::new(MINUTE, 2, 100);
-        let v4 = |key: usize| Source::V4(Ipv4Addr::from(key as u32));
-        for key in 0..100 { quota.charge(0, &[(v4(key), 1)], 1); }
-        quota.charge(0, &[(v4(100), 1)], 1);
-        assert_eq!(quota.spent.len(), 100);
-        assert!(quota.fits(0, &[(v4(0), 1)], 1));
-        assert!(!quota.fits(0, &[(v4(100), 1)], 1));
-        assert!(quota.fits(MINUTE, &[(v4(100), 1)], 1));
-    }
-
-    /// A request whose time is from the window before (taken before it waited for the database) must not reset the
-    /// window that later requests already charged.
-    #[test]
-    fn a_late_request_from_the_previous_window_does_not_reset_the_current_one() {
-        let mut quota = Quota::new(MINUTE, 2, 100);
-        let key = [(Source::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)];
-        assert!(quota.take(MINUTE + 1, &key, 1));
-        assert!(quota.take(MINUTE + 2, &key, 1));
-        assert!(!quota.fits(MINUTE + 3, &key, 1), "the budget of the current minute is spent");
-        quota.charge(MINUTE - 1, &key, 1);
-        assert!(!quota.fits(MINUTE + 4, &key, 1), "a late charge from the minute before reset the current minute's budget");
-    }
-
-    #[test]
-    fn a_net48_tracks_only_some_of_its_nets() {
-        let mut quota = Quota::new(MINUTE, 2, 1 << 20);
-        let net64 = |i: u32| sources(format!("2001:db8:0:{i:x}::1").parse().unwrap());
-        for i in 0..1_000 { quota.charge(0, &net64(i), 1); }
-        assert_eq!(quota.spent.len(), 1 + NETS as usize);
-        assert!(quota.fits(0, &sources("192.0.2.1".parse().unwrap()), 1));
-    }
+    use crate::quota::{WIDE, sources};
 
     fn service(policy: Policy) -> (tempfile::TempDir, Service) {
         let dir = tempfile::tempdir().unwrap();
@@ -477,8 +327,23 @@ mod tests {
         }
         let budgets = service.0.budgets.lock().unwrap();
         let tracked = sources("2001:db8:0:1::1".parse().unwrap());
-        assert_eq!((budgets.read_bytes.spent.len(), budgets.read_bytes.nets.values().sum::<u64>()), (2, 1));
-        assert!(budgets.read_bytes.spent[&tracked[1].0] > budgets.read_bytes.spent[&tracked[0].0]);
+        assert_eq!((budgets.read_bytes.spent().len(), budgets.read_bytes.nets().values().sum::<u64>()), (2, 1));
+        assert!(budgets.read_bytes.spent()[&tracked[1].0] > budgets.read_bytes.spent()[&tracked[0].0]);
+    }
+
+    #[tokio::test]
+    async fn service_admission_keep_clamps_oversized_answers() {
+        let (_dir, service) = service(Policy::default());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held = service.admit(ip, Route::Append, 64).unwrap();
+        let reserved = held.bytes();
+        held.keep(MAX_BODY * 4);
+        assert_eq!(held.bytes(), reserved);
+        assert_eq!(service.0.in_flight.in_flight_bytes(), reserved);
+        drop(held);
+        assert_eq!(service.0.in_flight.in_flight_bytes(), 0);
+        assert_eq!(service.0.in_flight.in_flight_requests(), 0);
+        assert_eq!(service.0.in_flight.tracked_sources(), 0);
     }
 
     #[tokio::test]

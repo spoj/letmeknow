@@ -1,0 +1,569 @@
+//! Reusable per-source fixed-window quotas and in-flight admission gates.
+//!
+//! Each server plane (Plane 1 membership and Plane 2 carrier) instantiates its own
+//! independent [`Quota`] maps and [`InFlightGate`]s so traffic on one plane never
+//! shares locks or budgets with the other.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Mutex},
+};
+
+/// A /48's budget, in /64s.
+pub const WIDE: u64 = 16;
+
+/// /64s a /48 tracks in one window of a quota: past them, its /64s are charged to the /48 alone.
+pub const NETS: u64 = 16;
+
+/// What an address's budgets are drawn from: an IPv4 address, mapped or not; an IPv6 address's /64, and its /48.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    V4(Ipv4Addr),
+    Net64(u64),
+    Net48(u64),
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::V4(_) => f.write_str("Source::V4(<redacted>)"),
+            Source::Net64(_) => f.write_str("Source::Net64(<redacted>)"),
+            Source::Net48(_) => f.write_str("Source::Net48(<redacted>)"),
+        }
+    }
+}
+
+impl Source {
+    /// The /48 prefix containing this /64, if `self` is [`Source::Net64`].
+    pub fn net48(&self) -> Option<u64> {
+        match self {
+            Source::Net64(net) => Some(net >> 16),
+            _ => None,
+        }
+    }
+}
+
+/// Resolves a client IP address into its rate-limiting [`Source`] keys and per-key budget scales.
+///
+/// IPv4 addresses (including IPv4-mapped IPv6 addresses) return a single `(Source::V4, 1)` entry.
+/// Native IPv6 addresses return `(Source::Net64, 1)` and `(Source::Net48, WIDE)`.
+pub fn sources(from: IpAddr) -> Vec<(Source, u64)> {
+    match from {
+        IpAddr::V4(v4) => vec![(Source::V4(v4), 1)],
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => vec![(Source::V4(v4), 1)],
+            None => {
+                let bits = u128::from(v6);
+                vec![
+                    (Source::Net64((bits >> 64) as u64), 1),
+                    (Source::Net48((bits >> 80) as u64), WIDE),
+                ]
+            }
+        },
+    }
+}
+
+/// What each key spent in the current window of `period` milliseconds, against `limit` times its scale.
+pub struct Quota {
+    period: u64,
+    limit: u64,
+    sources: usize,
+    window: u64,
+    spent: HashMap<Source, u64>,
+    /// The /64s each /48 tracks in `spent`.
+    nets: HashMap<u64, u64>,
+}
+
+impl fmt::Debug for Quota {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Quota")
+            .field("period", &self.period)
+            .field("limit", &self.limit)
+            .field("sources", &self.sources)
+            .field("window", &self.window)
+            .field("tracked_sources", &self.spent.len())
+            .field("tracked_nets", &self.nets.len())
+            .finish()
+    }
+}
+
+impl Quota {
+    /// Creates a fixed-window quota over `period` milliseconds with base cap `limit`
+    /// and at most `sources` tracked entries per window.
+    ///
+    /// # Panics
+    /// Panics if `period == 0`.
+    pub fn new(period: u64, limit: u64, sources: usize) -> Self {
+        assert!(period > 0, "quota period must be non-zero");
+        Self {
+            period,
+            limit,
+            sources,
+            window: 0,
+            spent: HashMap::new(),
+            nets: HashMap::new(),
+        }
+    }
+
+    /// Window duration in milliseconds.
+    pub fn period(&self) -> u64 {
+        self.period
+    }
+
+    /// Base per-source limit (multiplied by each source's scale).
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Whole seconds remaining until the current window rolls over (at least `1`).
+    pub fn retry_after_secs(&self, at: u64) -> u64 {
+        let rem_ms = self.period - (at % self.period);
+        rem_ms.div_ceil(1_000).max(1)
+    }
+
+    fn tracks(&self, key: &Source) -> bool {
+        self.spent.contains_key(key)
+            || key
+                .net48()
+                .is_none_or(|net| self.nets.get(&net).copied().unwrap_or(0) < NETS)
+    }
+
+    /// Checks whether `keys` can spend `amount` at timestamp `at` (ms) without exceeding limits.
+    pub fn fits(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) -> bool {
+        self.roll(at);
+        let full = self.spent.len() >= self.sources;
+        keys.iter().filter(|(key, _)| self.tracks(key)).all(|(key, scale)| {
+            (!full || self.spent.contains_key(key))
+                && self
+                    .spent
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(amount)
+                    .is_some_and(|total| total <= self.limit.saturating_mul(*scale))
+        })
+    }
+
+    /// Charges `amount` to `keys` at timestamp `at` (ms), skipping untracked keys when at capacity.
+    pub fn charge(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) {
+        self.roll(at);
+        let full = self.spent.len() >= self.sources;
+        for (key, _) in keys {
+            if !self.tracks(key) || (full && !self.spent.contains_key(key)) {
+                continue;
+            }
+            if let Some(net) = key.net48().filter(|_| !self.spent.contains_key(key)) {
+                *self.nets.entry(net).or_default() += 1;
+            }
+            let entry = self.spent.entry(*key).or_default();
+            *entry = entry.saturating_add(amount);
+        }
+    }
+
+    /// Atomically checks [`Self::fits`] and, if so, [`Self::charge`]s `amount`.
+    pub fn take(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) -> bool {
+        let fits = self.fits(at, keys, amount);
+        if fits {
+            self.charge(at, keys, amount);
+        }
+        fits
+    }
+
+    fn roll(&mut self, at: u64) {
+        if at / self.period > self.window {
+            self.window = at / self.period;
+            self.spent.clear();
+            self.nets.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spent(&self) -> &HashMap<Source, u64> {
+        &self.spent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nets(&self) -> &HashMap<u64, u64> {
+        &self.nets
+    }
+}
+
+/// Why an [`InFlightGate`] refused admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmitError {
+    /// The global in-flight request or byte cap would be exceeded.
+    GlobalLimit,
+    /// A per-source in-flight request or byte cap would be exceeded.
+    SourceLimit,
+}
+
+#[derive(Default)]
+struct InFlight {
+    requests: u64,
+    bytes: u64,
+    sources: HashMap<Source, Held>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Held {
+    requests: u64,
+    bytes: u64,
+}
+
+struct GateInner {
+    requests_at_once: usize,
+    requests_at_once_in_all: u64,
+    bytes_at_once: u64,
+    bytes_at_once_in_all: u64,
+    in_flight: Mutex<InFlight>,
+}
+
+/// Bounds concurrent in-flight requests and bytes globally and per [`Source`].
+///
+/// Cloneable handle backed by a single mutex; instantiate separate gates for
+/// independent planes (Plane 1 membership vs. Plane 2 carrier).
+#[derive(Clone)]
+pub struct InFlightGate(Arc<GateInner>);
+
+impl fmt::Debug for InFlightGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.0.in_flight.lock().unwrap();
+        f.debug_struct("InFlightGate")
+            .field("requests", &state.requests)
+            .field("bytes", &state.bytes)
+            .field("tracked_sources", &state.sources.len())
+            .finish()
+    }
+}
+
+impl InFlightGate {
+    /// Creates a gate bounding per-source concurrent requests, per-source bytes,
+    /// and global bytes (with no separate global request count cap).
+    pub fn new(requests_at_once: usize, bytes_at_once: u64, bytes_at_once_in_all: u64) -> Self {
+        Self(Arc::new(GateInner {
+            requests_at_once,
+            requests_at_once_in_all: u64::MAX,
+            bytes_at_once,
+            bytes_at_once_in_all,
+            in_flight: Mutex::default(),
+        }))
+    }
+
+    /// Creates a gate that additionally enforces a global cap on concurrent requests
+    /// (e.g., `sf_watches_total` for `/sf/1/watch`).
+    pub fn with_requests_in_all(
+        requests_at_once: usize,
+        requests_at_once_in_all: usize,
+        bytes_at_once: u64,
+        bytes_at_once_in_all: u64,
+    ) -> Self {
+        Self(Arc::new(GateInner {
+            requests_at_once,
+            requests_at_once_in_all: requests_at_once_in_all as u64,
+            bytes_at_once,
+            bytes_at_once_in_all,
+            in_flight: Mutex::default(),
+        }))
+    }
+
+    /// Admits one request from `from` reserving `bytes` in flight, returning `None`
+    /// if any global or per-source limit would be exceeded.
+    pub fn admit(&self, from: IpAddr, bytes: u64) -> Option<Admission> {
+        self.try_admit(from, bytes).ok()
+    }
+
+    /// Admits one request from `from` reserving `bytes` in flight, reporting whether
+    /// rejection was due to a global or per-source limit.
+    pub fn try_admit(&self, from: IpAddr, bytes: u64) -> Result<Admission, AdmitError> {
+        let sources = sources(from);
+        let mut in_flight = self.0.in_flight.lock().unwrap();
+        if in_flight.requests >= self.0.requests_at_once_in_all
+            || in_flight
+                .bytes
+                .checked_add(bytes)
+                .is_none_or(|total| total > self.0.bytes_at_once_in_all)
+        {
+            return Err(AdmitError::GlobalLimit);
+        }
+        let source_full = |(source, scale): &(Source, u64)| {
+            let held = in_flight.sources.get(source).copied().unwrap_or_default();
+            held.requests >= (self.0.requests_at_once as u64).saturating_mul(*scale)
+                || held
+                    .bytes
+                    .checked_add(bytes)
+                    .is_none_or(|total| total > self.0.bytes_at_once.saturating_mul(*scale))
+        };
+        if sources.iter().any(source_full) {
+            return Err(AdmitError::SourceLimit);
+        }
+        in_flight.requests += 1;
+        in_flight.bytes += bytes;
+        for (source, _) in &sources {
+            let held = in_flight.sources.entry(*source).or_default();
+            held.requests += 1;
+            held.bytes += bytes;
+        }
+        Ok(Admission {
+            sources,
+            bytes,
+            gate: self.0.clone(),
+        })
+    }
+
+    /// Current total bytes reserved in flight across all sources.
+    pub fn in_flight_bytes(&self) -> u64 {
+        self.0.in_flight.lock().unwrap().bytes
+    }
+
+    /// Current total requests in flight across all sources.
+    pub fn in_flight_requests(&self) -> u64 {
+        self.0.in_flight.lock().unwrap().requests
+    }
+
+    /// Number of currently tracked source entries.
+    pub fn tracked_sources(&self) -> usize {
+        self.0.in_flight.lock().unwrap().sources.len()
+    }
+}
+
+/// A request and its bytes, counted in flight from its sources until it is dropped.
+pub struct Admission {
+    sources: Vec<(Source, u64)>,
+    bytes: u64,
+    gate: Arc<GateInner>,
+}
+
+impl fmt::Debug for Admission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Admission")
+            .field("bytes", &self.bytes)
+            .field("sources", &self.sources.len())
+            .finish()
+    }
+}
+
+impl Admission {
+    /// The rate-limit sources (and their scales) associated with this admission.
+    pub fn sources(&self) -> &[(Source, u64)] {
+        &self.sources
+    }
+
+    /// The bytes currently reserved in flight by this admission.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Keeps `bytes` of those admitted, once only the answer is left.
+    ///
+    /// Clamps `bytes` to the currently admitted budget so an answer larger than
+    /// the initial reservation can never underflow or corrupt in-flight accounting.
+    pub fn keep(&mut self, bytes: usize) {
+        let kept = (bytes as u64).min(self.bytes);
+        let freed = self.bytes - kept;
+        self.bytes = kept;
+        if freed == 0 {
+            return;
+        }
+        let mut in_flight = self.gate.in_flight.lock().unwrap();
+        in_flight.bytes -= freed;
+        for (source, _) in &self.sources {
+            in_flight.sources.get_mut(source).unwrap().bytes -= freed;
+        }
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut in_flight = self.gate.in_flight.lock().unwrap();
+        in_flight.requests -= 1;
+        in_flight.bytes -= self.bytes;
+        for (source, _) in &self.sources {
+            let held = in_flight.sources.get_mut(source).unwrap();
+            held.requests -= 1;
+            held.bytes -= self.bytes;
+            if held.requests == 0 {
+                in_flight.sources.remove(source);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: u64 = 60_000;
+
+    #[test]
+    fn a_quota_refuses_new_keys_past_its_capacity() {
+        let mut quota = Quota::new(MINUTE, 2, 100);
+        let v4 = |key: usize| Source::V4(Ipv4Addr::from(key as u32));
+        for key in 0..100 {
+            quota.charge(0, &[(v4(key), 1)], 1);
+        }
+        quota.charge(0, &[(v4(100), 1)], 1);
+        assert_eq!(quota.spent.len(), 100);
+        assert!(quota.fits(0, &[(v4(0), 1)], 1));
+        assert!(!quota.fits(0, &[(v4(100), 1)], 1));
+        assert!(quota.fits(MINUTE, &[(v4(100), 1)], 1));
+    }
+
+    /// A request whose time is from the window before (taken before it waited for the database) must not reset the
+    /// window that later requests already charged.
+    #[test]
+    fn a_late_request_from_the_previous_window_does_not_reset_the_current_one() {
+        let mut quota = Quota::new(MINUTE, 2, 100);
+        let key = [(Source::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)];
+        assert!(quota.take(MINUTE + 1, &key, 1));
+        assert!(quota.take(MINUTE + 2, &key, 1));
+        assert!(
+            !quota.fits(MINUTE + 3, &key, 1),
+            "the budget of the current minute is spent"
+        );
+        quota.charge(MINUTE - 1, &key, 1);
+        assert!(
+            !quota.fits(MINUTE + 4, &key, 1),
+            "a late charge from the minute before reset the current minute's budget"
+        );
+    }
+
+    #[test]
+    fn a_net48_tracks_only_some_of_its_nets() {
+        let mut quota = Quota::new(MINUTE, 2, 1 << 20);
+        let net64 = |i: u32| sources(format!("2001:db8:0:{i:x}::1").parse().unwrap());
+        for i in 0..1_000 {
+            quota.charge(0, &net64(i), 1);
+        }
+        assert_eq!(quota.spent.len(), 1 + NETS as usize);
+        assert!(quota.fits(0, &sources("192.0.2.1".parse().unwrap()), 1));
+    }
+
+    #[test]
+    fn quota_retry_after_secs_is_bounded() {
+        let quota = Quota::new(MINUTE, 10, 100);
+        assert_eq!(quota.retry_after_secs(0), 60);
+        assert_eq!(quota.retry_after_secs(30_000), 30);
+        assert_eq!(quota.retry_after_secs(59_500), 1);
+        assert_eq!(quota.retry_after_secs(59_999), 1);
+        assert_eq!(quota.retry_after_secs(60_000), 60);
+    }
+
+    #[test]
+    fn admission_keep_clamps_oversized_answers() {
+        let gate = InFlightGate::new(4, 10_000, 20_000);
+
+        for addr in ["192.0.2.1", "2001:db8:1:2::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            let mut admission = gate.admit(ip, 1_000).unwrap();
+            assert_eq!(admission.bytes(), 1_000);
+            assert_eq!(gate.in_flight_bytes(), 1_000);
+            assert_eq!(gate.in_flight_requests(), 1);
+
+            // Oversized answer larger than initially reserved bytes must clamp, never underflow.
+            admission.keep(50_000);
+            assert_eq!(admission.bytes(), 1_000);
+            assert_eq!(gate.in_flight_bytes(), 1_000);
+
+            // Shrinking works normally.
+            admission.keep(400);
+            assert_eq!(admission.bytes(), 400);
+            assert_eq!(gate.in_flight_bytes(), 400);
+
+            // Subsequent larger value clamps to the reduced budget (400), including usize::MAX.
+            admission.keep(800);
+            assert_eq!(admission.bytes(), 400);
+            assert_eq!(gate.in_flight_bytes(), 400);
+            admission.keep(usize::MAX);
+            assert_eq!(admission.bytes(), 400);
+            assert_eq!(gate.in_flight_bytes(), 400);
+
+            // Dropping restores global and per-source counters to exact zero.
+            drop(admission);
+            assert_eq!(gate.in_flight_bytes(), 0);
+            assert_eq!(gate.in_flight_requests(), 0);
+            assert_eq!(gate.tracked_sources(), 0);
+        }
+
+        // Full capacity remains usable after clamped keep + drop.
+        let a = gate.admit("192.0.2.1".parse().unwrap(), 10_000).unwrap();
+        let b = gate.admit("192.0.2.2".parse().unwrap(), 10_000).unwrap();
+        assert_eq!(gate.in_flight_bytes(), 20_000);
+        assert_eq!(
+            gate.try_admit("192.0.2.3".parse().unwrap(), 1).unwrap_err(),
+            AdmitError::GlobalLimit
+        );
+        drop((a, b));
+        assert_eq!(gate.in_flight_bytes(), 0);
+        assert_eq!(gate.tracked_sources(), 0);
+    }
+
+    #[test]
+    fn in_flight_gate_distinguishes_global_and_source_limits() {
+        let gate = InFlightGate::with_requests_in_all(2, 3, 1_000, 5_000);
+        let ip1: IpAddr = "192.0.2.1".parse().unwrap();
+        let ip2: IpAddr = "192.0.2.2".parse().unwrap();
+        let ip3: IpAddr = "192.0.2.3".parse().unwrap();
+
+        let a1 = gate.try_admit(ip1, 100).unwrap();
+        let a2 = gate.try_admit(ip1, 100).unwrap();
+        // Per-source request cap hit before global cap (2 of 3).
+        assert_eq!(gate.try_admit(ip1, 100).unwrap_err(), AdmitError::SourceLimit);
+
+        // Another source can still take the 3rd global slot.
+        let b1 = gate.try_admit(ip2, 100).unwrap();
+        assert_eq!(gate.in_flight_requests(), 3);
+        // Global request cap hit for a fresh source.
+        assert_eq!(gate.try_admit(ip3, 100).unwrap_err(), AdmitError::GlobalLimit);
+
+        drop((a1, a2, b1));
+        assert_eq!(gate.in_flight_requests(), 0);
+        assert_eq!(gate.in_flight_bytes(), 0);
+        assert_eq!(gate.tracked_sources(), 0);
+    }
+
+    #[test]
+    fn debug_formatting_redacts_source_and_quota_addresses() {
+        let v4 = Source::V4(Ipv4Addr::new(203, 0, 113, 42));
+        let v6_sources = sources("2001:db8:cafe:babe::1".parse().unwrap());
+        let net64 = v6_sources[0].0;
+        let net48 = v6_sources[1].0;
+
+        assert_eq!(format!("{v4:?}"), "Source::V4(<redacted>)");
+        assert_eq!(format!("{net64:?}"), "Source::Net64(<redacted>)");
+        assert_eq!(format!("{net48:?}"), "Source::Net48(<redacted>)");
+
+        let mut quota = Quota::new(MINUTE, 10, 100);
+        quota.charge(0, &[(v4, 1)], 1);
+        quota.charge(0, &v6_sources, 1);
+
+        let quota_dbg = format!("{quota:?}");
+        let v6_net64_val = 0x2001_0db8_cafe_babe_u64.to_string();
+        let v6_net48_val = 0x2001_0db8_cafe_u64.to_string();
+        for forbidden in [
+            "203.0.113.42",
+            "203",
+            "113",
+            "2001",
+            "db8",
+            "cafe",
+            "babe",
+            &v6_net64_val,
+            &v6_net48_val,
+        ] {
+            assert!(
+                !quota_dbg.contains(forbidden),
+                "Quota Debug output leaked {forbidden:?}: {quota_dbg}"
+            );
+            for src_dbg in [format!("{v4:?}"), format!("{net64:?}"), format!("{net48:?}")] {
+                assert!(
+                    !src_dbg.contains(forbidden),
+                    "Source Debug output leaked {forbidden:?}: {src_dbg}"
+                );
+            }
+        }
+        assert!(quota_dbg.contains("tracked_sources: 3"), "{quota_dbg}");
+        assert!(quota_dbg.contains("tracked_nets: 1"), "{quota_dbg}");
+    }
+}
