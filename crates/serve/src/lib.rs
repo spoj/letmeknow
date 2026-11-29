@@ -1,65 +1,166 @@
-//! `letmeknow serve`: the membership service and an embedded iroh relay.
+//! `letmeknow serve`: dual-plane HTTPS (HTTP/2 + HTTP/1.1) membership authority (Plane 1) and
+//! blind store-and-forward carrier (Plane 2).
+
+pub mod carrier;
 
 use std::{
-    convert::Infallible,
+    collections::VecDeque,
+    fmt,
     future::Future,
-    net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr},
-    num::NonZeroU32,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
-use http::{Method, Request, Response, StatusCode, header};
+use anyhow::{Context, Result, ensure};
+use http::{Method, Request, Response, StatusCode, Version, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     service::{Service as HyperService, service_fn},
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use iroh_relay::{
-    KeyCache,
-    server::{
-        AllowAll, ClientRateLimit, Handlers, Metrics, QuicConfig, RelayService, Server, ServerConfig,
-        http_server::{BytesBody, HyperError, RelayServiceWithNotify},
-        streams::MaybeTlsStream,
-    },
-};
 use lmk_membership::{
     service::{Admission, Policy, Route, Service},
     store::Store,
 };
-use lmk_proto::{directory::{self, Directory}, group, membership::MAX_BODY};
+use lmk_proto::{
+    carrier::check_carrier_urls,
+    directory::{self, Directory},
+    group,
+    membership::MAX_BODY,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use socket2::{Domain, Socket, Type};
 use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
-    time::{Instant, sleep, sleep_until, timeout},
+    net::TcpListener,
+    sync::watch,
+    time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
 use tokio_rustls_acme::{AcmeConfig, caches::DirCache};
 use tokio_stream::StreamExt;
 
-/// How long a connection has for its TLS handshake, for its request's headers on port 80, and for an upgraded /relay
-/// connection to authenticate.
-const HANDSHAKE: Duration = Duration::from_secs(10);
-/// How long accepting waits after it failed, as while the process is out of file descriptors: the connections it has
-/// go on.
-const ACCEPT: Duration = Duration::from_millis(100);
-/// How long a connection waits for a request's headers, idle between requests included: a session's requests minutes
-/// apart keep one connection.
-const HEADERS: Duration = Duration::from_secs(150);
-const BODY: Duration = Duration::from_secs(15);
-/// How long a membership answer may take to drain before its connection is closed.
-const DRAIN: Duration = Duration::from_secs(30);
-/// Hyper takes an answer's next chunk once it has room to write it.
-const CHUNK: usize = 64 << 10;
-/// Bytes a second that the relay reads from each connection, unless configured otherwise.
-pub const RELAY_RATE: u32 = 1 << 20;
+pub use carrier::{CarrierPolicy, CarrierService};
 
+/// How long a connection has for its TLS handshake and for its request's headers on port 80.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long accepting waits after an error (such as running out of file descriptors).
+const ACCEPT: Duration = Duration::from_millis(100);
+/// How long an HTTP/1.1 connection waits for request headers, idle between requests included.
+const HEADERS: Duration = Duration::from_secs(150);
+/// Maximum time to read a Plane 1 membership request body.
+const BODY: Duration = Duration::from_secs(15);
+/// Maximum time a Plane 1 membership response may take to drain per stream.
+const DRAIN: Duration = Duration::from_secs(30);
+/// HTTP/2 PING keepalive cadence and timeout.
+const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+const H2_MAX_CONCURRENT_STREAMS: u32 = 64;
+/// Response body chunk size yielded to Hyper.
+const CHUNK: usize = 64 << 10;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
+
+pub(crate) fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+#[derive(Debug)]
+struct StreamTimedOut;
+
+impl fmt::Display for StreamTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("response stream timed out")
+    }
+}
+
+impl std::error::Error for StreamTimedOut {}
+
+/// Per-stream timeout-enforcing response body holding its in-flight [`Admission`] guard.
+///
+/// Enforces both a total drain deadline and a per-chunk stall deadline inside [`Body::poll_frame`]
+/// AND signals the active deadline to the stream's executor so stalled HTTP/2 streams reset
+/// individually (`RST_STREAM`) even while blocked on flow-control capacity, immediately releasing
+/// their [`Admission`] guard without affecting sibling streams on the same connection.
+pub(crate) struct StreamBody {
+    data: Bytes,
+    total_deadline: Pin<Box<Sleep>>,
+    chunk_stall: Duration,
+    chunk_deadline: Pin<Box<Sleep>>,
+    deadline_tx: watch::Sender<Option<Instant>>,
+    _admission: Option<Admission>,
+}
+
+impl StreamBody {
+    pub(crate) fn boxed(
+        data: Bytes,
+        total_timeout: Duration,
+        chunk_stall: Duration,
+        admission: Option<Admission>,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> BoxBody {
+        let now = Instant::now();
+        let total_at = now + total_timeout;
+        let chunk_at = (now + chunk_stall).min(total_at);
+        deadline_tx.send_replace(Some(chunk_at));
+        StreamBody {
+            data,
+            total_deadline: Box::pin(sleep_until(total_at)),
+            chunk_stall,
+            chunk_deadline: Box::pin(sleep_until(chunk_at)),
+            deadline_tx,
+            _admission: admission,
+        }
+        .boxed()
+    }
+}
+
+impl Drop for StreamBody {
+    fn drop(&mut self) {
+        self.deadline_tx.send_replace(None);
+    }
+}
+
+impl Body for StreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if self.data.is_empty() {
+            return Poll::Ready(None);
+        }
+        if self.total_deadline.as_mut().poll(cx).is_ready()
+            || self.chunk_deadline.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Some(Err(Box::new(StreamTimedOut))));
+        }
+        let n = self.data.len().min(CHUNK);
+        let chunk = self.data.split_to(n);
+        let next_at = (Instant::now() + self.chunk_stall).min(self.total_deadline.deadline());
+        self.chunk_deadline.as_mut().reset(next_at);
+        self.deadline_tx.send_replace(Some(next_at));
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.data.len() as u64)
+    }
+}
+
+/// TLS certificate source for `letmeknow serve`.
 pub enum Certificate {
     /// From Let's Encrypt, by TLS-ALPN-01 on the HTTPS port; cached in the state directory.
     Acme { contact: Option<String> },
@@ -67,19 +168,22 @@ pub enum Certificate {
     Files { chain: PathBuf, key: PathBuf },
 }
 
+/// Server configuration for dual-plane `letmeknow serve`.
 pub struct ServeConfig {
     pub domain: String,
     pub https_port: u16,
-    /// For `/generate_204` and redirects to HTTPS; `None` leaves it closed.
+    /// Redirects HTTP requests on port 80 to HTTPS (`301`); `None` leaves it closed.
     pub http_port: Option<u16>,
-    /// QUIC address discovery. Clients given only the relay's URL assume 7842.
-    pub qad_port: u16,
-    /// Holds the service's key, its database and the ACME cache.
+    /// Holds membership state, ACME cache, and the default carrier state directory.
     pub state: PathBuf,
     pub certificate: Certificate,
-    /// Bytes a second that the relay reads from each connection.
-    pub relay_rate_limit: NonZeroU32,
-    pub policy: Policy,
+    /// Plane 1 membership authority policy (`None` disables `/membership/*` and `/.well-known/letmeknow.json`).
+    pub membership: Option<Policy>,
+    /// Plane 2 blind store-and-forward carrier policy (`None` disables `/sf/1/*`).
+    pub carrier: Option<CarrierPolicy>,
+    /// Explicit carrier base URL(s) advertised in `Directory.carriers` (`1..=4`).
+    /// When empty and `carrier.is_some()`, defaults to `["https://<domain>"]`.
+    pub advertise_carriers: Vec<String>,
 }
 
 impl ServeConfig {
@@ -88,15 +192,15 @@ impl ServeConfig {
             domain: domain.into(),
             https_port: 443,
             http_port: Some(80),
-            qad_port: 7842,
             state: state.into(),
             certificate: Certificate::Acme { contact: None },
-            relay_rate_limit: NonZeroU32::new(RELAY_RATE).unwrap(),
-            policy: Policy::default(),
+            membership: Some(Policy::default()),
+            carrier: Some(CarrierPolicy::default()),
+            advertise_carriers: Vec::new(),
         }
     }
 
-    /// Where the service's directory is published: `host`, or `host:port` off the default port.
+    /// Where the service is published: `host`, or `host:port` off port 443.
     pub fn domain(&self) -> String {
         match self.https_port {
             443 => self.domain.clone(),
@@ -104,20 +208,52 @@ impl ServeConfig {
         }
     }
 
-    pub fn relay_url(&self) -> String {
-        directory::relay_url(&self.domain())
+    /// Canonical `https://<domain>` base URL of this server.
+    pub fn base_url(&self) -> String {
+        directory::carrier_url(&self.domain())
     }
 
-    /// The address members put in their settings: the service's key and domain.
+    /// Validated `Directory.carriers` list for `/.well-known/letmeknow.json`.
+    pub fn advertised_carriers(&self) -> Result<Vec<String>> {
+        if !self.advertise_carriers.is_empty() {
+            check_carrier_urls(&self.advertise_carriers)?;
+            return Ok(self.advertise_carriers.clone());
+        }
+        if self.carrier.is_some() {
+            let default_url = self.base_url();
+            check_carrier_urls(std::slice::from_ref(&default_url))?;
+            return Ok(vec![default_url]);
+        }
+        Ok(Vec::new())
+    }
+
+    /// The address members put in their settings: the membership authority's key and domain.
     pub fn service(&self) -> Result<group::Service> {
-        let store = Store::open(&self.state)
-            .with_context(|| format!("opening the service's state in {}; make a new one with `serve --initialize`", self.state.display()))?;
+        ensure!(
+            self.membership.is_some(),
+            "membership role is disabled on this server"
+        );
+        let store = Store::open(&self.state).with_context(|| {
+            format!(
+                "opening the service's state in {}; make a new one with `serve --initialize`",
+                self.state.display()
+            )
+        })?;
         let key = store.key().verifying_key();
         directory::check_domain(&self.domain())?;
-        Ok(group::Service::Serve { key: (*key.as_bytes()).into(), domain: self.domain(), rest: Default::default() })
+        Ok(group::Service::Serve {
+            key: (*key.as_bytes()).into(),
+            domain: self.domain(),
+            rest: Default::default(),
+        })
     }
 
+    /// Initializes the Plane 1 membership authority state directory.
     pub fn initialize(&self) -> Result<group::Service> {
+        ensure!(
+            self.membership.is_some(),
+            "--initialize requires --membership=true"
+        );
         directory::check_domain(&self.domain())?;
         drop(Store::initialize(&self.state)?);
         self.service()
@@ -136,17 +272,41 @@ fn rustls_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::serve
         .with_no_client_auth()
 }
 
-/// Runs until the HTTPS listener fails.
+fn with_alpn(mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+/// Runs the HTTPS (and optional HTTP redirect) server until the HTTPS listener fails.
 pub async fn serve(config: ServeConfig) -> Result<()> {
-    let store = Store::open(&config.state)?;
-    let (tls, server_config) = match &config.certificate {
+    ensure!(
+        config.membership.is_some() || config.carrier.is_some(),
+        "at least one of membership or carrier must be enabled"
+    );
+    directory::check_domain(&config.domain())?;
+    let advertised_carriers = config.advertised_carriers()?;
+    let base_url = config.base_url();
+
+    // Critical side-effect ordering: when membership is enabled, open `membership.db` BEFORE
+    // opening `carrier.db`, creating ACME dirs, or binding listeners.
+    let membership_store = match config.membership.as_ref() {
+        Some(_) => Some(Store::open(&config.state)?),
+        None => None,
+    };
+
+    let carrier_service = match config.carrier {
+        Some(carrier_policy) => Some(CarrierService::open(config.state.clone(), carrier_policy)?),
+        None => None,
+    };
+
+    let tls = match &config.certificate {
         Certificate::Acme { contact } => {
             let mut state = AcmeConfig::new([&config.domain])
                 .contact(contact.iter().map(|c| format!("mailto:{c}")))
                 .directory_lets_encrypt(true)
                 .cache(DirCache::new(config.state.join("acme")))
                 .state();
-            let server_config = Arc::new(rustls_builder().with_cert_resolver(state.resolver()));
+            let server_config = with_alpn(rustls_builder().with_cert_resolver(state.resolver()));
             let acceptor = state.acceptor();
             tokio::spawn(async move {
                 while let Some(event) = state.next().await {
@@ -156,48 +316,45 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                     }
                 }
             });
-            (Tls::Acme(acceptor, server_config.clone()), server_config)
+            Tls::Acme(acceptor, server_config)
         }
         Certificate::Files { chain, key } => {
             let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(chain)?
                 .collect::<Result<_, _>>()
                 .context("reading the certificate")?;
             let key = PrivateKeyDer::from_pem_file(key).context("reading the key")?;
-            let server_config = Arc::new(rustls_builder().with_single_cert(chain, key)?);
-            (
-                Tls::Files(tokio_rustls::TlsAcceptor::from(server_config.clone())),
-                server_config,
-            )
+            let server_config = with_alpn(rustls_builder().with_single_cert(chain, key)?);
+            Tls::Files(tokio_rustls::TlsAcceptor::from(server_config))
         }
     };
 
-    let mut qad = QuicConfig::new((Ipv6Addr::UNSPECIFIED, config.qad_port));
-    qad.server_config = Some((*server_config).clone());
-    let mut qad_config = ServerConfig::default();
-    qad_config.quic = Some(qad);
-    let _qad = Server::spawn(qad_config).await?;
-
-    let relay = RelayService::new(
-        Handlers::default(),
-        http::HeaderMap::new(),
-        Some(ClientRateLimit::new(config.relay_rate_limit)),
-        KeyCache::new(1024),
-        Arc::new(AllowAll),
-        Arc::new(Metrics::default()),
-    );
     let https = listen_all(config.https_port)?;
     if let Some(port) = config.http_port {
         let http = listen_all(port)?;
-        tokio::spawn(redirect(http, config.relay_url()));
+        tokio::spawn(redirect(http, base_url));
     }
 
-    let directory = Bytes::from(serde_json::to_vec(&Directory { key: *store.key().verifying_key().as_bytes() })?);
-    let health = Bytes::from(format!(
-        r#"{{"version":"{}","membership":"{}"}}"#,
-        env!("CARGO_PKG_VERSION"),
-        hex::encode(store.key().verifying_key().as_bytes())
-    ));
-    let membership = Service::new(store, config.policy);
+    let (membership_service, directory_bytes, membership_key_hex) = match (membership_store, config.membership) {
+        (Some(store), Some(policy)) => {
+            let key_bytes = *store.key().verifying_key().as_bytes();
+            let dir = Bytes::from(serde_json::to_vec(&Directory {
+                key: key_bytes,
+                carriers: advertised_carriers,
+            })?);
+            let key_hex = hex::encode(key_bytes);
+            (Some(Service::new(store, policy)), Some(dir), Some(key_hex))
+        }
+        _ => (None, None, None),
+    };
+
+    let health = Bytes::from(serde_json::to_vec(&serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "membership": membership_key_hex,
+        "roles": {
+            "membership": membership_service.is_some(),
+            "carrier": carrier_service.is_some(),
+        }
+    }))?);
 
     let tls = Arc::new(tls);
     loop {
@@ -205,11 +362,14 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
             sleep(ACCEPT).await;
             continue;
         };
-        let (tls, relay, health, directory, membership) = (tls.clone(), relay.clone(), health.clone(), directory.clone(), membership.clone());
+        let (tls, health, directory, membership, carrier) = (
+            tls.clone(),
+            health.clone(),
+            directory_bytes.clone(),
+            membership_service.clone(),
+            carrier_service.clone(),
+        );
         tokio::spawn(async move {
-            let Ok(socket) = tcp.into_std() else { return };
-            let Ok(kill) = socket.try_clone() else { return };
-            let Ok(tcp) = TcpStream::from_std(socket) else { return };
             let stream = timeout(HANDSHAKE, async move {
                 match &*tls {
                     Tls::Files(acceptor) => acceptor.accept(tcp).await.ok(),
@@ -218,31 +378,46 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                         _ => None,
                     },
                 }
-            }).await.ok().flatten();
+            })
+            .await
+            .ok()
+            .flatten();
             let Some(stream) = stream else { return };
-            let (drain, mut draining) = watch::channel(None);
-            let established = Arc::new(Notify::new());
+
+            // Per-stream deadline channels for HTTP/2 (one per spawned stream via `StreamExecutor`)
+            // and a single-stream deadline channel for HTTP/1.1 (never touched by HTTP/2 streams).
+            let h2_streams = Arc::new(Mutex::new(VecDeque::new()));
+            let (h1_deadline, mut h1_draining) = watch::channel(None);
             let site = Site {
-                relay: RelayServiceWithNotify::new(relay, established.clone()),
-                established,
-                socket: Arc::new(kill),
                 health,
                 directory,
                 membership,
+                carrier,
                 peer: peer.ip(),
-                drain,
+                h2_streams: h2_streams.clone(),
+                h1_deadline,
             };
-            let connection = hyper::server::conn::http1::Builder::new()
+
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(StreamExecutor { h2_streams });
+            builder
+                .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HEADERS)
-                .serve_connection(TokioIo::new(MaybeTlsStream::Tls(stream)), site)
-                .with_upgrades();
+                .header_read_timeout(HEADERS);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(H2_KEEPALIVE_INTERVAL)
+                .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
+                .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+
+            let connection = builder.serve_connection(TokioIo::new(stream), site);
             tokio::pin!(connection);
             loop {
-                let deadline = *draining.borrow_and_update();
+                let deadline = *h1_draining.borrow_and_update();
                 let drained = async {
                     match deadline {
-                        Some(deadline) => sleep_until(deadline).await,
+                        Some(at) => sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 };
@@ -250,10 +425,58 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                     biased;
                     _ = &mut connection => return,
                     _ = drained => return,
-                    _ = draining.changed() => {}
+                    _ = h1_draining.changed() => {}
                 }
             }
         });
+    }
+}
+
+/// Per-stream executor for HTTP/2 connections. Races each individual H2 stream future against its
+/// own `StreamBody` drain/chunk-stall deadline so a stalled stream resets ONLY itself (`RST_STREAM`)
+/// and drops its [`Admission`] guard immediately without affecting sibling streams.
+#[derive(Clone)]
+struct StreamExecutor {
+    h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
+}
+
+impl<F> hyper::rt::Executor<F> for StreamExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let rx = self.h2_streams.lock().unwrap().pop_front();
+        match rx {
+            Some(mut rx) => {
+                tokio::spawn(async move {
+                    tokio::pin!(fut);
+                    loop {
+                        let deadline = *rx.borrow_and_update();
+                        let expired = async {
+                            match deadline {
+                                Some(at) => sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = &mut fut => return,
+                            _ = expired => return,
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    let _ = (&mut fut).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            None => {
+                tokio::spawn(fut);
+            }
+        }
     }
 }
 
@@ -273,18 +496,14 @@ fn respond(status: StatusCode) -> http::response::Builder {
     Response::builder().status(status)
 }
 
-fn body(bytes: impl Into<Bytes>) -> BytesBody {
-    Box::new(Full::new(bytes.into()))
-}
-
-fn json(bytes: impl Into<Bytes>) -> http::Result<Response<BytesBody>> {
+fn json(bytes: impl Into<Bytes>) -> http::Result<Response<BoxBody>> {
     respond(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(body(bytes))
+        .body(full_body(bytes))
 }
 
-/// Port 80: the captive-portal check iroh clients make, and redirects to HTTPS, one request a connection.
+/// Port 80: redirects all requests to HTTPS with `301 Moved Permanently`, one request per connection.
 async fn redirect(listener: TcpListener, base: String) {
     loop {
         let Ok((tcp, _)) = listener.accept().await else {
@@ -293,18 +512,10 @@ async fn redirect(listener: TcpListener, base: String) {
         };
         let base = base.clone();
         let service = service_fn(move |req: Request<Incoming>| {
-            let res = if req.uri().path() == "/generate_204" {
-                let mut res = respond(StatusCode::NO_CONTENT);
-                if let Some(challenge) = req.headers().get("x-iroh-challenge").and_then(|c| c.to_str().ok()) {
-                    res = res.header("x-iroh-response", format!("response {challenge}"));
-                }
-                res.body(body(""))
-            } else {
-                let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-                respond(StatusCode::MOVED_PERMANENTLY)
-                    .header(header::LOCATION, format!("{base}{path}"))
-                    .body(body(""))
-            };
+            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+            let res = respond(StatusCode::MOVED_PERMANENTLY)
+                .header(header::LOCATION, format!("{base}{path}"))
+                .body(full_body(""));
             std::future::ready(res)
         });
         tokio::spawn(
@@ -317,113 +528,157 @@ async fn redirect(listener: TcpListener, base: String) {
     }
 }
 
-/// WebSocket upgrades at /relay are cookie-free; iroh authenticates the peers.
 struct Site {
-    relay: RelayServiceWithNotify,
-    /// Notified once an upgraded /relay connection is registered with the relay.
-    established: Arc<Notify>,
-    /// Shut down if an upgraded /relay connection is not established within `HANDSHAKE`.
-    socket: Arc<std::net::TcpStream>,
-    /// This release's version and the service's public key, which rollouts compare with the release they install.
     health: Bytes,
-    /// The directory at `/.well-known/letmeknow.json`.
-    directory: Bytes,
-    membership: Service,
-    /// The address membership budgets count the request against.
+    directory: Option<Bytes>,
+    membership: Option<Service>,
+    carrier: Option<CarrierService>,
     peer: IpAddr,
-    /// When the membership answer being written must have drained.
-    drain: watch::Sender<Option<Instant>>,
+    h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
+    h1_deadline: watch::Sender<Option<Instant>>,
 }
 
-/// An answer, which holds its admission and drain deadline until it is written or dropped.
-struct Held { answer: Bytes, drain: watch::Sender<Option<Instant>>, _admission: Admission }
-
-impl Drop for Held {
-    fn drop(&mut self) { self.drain.send_replace(None); }
-}
-
-impl Body for Held {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(mut self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let chunk = self.answer.len().min(CHUNK);
-        Poll::Ready((chunk > 0).then(|| Ok(Frame::data(self.answer.split_to(chunk)))))
-    }
-
-    fn is_end_stream(&self) -> bool { self.answer.is_empty() }
-
-    fn size_hint(&self) -> SizeHint { SizeHint::with_exact(self.answer.len() as u64) }
-}
-
-/// Membership requests. One that a page sends, with an `Origin`, is refused: a page could otherwise make its visitors
-/// append. A path with no route is a 404, from which a session learns the service runs another minor.
-async fn answer_membership(route: Option<Route>, service: Service, peer: IpAddr, drain: watch::Sender<Option<Instant>>, req: Request<Incoming>) -> http::Result<Response<BytesBody>> {
+/// Membership requests (Plane 1). Requests with `Origin` are refused (`403`).
+async fn answer_membership(
+    route: Option<Route>,
+    service: Service,
+    peer: IpAddr,
+    deadline_tx: watch::Sender<Option<Instant>>,
+    req: Request<Incoming>,
+) -> http::Result<Response<BoxBody>> {
     if req.headers().contains_key(header::ORIGIN) {
-        return respond(StatusCode::FORBIDDEN).body(body(""));
+        return respond(StatusCode::FORBIDDEN).body(full_body(""));
     }
     match (req.method(), route) {
-        (_, None) => respond(StatusCode::NOT_FOUND).body(body("not found")),
+        (_, None) => respond(StatusCode::NOT_FOUND).body(full_body("not found")),
         (&Method::POST, Some(route)) => {
-            let size = req.body().size_hint().upper().map_or(MAX_BODY, |upper| MAX_BODY.min(upper as usize));
+            let size = req
+                .body()
+                .size_hint()
+                .upper()
+                .map_or(MAX_BODY, |upper| MAX_BODY.min(upper as usize));
             let Some(mut admission) = service.admit(peer, route, size) else {
-                return respond(StatusCode::SERVICE_UNAVAILABLE).body(body(""));
+                return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             };
-            let Ok(Ok(collected)) = timeout(BODY, Limited::new(req.into_body(), MAX_BODY).collect()).await else {
-                return respond(StatusCode::BAD_REQUEST).body(body(""));
+            let Ok(Ok(collected)) =
+                timeout(BODY, Limited::new(req.into_body(), MAX_BODY).collect()).await
+            else {
+                return respond(StatusCode::BAD_REQUEST).body(full_body(""));
             };
             match service.post(route, &admission, &collected.to_bytes()).await {
                 Ok(answer) => {
                     admission.keep(answer.len());
-                    drain.send_replace(Some(Instant::now() + DRAIN));
                     respond(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::CACHE_CONTROL, "no-store")
-                        .body(Box::new(Held { answer: answer.into(), drain, _admission: admission }))
+                        .body(StreamBody::boxed(
+                            Bytes::from(answer),
+                            DRAIN,
+                            DRAIN,
+                            Some(admission),
+                            deadline_tx,
+                        ))
                 }
-                Err(_) => respond(StatusCode::INTERNAL_SERVER_ERROR).body(body("")),
+                Err(_) => respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body("")),
             }
         }
-        _ => respond(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW, "POST").body(body("")),
+        _ => respond(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "POST")
+            .body(full_body("")),
     }
 }
 
-type Answer = Pin<Box<dyn Future<Output = Result<Response<BytesBody>, HyperError>> + Send>>;
+type Answer = Pin<Box<dyn Future<Output = Result<Response<BoxBody>, BoxError>> + Send>>;
 
 impl HyperService<Request<Incoming>> for Site {
-    type Response = Response<BytesBody>;
-    type Error = HyperError;
+    type Response = Response<BoxBody>;
+    type Error = BoxError;
     type Future = Answer;
 
     fn call(&self, req: Request<Incoming>) -> Answer {
-        if req.uri().path().starts_with("/membership/") {
-            let route = Route::parse(req.uri().path());
-            let (service, peer, drain) = (self.membership.clone(), self.peer, self.drain.clone());
-            return Box::pin(async move { answer_membership(route, service, peer, drain, req).await.map_err(Into::into) });
+        let deadline_tx = if req.version() == Version::HTTP_2 {
+            let (tx, rx) = watch::channel(None);
+            self.h2_streams.lock().unwrap().push_back(rx);
+            tx
+        } else {
+            self.h1_deadline.clone()
+        };
+
+        // Never return 2xx to CONNECT so Hyper's H2 `execute_upgrade` path is unreachable and
+        // `h2_streams` stays strictly 1:1 with `execute_h2stream`.
+        if req.method() == Method::CONNECT {
+            return Box::pin(std::future::ready(
+                respond(StatusCode::METHOD_NOT_ALLOWED)
+                    .body(full_body(""))
+                    .map_err(Into::into),
+            ));
         }
-        match req.uri().path() {
-            "/relay" => {
-                let (established, socket) = (self.established.clone().notified_owned(), self.socket.clone());
-                let response = self.relay.call(req);
-                return Box::pin(async move {
-                    let response = response.await;
-                    if matches!(&response, Ok(res) if res.status() == StatusCode::SWITCHING_PROTOCOLS) {
-                        tokio::spawn(async move {
-                            if timeout(HANDSHAKE, established).await.is_err() {
-                                let _ = socket.shutdown(Shutdown::Both);
-                            }
-                        });
-                    }
-                    response
-                });
+
+        let path = req.uri().path();
+        if path.starts_with("/membership/") {
+            let Some(service) = self.membership.clone() else {
+                return Box::pin(std::future::ready(
+                    respond(StatusCode::NOT_FOUND)
+                        .body(full_body("not found"))
+                        .map_err(Into::into),
+                ));
+            };
+            let route = Route::parse(path);
+            let peer = self.peer;
+            return Box::pin(async move {
+                answer_membership(route, service, peer, deadline_tx, req)
+                    .await
+                    .map_err(Into::into)
+            });
+        }
+        if path.starts_with("/sf/1/") {
+            let Some(carrier) = self.carrier.clone() else {
+                return Box::pin(std::future::ready(
+                    respond(StatusCode::NOT_FOUND)
+                        .body(full_body("not found"))
+                        .map_err(Into::into),
+                ));
+            };
+            let peer = self.peer;
+            return Box::pin(async move {
+                carrier
+                    .handle(peer, req, deadline_tx)
+                    .await
+                    .map_err(Into::into)
+            });
+        }
+        match path {
+            "/ping" | "/.well-known/letmeknow.json" | "/health"
+                if !matches!(*req.method(), Method::GET | Method::HEAD) =>
+            {
+                Box::pin(std::future::ready(
+                    respond(StatusCode::METHOD_NOT_ALLOWED)
+                        .header(header::ALLOW, "GET, HEAD")
+                        .body(full_body(""))
+                        .map_err(Into::into),
+                ))
             }
-            "/ping" => return Box::pin(std::future::ready(respond(StatusCode::OK).body(body("")).map_err(Into::into))),
-            "/.well-known/letmeknow.json" => return Box::pin(std::future::ready(json(self.directory.clone()).map_err(Into::into))),
-            "/health" => return Box::pin(std::future::ready(json(self.health.clone()).map_err(Into::into))),
-            _ => {}
+            "/ping" => Box::pin(std::future::ready(
+                respond(StatusCode::OK)
+                    .body(full_body(""))
+                    .map_err(Into::into),
+            )),
+            "/.well-known/letmeknow.json" => match self.directory.clone() {
+                Some(dir) => Box::pin(std::future::ready(json(dir).map_err(Into::into))),
+                None => Box::pin(std::future::ready(
+                    respond(StatusCode::NOT_FOUND)
+                        .body(full_body("not found"))
+                        .map_err(Into::into),
+                )),
+            },
+            "/health" => Box::pin(std::future::ready(
+                json(self.health.clone()).map_err(Into::into),
+            )),
+            _ => Box::pin(std::future::ready(
+                respond(StatusCode::NOT_FOUND)
+                    .body(full_body("not found"))
+                    .map_err(Into::into),
+            )),
         }
-        Box::pin(std::future::ready(
-            respond(StatusCode::NOT_FOUND).body(body("not found")).map_err(Into::into),
-        ))
     }
 }

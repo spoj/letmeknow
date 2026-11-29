@@ -1,33 +1,74 @@
-use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use iroh::tls::CaTlsConfig;
 use lmk_membership::client::ServeClient;
-use lmk_proto::{Bytes, directory::Directory, head, membership::{Answer, Append, Appended, Heads, Known, Moved, Page, Read, Refusal, refusal_message}};
+use lmk_proto::{
+    Bytes,
+    directory::Directory,
+    head,
+    membership::{
+        Answer, Append, Appended, Heads, Known, Moved, Page, Read, Refusal, refusal_message,
+    },
+    sf::{
+        CarrierKeys, HEADER_PK, HEADER_SIG, HEADER_TAG, PullRequest, SF_KIND_HELD_INLINE,
+        WatchRequest, WatchTag, seal_v1, sign_put,
+    },
+};
 use lmk_serve::{Certificate, ServeConfig, serve};
-use lmk_testing::free_port;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
 
-async fn tls_connect(host: &str, port: u16, cert: &CertificateDer<'static>) -> tokio_rustls::client::TlsStream<TcpStream> {
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn client_tls_config(cert: &CertificateDer<'static>, alpn: &[&[u8]]) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    config
+}
+
+async fn tls_connect(
+    host: &str,
+    port: u16,
+    cert: &CertificateDer<'static>,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
     tls_over(TcpStream::connect((host, port)).await.unwrap(), cert).await
 }
 
-async fn tls_over(tcp: TcpStream, cert: &CertificateDer<'static>) -> tokio_rustls::client::TlsStream<TcpStream> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.clone()).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+async fn tls_over(
+    tcp: TcpStream,
+    cert: &CertificateDer<'static>,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let config = client_tls_config(cert, &[b"http/1.1"]);
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap()
+    connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap()
 }
 
 async fn https_raw(host: &str, port: u16, cert: &CertificateDer<'static>, request: &[u8]) -> String {
@@ -39,12 +80,15 @@ async fn https_raw(host: &str, port: u16, cert: &CertificateDer<'static>, reques
 }
 
 async fn https_get(port: u16, cert: &CertificateDer<'static>, path: &str, headers: &str) -> String {
-    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n");
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n");
     https_raw("127.0.0.1", port, cert, request.as_bytes()).await
 }
 
 async fn http_get(port: u16, request: &str) -> String {
-    let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+    let mut tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
     tcp.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     tcp.read_to_string(&mut response).await.unwrap();
@@ -59,7 +103,7 @@ fn configure(state: &Path) -> (ServeConfig, CertificateDer<'static>) {
     std::fs::write(state.join("key.pem"), ck.signing_key.serialize_pem()).unwrap();
 
     let mut config = ServeConfig::new("localhost", state);
-    (config.https_port, config.qad_port) = (free_port(), free_port());
+    config.https_port = free_port();
     config.http_port = Some(free_port());
     config.certificate = Certificate::Files {
         chain: state.join("cert.pem"),
@@ -78,7 +122,7 @@ async fn wait_for_https(port: u16) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn serves_relay_and_membership_without_frontend() {
+async fn serves_membership_and_carrier_without_frontend_or_relay() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let (config, cert) = configure(&state);
@@ -86,31 +130,62 @@ async fn serves_relay_and_membership_without_frontend() {
     let service = config.service().unwrap();
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
-    for path in ["/", "/i", "/index.html", "/app.js", "/sw.js", "/membership", "/missing.js"] {
+
+    for path in [
+        "/",
+        "/i",
+        "/index.html",
+        "/app.js",
+        "/sw.js",
+        "/membership",
+        "/relay",
+        "/missing.js",
+    ] {
         let response = https_get(https, &cert, path, "").await;
         assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
     }
     let ping = https_get(https, &cert, "/ping", "").await;
     assert!(ping.starts_with("HTTP/1.1 200"), "{ping}");
+
     let lmk_proto::group::Service::Serve { key, .. } = &service else {
         unreachable!()
     };
     let health = https_get(https, &cert, "/health", "").await;
-    let expected = format!(r#"{{"version":"{}","membership":"{}"}}"#, env!("CARGO_PKG_VERSION"), hex::encode(&key.0));
-    assert!(health.starts_with("HTTP/1.1 200") && health.ends_with(&expected), "{health}");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    let health_json: serde_json::Value =
+        serde_json::from_str(health.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(health_json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health_json["membership"], hex::encode(&key.0));
+    assert_eq!(health_json["roles"]["membership"], true);
+    assert_eq!(health_json["roles"]["carrier"], true);
+
     let directory = https_get(https, &cert, "/.well-known/letmeknow.json", "").await;
-    assert!(directory.starts_with("HTTP/1.1 200") && directory.to_lowercase().contains("content-type: application/json"), "{directory}");
+    assert!(
+        directory.starts_with("HTTP/1.1 200")
+            && directory
+                .to_lowercase()
+                .contains("content-type: application/json"),
+        "{directory}"
+    );
     let directory = Directory::parse(directory.split_once("\r\n\r\n").unwrap().1.as_bytes()).unwrap();
     assert_eq!(directory.key.to_vec(), key.0);
+    assert_eq!(directory.carriers, vec![format!("https://localhost:{https}")]);
+
+    // Port 80 redirects all paths (including /generate_204) to HTTPS without x-iroh-response.
     let portal = http_get(
         http,
         "GET /generate_204 HTTP/1.1\r\nHost: localhost\r\nX-Iroh-Challenge: abc\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(
-        portal.starts_with("HTTP/1.1 204") && portal.to_lowercase().contains("x-iroh-response: response abc"),
+        portal.starts_with("HTTP/1.1 301")
+            && !portal.to_lowercase().contains("x-iroh-response")
+            && portal
+                .to_lowercase()
+                .contains(&format!("location: https://localhost:{https}/generate_204")),
         "{portal}"
     );
+
     let moved = http_get(
         http,
         "GET /i?x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -123,17 +198,35 @@ async fn serves_relay_and_membership_without_frontend() {
         "{moved}"
     );
 
-    let tls = CaTlsConfig::custom_roots([cert.clone()]).client_config(Arc::new(rustls::crypto::ring::default_provider())).unwrap();
-    let https_post = lmk_membership::client::https(reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy().build().unwrap());
-    let post: lmk_membership::client::Post = Arc::new(move |_: String, route, body| https_post(format!("localhost:{https}"), route, body));
+    let tls = client_tls_config(&cert, &[b"h2", b"http/1.1"]);
+    let https_post = lmk_membership::client::https(
+        reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .build()
+            .unwrap(),
+    );
+    let post: lmk_membership::client::Post =
+        Arc::new(move |_: String, route, body| https_post(format!("localhost:{https}"), route, body));
     let client = ServeClient::for_service(post, &service, false).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), client.append(&[7; 32], &[b"commit".to_vec()]))
-        .await
-        .unwrap()
-        .unwrap();
-    let lmk_proto::group::Service::Serve { key, .. } = &service else { unreachable!() };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.append(&[7; 32], &[b"commit".to_vec()]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let lmk_proto::group::Service::Serve { key, .. } = &service else {
+        unreachable!()
+    };
     let key: [u8; 32] = key.0.as_slice().try_into().unwrap();
-    let page = client.read(&[7; 32], &lmk_membership::Frontier::empty(key, lmk_proto::head::reference(&key, &[7; 32]))).await.unwrap();
+    let page = client
+        .read(
+            &[7; 32],
+            &lmk_membership::Frontier::empty(key, lmk_proto::head::reference(&key, &[7; 32])),
+        )
+        .await
+        .unwrap();
     assert_eq!(page.entries[0].0, b"commit");
     let heads = client.heads(&[[7; 32]]).await.unwrap();
     let head = heads[0].as_ref().unwrap();
@@ -145,12 +238,19 @@ async fn serves_relay_and_membership_without_frontend() {
 const APPEND: &str = "/membership/6/append";
 
 fn append_json(capability: u8, entry: &[u8]) -> Vec<u8> {
-    serde_json::to_vec(&Append { capability: [capability; 32], entries: vec![Bytes(entry.to_vec())] }).unwrap()
+    serde_json::to_vec(&Append {
+        capability: [capability; 32],
+        entries: vec![Bytes(entry.to_vec())],
+    })
+    .unwrap()
 }
 
 fn post(path: &str, origin: Option<&str>, body: &[u8]) -> Vec<u8> {
     let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
-    let head = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{origin}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
     [head.as_bytes(), body].concat()
 }
 
@@ -166,30 +266,98 @@ async fn membership_refuses_what_pages_send() {
     let (https, service) = (config.https_port, config.service().unwrap());
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
-    let lmk_proto::group::Service::Serve { key, .. } = &service else { unreachable!() };
+    let lmk_proto::group::Service::Serve { key, .. } = &service else {
+        unreachable!()
+    };
     let key = VerifyingKey::from_bytes(key.0.as_slice().try_into().unwrap()).unwrap();
 
     let response = https_raw("127.0.0.1", https, &cert, &post(APPEND, None, &append_json(7, b"one"))).await;
-    assert!(response.starts_with("HTTP/1.1 200") && !response.to_lowercase().contains("access-control-allow-origin"), "{response}");
-    let Answer::Ok(appended) = answer::<Appended>(&response) else { panic!("{response}") };
+    assert!(
+        response.starts_with("HTTP/1.1 200")
+            && !response.to_lowercase().contains("access-control-allow-origin"),
+        "{response}"
+    );
+    let Answer::Ok(appended) = answer::<Appended>(&response) else {
+        panic!("{response}")
+    };
     assert!(appended.head.verify(&key));
 
-    let response = https_raw("127.0.0.1", https, &cert, &post(APPEND, Some("https://letmeknow.dev"), &append_json(8, b"x"))).await;
+    let response = https_raw(
+        "127.0.0.1",
+        https,
+        &cert,
+        &post(APPEND, Some("https://letmeknow.dev"), &append_json(8, b"x")),
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-    let read = serde_json::to_vec(&Read { capability: [8; 32], after: 0 }).unwrap();
+    let read = serde_json::to_vec(&Read {
+        capability: [8; 32],
+        after: 0,
+    })
+    .unwrap();
     let response = https_raw("127.0.0.1", https, &cert, &post("/membership/6/read", None, &read)).await;
-    let Answer::Ok(page) = answer::<Page>(&response) else { panic!("{response}") };
+    let Answer::Ok(page) = answer::<Page>(&response) else {
+        panic!("{response}")
+    };
     assert!(page.entries.is_empty(), "a page appended");
 
-    let response = https_raw("127.0.0.1", https, &cert, b"GET /membership/6/read HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let response = https_raw(
+        "127.0.0.1",
+        https,
+        &cert,
+        b"GET /membership/6/read HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 405"), "{response}");
-    let response = https_raw("127.0.0.1", https, &cert, &post("/membership/2/append", None, &append_json(7, b"x"))).await;
-    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    let response = https_raw(
+        "127.0.0.1",
+        https,
+        &cert,
+        &post("/membership/2/append", None, &append_json(7, b"x")),
+    )
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 404"),
+        "{response}"
+    );
+
+    // Non-GET/HEAD and CONNECT requests on /ping, /health, and /.well-known/letmeknow.json return 405.
+    for path in ["/ping", "/health", "/.well-known/letmeknow.json"] {
+        let head_resp = https_raw(
+            "127.0.0.1",
+            https,
+            &cert,
+            format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(head_resp.starts_with("HTTP/1.1 200"), "HEAD {path}: {head_resp}");
+
+        let post_resp = https_raw("127.0.0.1", https, &cert, &post(path, None, b"{}")).await;
+        assert!(
+            post_resp.starts_with("HTTP/1.1 405") && post_resp.to_lowercase().contains("allow: get, head"),
+            "POST {path}: {post_resp}"
+        );
+    }
+    for path in ["/ping", "/health"] {
+        let connect_resp = https_raw(
+            "127.0.0.1",
+            https,
+            &cert,
+            format!("CONNECT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(connect_resp.starts_with("HTTP/1.1 405"), "CONNECT {path}: {connect_resp}");
+    }
 
     let response = https_raw("127.0.0.1", https, &cert, &post(APPEND, None, b"not json")).await;
-    let Answer::<()>::Refused { refusal, sig } = answer(&response) else { panic!("{response}") };
+    let Answer::<()>::Refused { refusal, sig } = answer(&response) else {
+        panic!("{response}")
+    };
     assert!(matches!(refusal, Refusal::Policy));
-    assert!(Signature::from_slice(&sig.0).is_ok_and(|sig| key.verify_strict(&refusal_message(Refusal::Policy, b"not json"), &sig).is_ok()));
+    assert!(
+        Signature::from_slice(&sig.0)
+            .is_ok_and(|sig| key.verify_strict(&refusal_message(Refusal::Policy, b"not json"), &sig).is_ok())
+    );
     server.abort();
 }
 
@@ -202,38 +370,16 @@ async fn stalled_handshakes_are_dropped() {
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
 
-    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
+        .await
+        .unwrap();
     let mut rest = Vec::new();
-    assert!(timeout(Duration::from_secs(14), silent.read_to_end(&mut rest)).await.is_ok(), "a silent handshake was kept open");
-    server.abort();
-}
-
-/// An upgrade to /relay that never authenticates is dropped, as a stalled handshake is.
-#[tokio::test(flavor = "multi_thread")]
-async fn stalled_relay_upgrades_are_dropped() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let (config, cert) = configure(&state);
-    let https = config.https_port;
-    let server = tokio::spawn(serve(config));
-    wait_for_https(https).await;
-
-    let mut tls = tls_connect("127.0.0.1", https, &cert).await;
-    let upgrade = concat!(
-        "GET /relay HTTP/1.1\r\n",
-        "Host: localhost\r\n",
-        "Connection: Upgrade\r\n",
-        "Upgrade: websocket\r\n",
-        "Sec-WebSocket-Version: 13\r\n",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-        "Sec-WebSocket-Protocol: iroh-relay-v2\r\n\r\n",
+    assert!(
+        timeout(Duration::from_secs(14), silent.read_to_end(&mut rest))
+            .await
+            .is_ok(),
+        "a silent handshake was kept open"
     );
-    tls.write_all(upgrade.as_bytes()).await.unwrap();
-    let mut head = [0u8; 256];
-    let n = tls.read(&mut head).await.unwrap();
-    assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 101"), "{:?}", &head[..n]);
-    let mut rest = Vec::new();
-    assert!(timeout(Duration::from_secs(14), tls.read_to_end(&mut rest)).await.is_ok(), "an upgraded /relay connection that never authenticates was kept open");
     server.abort();
 }
 
@@ -247,9 +393,16 @@ async fn a_silent_connection_to_port_80_is_dropped() {
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
 
-    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
+    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, http))
+        .await
+        .unwrap();
     let mut rest = Vec::new();
-    assert!(timeout(Duration::from_secs(14), silent.read_to_end(&mut rest)).await.is_ok(), "a silent connection was kept open");
+    assert!(
+        timeout(Duration::from_secs(14), silent.read_to_end(&mut rest))
+            .await
+            .is_ok(),
+        "a silent connection was kept open"
+    );
     server.abort();
 }
 
@@ -263,7 +416,14 @@ async fn response(tls: &mut tokio_rustls::client::TlsStream<TcpStream>) -> Strin
         bytes.extend_from_slice(&chunk[..n]);
         let text = String::from_utf8_lossy(&bytes).to_string();
         if let Some((head, body)) = text.split_once("\r\n\r\n") {
-            let length = head.lines().find_map(|line| line.to_lowercase().strip_prefix("content-length: ").map(|n| n.parse::<usize>().unwrap())).unwrap();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|n| n.parse::<usize>().unwrap())
+                })
+                .unwrap();
             if body.len() >= length {
                 return text;
             }
@@ -303,7 +463,12 @@ async fn one_address_at_once_does_not_refuse_another() {
     let mut stalled = Vec::new();
     for _ in 0..8 {
         let mut tls = tls_connect("127.0.0.1", https, &cert).await;
-        tls.write_all(format!("POST {APPEND} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n").as_bytes()).await.unwrap();
+        tls.write_all(
+            format!("POST {APPEND} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
         stalled.push(tls);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -321,26 +486,46 @@ async fn an_answer_that_does_not_drain_closes_its_connection() {
     let (config, cert) = configure(&state);
     // Stored before the service starts: a slow runner's upload of it could outlast the service's body timeout.
     let store = lmk_membership::store::Store::open(&state).unwrap();
-    store.append(&store.log(&[3; 32]), &[Bytes(vec![1; 1 << 20]), Bytes(vec![2; 1 << 20])]).unwrap();
+    store
+        .append(
+            &store.log(&[3; 32]),
+            &[Bytes(vec![1; 1 << 20]), Bytes(vec![2; 1 << 20])],
+        )
+        .unwrap();
     drop(store);
     let https = config.https_port;
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
 
-    let read = post("/membership/6/read", None, &serde_json::to_vec(&Read { capability: [3; 32], after: 0 }).unwrap());
+    let read = post(
+        "/membership/6/read",
+        None,
+        &serde_json::to_vec(&Read {
+            capability: [3; 32],
+            after: 0,
+        })
+        .unwrap(),
+    );
     let page = https_raw("127.0.0.1", https, &cert, &read).await.len();
 
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     socket.set_recv_buffer_size(4 << 10).unwrap();
-    socket.connect(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, https)).into()).unwrap();
+    socket
+        .connect(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, https)).into())
+        .unwrap();
     socket.set_nonblocking(true).unwrap();
     let tls = tls_over(TcpStream::from_std(socket.into()).unwrap(), &cert).await;
     let (mut reader, mut writer) = tokio::io::split(tls);
-    let pipelined = String::from_utf8(read).unwrap().replace("Connection: close\r\n", "").repeat(8);
+    let pipelined = String::from_utf8(read)
+        .unwrap()
+        .replace("Connection: close\r\n", "")
+        .repeat(8);
     writer.write_all(pipelined.as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_secs(35)).await;
     let mut received = Vec::new();
-    let _ = timeout(Duration::from_secs(20), reader.read_to_end(&mut received)).await.expect("the stalled connection was kept open");
+    let _ = timeout(Duration::from_secs(20), reader.read_to_end(&mut received))
+        .await
+        .expect("the stalled connection was kept open");
     assert!(received.len() < 8 * page, "{} of {}", received.len(), 8 * page);
     server.abort();
 }
@@ -355,9 +540,13 @@ async fn an_idle_connection_is_kept_after_a_membership_answer_drained() {
     wait_for_https(https).await;
 
     let mut tls = tls_connect("127.0.0.1", https, &cert).await;
-    let heads = String::from_utf8(post("/membership/6/heads", None, &serde_json::to_vec(&Heads { logs: vec![] }).unwrap()))
-        .unwrap()
-        .replace("Connection: close\r\n", "");
+    let heads = String::from_utf8(post(
+        "/membership/6/heads",
+        None,
+        &serde_json::to_vec(&Heads { logs: vec![] }).unwrap(),
+    ))
+    .unwrap()
+    .replace("Connection: close\r\n", "");
     tls.write_all(heads.as_bytes()).await.unwrap();
     assert!(response(&mut tls).await.starts_with("HTTP/1.1 200"));
     tokio::time::sleep(Duration::from_secs(32)).await;
@@ -376,20 +565,7 @@ impl std::io::Write for Journal {
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-}
-
-/// Echoes what a client sends, so that two endpoints connect and exchange bytes through the relay.
-#[derive(Debug)]
-struct Echo;
-
-impl iroh::protocol::ProtocolHandler for Echo {
-    async fn accept(&self, conn: iroh::endpoint::Connection) -> Result<(), iroh::protocol::AcceptError> {
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(iroh::protocol::AcceptError::from_err)?;
-        let data = recv.read_to_end(64).await.map_err(iroh::protocol::AcceptError::from_err)?;
-        send.write_all(&data).await.map_err(iroh::protocol::AcceptError::from_err)?;
-        send.finish().map_err(iroh::protocol::AcceptError::from_err)?;
-        conn.closed().await;
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -397,7 +573,11 @@ impl iroh::protocol::ProtocolHandler for Echo {
 /// The forms a secret's bytes take in a log line: hex, base64url, and Debug's list of numbers.
 fn forms(bytes: &[u8]) -> Vec<String> {
     use base64::Engine;
-    vec![hex::encode(bytes), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes), format!("{bytes:?}")]
+    vec![
+        hex::encode(bytes),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
+        format!("{bytes:?}"),
+    ]
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -405,7 +585,9 @@ async fn the_journal_holds_no_addresses_keys_or_capabilities() {
     let journal = Journal::default();
     let writer = journal.clone();
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("info,iroh=off,iroh_relay=warn,lmk_membership=trace,lmk_serve=trace"))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "info,lmk_membership=trace,lmk_serve=trace",
+        ))
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .init();
@@ -413,68 +595,161 @@ async fn the_journal_holds_no_addresses_keys_or_capabilities() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let (config, cert) = configure(&state);
-    let (https, relay) = (config.https_port, config.relay_url());
+    let https = config.https_port;
     let service = config.service().unwrap();
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
-    let lmk_proto::group::Service::Serve { key, .. } = &service else { unreachable!() };
+    let lmk_proto::group::Service::Serve { key, .. } = &service else {
+        unreachable!()
+    };
     let key: [u8; 32] = key.0.as_slice().try_into().unwrap();
     let capability = [7u8; 32];
+
+    // Exercise Plane 1 routes.
     let append = post(APPEND, None, &append_json(7, b"one"));
-    assert!(https_raw("127.0.0.1", https, &cert, &append).await.starts_with("HTTP/1.1 200"));
-    let read = serde_json::to_vec(&Read { capability, after: 0 }).unwrap();
-    assert!(https_raw("127.0.0.1", https, &cert, &post("/membership/6/read", None, &read)).await.starts_with("HTTP/1.1 200"));
-    let heads = serde_json::to_vec(&Heads { logs: vec![Known(capability, 0)] }).unwrap();
+    assert!(
+        https_raw("127.0.0.1", https, &cert, &append)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let read = serde_json::to_vec(&Read {
+        capability,
+        after: 0,
+    })
+    .unwrap();
+    assert!(
+        https_raw("127.0.0.1", https, &cert, &post("/membership/6/read", None, &read))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let heads = serde_json::to_vec(&Heads {
+        logs: vec![Known(capability, 0)],
+    })
+    .unwrap();
     let response = https_raw("127.0.0.1", https, &cert, &post("/membership/6/heads", None, &heads)).await;
-    let Answer::<Moved>::Ok(moved) = answer(&response) else { panic!("{response}") };
+    let Answer::<Moved>::Ok(moved) = answer(&response) else {
+        panic!("{response}")
+    };
     assert_eq!(moved.heads.len(), 1);
-    let mut failed = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+
+    // Exercise Plane 2 routes (/sf/1/{put,pull,watch}) including dedup and bad-sig rejection.
+    let carrier_keys = CarrierKeys::from_ikm(&[0x5a; 32]);
+    let wire = seal_v1(
+        &carrier_keys.tag,
+        &carrier_keys.outer_aead_key,
+        &carrier_keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        b"super-secret-carrier-payload",
+    )
+    .unwrap();
+    let wire_sha: [u8; 32] = Sha256::digest(&wire).into();
+    let sig = sign_put(&carrier_keys.write_sk, &carrier_keys.tag, &wire);
+    let mut bad_sig = sig;
+    bad_sig[0] ^= 0xff;
+
+    let tls = client_tls_config(&cert, &[b"h2", b"http/1.1"]);
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let base = format!("https://localhost:{https}");
+
+    // Valid put + idempotent dedup put + rejected bad-sig put.
+    for (s, expected) in [(sig, 200), (sig, 200), (bad_sig, 403)] {
+        let resp = http
+            .post(format!("{base}/sf/1/put"))
+            .header(HEADER_TAG, hex::encode(carrier_keys.tag))
+            .header(HEADER_PK, hex::encode(carrier_keys.write_pk))
+            .header(HEADER_SIG, hex::encode(s))
+            .body(wire.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), expected);
+    }
+
+    // Pull.
+    let pull_resp = http
+        .post(format!("{base}/sf/1/pull"))
+        .body(
+            serde_json::to_vec(&PullRequest {
+                tag: hex::encode(carrier_keys.tag),
+                after: 0,
+                limit: 16,
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), 200);
+    let _ = pull_resp.bytes().await.unwrap();
+
+    // Watch (immediate ready + short timeout).
+    let watch_resp = http
+        .post(format!("{base}/sf/1/watch"))
+        .body(
+            serde_json::to_vec(&WatchRequest {
+                tags: vec![WatchTag {
+                    tag: hex::encode(carrier_keys.tag),
+                    after: 0,
+                }],
+                timeout_ms: 100,
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(watch_resp.status(), 200);
+    let _ = watch_resp.bytes().await.unwrap();
+
+    // Failed TLS handshake.
+    let mut failed = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
+        .await
+        .unwrap();
     failed.write_all(b"not a TLS handshake\r\n\r\n").await.unwrap();
     let mut ignored = Vec::new();
     let _ = failed.read_to_end(&mut ignored).await;
 
-    let mut endpoints = Vec::new();
-    for _ in 0..2 {
-        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(relay.parse().unwrap(), Some(Default::default())))))
-            .ca_tls_config(iroh::tls::CaTlsConfig::custom_roots([cert.clone()]))
-            .bind().await.unwrap();
-        endpoints.push(endpoint);
-    }
-    let [dialer, listener]: [iroh::Endpoint; 2] = endpoints.try_into().unwrap();
-    let router = iroh::protocol::Router::builder(listener.clone()).accept(b"journal/1", Echo).spawn();
-    timeout(Duration::from_secs(30), listener.online()).await.unwrap();
-    timeout(Duration::from_secs(30), dialer.online()).await.unwrap();
-    let connection = dialer.connect(listener.addr(), b"journal/1").await.unwrap();
-    let (mut send, mut recv) = connection.open_bi().await.unwrap();
-    send.write_all(b"through the relay").await.unwrap();
-    send.finish().unwrap();
-    assert_eq!(recv.read_to_end(64).await.unwrap(), b"through the relay");
-    let stranger = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from(iroh::RelayConfig::new(relay.parse().unwrap(), Some(Default::default())))))
-        .bind().await.unwrap();
-    assert!(timeout(Duration::from_secs(5), stranger.online()).await.is_err(), "a client that trusts no certificate does not reach the relay");
-
+    // Plane 1 expiry check.
     let store = lmk_membership::store::Store::open(&state).unwrap();
     while store.expire(i64::MAX as u64).unwrap() {}
     drop(store);
     let response = https_raw("127.0.0.1", https, &cert, &post("/membership/6/read", None, &read)).await;
     assert!(matches!(answer::<Page>(&response), Answer::Expired { .. }), "{response}");
     let response = https_raw("127.0.0.1", https, &cert, &post("/membership/6/heads", None, &heads)).await;
-    assert!(matches!(answer::<Moved>(&response), Answer::Ok(moved) if moved.expired.len() == 1), "{response}");
-    router.shutdown().await.unwrap();
+    assert!(
+        matches!(answer::<Moved>(&response), Answer::Ok(moved) if moved.expired.len() == 1),
+        "{response}"
+    );
     server.abort();
 
     let text = String::from_utf8_lossy(&journal.0.lock().unwrap()).into_owned();
-    assert!(text.contains("the control line"), "the control: the journal holds this process's lines:\n{text}");
+    assert!(
+        text.contains("the control line"),
+        "the control: the journal holds this process's lines:\n{text}"
+    );
     let reference = head::reference(&key, &capability);
-    let mut secrets = vec![("the capability", forms(&capability)), ("the reference", forms(&reference)), ("the key", forms(&key)), ("an address", vec!["127.0.0.1".into()])];
-    for endpoint in [&dialer, &listener, &stranger] {
-        secrets.push(("an endpoint", [forms(endpoint.id().as_bytes()), vec![endpoint.id().to_string(), endpoint.id().fmt_short().to_string()]].concat()));
-    }
+    let secrets = vec![
+        ("the capability", forms(&capability)),
+        ("the reference", forms(&reference)),
+        ("the key", forms(&key)),
+        ("carrier tag", forms(&carrier_keys.tag)),
+        ("carrier write_pk", forms(&carrier_keys.write_pk)),
+        ("carrier sig", forms(&sig)),
+        ("carrier bad_sig", forms(&bad_sig)),
+        ("carrier sha256", forms(&wire_sha)),
+        ("carrier ciphertext prefix", forms(&wire[..32])),
+        ("an address", vec!["127.0.0.1".into()]),
+    ];
     for (what, forms) in secrets {
         for form in forms {
-            assert!(!text.contains(&form), "the journal holds {what} as {form}:\n{text}");
+            assert!(
+                !text.contains(&form),
+                "the journal holds {what} as {form}:\n{text}"
+            );
         }
     }
 }

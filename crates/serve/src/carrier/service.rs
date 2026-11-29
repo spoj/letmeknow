@@ -1,0 +1,831 @@
+//! Plane 2 HTTP carrier service (`POST /sf/1/{put,pull,watch}`).
+//!
+//! Completely isolated from Plane 1 (`lmk_membership::service::Service`): owns its own
+//! [`InFlightGate`], watch concurrency gate, [`Quota`] maps, `write_work(1)` and `read_work(4)`
+//! semaphores, [`MailboxStore`], and [`WatchHub`].
+
+use std::{
+    collections::HashSet,
+    fmt,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::Result;
+use ed25519_dalek::VerifyingKey;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Bytes, Incoming};
+use lmk_membership::quota::{AdmitError, InFlightGate, Quota, Source};
+use lmk_proto::{
+    clock::now,
+    sf::{
+        HEADER_PK, HEADER_SIG, HEADER_STORE_EPOCH, HEADER_TAG, PutResponse, SF_BUCKETS,
+        SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, SF_WATCH_MAX_TAGS,
+        SF_WATCH_MAX_TIMEOUT_MS, WatchReady, WatchRequest, WatchResponse, encode_pull_response,
+        is_valid_bucket, tag_from_pk, verify_put,
+    },
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+
+use crate::{
+    BoxBody, StreamBody, full_body,
+    carrier::{
+        store::{MailboxStore, PutError, StoreConfig},
+        watch::WatchHub,
+    },
+};
+
+/// Internal tuning constants (plan.md §4.1).
+pub const SF_TAG_BYTES: u64 = 128 << 20;
+pub const SF_TAG_ITEMS: u64 = 8_192;
+pub const SF_FAIR_SHARE_BYTES: u64 = 16 << 20;
+pub const SF_PUT_MIB_PER_HOUR: u64 = 512;
+pub const SF_PUTS_PER_MIN: u32 = 600;
+pub const SF_PULLS_PER_MIN: u32 = 600;
+pub const SF_PULL_MIB_PER_MIN: u64 = 256;
+pub const SF_NEW_TAGS_PER_DAY: u64 = 2_000;
+pub const SF_WATCHES_PER_SOURCE: usize = 16;
+pub const SF_WATCHES_PER_MIN: u32 = 600;
+
+/// Maximum request body sizes for `/sf/1/*`.
+pub const SF_MAX_PUT_BYTES: usize = SF_BUCKETS[SF_BUCKETS.len() - 1]; // 16 MiB + 64 KiB
+pub const SF_MAX_PULL_REQ_BYTES: usize = 4 << 10;
+pub const SF_MAX_WATCH_REQ_BYTES: usize = 16 << 10;
+
+/// Per-route timeouts (plan.md §4.1).
+pub const SF_PUT_REQ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const SF_PUT_RESP_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SF_PULL_RESP_TIMEOUT: Duration = Duration::from_secs(180);
+pub const SF_PULL_CHUNK_STALL: Duration = Duration::from_secs(30);
+pub const SF_WATCH_REQ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
+
+const DB_WAIT: Duration = Duration::from_secs(2);
+const MAINTAIN_INTERVAL: Duration = Duration::from_secs(10);
+const VERIFY_OFFLOAD_THRESHOLD: usize = 64 << 10;
+
+const MINUTE_MS: u64 = 60_000;
+const HOUR_MS: u64 = 3_600_000;
+const DAY_MS: u64 = 86_400_000;
+
+/// Operator and test configuration for [`CarrierService`].
+#[derive(Clone, Debug)]
+pub struct CarrierPolicy {
+    /// Directory for `carrier.db`; defaults to `ServeConfig.state` when `None`.
+    pub state: Option<PathBuf>,
+    /// Logical storage ceiling in bytes (default 16 GiB, or 512 MiB when `ram_only`).
+    pub disk: u64,
+    /// Optional explicit soft filesystem free-space floor in bytes (`None` -> `max(1 GiB, fs_total/10)`).
+    pub min_free: Option<u64>,
+    /// Uniform retention TTL (`1h..=30d`, default `7d`).
+    pub ttl: Duration,
+    /// Run `MailboxStore` in SQLite `:memory:`.
+    pub ram_only: bool,
+    /// Per-source in-flight bytes cap (default 64 MiB).
+    pub bytes_at_once: u64,
+    /// Global in-flight bytes cap (default 512 MiB).
+    pub bytes_at_once_in_all: u64,
+    /// Per-source concurrent PUT/PULL requests (default 16).
+    pub requests_at_once: usize,
+    /// Global concurrent `/sf/1/watch` long-polls (default 16384).
+    pub watches_total: usize,
+    /// Per-source concurrent `/sf/1/watch` long-polls (default 16).
+    pub watches_per_source: usize,
+    /// Per-source `/sf/1/watch` requests per minute (default 600).
+    pub watches_per_minute: u32,
+    /// Per-source PUT byte quota per day in bytes (default 2048 MiB).
+    pub put_bytes_per_day: u64,
+    /// Per-source PUT byte quota per hour in bytes (default 512 MiB).
+    pub put_bytes_per_hour: u64,
+    /// Per-source PUT requests per minute (default 600).
+    pub puts_per_minute: u32,
+    /// Per-source PULL requests per minute (default 600).
+    pub pulls_per_minute: u32,
+    /// Per-source PULL bytes per minute (default 256 MiB).
+    pub pull_bytes_per_minute: u64,
+    /// Per-source newly created tags per day (default 2000).
+    pub new_tags_per_day: u64,
+    /// Per-tag byte ceiling (default 128 MiB).
+    pub tag_bytes: u64,
+    /// Per-tag item count ceiling (default 8192).
+    pub tag_items: u64,
+    /// Fair-share eviction threshold cap (default 16 MiB).
+    pub fair_share_bytes: u64,
+    /// Maximum tracked sources per quota window (default `1 << 20`).
+    pub sources: usize,
+    /// Background maintenance cadence (default `10 s`).
+    pub maintain_interval: Duration,
+    /// Per-stream total drain deadline on `/sf/1/pull` responses (default `180 s`).
+    pub pull_resp_timeout: Duration,
+    /// Per-stream chunk-stall deadline on `/sf/1/pull` responses (default `30 s`).
+    pub pull_chunk_stall: Duration,
+}
+
+impl Default for CarrierPolicy {
+    fn default() -> Self {
+        Self {
+            state: None,
+            disk: 16 << 30,
+            min_free: None,
+            ttl: Duration::from_secs(SF_TTL_SECS),
+            ram_only: false,
+            bytes_at_once: 64 << 20,
+            bytes_at_once_in_all: 512 << 20,
+            requests_at_once: 16,
+            watches_total: 16_384,
+            watches_per_source: SF_WATCHES_PER_SOURCE,
+            watches_per_minute: SF_WATCHES_PER_MIN,
+            put_bytes_per_day: 2_048 << 20,
+            put_bytes_per_hour: SF_PUT_MIB_PER_HOUR << 20,
+            puts_per_minute: SF_PUTS_PER_MIN,
+            pulls_per_minute: SF_PULLS_PER_MIN,
+            pull_bytes_per_minute: SF_PULL_MIB_PER_MIN << 20,
+            new_tags_per_day: SF_NEW_TAGS_PER_DAY,
+            tag_bytes: SF_TAG_BYTES,
+            tag_items: SF_TAG_ITEMS,
+            fair_share_bytes: SF_FAIR_SHARE_BYTES,
+            sources: 1 << 20,
+            maintain_interval: MAINTAIN_INTERVAL,
+            pull_resp_timeout: SF_PULL_RESP_TIMEOUT,
+            pull_chunk_stall: SF_PULL_CHUNK_STALL,
+        }
+    }
+}
+
+impl CarrierPolicy {
+    /// Builds a [`StoreConfig`] from this policy.
+    pub fn store_config(&self) -> StoreConfig {
+        StoreConfig {
+            sf_disk: self.disk,
+            sf_min_free: self.min_free,
+            sf_ttl: self.ttl,
+            ram_only: self.ram_only,
+            tag_bytes: self.tag_bytes,
+            tag_items: self.tag_items,
+            fair_share_bytes: self.fair_share_bytes,
+        }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct CarrierBudgets {
+    puts: Quota,
+    put_bytes_hour: Quota,
+    put_bytes_day: Quota,
+    new_tags: Quota,
+    pulls: Quota,
+    pull_bytes: Quota,
+    watches: Quota,
+}
+
+impl CarrierBudgets {
+    fn new(policy: &CarrierPolicy) -> Self {
+        Self {
+            puts: Quota::new(MINUTE_MS, policy.puts_per_minute.into(), policy.sources),
+            put_bytes_hour: Quota::new(HOUR_MS, policy.put_bytes_per_hour, policy.sources),
+            put_bytes_day: Quota::new(DAY_MS, policy.put_bytes_per_day, policy.sources),
+            new_tags: Quota::new(DAY_MS, policy.new_tags_per_day, policy.sources),
+            pulls: Quota::new(MINUTE_MS, policy.pulls_per_minute.into(), policy.sources),
+            pull_bytes: Quota::new(MINUTE_MS, policy.pull_bytes_per_minute, policy.sources),
+            watches: Quota::new(MINUTE_MS, policy.watches_per_minute.into(), policy.sources),
+        }
+    }
+}
+
+struct Inner {
+    store: Arc<MailboxStore>,
+    policy: CarrierPolicy,
+    in_flight: InFlightGate,
+    watch_gate: InFlightGate,
+    budgets: Mutex<CarrierBudgets>,
+    write_work: Arc<Semaphore>,
+    read_work: Arc<Semaphore>,
+    watch_hub: WatchHub,
+    _maintainer: Mutex<Option<AbortOnDrop>>,
+}
+
+/// Plane 2 carrier service handling `POST /sf/1/{put,pull,watch}`.
+#[derive(Clone)]
+pub struct CarrierService(Arc<Inner>);
+
+impl fmt::Debug for CarrierService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarrierService")
+            .field("store_epoch", &self.0.store.store_epoch_hex())
+            .finish()
+    }
+}
+
+impl CarrierService {
+    /// Opens `MailboxStore` in `default_state` (overridden by `policy.state` if set) and spawns
+    /// the background `10 s` maintenance task.
+    pub fn open(default_state: PathBuf, policy: CarrierPolicy) -> Result<Self> {
+        let dir = if policy.ram_only {
+            None
+        } else {
+            Some(policy.state.clone().unwrap_or(default_state))
+        };
+        let store = Arc::new(MailboxStore::open(dir, policy.store_config())?);
+        Ok(Self::from_store(store, policy))
+    }
+
+    /// Creates a `CarrierService` over an already-opened [`MailboxStore`].
+    pub fn from_store(store: Arc<MailboxStore>, policy: CarrierPolicy) -> Self {
+        let in_flight = InFlightGate::new(
+            policy.requests_at_once,
+            policy.bytes_at_once,
+            policy.bytes_at_once_in_all,
+        );
+        let watch_gate = InFlightGate::with_requests_in_all(
+            policy.watches_per_source,
+            policy.watches_total,
+            u64::MAX,
+            u64::MAX,
+        );
+        let budgets = Mutex::new(CarrierBudgets::new(&policy));
+        let write_work = Arc::new(Semaphore::new(1));
+        let read_work = Arc::new(Semaphore::new(4));
+        let watch_hub = WatchHub::new();
+
+        let service = Self(Arc::new(Inner {
+            store,
+            policy: policy.clone(),
+            in_flight,
+            watch_gate,
+            budgets,
+            write_work,
+            read_work,
+            watch_hub,
+            _maintainer: Mutex::new(None),
+        }));
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&service.0);
+            let interval_dur = policy.maintain_interval.max(Duration::from_millis(50));
+            let task = handle.spawn(async move {
+                let mut ticker = tokio::time::interval_at(
+                    Instant::now() + interval_dur,
+                    interval_dur,
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    let Ok(permit) = inner.write_work.clone().acquire_owned().await else {
+                        return;
+                    };
+                    let store = inner.store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        if let Err(err) = store.maintain(now()) {
+                            tracing::warn!("carrier maintenance deferred: {err}");
+                        }
+                    })
+                    .await;
+                }
+            });
+            *service.0._maintainer.lock().unwrap() = Some(AbortOnDrop(task));
+        }
+
+        service
+    }
+
+    pub fn store(&self) -> &Arc<MailboxStore> {
+        &self.0.store
+    }
+
+    pub fn store_epoch_hex(&self) -> &str {
+        self.0.store.store_epoch_hex()
+    }
+
+    pub fn in_flight_bytes(&self) -> u64 {
+        self.0.in_flight.in_flight_bytes()
+    }
+
+    pub fn in_flight_requests(&self) -> u64 {
+        self.0.in_flight.in_flight_requests()
+    }
+
+    pub fn active_watches(&self) -> u64 {
+        self.0.watch_gate.in_flight_requests()
+    }
+
+    fn base_response(&self, status: StatusCode) -> http::response::Builder {
+        Response::builder()
+            .status(status)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(HEADER_STORE_EPOCH, self.0.store.store_epoch_hex())
+    }
+
+    fn empty_response(&self, status: StatusCode) -> http::Result<Response<BoxBody>> {
+        self.base_response(status).body(full_body(""))
+    }
+
+    fn retry_response(&self, status: StatusCode, retry_after_secs: u64) -> http::Result<Response<BoxBody>> {
+        self.base_response(status)
+            .header(header::RETRY_AFTER, retry_after_secs.max(1).to_string())
+            .body(full_body(""))
+    }
+
+    fn storage_full_response(&self) -> http::Result<Response<BoxBody>> {
+        self.base_response(StatusCode::INSUFFICIENT_STORAGE)
+            .header(header::RETRY_AFTER, "60")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(full_body(r#"{"error":"storage_full"}"#))
+    }
+
+    /// Dispatches a request under `/sf/1/*`.
+    pub async fn handle(
+        &self,
+        peer: IpAddr,
+        req: Request<Incoming>,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> http::Result<Response<BoxBody>> {
+        if req.headers().contains_key(header::ORIGIN) {
+            return self.empty_response(StatusCode::FORBIDDEN);
+        }
+        let path = req.uri().path();
+        let route = match path {
+            "/sf/1/put" => CarrierRoute::Put,
+            "/sf/1/pull" => CarrierRoute::Pull,
+            "/sf/1/watch" => CarrierRoute::Watch,
+            _ => return self.base_response(StatusCode::NOT_FOUND).body(full_body("not found")),
+        };
+        if req.method() != Method::POST {
+            return self
+                .base_response(StatusCode::METHOD_NOT_ALLOWED)
+                .header(header::ALLOW, "POST")
+                .body(full_body(""));
+        }
+        match route {
+            CarrierRoute::Put => self.handle_put(peer, req, deadline_tx).await,
+            CarrierRoute::Pull => self.handle_pull(peer, req, deadline_tx).await,
+            CarrierRoute::Watch => self.handle_watch(peer, req, deadline_tx).await,
+        }
+    }
+
+    async fn handle_put(
+        &self,
+        peer: IpAddr,
+        req: Request<Incoming>,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> http::Result<Response<BoxBody>> {
+        let headers = req.headers();
+        let Some(tag) = parse_hex_header::<32>(headers, HEADER_TAG) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+        let Some(pk) = parse_hex_header::<32>(headers, HEADER_PK) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+        let Some(sig) = parse_hex_header::<64>(headers, HEADER_SIG) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+
+        // Pre-body cryptographic binding & key validity checks.
+        if tag_from_pk(&pk) != tag {
+            return self.empty_response(StatusCode::FORBIDDEN);
+        }
+        if VerifyingKey::from_bytes(&pk).is_err() {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        }
+
+        // Pre-body Content-Length validation when provided.
+        let declared_len = if let Some(val) = headers.get(header::CONTENT_LENGTH) {
+            let Ok(s) = val.to_str() else {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            };
+            let Ok(n) = s.parse::<usize>() else {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            };
+            if n > SF_MAX_PUT_BYTES {
+                return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            if !is_valid_bucket(n) {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            }
+            if (n as u64) > self.0.policy.tag_bytes {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            }
+            Some(n)
+        } else {
+            None
+        };
+
+        let reserve = declared_len.unwrap_or(SF_MAX_PUT_BYTES) as u64;
+        let Some(mut admission) = self.0.in_flight.admit(peer, reserve) else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+
+        // Read request body with 120s timeout and hard 16 MiB + 64 KiB cap.
+        let body_bytes = match read_limited(req.into_body(), SF_MAX_PUT_BYTES, SF_PUT_REQ_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
+            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
+        };
+
+        if !is_valid_bucket(body_bytes.len()) || (body_bytes.len() as u64) > self.0.policy.tag_bytes {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        }
+        // Release excess in-flight reservation early (e.g. chunked PUT smaller than SF_MAX_PUT_BYTES).
+        admission.keep(body_bytes.len());
+
+        // Charge PUT rate, hourly byte, and daily byte quotas BEFORE SHA-256/Ed25519 verify
+        // and including dedup hits (plan.md C6).
+        let at = now();
+        let sources: Vec<(Source, u64)> = admission.sources().to_vec();
+        if let Err(retry_after) = self.charge_put_quotas(at, &sources, body_bytes.len() as u64) {
+            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+        }
+
+        // Compute SHA-256 and strictly verify Ed25519 signature (offload > 64 KiB).
+        let (sha256, valid, body_bytes) = if body_bytes.len() > VERIFY_OFFLOAD_THRESHOLD {
+            match tokio::task::spawn_blocking(move || {
+                let digest: [u8; 32] = Sha256::digest(&body_bytes).into();
+                let ok = verify_put(&pk, &tag, &digest, &sig);
+                (digest, ok, body_bytes)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+            }
+        } else {
+            let digest: [u8; 32] = Sha256::digest(&body_bytes).into();
+            let ok = verify_put(&pk, &tag, &digest, &sig);
+            (digest, ok, body_bytes)
+        };
+
+        if !valid {
+            return self.empty_response(StatusCode::FORBIDDEN);
+        }
+
+        // Acquire serialized writer permit and insert into MailboxStore.
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.write_work.clone().acquire_owned()).await else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+
+        let inner = self.0.clone();
+        let put_outcome = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let res = inner.store.put(&tag, &sha256, &body_bytes, at, || {
+                inner.budgets.lock().unwrap().new_tags.take(at, &sources, 1)
+            })?;
+            // Notify watchers inside the blocking commit task so HTTP cancellation post-commit
+            // can never drop a wakeup.
+            if !res.deduplicated {
+                inner.watch_hub.notify(&tag, res.seq);
+            }
+            Ok::<_, PutError>(res)
+        })
+        .await;
+
+        let res = match put_outcome {
+            Ok(Ok(res)) => res,
+            Ok(Err(PutError::RateLimited)) => {
+                let retry_after = self.0.budgets.lock().unwrap().new_tags.retry_after_secs(at);
+                return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+            }
+            Ok(Err(PutError::StorageFull)) => return self.storage_full_response(),
+            Ok(Err(PutError::TooLarge)) => return self.empty_response(StatusCode::BAD_REQUEST),
+            Ok(Err(PutError::Db(_))) | Err(_) => {
+                return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+
+        let resp_body = match serde_json::to_vec(&PutResponse {
+            seq: res.seq,
+            sha256: hex::encode(sha256),
+        }) {
+            Ok(bytes) => bytes,
+            Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        admission.keep(resp_body.len());
+
+        self.base_response(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(StreamBody::boxed(
+                Bytes::from(resp_body),
+                SF_PUT_RESP_TIMEOUT,
+                SF_PUT_RESP_TIMEOUT,
+                Some(admission),
+                deadline_tx,
+            ))
+    }
+
+    async fn handle_pull(
+        &self,
+        peer: IpAddr,
+        req: Request<Incoming>,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> http::Result<Response<BoxBody>> {
+        let Some(mut admission) = self.0.in_flight.admit(peer, SF_PULL_MAX_BYTES as u64) else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+
+        let body_bytes = match read_limited(req.into_body(), SF_MAX_PULL_REQ_BYTES, SF_PULL_REQ_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
+            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
+        };
+
+        let Ok(pull_req) = serde_json::from_slice::<PullRequestWire>(&body_bytes) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+        if pull_req.limit == 0 || pull_req.limit > SF_PULL_MAX_LIMIT {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        }
+        let Some(tag) = decode_strict_hex::<32>(&pull_req.tag) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+
+        let at = now();
+        let sources = admission.sources();
+        if let Err(retry_after) = self.check_and_charge_pull_req(at, sources) {
+            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+        }
+
+        // Bounded RO query: immediately drops RO conn and `read_work` permit before streaming.
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+        let store = self.0.store.clone();
+        let after = pull_req.after;
+        let limit = pull_req.limit;
+        let page = match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.pull(&tag, after, limit)
+        })
+        .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(_)) | Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+
+        let item_refs: Vec<(u64, &[u8])> = page
+            .items
+            .iter()
+            .map(|(seq, wire)| (*seq, wire.as_slice()))
+            .collect();
+        let Ok(encoded) = encode_pull_response(page.next_seq, page.has_more, &item_refs) else {
+            return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+
+        self.0
+            .budgets
+            .lock()
+            .unwrap()
+            .pull_bytes
+            .charge(at, sources, encoded.len() as u64);
+        admission.keep(encoded.len());
+
+        self.base_response(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(StreamBody::boxed(
+                Bytes::from(encoded),
+                self.0.policy.pull_resp_timeout,
+                self.0.policy.pull_chunk_stall,
+                Some(admission),
+                deadline_tx,
+            ))
+    }
+
+    async fn handle_watch(
+        &self,
+        peer: IpAddr,
+        req: Request<Incoming>,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> http::Result<Response<BoxBody>> {
+        let watch_admission = match self.0.watch_gate.try_admit(peer, 0) {
+            Ok(admission) => admission,
+            Err(AdmitError::SourceLimit) => {
+                return self.retry_response(StatusCode::TOO_MANY_REQUESTS, 1);
+            }
+            Err(AdmitError::GlobalLimit) => {
+                return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+            }
+        };
+
+        let body_bytes = match read_limited(req.into_body(), SF_MAX_WATCH_REQ_BYTES, SF_WATCH_REQ_TIMEOUT).await {
+            Ok(bytes) => bytes,
+            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
+            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
+        };
+
+        let Ok(watch_req) = serde_json::from_slice::<WatchRequest>(&body_bytes) else {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        };
+        if watch_req.tags.is_empty()
+            || watch_req.tags.len() > SF_WATCH_MAX_TAGS
+            || watch_req.timeout_ms > SF_WATCH_MAX_TIMEOUT_MS
+        {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        }
+
+        let mut tags = Vec::with_capacity(watch_req.tags.len());
+        let mut afters = Vec::with_capacity(watch_req.tags.len());
+        let mut seen = HashSet::with_capacity(watch_req.tags.len());
+        for entry in &watch_req.tags {
+            let Some(tag) = decode_strict_hex::<32>(&entry.tag) else {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            };
+            if !seen.insert(tag) {
+                return self.empty_response(StatusCode::BAD_REQUEST);
+            }
+            tags.push(tag);
+            afters.push(entry.after);
+        }
+
+        // Charge per-source watch request rate quota BEFORE touching WatchHub or read_work.
+        let at = now();
+        if let Err(retry_after) = self.charge_watch_quota(at, watch_admission.sources()) {
+            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+        }
+
+        // Step 1: Subscribe to WatchHub BEFORE DB check when waiting (`timeout_ms > 0`).
+        // Skip WatchHub allocations completely on instant probes (`timeout_ms == 0`).
+        let mut guards: Vec<_> = if watch_req.timeout_ms > 0 {
+            tags.iter()
+                .map(|&tag| self.0.watch_hub.subscribe(tag))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Step 2: Single batched RO query; drop RO conn & `read_work` permit immediately.
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+        let store = self.0.store.clone();
+        let query_tags = tags.clone();
+        let db_heads = match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.heads(&query_tags)
+        })
+        .await
+        {
+            Ok(Ok(heads)) => heads,
+            Ok(Err(_)) | Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+
+        // Step 3: Check immediate readiness from DB snapshot.
+        let mut immediate = Vec::new();
+        for (tag, head) in db_heads {
+            if let Some(idx) = tags.iter().position(|t| *t == tag)
+                && head > afters[idx]
+            {
+                immediate.push(WatchReady {
+                    tag: hex::encode(tag),
+                    head,
+                });
+            }
+        }
+
+        let ready = if !immediate.is_empty() || watch_req.timeout_ms == 0 {
+            immediate
+        } else {
+            // Step 4: Hold 0 DB connections while awaiting WatchHub notifications.
+            let deadline = Instant::now() + Duration::from_millis(watch_req.timeout_ms);
+            let woken = WatchHub::wait_any(&mut guards, &afters, deadline).await;
+            woken
+                .into_iter()
+                .map(|(tag, head)| WatchReady {
+                    tag: hex::encode(tag),
+                    head,
+                })
+                .collect()
+        };
+
+        drop(guards);
+
+        let resp_body = match serde_json::to_vec(&WatchResponse { ready }) {
+            Ok(bytes) => bytes,
+            Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+
+        self.base_response(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(StreamBody::boxed(
+                Bytes::from(resp_body),
+                SF_WATCH_RESP_TIMEOUT,
+                SF_WATCH_RESP_TIMEOUT,
+                Some(watch_admission),
+                deadline_tx,
+            ))
+    }
+
+    fn charge_put_quotas(&self, at: u64, sources: &[(Source, u64)], bytes: u64) -> Result<(), u64> {
+        let mut budgets = self.0.budgets.lock().unwrap();
+        if !budgets.puts.fits(at, sources, 1) {
+            return Err(budgets.puts.retry_after_secs(at));
+        }
+        if !budgets.put_bytes_hour.fits(at, sources, bytes) {
+            return Err(budgets.put_bytes_hour.retry_after_secs(at));
+        }
+        if !budgets.put_bytes_day.fits(at, sources, bytes) {
+            return Err(budgets.put_bytes_day.retry_after_secs(at));
+        }
+        budgets.puts.charge(at, sources, 1);
+        budgets.put_bytes_hour.charge(at, sources, bytes);
+        budgets.put_bytes_day.charge(at, sources, bytes);
+        Ok(())
+    }
+
+    fn check_and_charge_pull_req(&self, at: u64, sources: &[(Source, u64)]) -> Result<(), u64> {
+        let mut budgets = self.0.budgets.lock().unwrap();
+        if !budgets.pulls.fits(at, sources, 1) {
+            return Err(budgets.pulls.retry_after_secs(at));
+        }
+        if !budgets.pull_bytes.fits(at, sources, 0) {
+            return Err(budgets.pull_bytes.retry_after_secs(at));
+        }
+        budgets.pulls.charge(at, sources, 1);
+        Ok(())
+    }
+
+    fn charge_watch_quota(&self, at: u64, sources: &[(Source, u64)]) -> Result<(), u64> {
+        let mut budgets = self.0.budgets.lock().unwrap();
+        if !budgets.watches.take(at, sources, 1) {
+            return Err(budgets.watches.retry_after_secs(at));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CarrierRoute {
+    Put,
+    Pull,
+    Watch,
+}
+
+fn default_pull_limit() -> u32 {
+    256
+}
+
+#[derive(Deserialize)]
+struct PullRequestWire {
+    tag: String,
+    after: u64,
+    #[serde(default = "default_pull_limit")]
+    limit: u32,
+}
+
+enum ReadError {
+    Timeout,
+    TooLarge,
+    Other,
+}
+
+async fn read_limited(
+    body: Incoming,
+    max_bytes: usize,
+    limit_timeout: Duration,
+) -> Result<Bytes, ReadError> {
+    let res = timeout(limit_timeout, Limited::new(body, max_bytes).collect()).await;
+    match res {
+        Err(_) => Err(ReadError::Timeout),
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(err)) => {
+            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                Err(ReadError::TooLarge)
+            } else {
+                Err(ReadError::Other)
+            }
+        }
+    }
+}
+
+fn decode_strict_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let bytes = hex::decode(s).ok()?;
+    bytes.try_into().ok()
+}
+
+fn parse_hex_header<const N: usize>(headers: &HeaderMap, name: &str) -> Option<[u8; N]> {
+    let val = headers.get(name)?.to_str().ok()?;
+    decode_strict_hex::<N>(val)
+}
