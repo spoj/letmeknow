@@ -42,7 +42,11 @@ jobs:
       - run: cargo build --release --target ${{ matrix.target }} -p letmeknow
       - if: matrix.npm == 'linux-x64'
         name: Test the release backend artifact
-        run: LMK_E2E_BIN="$PWD/target/${{ matrix.target }}/release/letmeknow" python3 -u test/e2e.py
+        run: |
+          export LMK_E2E_BIN="$PWD/target/${{ matrix.target }}/release/letmeknow"
+          python3 -u test/e2e.py
+          python3 -u test/e2e_proxy.py
+          python3 -u test/e2e_socks5.py
       - name: Package
         run: |
           suffix=; [[ "${{ matrix.target }}" == *windows* ]] && suffix=.exe

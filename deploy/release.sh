@@ -1,6 +1,6 @@
 #!/bin/sh
 # deploy/release.sh <X.Y.Z> <notes file>: releases letmeknow X.Y.Z from a clean main. It commits the version and pushes
-# it with its tag; .github/workflows/release.yml then runs CI, builds five platforms, and publishes the GitHub release and
+# it with its tag; .github/workflows/release.yml then runs CI, builds six platforms, and publishes the GitHub release and
 # the npm packages. Rolling it out is separate (deploy/README.md).
 set -eu
 version=$1 notes=$2

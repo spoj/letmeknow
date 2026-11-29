@@ -1,14 +1,47 @@
 #!/usr/bin/env python3
-"""Execute rollout shells with structured gh metadata and a backend /health double."""
+"""Execute rollout shells with structured gh metadata and a backend /health + /sf/1/watch double."""
 import copy, io, json, os, pathlib, re, subprocess, sys, tarfile, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VERSION = re.search(r'^version = "(.+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
 REPO, TAG, SHA = "spoj/letmeknow", f"v{VERSION}", "a" * 40
-BACKEND = {"domain": "relay.example.com", "directory": {"key": "11" * 32}}
+BACKEND = {
+    "domain": "relay.example.com",
+    "directory": {
+        "key": "11" * 32,
+        "carriers": ["https://relay.example.com"],
+    },
+}
 RUN = {"name": "release", "path": ".github/workflows/release.yml", "workflow_id": 17,
        "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
        "status": "completed", "conclusion": "success", "event": "push", "head_branch": TAG, "head_sha": SHA}
+
+# Static checks on the checked-in production deploy configuration.
+prod_backend = json.loads((ROOT / "deploy/backend.json").read_text())
+assert prod_backend["domain"] == "relay.letmeknow.dev", prod_backend
+assert re.fullmatch(r"[0-9a-f]{64}", prod_backend["directory"]["key"]), prod_backend
+assert prod_backend["directory"].get("carriers") == ["https://relay.letmeknow.dev"], prod_backend
+
+prod_service = (ROOT / "deploy/letmeknow.service").read_text()
+for required in [
+    "--domain @DOMAIN@",
+    "--membership=true",
+    "--carrier=true",
+    "--disk 2048",
+    "--mib-at-once-in-all 64",
+    "--sf-disk 2048",
+    "--sf-min-free 1024",
+    "--sf-mib-at-once 48",
+    "--sf-mib-at-once-in-all 128",
+    "--sf-watches-total 2048",
+    "Environment=RUST_LOG=info\n",
+    "LimitNOFILE=65536",
+]:
+    assert required in prod_service, f"missing {required!r} in deploy/letmeknow.service"
+for forbidden in ["--iroh-relay", "iroh_relay", "--qad-port", "--web"]:
+    assert forbidden not in prod_service, f"unexpected {forbidden!r} in deploy/letmeknow.service"
+print("ok - deploy/backend.json and deploy/letmeknow.service match 0.27 dual-plane config")
+
 MOCK = r'''
 import json, os, pathlib, shutil, subprocess, sys
 name = pathlib.Path(sys.argv[0]).name
@@ -33,17 +66,30 @@ elif name == "ssh" and "systemctl is-active" in sys.argv[-1]:
     prelude = 'systemctl() { [ "$MOCK_LITESTREAM" = "$1" ]; }; id() { return 0; }; test() { return 0; }; '
     sys.exit(subprocess.run(["sh", "-c", prelude + sys.argv[-1]]).returncode)
 elif name == "scp" and sys.argv[-1].endswith("letmeknow.service"):
-    assert "--web" not in pathlib.Path(sys.argv[-2]).read_text()
-    assert "--domain relay.example.com" in pathlib.Path(sys.argv[-2]).read_text()
+    unit = pathlib.Path(sys.argv[-2]).read_text()
+    assert "--web" not in unit and "--iroh-relay" not in unit and "iroh_relay" not in unit
+    assert "--domain relay.example.com" in unit
+    assert "--membership=true" in unit and "--carrier=true" in unit and "--sf-mib-at-once 48" in unit
 elif name == "curl" and sys.argv[-1].endswith("/.well-known/letmeknow.json"):
     assert sys.argv[-1] == "https://relay.example.com/.well-known/letmeknow.json"
     print(os.environ["MOCK_DIRECTORY"])
+elif name == "curl" and sys.argv[-1].endswith("/sf/1/watch"):
+    assert "-X" in sys.argv and sys.argv[sys.argv.index("-X") + 1] == "POST", sys.argv
+    assert "--data" in sys.argv and sys.argv[sys.argv.index("--data") + 1] == "{}", sys.argv
+    assert "-fsS" not in sys.argv, "400 probe must not use curl -f"
+    print(os.environ.get("MOCK_WATCH_CODE", "400"), end="")
 elif name == "curl":
-    assert sys.argv[-1] == "https://relay.example.com/health"
+    assert sys.argv[-1] == "https://relay.example.com/health", sys.argv
     if os.environ["MOCK_PROBE"] == "fail":
         sys.exit(22)
     version = "0.15.1" if os.environ["MOCK_PROBE"] == "stale" else os.environ["RELEASE_TAG"].removeprefix("v")
-    print(json.dumps({"version": version, "membership": "11" * 32}))
+    health = {"version": version, "membership": "11" * 32}
+    if os.environ.get("MOCK_LEGACY_HEALTH") != "1":
+        health["roles"] = {
+            "membership": True,
+            "carrier": os.environ.get("MOCK_CARRIER_ROLE", "1") == "1",
+        }
+    print(json.dumps(health))
 '''
 
 with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
@@ -78,6 +124,8 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         ("reviewed release", {}, SHA, "disabled", True),
         ("backend unreachable", {}, SHA, "disabled", True),
         ("backend runs another version", {}, SHA, "disabled", True),
+        ("carrier watch 404", {}, SHA, "disabled", True),
+        ("carrier role disabled", {}, SHA, "disabled", True),
         ("wrong installation domain", {}, SHA, "disabled", True),
     ]
     for index, (name, changes, tag_sha, litestream, accepted) in enumerate(cases):
@@ -93,10 +141,17 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         (work / "deploy").symlink_to(ROOT / "deploy", target_is_directory=True)
         log = work / "calls.jsonl"
         log.write_text("")
-        probe = {"backend unreachable": "fail", "backend runs another version": "stale"}.get(name, "ok")
+        probe = {
+            "backend unreachable": "fail",
+            "backend runs another version": "stale",
+            "carrier watch 404": "watch_404",
+            "carrier role disabled": "no_carrier_role",
+        }.get(name, "ok")
         env = {**os.environ, "PATH": str(tmp) + os.pathsep + os.environ["PATH"],
                "MOCK_LOG": str(log), "MOCK_ARCHIVE": str(archive),
                "MOCK_METADATA": json.dumps(metadata), "MOCK_LITESTREAM": litestream, "MOCK_PROBE": probe,
+               "MOCK_WATCH_CODE": "404" if probe == "watch_404" else "400",
+               "MOCK_CARRIER_ROLE": "0" if probe == "no_carrier_role" else "1",
                "MOCK_DIRECTORY": json.dumps(BACKEND["directory"]), "RELEASE_TAG": TAG}
         domain = "wrong.example.com" if name == "wrong installation domain" else "relay.example.com"
         command = ["sh", str(ROOT / "deploy/deploy.sh"), "mock-host", domain, REPO, "123", TAG, SHA]
@@ -110,11 +165,17 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         probes = [call for call in calls if call[0] == "curl"]
         assert len(downloads) == int(accepted), calls
         assert len(uploads) == (2 if preflight else 0), calls
-        assert len(probes) == (2 if ok else int(preflight)), calls
+        expected_probes = 0 if not preflight else (3 if probe in ("ok", "watch_404") else 1)
+        assert len(probes) == expected_probes, (name, probes)
         if ok:
             assert SHA in result.stdout and TAG in result.stdout and '"workflow_id": 17' in result.stdout
             evidence = json.loads(result.stdout.splitlines()[-1])
-            assert evidence == {"version": VERSION, "membership": BACKEND["directory"]["key"], "domain": BACKEND["domain"]}
+            assert evidence == {
+                "version": VERSION,
+                "membership": BACKEND["directory"]["key"],
+                "domain": BACKEND["domain"],
+                "carriers": BACKEND["directory"]["carriers"],
+            }, evidence
             assert uploads[0][-1] == "mock-host:/usr/local/bin/letmeknow.new"
             assert uploads[1][-1] == "mock-host:/etc/systemd/system/letmeknow.service"
             install = [call for call in calls if call[0] == "ssh"][-1]
@@ -128,6 +189,64 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
             ], install
             assert calls.index(probes[0]) > max(i for i, call in enumerate(calls) if call[0] == "ssh")
         print(f"ok - {name}, deployment={ok}")
+
+    # Rollback safety: deploy/check-backend.py against a v0.26.7-style backend.json without `carriers`
+    # and a v0.26.7 /health response without `roles`.
+    rollback_dir = tmp / "rollback"
+    rollback_dir.mkdir()
+    rollback_cfg = rollback_dir / "backend.json"
+    rollback_backend = {"domain": "relay.example.com", "directory": {"key": "11" * 32}}
+    rollback_cfg.write_text(json.dumps(rollback_backend))
+    rollback_log = rollback_dir / "calls.jsonl"
+    rollback_log.write_text("")
+    rollback_env = {
+        **os.environ,
+        "PATH": str(tmp) + os.pathsep + os.environ["PATH"],
+        "MOCK_LOG": str(rollback_log),
+        "MOCK_PROBE": "ok",
+        "MOCK_LEGACY_HEALTH": "1",
+        "MOCK_DIRECTORY": json.dumps(rollback_backend["directory"]),
+        "RELEASE_TAG": "v0.26.7",
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "deploy/check-backend.py"), str(rollback_cfg), "v0.26.7"],
+        env=rollback_env, capture_output=True, text=True, timeout=10,
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    rb_calls = [json.loads(line) for line in rollback_log.read_text().splitlines()]
+    assert len(rb_calls) == 2 and not any("/sf/1/watch" in c[-1] for c in rb_calls), rb_calls
+    assert json.loads(res.stdout) == {"version": "0.26.7", "membership": "11" * 32, "domain": "relay.example.com"}
+    print("ok - check-backend.py handles v0.26.7 rollback backend.json without carriers")
+
+    # Split-host Phase 3: membership host has carrier=false and advertises an external carrier URL.
+    split_dir = tmp / "split"
+    split_dir.mkdir()
+    split_cfg = split_dir / "backend.json"
+    split_backend = {
+        "domain": "relay.example.com",
+        "directory": {"key": "11" * 32, "carriers": ["https://sf1.example.com"]},
+    }
+    split_cfg.write_text(json.dumps(split_backend))
+    split_log = split_dir / "calls.jsonl"
+    split_log.write_text("")
+    split_env = {
+        **os.environ,
+        "PATH": str(tmp) + os.pathsep + os.environ["PATH"],
+        "MOCK_LOG": str(split_log),
+        "MOCK_PROBE": "ok",
+        "MOCK_CARRIER_ROLE": "0",
+        "MOCK_WATCH_CODE": "400",
+        "MOCK_DIRECTORY": json.dumps(split_backend["directory"]),
+        "RELEASE_TAG": TAG,
+    }
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "deploy/check-backend.py"), str(split_cfg), TAG],
+        env=split_env, capture_output=True, text=True, timeout=10,
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    sp_calls = [json.loads(line) for line in split_log.read_text().splitlines()]
+    assert len(sp_calls) == 3 and sp_calls[2][-1] == "https://sf1.example.com/sf/1/watch", sp_calls
+    print("ok - check-backend.py handles split-host carrier advertisement")
 
 # deploy/release.sh, from a clean main pushed to a bare origin: the commit carries the version and any pins, the tag is
 # pushed, and a run again after the tag makes no commit and runs a failed run's failed jobs again.

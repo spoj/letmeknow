@@ -44,3 +44,9 @@ jobs:
         run: python -u test/pins.py
       - run: python -u test/e2e.py
         timeout-minutes: 15
+      - if: runner.os == 'Linux'
+        run: python -u test/e2e_proxy.py
+        timeout-minutes: 15
+      - if: runner.os == 'Linux'
+        run: python -u test/e2e_socks5.py
+        timeout-minutes: 15

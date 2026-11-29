@@ -1,6 +1,7 @@
 {
   "domain": "relay.letmeknow.dev",
   "directory": {
-    "key": "4b0be3befd0c240033aa446df4d24b69ff758fa93593123e525c98f7c46ae046"
+    "key": "4b0be3befd0c240033aa446df4d24b69ff758fa93593123e525c98f7c46ae046",
+    "carriers": ["https://relay.letmeknow.dev"]
   }
 }
