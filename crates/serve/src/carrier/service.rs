@@ -23,15 +23,15 @@ use lmk_proto::{
     clock::now,
     sf::{
         HEADER_PK, HEADER_SIG, HEADER_STORE_EPOCH, HEADER_TAG, PutResponse, SF_BUCKETS,
-        SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, SF_WATCH_MAX_TAGS,
-        SF_WATCH_MAX_TIMEOUT_MS, WatchReady, WatchRequest, WatchResponse, encode_pull_response,
-        is_valid_bucket, tag_from_pk, verify_put,
+        SF_PULL_MAX_LIMIT, SF_TTL_SECS, SF_WATCH_MAX_TAGS, SF_WATCH_MAX_TIMEOUT_MS, WatchReady,
+        WatchRequest, WatchResponse, encode_pull_response, is_valid_bucket, tag_from_pk,
+        verify_put,
     },
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -39,7 +39,9 @@ use tokio::{
 use crate::{
     BoxBody, StreamBody, full_body,
     carrier::{
-        store::{MailboxStore, PutError, StoreConfig},
+        store::{
+            MailboxStore, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SpaceProbe, StoreConfig,
+        },
         watch::WatchHub,
     },
 };
@@ -61,10 +63,10 @@ pub const SF_MAX_PUT_BYTES: usize = SF_BUCKETS[SF_BUCKETS.len() - 1]; // 16 MiB 
 pub const SF_MAX_PULL_REQ_BYTES: usize = 4 << 10;
 pub const SF_MAX_WATCH_REQ_BYTES: usize = 16 << 10;
 
-/// Per-route timeouts (plan.md §4.1).
+/// Per-route timeouts (plan.md §4.1 + Opus #6 tightening on `/pull` req read).
 pub const SF_PUT_REQ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const SF_PUT_RESP_TIMEOUT: Duration = Duration::from_secs(15);
-pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SF_PULL_RESP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SF_PULL_CHUNK_STALL: Duration = Duration::from_secs(30);
 pub const SF_WATCH_REQ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,13 +75,15 @@ pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 const DB_WAIT: Duration = Duration::from_secs(2);
 const MAINTAIN_INTERVAL: Duration = Duration::from_secs(10);
 const VERIFY_OFFLOAD_THRESHOLD: usize = 64 << 10;
+/// Cap day-window quota tracked sources to bound worst-case RAM on 1 GB VPS hosts.
+const DAY_QUOTA_MAX_SOURCES: usize = 65_536;
 
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 86_400_000;
 
 /// Operator and test configuration for [`CarrierService`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CarrierPolicy {
     /// Directory for `carrier.db`; defaults to `ServeConfig.state` when `None`.
     pub state: Option<PathBuf>,
@@ -121,7 +125,7 @@ pub struct CarrierPolicy {
     pub tag_items: u64,
     /// Fair-share eviction threshold cap (default 16 MiB).
     pub fair_share_bytes: u64,
-    /// Maximum tracked sources per quota window (default `1 << 20`).
+    /// Maximum tracked sources per short-window quota (day-window quotas are capped at 65,536).
     pub sources: usize,
     /// Background maintenance cadence (default `10 s`).
     pub maintain_interval: Duration,
@@ -129,13 +133,29 @@ pub struct CarrierPolicy {
     pub pull_resp_timeout: Duration,
     /// Per-stream chunk-stall deadline on `/sf/1/pull` responses (default `30 s`).
     pub pull_chunk_stall: Duration,
+    /// Optional filesystem space probe override for deterministic tests.
+    pub space_probe: Option<SpaceProbe>,
+}
+
+impl fmt::Debug for CarrierPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarrierPolicy")
+            .field("disk", &self.disk)
+            .field("min_free", &self.min_free)
+            .field("ttl", &self.ttl)
+            .field("ram_only", &self.ram_only)
+            .field("bytes_at_once", &self.bytes_at_once)
+            .field("bytes_at_once_in_all", &self.bytes_at_once_in_all)
+            .field("watches_total", &self.watches_total)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CarrierPolicy {
     fn default() -> Self {
         Self {
             state: None,
-            disk: 16 << 30,
+            disk: SF_DISK_DEFAULT,
             min_free: None,
             ttl: Duration::from_secs(SF_TTL_SECS),
             ram_only: false,
@@ -158,21 +178,37 @@ impl Default for CarrierPolicy {
             maintain_interval: MAINTAIN_INTERVAL,
             pull_resp_timeout: SF_PULL_RESP_TIMEOUT,
             pull_chunk_stall: SF_PULL_CHUNK_STALL,
+            space_probe: None,
         }
     }
 }
 
 impl CarrierPolicy {
+    /// Default policy for `--sf-ram-only` (in-memory store with `512 MiB` logical cap).
+    pub fn ram_only_default() -> Self {
+        Self {
+            ram_only: true,
+            disk: SF_RAM_DISK_DEFAULT,
+            ..Self::default()
+        }
+    }
+
     /// Builds a [`StoreConfig`] from this policy.
     pub fn store_config(&self) -> StoreConfig {
+        let disk = if self.ram_only && self.disk == SF_DISK_DEFAULT {
+            SF_RAM_DISK_DEFAULT
+        } else {
+            self.disk
+        };
         StoreConfig {
-            sf_disk: self.disk,
+            sf_disk: disk,
             sf_min_free: self.min_free,
             sf_ttl: self.ttl,
             ram_only: self.ram_only,
             tag_bytes: self.tag_bytes,
             tag_items: self.tag_items,
             fair_share_bytes: self.fair_share_bytes,
+            space_probe: self.space_probe.clone(),
         }
     }
 }
@@ -197,11 +233,12 @@ struct CarrierBudgets {
 
 impl CarrierBudgets {
     fn new(policy: &CarrierPolicy) -> Self {
+        let day_sources = policy.sources.min(DAY_QUOTA_MAX_SOURCES);
         Self {
             puts: Quota::new(MINUTE_MS, policy.puts_per_minute.into(), policy.sources),
             put_bytes_hour: Quota::new(HOUR_MS, policy.put_bytes_per_hour, policy.sources),
-            put_bytes_day: Quota::new(DAY_MS, policy.put_bytes_per_day, policy.sources),
-            new_tags: Quota::new(DAY_MS, policy.new_tags_per_day, policy.sources),
+            put_bytes_day: Quota::new(DAY_MS, policy.put_bytes_per_day, day_sources),
+            new_tags: Quota::new(DAY_MS, policy.new_tags_per_day, day_sources),
             pulls: Quota::new(MINUTE_MS, policy.pulls_per_minute.into(), policy.sources),
             pull_bytes: Quota::new(MINUTE_MS, policy.pull_bytes_per_minute, policy.sources),
             watches: Quota::new(MINUTE_MS, policy.watches_per_minute.into(), policy.sources),
@@ -218,6 +255,7 @@ struct Inner {
     write_work: Arc<Semaphore>,
     read_work: Arc<Semaphore>,
     watch_hub: WatchHub,
+    maintain_notify: Arc<Notify>,
     _maintainer: Mutex<Option<AbortOnDrop>>,
 }
 
@@ -235,7 +273,7 @@ impl fmt::Debug for CarrierService {
 
 impl CarrierService {
     /// Opens `MailboxStore` in `default_state` (overridden by `policy.state` if set) and spawns
-    /// the background `10 s` maintenance task.
+    /// the background `10 s` / on-demand maintenance task.
     pub fn open(default_state: PathBuf, policy: CarrierPolicy) -> Result<Self> {
         let dir = if policy.ram_only {
             None
@@ -263,6 +301,7 @@ impl CarrierService {
         let write_work = Arc::new(Semaphore::new(1));
         let read_work = Arc::new(Semaphore::new(4));
         let watch_hub = WatchHub::new();
+        let maintain_notify = Arc::new(Notify::new());
 
         let service = Self(Arc::new(Inner {
             store,
@@ -273,6 +312,7 @@ impl CarrierService {
             write_work,
             read_work,
             watch_hub,
+            maintain_notify: maintain_notify.clone(),
             _maintainer: Mutex::new(None),
         }));
 
@@ -286,7 +326,10 @@ impl CarrierService {
                 );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    ticker.tick().await;
+                    let urgent = tokio::select! {
+                        _ = ticker.tick() => false,
+                        _ = maintain_notify.notified() => true,
+                    };
                     let Some(inner) = weak.upgrade() else {
                         return;
                     };
@@ -296,7 +339,7 @@ impl CarrierService {
                     let store = inner.store.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        if let Err(err) = store.maintain(now()) {
+                        if let Err(err) = store.maintain_urgent(now(), urgent) {
                             tracing::warn!("carrier maintenance deferred: {err}");
                         }
                     })
@@ -340,7 +383,11 @@ impl CarrierService {
         self.base_response(status).body(full_body(""))
     }
 
-    fn retry_response(&self, status: StatusCode, retry_after_secs: u64) -> http::Result<Response<BoxBody>> {
+    fn retry_response(
+        &self,
+        status: StatusCode,
+        retry_after_secs: u64,
+    ) -> http::Result<Response<BoxBody>> {
         self.base_response(status)
             .header(header::RETRY_AFTER, retry_after_secs.max(1).to_string())
             .body(full_body(""))
@@ -368,7 +415,11 @@ impl CarrierService {
             "/sf/1/put" => CarrierRoute::Put,
             "/sf/1/pull" => CarrierRoute::Pull,
             "/sf/1/watch" => CarrierRoute::Watch,
-            _ => return self.base_response(StatusCode::NOT_FOUND).body(full_body("not found")),
+            _ => {
+                return self
+                    .base_response(StatusCode::NOT_FOUND)
+                    .body(full_body("not found"));
+            }
         };
         if req.method() != Method::POST {
             return self
@@ -408,51 +459,57 @@ impl CarrierService {
             return self.empty_response(StatusCode::BAD_REQUEST);
         }
 
-        // Pre-body Content-Length validation when provided.
-        let declared_len = if let Some(val) = headers.get(header::CONTENT_LENGTH) {
-            let Ok(s) = val.to_str() else {
-                return self.empty_response(StatusCode::BAD_REQUEST);
-            };
-            let Ok(n) = s.parse::<usize>() else {
-                return self.empty_response(StatusCode::BAD_REQUEST);
-            };
-            if n > SF_MAX_PUT_BYTES {
-                return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            if !is_valid_bucket(n) {
-                return self.empty_response(StatusCode::BAD_REQUEST);
-            }
-            if (n as u64) > self.0.policy.tag_bytes {
-                return self.empty_response(StatusCode::BAD_REQUEST);
-            }
-            Some(n)
-        } else {
-            None
+        // Opus #6: Require valid Content-Length BEFORE reading the body (`411 Length Required`
+        // if missing or invalid) so chunked streams cannot pin 16 MiB reservations.
+        let Some(content_len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return self.empty_response(StatusCode::LENGTH_REQUIRED);
         };
+        if content_len > SF_MAX_PUT_BYTES {
+            return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        if !is_valid_bucket(content_len) || (content_len as u64) > self.0.policy.tag_bytes {
+            return self.empty_response(StatusCode::BAD_REQUEST);
+        }
 
-        let reserve = declared_len.unwrap_or(SF_MAX_PUT_BYTES) as u64;
-        let Some(mut admission) = self.0.in_flight.admit(peer, reserve) else {
+        let Some(mut admission) = self.0.in_flight.admit(peer, content_len as u64) else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
 
-        // Read request body with 120s timeout and hard 16 MiB + 64 KiB cap.
-        let body_bytes = match read_limited(req.into_body(), SF_MAX_PUT_BYTES, SF_PUT_REQ_TIMEOUT).await {
-            Ok(bytes) => bytes,
-            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
-            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
-            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
-        };
+        // Pre-check PUT quotas BEFORE reading the body so rate-limited floods are rejected at 0 B.
+        let pre_at = now();
+        let sources: Vec<(Source, u64)> = admission.sources().to_vec();
+        if let Err(retry_after) = self.check_put_quotas_fit(pre_at, &sources, content_len as u64) {
+            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+        }
 
-        if !is_valid_bucket(body_bytes.len()) || (body_bytes.len() as u64) > self.0.policy.tag_bytes {
+        // Read request body with 120s timeout and exact `content_len` bound.
+        let body_bytes =
+            match read_limited(req.into_body(), content_len, SF_PUT_REQ_TIMEOUT).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    // Charge PUT quotas on read failure/timeout so slow-loris floods still burn quota.
+                    self.charge_put_quotas_unconditional(now(), &sources, content_len as u64);
+                    return match err {
+                        ReadError::Timeout => self.empty_response(StatusCode::REQUEST_TIMEOUT),
+                        ReadError::TooLarge => self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
+                        ReadError::Other => self.empty_response(StatusCode::BAD_REQUEST),
+                    };
+                }
+            };
+
+        if body_bytes.len() != content_len || !is_valid_bucket(body_bytes.len()) {
+            self.charge_put_quotas_unconditional(now(), &sources, content_len as u64);
             return self.empty_response(StatusCode::BAD_REQUEST);
         }
-        // Release excess in-flight reservation early (e.g. chunked PUT smaller than SF_MAX_PUT_BYTES).
         admission.keep(body_bytes.len());
 
         // Charge PUT rate, hourly byte, and daily byte quotas BEFORE SHA-256/Ed25519 verify
         // and including dedup hits (plan.md C6).
         let at = now();
-        let sources: Vec<(Source, u64)> = admission.sources().to_vec();
         if let Err(retry_after) = self.charge_put_quotas(at, &sources, body_bytes.len() as u64) {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
@@ -480,7 +537,8 @@ impl CarrierService {
         }
 
         // Acquire serialized writer permit and insert into MailboxStore.
-        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.write_work.clone().acquire_owned()).await else {
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.write_work.clone().acquire_owned()).await
+        else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
 
@@ -490,10 +548,13 @@ impl CarrierService {
             let res = inner.store.put(&tag, &sha256, &body_bytes, at, || {
                 inner.budgets.lock().unwrap().new_tags.take(at, &sources, 1)
             })?;
-            // Notify watchers inside the blocking commit task so HTTP cancellation post-commit
-            // can never drop a wakeup.
+            // Notify watchers & maintenance inside the blocking commit task so HTTP cancellation
+            // post-commit can never drop a wakeup or defer urgent vacuum.
             if !res.deduplicated {
                 inner.watch_hub.notify(&tag, res.seq);
+            }
+            if res.trigger_maintain {
+                inner.maintain_notify.notify_one();
             }
             Ok::<_, PutError>(res)
         })
@@ -538,16 +599,21 @@ impl CarrierService {
         req: Request<Incoming>,
         deadline_tx: watch::Sender<Option<Instant>>,
     ) -> http::Result<Response<BoxBody>> {
-        let Some(mut admission) = self.0.in_flight.admit(peer, SF_PULL_MAX_BYTES as u64) else {
+        // Opus #6: Reserve ONLY 4 KiB while reading the JSON request body (5 s timeout), then
+        // reserve exact encoded response bytes after the RO query completes.
+        let Some(req_admission) = self.0.in_flight.admit(peer, SF_MAX_PULL_REQ_BYTES as u64) else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
 
-        let body_bytes = match read_limited(req.into_body(), SF_MAX_PULL_REQ_BYTES, SF_PULL_REQ_TIMEOUT).await {
-            Ok(bytes) => bytes,
-            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
-            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
-            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
-        };
+        let body_bytes =
+            match read_limited(req.into_body(), SF_MAX_PULL_REQ_BYTES, SF_PULL_REQ_TIMEOUT).await {
+                Ok(bytes) => bytes,
+                Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
+                Err(ReadError::TooLarge) => {
+                    return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
+            };
 
         let Ok(pull_req) = serde_json::from_slice::<PullRequestWire>(&body_bytes) else {
             return self.empty_response(StatusCode::BAD_REQUEST);
@@ -560,13 +626,14 @@ impl CarrierService {
         };
 
         let at = now();
-        let sources = admission.sources();
-        if let Err(retry_after) = self.check_and_charge_pull_req(at, sources) {
+        let sources: Vec<(Source, u64)> = req_admission.sources().to_vec();
+        if let Err(retry_after) = self.check_and_charge_pull_req(at, &sources) {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
 
         // Bounded RO query: immediately drops RO conn and `read_work` permit before streaming.
-        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await else {
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await
+        else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
         let store = self.0.store.clone();
@@ -591,13 +658,18 @@ impl CarrierService {
             return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         };
 
+        // Release the 4 KiB request admission and acquire exact encoded response admission.
+        drop(req_admission);
+        let Some(resp_admission) = self.0.in_flight.admit(peer, encoded.len() as u64) else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
+
         self.0
             .budgets
             .lock()
             .unwrap()
             .pull_bytes
-            .charge(at, sources, encoded.len() as u64);
-        admission.keep(encoded.len());
+            .charge(at, &sources, encoded.len() as u64);
 
         self.base_response(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -605,7 +677,7 @@ impl CarrierService {
                 Bytes::from(encoded),
                 self.0.policy.pull_resp_timeout,
                 self.0.policy.pull_chunk_stall,
-                Some(admission),
+                Some(resp_admission),
                 deadline_tx,
             ))
     }
@@ -626,12 +698,16 @@ impl CarrierService {
             }
         };
 
-        let body_bytes = match read_limited(req.into_body(), SF_MAX_WATCH_REQ_BYTES, SF_WATCH_REQ_TIMEOUT).await {
-            Ok(bytes) => bytes,
-            Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
-            Err(ReadError::TooLarge) => return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE),
-            Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
-        };
+        let body_bytes =
+            match read_limited(req.into_body(), SF_MAX_WATCH_REQ_BYTES, SF_WATCH_REQ_TIMEOUT).await
+            {
+                Ok(bytes) => bytes,
+                Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
+                Err(ReadError::TooLarge) => {
+                    return self.empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                Err(ReadError::Other) => return self.empty_response(StatusCode::BAD_REQUEST),
+            };
 
         let Ok(watch_req) = serde_json::from_slice::<WatchRequest>(&body_bytes) else {
             return self.empty_response(StatusCode::BAD_REQUEST);
@@ -674,7 +750,8 @@ impl CarrierService {
         };
 
         // Step 2: Single batched RO query; drop RO conn & `read_work` permit immediately.
-        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await else {
+        let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await
+        else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
         let store = self.0.store.clone();
@@ -735,6 +812,25 @@ impl CarrierService {
             ))
     }
 
+    fn check_put_quotas_fit(
+        &self,
+        at: u64,
+        sources: &[(Source, u64)],
+        bytes: u64,
+    ) -> Result<(), u64> {
+        let mut budgets = self.0.budgets.lock().unwrap();
+        if !budgets.puts.fits(at, sources, 1) {
+            return Err(budgets.puts.retry_after_secs(at));
+        }
+        if !budgets.put_bytes_hour.fits(at, sources, bytes) {
+            return Err(budgets.put_bytes_hour.retry_after_secs(at));
+        }
+        if !budgets.put_bytes_day.fits(at, sources, bytes) {
+            return Err(budgets.put_bytes_day.retry_after_secs(at));
+        }
+        Ok(())
+    }
+
     fn charge_put_quotas(&self, at: u64, sources: &[(Source, u64)], bytes: u64) -> Result<(), u64> {
         let mut budgets = self.0.budgets.lock().unwrap();
         if !budgets.puts.fits(at, sources, 1) {
@@ -750,6 +846,13 @@ impl CarrierService {
         budgets.put_bytes_hour.charge(at, sources, bytes);
         budgets.put_bytes_day.charge(at, sources, bytes);
         Ok(())
+    }
+
+    fn charge_put_quotas_unconditional(&self, at: u64, sources: &[(Source, u64)], bytes: u64) {
+        let mut budgets = self.0.budgets.lock().unwrap();
+        budgets.puts.charge(at, sources, 1);
+        budgets.put_bytes_hour.charge(at, sources, bytes);
+        budgets.put_bytes_day.charge(at, sources, bytes);
     }
 
     fn check_and_charge_pull_req(&self, at: u64, sources: &[(Source, u64)]) -> Result<(), u64> {

@@ -16,7 +16,7 @@ use lmk_proto::sf::{
 use lmk_serve::{
     CarrierPolicy, Certificate, ServeConfig,
     carrier::{
-        MailboxStore, PutError, StoreConfig,
+        MailboxStore, POWER_LOSS_SEQ_BUMP, PutError, SF_RAM_DISK_DEFAULT, StoreConfig,
         store::{
             SQL_DEDUP, SQL_FAIR_VICTIM, SQL_GLOBAL_OLDEST, SQL_IDLE_TAGS, SQL_PULL_ITEMS,
             SQL_TAG_HEAD, SQL_TAG_OLDEST, SQL_TTL_EXPIRE,
@@ -921,22 +921,19 @@ fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
     assert_eq!(seeded_bytes, 16 * (SF_BUCKETS[3] as u64));
     drop(store);
 
-    // Reopen with soft_floor = fs_free + 2 MiB:
-    // - hard_floor = max(512 MiB, soft/2) < fs_free (assuming test fs has > 1 GiB free; else skip soft delta)
-    // - under_soft = true, need_soft >= 2 MiB + incoming (256 KiB) = 2.25 MiB.
-    let (fs_free, _) = lmk_serve::carrier::fs_space(dir.path()).unwrap();
+    // Reopen with a deterministic space_probe simulating 10 GiB total, 1022 MiB free,
+    // soft_floor = 1024 MiB (hard_floor = 512 MiB < 1022 MiB free):
+    // under_soft = true, need_soft = 2 MiB + incoming (256 KiB) = 2.25 MiB <= 4 MiB logical_bytes.
     let soft_over = 2u64 << 20;
-    let soft_floor = fs_free.saturating_add(soft_over);
-    let hard_floor = (soft_floor / 2).max(512 << 20);
-    assert!(
-        fs_free > hard_floor + (SF_BUCKETS[3] as u64),
-        "test filesystem has insufficient free space for soft-floor test: fs_free={fs_free}"
-    );
+    let soft_floor = 1u64 << 30;
+    let sim_free = soft_floor - soft_over;
+    let sim_total = 10u64 << 30;
 
     let under_soft_cfg = StoreConfig {
         sf_disk: 64 << 20,
         sf_min_free: Some(soft_floor),
         fair_share_bytes: 16 << 20,
+        space_probe: Some(Arc::new(move || Ok((sim_free, sim_total)))),
         ..StoreConfig::default()
     };
     let store = MailboxStore::open(Some(dir.path().to_path_buf()), under_soft_cfg).unwrap();
@@ -960,4 +957,239 @@ fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
     // Earliest small tag was evicted FIFO while the newly inserted tag is present.
     assert!(store.pull(&[1u8; 32], 0, 10).unwrap().items.is_empty());
     assert_eq!(store.pull(&incoming_tag, 0, 10).unwrap().items.len(), 1);
+}
+
+#[test]
+fn reopen_bumps_sqlite_sequence_for_power_loss_monotonicity() {
+    // 1. Reopening after an insert bumps seq by >= POWER_LOSS_SEQ_BUMP.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        sf_disk: 16 << 20,
+        sf_min_free: Some(0),
+        ..StoreConfig::default()
+    };
+    let tag = [0x31u8; 32];
+    let blob1 = vec![1u8; SF_BUCKETS[0]];
+    let sha1: [u8; 32] = Sha256::digest(&blob1).into();
+    let store1 = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
+    let r1 = store1.put(&tag, &sha1, &blob1, 1_000_000, || true).unwrap();
+    drop(store1);
+
+    let store2 = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
+    let blob2 = vec![2u8; SF_BUCKETS[0]];
+    let sha2: [u8; 32] = Sha256::digest(&blob2).into();
+    let r2 = store2.put(&tag, &sha2, &blob2, 1_001_000, || true).unwrap();
+    assert!(
+        r2.seq >= r1.seq + POWER_LOSS_SEQ_BUMP,
+        "expected power-loss reopen bump >= {POWER_LOSS_SEQ_BUMP}, got {} -> {}",
+        r1.seq,
+        r2.seq
+    );
+    drop(store2);
+
+    // 2. Reopening a fresh DB before any insert (0 rows in sqlite_sequence) ALSO bumps seq
+    //    so the very first insert gets `seq > POWER_LOSS_SEQ_BUMP`.
+    let dir_empty = tempfile::tempdir().unwrap();
+    let fresh = MailboxStore::open(Some(dir_empty.path().to_path_buf()), cfg.clone()).unwrap();
+    drop(fresh);
+    let reopened = MailboxStore::open(Some(dir_empty.path().to_path_buf()), cfg).unwrap();
+    let first = reopened.put(&tag, &sha1, &blob1, 1_000_000, || true).unwrap();
+    assert!(
+        first.seq > POWER_LOSS_SEQ_BUMP,
+        "expected first insert after empty reopen to get seq > {POWER_LOSS_SEQ_BUMP}, got {}",
+        first.seq
+    );
+}
+
+#[test]
+fn dedup_refreshes_created_at_and_expired_dedup_ghost_inserts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        sf_disk: 16 << 20,
+        sf_min_free: Some(0),
+        sf_ttl: Duration::from_secs(3_600),
+        ..StoreConfig::default()
+    };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+    let tag = [0x44u8; 32];
+    let blob = vec![7u8; SF_BUCKETS[0]];
+    let sha: [u8; 32] = Sha256::digest(&blob).into();
+
+    let t0 = 10_000_000u64;
+    let r1 = store.put(&tag, &sha, &blob, t0, || true).unwrap();
+    assert!(!r1.deduplicated);
+
+    // Re-upload at t0 + 40m (before 1h TTL) -> dedup hit refreshes created_at.
+    let t_refresh = t0 + 40 * 60_000;
+    let r_dedup = store.put(&tag, &sha, &blob, t_refresh, || true).unwrap();
+    assert!(r_dedup.deduplicated);
+    assert_eq!(r_dedup.seq, r1.seq);
+
+    // At t0 + 70m (past original TTL, within refreshed TTL), item survives maintain().
+    let m1 = store.maintain(t0 + 70 * 60_000).unwrap();
+    assert_eq!(m1.expired_rows, 0);
+    assert_eq!(store.pull(&tag, 0, 10).unwrap().items.len(), 1);
+
+    // At t0 + 200m (past refreshed TTL, without running maintain yet), re-uploading purges the
+    // expired dedup ghost and inserts fresh with strictly greater seq.
+    let t_expired = t0 + 200 * 60_000;
+    let r2 = store.put(&tag, &sha, &blob, t_expired, || true).unwrap();
+    assert!(!r2.deduplicated);
+    assert!(
+        r2.seq > r1.seq,
+        "expired ghost re-upload must allocate fresh seq: {} <= {}",
+        r2.seq,
+        r1.seq
+    );
+    assert_eq!(store.pull(&tag, 0, 10).unwrap().items.len(), 1);
+}
+
+#[test]
+fn freelist_aware_soft_floor_avoids_flush_and_unrecoverable_pressure_returns_507_without_wiping() {
+    use std::sync::atomic::AtomicU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let simulated_free = Arc::new(AtomicU64::new(5 << 30)); // Start with 5 GiB free on 10 GiB fs.
+    let fs_total = 10u64 << 30;
+    let probe_free = simulated_free.clone();
+    let cfg = StoreConfig {
+        sf_disk: 64 << 20,
+        sf_min_free: Some(1 << 30), // soft = 1 GiB, hard = 512 MiB
+        sf_ttl: Duration::from_secs(3_600),
+        space_probe: Some(Arc::new(move || {
+            Ok((probe_free.load(Ordering::Relaxed), fs_total))
+        })),
+        ..StoreConfig::default()
+    };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+
+    // Seed 8 MiB of old items at t0 (will expire into SQLite freelist) + 4 MiB of live items at t1.
+    let t0 = 10_000_000u64;
+    let t1 = t0 + 50 * 60_000;
+    let old_tag = [0x11u8; 32];
+    for i in 0u8..8 {
+        let mut wire = vec![i; SF_BUCKETS[4]]; // 1 MiB
+        wire[0] = i;
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        store.put(&old_tag, &sha, &wire, t0 + u64::from(i), || true).unwrap();
+    }
+    let live_tag = [0x22u8; 32];
+    for i in 0u8..4 {
+        let mut wire = vec![0x80 + i; SF_BUCKETS[4]]; // 1 MiB
+        wire[0] = i;
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        store.put(&live_tag, &sha, &wire, t1 + u64::from(i), || true).unwrap();
+    }
+
+    // Step 1: Drop fs_free to 1022 MiB (2 MiB below 1 GiB soft floor) at t0 + 65m:
+    // Phase A deletes the 8 MiB of expired old_tag rows -> ~8 MiB moves onto SQLite freelist.
+    let t2 = t0 + 65 * 60_000;
+    simulated_free.store(1022 << 20, Ordering::Relaxed);
+    let probe_tag = [0x33u8; 32];
+    let b1 = vec![0x33u8; SF_BUCKETS[0]]; // 4 KiB
+    let s1: [u8; 32] = Sha256::digest(&b1).into();
+    let r1 = store.put(&probe_tag, &s1, &b1, t2, || true).unwrap();
+    assert!(r1.trigger_maintain, "soft-floor eviction must wake maintenance");
+    assert_eq!(store.pull(&live_tag, 0, 10).unwrap().items.len(), 4);
+
+    // Step 2 (Ample freelist): Now ~8 MiB is on freelist while fs_free is still 1020 MiB
+    // (4 MiB below 1 GiB soft floor). `effective_free = 1020 + 8 = 1028 MiB >= 1024 MiB`,
+    // so the next PUT MUST succeed with `trigger_maintain == true` and ZERO eviction of `live_tag`!
+    simulated_free.store(1020 << 20, Ordering::Relaxed);
+    let b2 = vec![0x34u8; SF_BUCKETS[0]];
+    let s2: [u8; 32] = Sha256::digest(&b2).into();
+    let r2 = store.put(&probe_tag, &s2, &b2, t2 + 10, || true).unwrap();
+    assert!(r2.trigger_maintain);
+    assert_eq!(
+        store.pull(&live_tag, 0, 10).unwrap().items.len(),
+        4,
+        "ample freelist must prevent flushing live rows"
+    );
+
+    // Step 3 (Unrecoverable hard-floor pressure): fs_free drops to 400 MiB (< 512 MiB hard floor).
+    // New PUT MUST return 507 (StorageFull) WITHOUT wiping any live rows, while a live dedup
+    // re-upload remains strictly read-only and succeeds without refreshing created_at!
+    simulated_free.store(400 << 20, Ordering::Relaxed);
+    let b3 = vec![0x35u8; SF_BUCKETS[0]];
+    let s3: [u8; 32] = Sha256::digest(&b3).into();
+    assert!(matches!(
+        store.put(&probe_tag, &s3, &b3, t2 + 20, || true),
+        Err(PutError::StorageFull)
+    ));
+    let dedup_at_hard_floor = store
+        .put(&probe_tag, &s2, &b2, t2 + 30 * 60_000, || true)
+        .unwrap();
+    assert!(dedup_at_hard_floor.deduplicated);
+    assert_eq!(dedup_at_hard_floor.seq, r2.seq);
+    assert_eq!(
+        store.pull(&live_tag, 0, 10).unwrap().items.len(),
+        4,
+        "unrecoverable hard-floor 507 must NOT wipe carrier.db"
+    );
+
+    // Verify `b2`'s `created_at` was NOT bumped during hard-floor dedup (it expires at t2 + 65m,
+    // not t2 + 95m) and that urgent maintenance vacuums even small (< 512 page) freelists.
+    simulated_free.store(5 << 30, Ordering::Relaxed);
+    let m_small = store.maintain_urgent(t2 + 65 * 60_000, true).unwrap();
+    assert!(m_small.expired_rows >= 2, "b1/b2 should expire without hard-floor refresh");
+    assert!(m_small.vacuumed, "urgent maintain must vacuum whenever freelist > 0");
+}
+
+#[test]
+fn startup_fails_closed_when_sf_disk_exceeds_partition_and_ram_only_clamps_default() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a 10 GiB VPS with default 16 GiB sf_disk -> must fail closed at open().
+    let bad_cfg = StoreConfig {
+        space_probe: Some(Arc::new(|| Ok((8 << 30, 10 << 30)))),
+        ..StoreConfig::default()
+    };
+    assert!(MailboxStore::open(Some(dir.path().to_path_buf()), bad_cfg).is_err());
+
+    // ram_only with untouched 16 GiB default clamps safely to 512 MiB.
+    let ram_cfg = StoreConfig {
+        ram_only: true,
+        ..StoreConfig::default()
+    };
+    let ram_store = MailboxStore::open(None, ram_cfg).unwrap();
+    assert_eq!(ram_store.config().sf_disk, SF_RAM_DISK_DEFAULT);
+
+    // CarrierPolicy::ram_only_default() also sets 512 MiB.
+    let pol = CarrierPolicy::ram_only_default();
+    assert!(pol.ram_only);
+    assert_eq!(pol.disk, SF_RAM_DISK_DEFAULT);
+}
+
+#[test]
+fn sybil_4k_tags_do_not_collapse_fair_active_tags() {
+    let store = MailboxStore::open(
+        None,
+        StoreConfig {
+            ram_only: true,
+            sf_disk: 16 << 20,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+
+    // 100 distinct 4 KiB Sybil tags do not contribute to `fair_active_tags`.
+    for i in 0u32..100 {
+        let mut tag = [0u8; 32];
+        tag[..4].copy_from_slice(&i.to_be_bytes());
+        let mut wire = vec![1u8; SF_BUCKETS[0]]; // 4 KiB
+        wire[..4].copy_from_slice(&i.to_be_bytes());
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        store.put(&tag, &sha, &wire, 1_000_000 + u64::from(i), || true).unwrap();
+    }
+    assert_eq!(store.active_tags(), 100);
+    assert_eq!(store.fair_active_tags(), 0);
+
+    // Two real 64 KiB tags increment `fair_active_tags` to 2.
+    for i in 0u8..2 {
+        let tag = [0xa0 + i; 32];
+        let wire = vec![0xa0 + i; SF_BUCKETS[2]]; // 64 KiB
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        store.put(&tag, &sha, &wire, 2_000_000 + u64::from(i), || true).unwrap();
+    }
+    assert_eq!(store.active_tags(), 102);
+    assert_eq!(store.fair_active_tags(), 2);
 }

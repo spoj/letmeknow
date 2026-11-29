@@ -11,5 +11,8 @@ pub use service::{
     SF_PUT_MIB_PER_HOUR, SF_PUTS_PER_MIN, SF_TAG_BYTES, SF_TAG_ITEMS, SF_WATCHES_PER_MIN,
     SF_WATCHES_PER_SOURCE,
 };
-pub use store::{MailboxStore, MaintainReport, PullPage, PutError, PutResult, StoreConfig, fs_space};
+pub use store::{
+    MailboxStore, MaintainReport, POWER_LOSS_SEQ_BUMP, PullPage, PutError, PutResult,
+    SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SpaceProbe, StoreConfig, fs_space,
+};
 pub use watch::{WatchGuard, WatchHub};

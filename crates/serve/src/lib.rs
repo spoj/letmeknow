@@ -4,7 +4,7 @@
 pub mod carrier;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -37,7 +37,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use socket2::{Domain, Socket, Type};
 use tokio::{
     net::TcpListener,
-    sync::watch,
+    sync::{Semaphore, watch},
     time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
 use tokio_rustls_acme::{AcmeConfig, caches::DirCache};
@@ -55,10 +55,20 @@ const HEADERS: Duration = Duration::from_secs(150);
 const BODY: Duration = Duration::from_secs(15);
 /// Maximum time a Plane 1 membership response may take to drain per stream.
 const DRAIN: Duration = Duration::from_secs(30);
-/// HTTP/2 PING keepalive cadence and timeout.
+/// Default HTTP/2 idle timeout with 0 active streams before graceful close.
+pub const H2_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default global concurrent TLS connection limit.
+pub const MAX_CONNECTIONS_DEFAULT: usize = 4_096;
+/// Default per-IP concurrent TLS connection limit.
+pub const MAX_CONNECTIONS_PER_IP_DEFAULT: usize = 32;
+/// HTTP/2 PING keepalive cadence, timeout, concurrency, and memory-bounded flow-control windows.
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 const H2_MAX_CONCURRENT_STREAMS: u32 = 64;
+const H2_INITIAL_STREAM_WINDOW: u32 = 256 << 10;
+const H2_INITIAL_CONN_WINDOW: u32 = 512 << 10;
+const H2_MAX_SEND_BUF_SIZE: usize = 64 << 10;
+const H2_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// Response body chunk size yielded to Hyper.
 const CHUNK: usize = 64 << 10;
 
@@ -184,6 +194,12 @@ pub struct ServeConfig {
     /// Explicit carrier base URL(s) advertised in `Directory.carriers` (`1..=4`).
     /// When empty and `carrier.is_some()`, defaults to `["https://<domain>"]`.
     pub advertise_carriers: Vec<String>,
+    /// Maximum concurrent TCP/TLS connections across all clients (default `4096`).
+    pub max_connections: usize,
+    /// Maximum concurrent TCP/TLS connections per client IP (default `32`).
+    pub max_connections_per_ip: usize,
+    /// Maximum idle duration for an HTTP/2 connection with 0 active streams (default `90 s`).
+    pub h2_idle_timeout: Duration,
 }
 
 impl ServeConfig {
@@ -197,6 +213,9 @@ impl ServeConfig {
             membership: Some(Policy::default()),
             carrier: Some(CarrierPolicy::default()),
             advertise_carriers: Vec::new(),
+            max_connections: MAX_CONNECTIONS_DEFAULT,
+            max_connections_per_ip: MAX_CONNECTIONS_PER_IP_DEFAULT,
+            h2_idle_timeout: H2_IDLE_TIMEOUT,
         }
     }
 
@@ -260,6 +279,71 @@ impl ServeConfig {
     }
 }
 
+/// Per-IP concurrent connection tracker with RAII drop guard and redacted `Debug` (zero PII).
+struct IpConnLimiter {
+    max_per_ip: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl fmt::Debug for IpConnLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpConnLimiter")
+            .field("max_per_ip", &self.max_per_ip)
+            .field("tracked_ips", &self.counts.lock().unwrap().len())
+            .finish()
+    }
+}
+
+impl IpConnLimiter {
+    fn new(max_per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_per_ip: max_per_ip.max(1),
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn canonical_ip(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnGuard> {
+        let ip = Self::canonical_ip(raw_ip);
+        let mut counts = self.counts.lock().unwrap();
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            if *entry == 0 {
+                counts.remove(&ip);
+            }
+            return None;
+        }
+        *entry += 1;
+        Some(IpConnGuard {
+            limiter: self.clone(),
+            ip,
+        })
+    }
+}
+
+struct IpConnGuard {
+    limiter: Arc<IpConnLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut counts = self.limiter.counts.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 enum Tls {
     Acme(tokio_rustls_acme::AcmeAcceptor, Arc<rustls::ServerConfig>),
     Files(tokio_rustls::TlsAcceptor),
@@ -286,6 +370,9 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     directory::check_domain(&config.domain())?;
     let advertised_carriers = config.advertised_carriers()?;
     let base_url = config.base_url();
+    let max_connections = config.max_connections.max(1);
+    let max_connections_per_ip = config.max_connections_per_ip.max(1);
+    let h2_idle_timeout = config.h2_idle_timeout;
 
     // Critical side-effect ordering: when membership is enabled, open `membership.db` BEFORE
     // opening `carrier.db`, creating ACME dirs, or binding listeners.
@@ -334,18 +421,19 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         tokio::spawn(redirect(http, base_url));
     }
 
-    let (membership_service, directory_bytes, membership_key_hex) = match (membership_store, config.membership) {
-        (Some(store), Some(policy)) => {
-            let key_bytes = *store.key().verifying_key().as_bytes();
-            let dir = Bytes::from(serde_json::to_vec(&Directory {
-                key: key_bytes,
-                carriers: advertised_carriers,
-            })?);
-            let key_hex = hex::encode(key_bytes);
-            (Some(Service::new(store, policy)), Some(dir), Some(key_hex))
-        }
-        _ => (None, None, None),
-    };
+    let (membership_service, directory_bytes, membership_key_hex) =
+        match (membership_store, config.membership) {
+            (Some(store), Some(policy)) => {
+                let key_bytes = *store.key().verifying_key().as_bytes();
+                let dir = Bytes::from(serde_json::to_vec(&Directory {
+                    key: key_bytes,
+                    carriers: advertised_carriers,
+                })?);
+                let key_hex = hex::encode(key_bytes);
+                (Some(Service::new(store, policy)), Some(dir), Some(key_hex))
+            }
+            _ => (None, None, None),
+        };
 
     let health = Bytes::from(serde_json::to_vec(&serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -357,11 +445,25 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     }))?);
 
     let tls = Arc::new(tls);
+    let conn_sem = Arc::new(Semaphore::new(max_connections));
+    let ip_limiter = IpConnLimiter::new(max_connections_per_ip);
+
     loop {
         let Ok((tcp, peer)) = https.accept().await else {
             sleep(ACCEPT).await;
             continue;
         };
+        // Enforce global and per-IP connection caps BEFORE TLS handshake.
+        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
+            drop(conn_permit);
+            drop(tcp);
+            continue;
+        };
+
         let (tls, health, directory, membership, carrier) = (
             tls.clone(),
             health.clone(),
@@ -370,6 +472,9 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
             carrier_service.clone(),
         );
         tokio::spawn(async move {
+            let _conn_permit = conn_permit;
+            let _ip_guard = ip_guard;
+
             let stream = timeout(HANDSHAKE, async move {
                 match &*tls {
                     Tls::Files(acceptor) => acceptor.accept(tcp).await.ok(),
@@ -384,10 +489,17 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
             .flatten();
             let Some(stream) = stream else { return };
 
-            // Per-stream deadline channels for HTTP/2 (one per spawned stream via `StreamExecutor`)
-            // and a single-stream deadline channel for HTTP/1.1 (never touched by HTTP/2 streams).
+            let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+
+            // Per-stream deadline channels for HTTP/2 (one per spawned stream via `StreamExecutor`),
+            // an H2 idle-connection timer (90s with 0 active streams), and a single-stream drain
+            // deadline channel for HTTP/1.1 (never touched by HTTP/2 streams).
             let h2_streams = Arc::new(Mutex::new(VecDeque::new()));
+            let active_h2_streams = Arc::new(Mutex::new(0usize));
+            let initial_h2_idle = is_h2.then(|| Instant::now() + h2_idle_timeout);
+            let (h2_idle_tx, mut h2_idle_rx) = watch::channel(initial_h2_idle);
             let (h1_deadline, mut h1_draining) = watch::channel(None);
+
             let site = Site {
                 health,
                 directory,
@@ -398,8 +510,12 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                 h1_deadline,
             };
 
-            let mut builder =
-                hyper_util::server::conn::auto::Builder::new(StreamExecutor { h2_streams });
+            let mut builder = hyper_util::server::conn::auto::Builder::new(StreamExecutor {
+                h2_streams,
+                active_streams: active_h2_streams,
+                idle_tx: h2_idle_tx,
+                idle_timeout: h2_idle_timeout,
+            });
             builder
                 .http1()
                 .timer(TokioTimer::new())
@@ -409,35 +525,88 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                 .timer(TokioTimer::new())
                 .keep_alive_interval(H2_KEEPALIVE_INTERVAL)
                 .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
-                .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+                .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+                .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+                .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+                .max_send_buf_size(H2_MAX_SEND_BUF_SIZE);
+
+            // Pin protocol strictly to negotiated ALPN so a non-h2 client cannot smuggle an H2
+            // preface to bypass H2_IDLE_TIMEOUT or stall ReadVersion before header_read_timeout.
+            let builder = if is_h2 {
+                builder.http2_only()
+            } else {
+                builder.http1_only()
+            };
 
             let connection = builder.serve_connection(TokioIo::new(stream), site);
             tokio::pin!(connection);
             loop {
-                let deadline = *h1_draining.borrow_and_update();
-                let drained = async {
-                    match deadline {
+                let h1_deadline = *h1_draining.borrow_and_update();
+                let h2_idle_deadline = *h2_idle_rx.borrow_and_update();
+
+                let h1_expired = async {
+                    match h1_deadline {
                         Some(at) => sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 };
+                let h2_idle_expired = async {
+                    match h2_idle_deadline {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+
                 tokio::select! {
                     biased;
                     _ = &mut connection => return,
-                    _ = drained => return,
-                    _ = h1_draining.changed() => {}
+                    Ok(()) = h1_draining.changed() => {}
+                    Ok(()) = h2_idle_rx.changed() => {}
+                    _ = h1_expired => {
+                        if h1_draining.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
+                            return;
+                        }
+                    }
+                    _ = h2_idle_expired => {
+                        if h2_idle_rx.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = timeout(H2_GRACEFUL_CLOSE_WAIT, &mut connection).await;
+                            return;
+                        }
+                    }
                 }
             }
         });
     }
 }
 
+struct ActiveH2StreamGuard {
+    active_streams: Arc<Mutex<usize>>,
+    idle_tx: watch::Sender<Option<Instant>>,
+    idle_timeout: Duration,
+}
+
+impl Drop for ActiveH2StreamGuard {
+    fn drop(&mut self) {
+        let mut active = self.active_streams.lock().unwrap();
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.idle_tx
+                .send_replace(Some(Instant::now() + self.idle_timeout));
+        }
+    }
+}
+
 /// Per-stream executor for HTTP/2 connections. Races each individual H2 stream future against its
 /// own `StreamBody` drain/chunk-stall deadline so a stalled stream resets ONLY itself (`RST_STREAM`)
-/// and drops its [`Admission`] guard immediately without affecting sibling streams.
+/// and drops its [`Admission`] guard immediately without affecting sibling streams, and tracks
+/// active stream count for the H2 idle connection timeout.
 #[derive(Clone)]
 struct StreamExecutor {
     h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
+    active_streams: Arc<Mutex<usize>>,
+    idle_tx: watch::Sender<Option<Instant>>,
+    idle_timeout: Duration,
 }
 
 impl<F> hyper::rt::Executor<F> for StreamExecutor
@@ -446,10 +615,23 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
+        {
+            let mut active = self.active_streams.lock().unwrap();
+            *active += 1;
+            if *active == 1 {
+                self.idle_tx.send_replace(None);
+            }
+        }
+        let guard = ActiveH2StreamGuard {
+            active_streams: self.active_streams.clone(),
+            idle_tx: self.idle_tx.clone(),
+            idle_timeout: self.idle_timeout,
+        };
         let rx = self.h2_streams.lock().unwrap().pop_front();
         match rx {
             Some(mut rx) => {
                 tokio::spawn(async move {
+                    let _guard = guard;
                     tokio::pin!(fut);
                     loop {
                         let deadline = *rx.borrow_and_update();
@@ -474,7 +656,10 @@ where
                 });
             }
             None => {
-                tokio::spawn(fut);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = fut.await;
+                });
             }
         }
     }
@@ -560,11 +745,12 @@ async fn answer_membership(
             let Some(mut admission) = service.admit(peer, route, size) else {
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             };
-            let Ok(Ok(collected)) =
-                timeout(BODY, Limited::new(req.into_body(), MAX_BODY).collect()).await
-            else {
-                return respond(StatusCode::BAD_REQUEST).body(full_body(""));
-            };
+            let collected =
+                match timeout(BODY, Limited::new(req.into_body(), MAX_BODY).collect()).await {
+                    Err(_) => return respond(StatusCode::REQUEST_TIMEOUT).body(full_body("")),
+                    Ok(Ok(collected)) => collected,
+                    Ok(Err(_)) => return respond(StatusCode::BAD_REQUEST).body(full_body("")),
+                };
             match service.post(route, &admission, &collected.to_bytes()).await {
                 Ok(answer) => {
                     admission.keep(answer.len());

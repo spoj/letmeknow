@@ -175,7 +175,9 @@ impl Quota {
         if at / self.period > self.window {
             self.window = at / self.period;
             self.spent.clear();
+            self.spent.shrink_to(1024);
             self.nets.clear();
+            self.nets.shrink_to(256);
         }
     }
 
@@ -289,11 +291,28 @@ impl InFlightGate {
         }
         let source_full = |(source, scale): &(Source, u64)| {
             let held = in_flight.sources.get(source).copied().unwrap_or_default();
-            held.requests >= (self.0.requests_at_once as u64).saturating_mul(*scale)
+            let base_req = self.0.requests_at_once as u64;
+            let req_limit = match source {
+                Source::Net48(_) => base_req
+                    .saturating_mul(*scale)
+                    .min(self.0.requests_at_once_in_all / 4)
+                    .max(base_req),
+                _ => base_req.saturating_mul(*scale),
+            };
+            let byte_limit = match source {
+                Source::Net48(_) => self
+                    .0
+                    .bytes_at_once
+                    .saturating_mul(*scale)
+                    .min(self.0.bytes_at_once_in_all / 4)
+                    .max(self.0.bytes_at_once),
+                _ => self.0.bytes_at_once.saturating_mul(*scale),
+            };
+            held.requests >= req_limit
                 || held
                     .bytes
                     .checked_add(bytes)
-                    .is_none_or(|total| total > self.0.bytes_at_once.saturating_mul(*scale))
+                    .is_none_or(|total| total > byte_limit)
         };
         if sources.iter().any(source_full) {
             return Err(AdmitError::SourceLimit);
@@ -565,5 +584,107 @@ mod tests {
         }
         assert!(quota_dbg.contains("tracked_sources: 3"), "{quota_dbg}");
         assert!(quota_dbg.contains("tracked_nets: 1"), "{quota_dbg}");
+    }
+
+    #[test]
+    fn net48_cannot_exhaust_global_in_flight_gate() {
+        // 1 GB VPS carrier sizing: 32 MiB per-source, 128 MiB global -> /48 capped at 32 MiB (25% of global).
+        let vps_gate = InFlightGate::new(64, 32 << 20, 128 << 20);
+        let first = vps_gate
+            .try_admit("2001:db8:1:0::1".parse().unwrap(), 32 << 20)
+            .unwrap();
+        assert_eq!(
+            vps_gate
+                .try_admit("2001:db8:1:1::1".parse().unwrap(), 32 << 20)
+                .unwrap_err(),
+            AdmitError::SourceLimit
+        );
+        // Remaining 96 MiB is still available to other sources.
+        let others: Vec<_> = ["192.0.2.1", "192.0.2.2", "2001:db8:2:0::1"]
+            .into_iter()
+            .map(|ip| vps_gate.try_admit(ip.parse().unwrap(), 32 << 20).unwrap())
+            .collect();
+        assert_eq!(vps_gate.in_flight_bytes(), 128 << 20);
+        drop((first, others));
+
+        // Larger global cap: 16 MiB per-source, 256 MiB global -> /48 capped at 64 MiB (4x, not 16x).
+        let byte_gate = InFlightGate::new(64, 16 << 20, 256 << 20);
+        let held_48: Vec<_> = (0..4)
+            .map(|i| {
+                byte_gate
+                    .try_admit(format!("2001:db8:a:{i:x}::1").parse().unwrap(), 16 << 20)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            byte_gate
+                .try_admit("2001:db8:a:4::1".parse().unwrap(), 16 << 20)
+                .unwrap_err(),
+            AdmitError::SourceLimit
+        );
+        assert_eq!(byte_gate.in_flight_bytes(), 64 << 20);
+        let other = byte_gate
+            .try_admit("192.0.2.9".parse().unwrap(), 16 << 20)
+            .unwrap();
+        drop((held_48, other));
+
+        // Request cap: 16 per-source, 100 global -> /48 capped at 25 (25% of global, not 256).
+        let req_gate = InFlightGate::with_requests_in_all(16, 100, 0, 0);
+        let held_reqs: Vec<_> = (0..25)
+            .map(|i| {
+                req_gate
+                    .try_admit(format!("2001:db8:b:{i:x}::1").parse().unwrap(), 0)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            req_gate
+                .try_admit("2001:db8:b:19::1".parse().unwrap(), 0)
+                .unwrap_err(),
+            AdmitError::SourceLimit
+        );
+        // Other sources can still take the remaining 75 global slots.
+        let other_reqs: Vec<_> = (0..75)
+            .map(|i| {
+                req_gate
+                    .try_admit(IpAddr::from(Ipv4Addr::from(0x0a00_0001 + i)), 0)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(req_gate.in_flight_requests(), 100);
+        drop((held_reqs, other_reqs));
+    }
+
+    #[test]
+    fn quota_roll_shrinks_maps_after_burst() {
+        let mut quota = Quota::new(MINUTE, 10, 1 << 20);
+        for i in 0..10_000u32 {
+            quota.charge(0, &[(Source::V4(Ipv4Addr::from(i)), 1)], 1);
+        }
+        for i in 0..1_000u32 {
+            let ip: IpAddr = format!("2001:db8:{i:x}:1::1").parse().unwrap();
+            quota.charge(0, &sources(ip), 1);
+        }
+        let burst_spent_cap = quota.spent.capacity();
+        let burst_nets_cap = quota.nets.capacity();
+        assert!(burst_spent_cap >= 10_000, "{burst_spent_cap}");
+        assert!(burst_nets_cap >= 1_000, "{burst_nets_cap}");
+
+        // Rolling to the next window clears and shrinks both maps.
+        assert!(quota.fits(MINUTE, &[(Source::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)], 1));
+        assert!(quota.spent.is_empty());
+        assert!(quota.nets.is_empty());
+        assert!(
+            quota.spent.capacity() < burst_spent_cap,
+            "spent capacity did not shrink: {} -> {}",
+            burst_spent_cap,
+            quota.spent.capacity()
+        );
+        assert!(
+            quota.nets.capacity() < burst_nets_cap,
+            "nets capacity did not shrink: {} -> {}",
+            burst_nets_cap,
+            quota.nets.capacity()
+        );
     }
 }

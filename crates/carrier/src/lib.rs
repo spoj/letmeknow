@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::{
     http::{
-        EgressPolicy, ProxyConfig, SafeDnsResolver, build_http_client, build_tls_config,
-        build_tls_config_from_roots, check_carrier_url_egress, is_allowed_ip, parse_proxy_url,
-        resolve_proxy_from_env, resolve_proxy_with, root_store_from_pem, root_store_from_pem_path,
+        EgressPolicy, HttpTransport, ProxyConfig, SafeDnsResolver, build_http_client,
+        build_tls_config, build_tls_config_from_roots, check_carrier_url_egress, is_allowed_ip,
+        parse_proxy_url, resolve_proxy_from_env, resolve_proxy_with, root_store_from_pem,
+        root_store_from_pem_path,
     },
     mailbox::{HttpMailboxCarrier, PULL_TIMEOUT, PUT_TIMEOUT, WATCH_EXTRA},
     memory::MemoryCarrier,
@@ -109,14 +110,19 @@ pub enum CarrierError {
 impl CarrierError {
     /// Whether this error should count toward tripping a per-URL circuit breaker.
     ///
-    /// - `Transport`, `Timeout`, `Overloaded`, `StorageFull` (507), and `5xx` statuses trip the breaker.
+    /// - `Transport`, `Timeout`, `Overloaded`, `StorageFull` (507), `Protocol`, `Rejected(3xx)`,
+    ///   and `Rejected(>=500)` trip the breaker (a broken or redirecting endpoint must fail over).
     /// - `RateLimited` (429) honors `Retry-After` and does NOT trip the breaker.
-    /// - `Rejected(4xx)` and `Protocol` do NOT trip the breaker.
+    /// - `Rejected(4xx)` (e.g. `400`, `403`, `404`, `413`) does NOT trip the breaker.
     pub fn is_breaker_trip(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::Timeout | Self::Overloaded | Self::StorageFull => true,
-            Self::Rejected(status, _) => *status >= 500,
-            Self::RateLimited { .. } | Self::Protocol(_) => false,
+            Self::Transport(_)
+            | Self::Timeout
+            | Self::Overloaded
+            | Self::StorageFull
+            | Self::Protocol(_) => true,
+            Self::Rejected(status, _) => *status >= 500 || (300..=399).contains(status),
+            Self::RateLimited { .. } => false,
         }
     }
 
@@ -189,6 +195,8 @@ mod tests {
         assert!(CarrierError::Timeout.is_breaker_trip());
         assert!(CarrierError::Overloaded.is_breaker_trip());
         assert!(CarrierError::StorageFull.is_breaker_trip());
+        assert!(CarrierError::Protocol("bad frame".into()).is_breaker_trip());
+        assert!(CarrierError::Rejected(302, "redirect".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(502, "bad gateway".into()).is_breaker_trip());
 
         let rl = CarrierError::RateLimited { retry_after: Some(Duration::from_secs(7)) };
@@ -196,7 +204,7 @@ mod tests {
         assert_eq!(rl.retry_after(), Some(Duration::from_secs(7)));
         assert!(!CarrierError::Rejected(400, "bad request".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(403, "forbidden".into()).is_breaker_trip());
+        assert!(!CarrierError::Rejected(404, "not found".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(413, "too large".into()).is_breaker_trip());
-        assert!(!CarrierError::Protocol("bad frame".into()).is_breaker_trip());
     }
 }

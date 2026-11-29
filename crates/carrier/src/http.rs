@@ -30,13 +30,20 @@ const PROXY_ENV_VARS: &[&str] = &[
     "http_proxy",
 ];
 
-/// Controls whether loopback hosts and loopback IPs are permitted on direct connections.
+/// Controls which IP address classes and hostnames are permitted on direct connections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EgressPolicy {
-    /// Production default: blocks loopback (`localhost`, `127/8`, `::1`) and all private/reserved IP ranges.
+    /// Production default: blocks loopback (`localhost`, `127/8`, `::1`), private/LAN/CGNAT/ULA,
+    /// and all special/reserved IP ranges.
     #[default]
     PublicOnly,
-    /// Test / local-server opt-in: permits `localhost` and loopback IPs while still blocking all other private ranges.
+    /// Self-hosted LAN / Tailscale opt-in: permits RFC 1918 (`10/8`, `172.16/12`, `192.168/16`),
+    /// CGNAT/Tailscale (`100.64/10`), and IPv6 ULA (`fc00::/7`) in addition to public IPs.
+    /// Still blocks loopback, link-local / cloud metadata (`169.254/16`, `fe80::/10`),
+    /// unspecified, multicast, documentation, and reserved ranges.
+    AllowPrivate,
+    /// Test / local-server opt-in: permits `localhost` and loopback IPs while still blocking
+    /// RFC 1918, CGNAT, ULA, link-local/metadata, and all other reserved ranges.
     AllowLoopback,
 }
 
@@ -161,18 +168,18 @@ pub fn check_carrier_url_egress(raw: &str, egress: EgressPolicy) -> Result<Strin
     let host = authority.split_once(':').map_or(authority, |(h, _)| h);
     let is_localhost = host == "localhost" || host.ends_with(".localhost");
     if is_localhost && egress != EgressPolicy::AllowLoopback {
-        bail!("carrier URL host '{host}' is blocked by PublicOnly egress policy");
+        bail!("carrier URL host '{host}' is blocked by {egress:?} egress policy");
     }
     Ok(canonical)
 }
 
 /// Returns whether `ip` is permitted for direct egress under `egress`.
 ///
-/// Unwraps IPv4-mapped IPv6 (`::ffff:0:0/96`) before checking IPv4 ranges. Blocks unspecified,
-/// loopback (unless [`EgressPolicy::AllowLoopback`]), RFC 1918, CGNAT (`100.64/10`), link-local
-/// (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`),
-/// documentation, benchmarking, multicast, reserved/broadcast, IPv4-compatible/translated,
-/// discard, ORCHID, and site-local ranges.
+/// Unwraps IPv4-mapped IPv6 (`::ffff:0:0/96`) and well-known NAT64 (`64:ff9b::/96`) before
+/// checking IPv4 ranges. Blocks unspecified, loopback (unless [`EgressPolicy::AllowLoopback`]),
+/// RFC 1918 / CGNAT (`100.64/10`) / ULA (`fc00::/7`) (unless [`EgressPolicy::AllowPrivate`]),
+/// link-local (`169.254/16`, `fe80::/10`), local-use NAT64 (`64:ff9b:1::/48`), Teredo,
+/// documentation, benchmarking, multicast, reserved/broadcast, and non-global IPv6 ranges.
 pub fn is_allowed_ip(ip: IpAddr, egress: EgressPolicy) -> bool {
     match ip {
         IpAddr::V4(v4) => is_allowed_ipv4(v4, egress),
@@ -192,11 +199,11 @@ fn is_allowed_ipv4(ip: Ipv4Addr, egress: EgressPolicy) -> bool {
     }
     // 10.0.0.0/8 (RFC 1918)
     if a == 10 {
-        return false;
+        return egress == EgressPolicy::AllowPrivate;
     }
-    // 100.64.0.0/10 (RFC 6598 CGNAT)
+    // 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
     if a == 100 && (64..=127).contains(&b) {
-        return false;
+        return egress == EgressPolicy::AllowPrivate;
     }
     // 169.254.0.0/16 (RFC 3927 link-local / cloud metadata)
     if a == 169 && b == 254 {
@@ -204,7 +211,7 @@ fn is_allowed_ipv4(ip: Ipv4Addr, egress: EgressPolicy) -> bool {
     }
     // 172.16.0.0/12 (RFC 1918)
     if a == 172 && (16..=31).contains(&b) {
-        return false;
+        return egress == EgressPolicy::AllowPrivate;
     }
     // 192.0.0.0/24 (IETF protocol assignments)
     if a == 192 && b == 0 && c == 0 {
@@ -220,7 +227,7 @@ fn is_allowed_ipv4(ip: Ipv4Addr, egress: EgressPolicy) -> bool {
     }
     // 192.168.0.0/16 (RFC 1918)
     if a == 192 && b == 168 {
-        return false;
+        return egress == EgressPolicy::AllowPrivate;
     }
     // 198.18.0.0/15 (RFC 2544 benchmarking)
     if a == 198 && (b == 18 || b == 19) {
@@ -251,8 +258,18 @@ fn is_allowed_ipv6(ip: Ipv6Addr, egress: EgressPolicy) -> bool {
         return egress == EgressPolicy::AllowLoopback;
     }
     let s = ip.segments();
+    // Unwrap RFC 6052 well-known NAT64 (64:ff9b::/96) and delegate to IPv4 rules so IPv6-only/DNS64
+    // clients can reach public IPv4 carriers while still blocking private/loopback targets.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+        return is_allowed_ipv4(embedded, egress);
+    }
+    // fc00::/7 (RFC 4193 ULA — allowed only under AllowPrivate)
+    if (s[0] & 0xfe00) == 0xfc00 {
+        return egress == EgressPolicy::AllowPrivate;
+    }
     // Fail-closed allowlist: require global unicast 2000::/3 (blocks ::, ::/96, ::ffff:0:0:0/96,
-    // NAT64 64:ff9b::/96 & 64:ff9b:1::/48, discard 100::/64, ULA fc00::/7, link-local fe80::/10,
+    // local-use NAT64 64:ff9b:1::/48, discard 100::/64, link-local fe80::/10,
     // site-local fec0::/10, multicast ff00::/8, and all unassigned non-global ranges).
     if (s[0] & 0xe000) != 0x2000 {
         return false;
@@ -385,9 +402,84 @@ pub fn build_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<rustls::ClientCon
     build_tls_config_from_roots(roots)
 }
 
+/// Bundled HTTP/2 HTTPS transport carrying a preconfigured `reqwest::Client` together with its
+/// [`EgressPolicy`] and proxy state so Plane 1 and Plane 2 callers cannot mismatch client and policy.
+#[derive(Clone)]
+pub struct HttpTransport {
+    client: reqwest::Client,
+    egress: EgressPolicy,
+    proxied: bool,
+}
+
+impl fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpTransport")
+            .field("egress", &self.egress)
+            .field("proxied", &self.proxied)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpTransport {
+    /// Builds a transport from a prebuilt `rustls::ClientConfig`, explicit [`EgressPolicy`],
+    /// and optional validated [`ProxyConfig`].
+    pub fn new(
+        tls: rustls::ClientConfig,
+        egress: EgressPolicy,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+
+        if let Some(cfg) = proxy {
+            builder = builder
+                .proxy(reqwest::Proxy::all(cfg.as_str()).context("configuring HTTP proxy")?);
+        } else {
+            builder = builder.dns_resolver(Arc::new(SafeDnsResolver::new(egress)));
+        }
+
+        let client = builder.build().context("building HTTP client")?;
+        Ok(Self { client, egress, proxied: proxy.is_some() })
+    }
+
+    /// Production/CLI convenience constructor: loads `webpki-roots` (+ optional `extra_ca_path`
+    /// PEM bundle), resolves proxy fail-closed via [`resolve_proxy_from_env`], and constructs
+    /// the shared [`HttpTransport`].
+    pub fn from_env(
+        extra_ca_path: Option<&Path>,
+        cli_proxy: Option<&str>,
+        egress: EgressPolicy,
+    ) -> Result<Self> {
+        let roots = root_store_from_pem_path(extra_ca_path)?;
+        let tls = build_tls_config_from_roots(roots)?;
+        let proxy = resolve_proxy_from_env(cli_proxy)?;
+        Self::new(tls, egress, proxy.as_ref())
+    }
+
+    /// Borrows the underlying preconfigured `reqwest::Client`.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Returns the [`EgressPolicy`] enforced by this transport.
+    pub fn egress(&self) -> EgressPolicy {
+        self.egress
+    }
+
+    /// Returns whether this transport routes through a configured proxy.
+    pub fn is_proxied(&self) -> bool {
+        self.proxied
+    }
+}
+
 /// Builds the shared `reqwest::Client` used by both Plane 1 (`lmk-membership`) and Plane 2 (`HttpMailboxCarrier`).
 ///
 /// Security invariants enforced unconditionally:
+/// - `.https_only(true)` (destination URLs must be `https://`; `http://` proxies remain supported).
 /// - `redirect::Policy::none()` (no redirect-based SSRF).
 /// - No global `.timeout(...)` (callers set explicit per-request timeouts).
 /// - `.no_proxy()` (ignores ambient `NO_PROXY` / env proxies unless passed via `proxy`).
@@ -400,20 +492,7 @@ pub fn build_http_client(
     proxy: Option<&str>,
 ) -> Result<reqwest::Client> {
     let proxy_cfg = parse_proxy_url(proxy)?;
-    let mut builder = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT);
-
-    if let Some(cfg) = proxy_cfg {
-        builder = builder.proxy(reqwest::Proxy::all(cfg.as_str()).context("configuring HTTP proxy")?);
-    } else {
-        builder = builder.dns_resolver(Arc::new(SafeDnsResolver::new(egress)));
-    }
-
-    builder.build().context("building HTTP client")
+    Ok(HttpTransport::new(tls, egress, proxy_cfg.as_ref())?.client)
 }
 
 #[cfg(test)]
@@ -517,6 +596,7 @@ mod tests {
         assert!(check_carrier_url_egress("https://localhost", EgressPolicy::PublicOnly).is_err());
         assert!(check_carrier_url_egress("https://localhost:8443", EgressPolicy::PublicOnly).is_err());
         assert!(check_carrier_url_egress("https://sub.localhost", EgressPolicy::PublicOnly).is_err());
+        assert!(check_carrier_url_egress("https://localhost", EgressPolicy::AllowPrivate).is_err());
 
         assert_eq!(
             check_carrier_url_egress("https://localhost:8443", EgressPolicy::AllowLoopback).unwrap(),
@@ -550,36 +630,62 @@ mod tests {
             "2001:4860:4860::8888",
             "3fff:1000::1",
             "::ffff:8.8.8.8",
+            "64:ff9b::93.184.216.34",
             "2002:0808:0808::1",
         ];
         for s in public {
             let ip = IpAddr::from_str(s).unwrap();
             assert!(is_allowed_ip(ip, EgressPolicy::PublicOnly), "expected public IP allowed: {s}");
+            assert!(is_allowed_ip(ip, EgressPolicy::AllowPrivate), "expected public IP allowed: {s}");
             assert!(is_allowed_ip(ip, EgressPolicy::AllowLoopback), "expected public IP allowed: {s}");
         }
 
-        let loopback = ["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1"];
+        let loopback = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+        ];
         for s in loopback {
             let ip = IpAddr::from_str(s).unwrap();
             assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "loopback must be blocked in PublicOnly: {s}");
+            assert!(!is_allowed_ip(ip, EgressPolicy::AllowPrivate), "loopback must be blocked in AllowPrivate: {s}");
             assert!(is_allowed_ip(ip, EgressPolicy::AllowLoopback), "loopback must be allowed in AllowLoopback: {s}");
         }
 
-        let always_blocked = [
-            // IPv4 unspecified, RFC 1918, CGNAT, link-local/metadata, doc, bench, multicast, reserved, broadcast
-            "0.0.0.0",
-            "0.1.2.3",
+        let private_lan_tailscale = [
             "10.0.0.1",
             "10.255.255.255",
             "100.64.0.1",
             "100.127.255.254",
-            "169.254.169.254",
             "172.16.0.1",
             "172.31.255.254",
+            "192.168.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:172.16.0.1",
+            "::ffff:192.168.1.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::100.64.0.1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+        ];
+        for s in private_lan_tailscale {
+            let ip = IpAddr::from_str(s).unwrap();
+            assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "private must be blocked in PublicOnly: {s}");
+            assert!(!is_allowed_ip(ip, EgressPolicy::AllowLoopback), "private must be blocked in AllowLoopback: {s}");
+            assert!(is_allowed_ip(ip, EgressPolicy::AllowPrivate), "private must be allowed in AllowPrivate: {s}");
+        }
+
+        let always_blocked = [
+            // IPv4 unspecified, link-local/metadata, doc, bench, multicast, reserved, broadcast
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254",
             "192.0.0.1",
             "192.0.2.1",
             "192.88.99.1",
-            "192.168.0.1",
             "198.18.0.1",
             "198.19.255.254",
             "198.51.100.1",
@@ -590,13 +696,10 @@ mod tests {
             "255.255.255.255",
             // IPv4-mapped IPv6 bypasses
             "::ffff:0.0.0.0",
-            "::ffff:10.0.0.1",
-            "::ffff:100.64.0.1",
             "::ffff:169.254.169.254",
-            "::ffff:172.16.0.1",
-            "::ffff:192.168.1.1",
-            // IPv6 unspecified, IPv4-compatible, IPv4-translated, NAT64, discard, Teredo, doc (RFC 3849 + RFC 9637),
-            // bench, ORCHID, 6to4 private, non-2000::/3 unassigned, ULA, link-local, site-local, multicast
+            // IPv6 unspecified, IPv4-compatible, IPv4-translated, NAT64 metadata / local-use,
+            // discard, Teredo, doc (RFC 3849 + RFC 9637), bench, ORCHID, 6to4 private,
+            // non-2000::/3 unassigned, link-local, site-local, multicast
             "::",
             "::127.0.0.1",
             "::169.254.169.254",
@@ -617,8 +720,6 @@ mod tests {
             "4000::1",
             "8000::1",
             "e000::1",
-            "fc00::1",
-            "fd12:3456:789a::1",
             "fe80::1",
             "fec0::1",
             "ff02::1",
@@ -626,7 +727,8 @@ mod tests {
         for s in always_blocked {
             let ip = IpAddr::from_str(s).unwrap();
             assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "must block in PublicOnly: {s}");
-            assert!(!is_allowed_ip(ip, EgressPolicy::AllowLoopback), "must block even in AllowLoopback: {s}");
+            assert!(!is_allowed_ip(ip, EgressPolicy::AllowPrivate), "must block in AllowPrivate: {s}");
+            assert!(!is_allowed_ip(ip, EgressPolicy::AllowLoopback), "must block in AllowLoopback: {s}");
         }
     }
 
@@ -654,7 +756,22 @@ mod tests {
         assert_eq!(tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         let _direct = build_http_client(tls.clone(), EgressPolicy::PublicOnly, None).unwrap();
         let _proxied = build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5h://127.0.0.1:9050")).unwrap();
-        assert!(build_http_client(tls, EgressPolicy::PublicOnly, Some("socks5://127.0.0.1:9050")).is_err());
+        assert!(build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5://127.0.0.1:9050")).is_err());
+
+        // HttpTransport bundles client + egress + proxy state cleanly.
+        let t_direct = HttpTransport::new(tls.clone(), EgressPolicy::AllowPrivate, None).unwrap();
+        assert_eq!(t_direct.egress(), EgressPolicy::AllowPrivate);
+        assert!(!t_direct.is_proxied());
+        let p_cfg = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
+        let t_proxy = HttpTransport::new(tls, EgressPolicy::PublicOnly, Some(&p_cfg)).unwrap();
+        assert_eq!(t_proxy.egress(), EgressPolicy::PublicOnly);
+        assert!(t_proxy.is_proxied());
+        assert!(format!("{t_proxy:?}").contains("HttpTransport"));
+
+        // HttpTransport::from_env rejects invalid cli_proxy fail-closed.
+        assert!(HttpTransport::from_env(None, Some("socks5://127.0.0.1:9050"), EgressPolicy::PublicOnly).is_err());
+        let t_env = HttpTransport::from_env(None, Some("socks5h://127.0.0.1:9050"), EgressPolicy::PublicOnly).unwrap();
+        assert!(t_env.is_proxied());
 
         // Custom PEM CA works and empty/garbage PEM fails closed.
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

@@ -17,11 +17,13 @@ use lmk_proto::{
         SF_KIND_HELD_INLINE, WatchRequest, WatchTag, seal_v1, sign_put,
     },
 };
-use lmk_serve::{
-    CarrierPolicy, Certificate, ServeConfig, carrier::fs_space, serve,
-};
+use lmk_serve::{CarrierPolicy, Certificate, ServeConfig, serve};
 use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
 
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -92,8 +94,9 @@ async fn h2_stalled_pull_resets_only_its_stream_while_membership_append_succeeds
     let carrier = CarrierPolicy {
         pull_chunk_stall: Duration::from_secs(2),
         pull_resp_timeout: Duration::from_secs(5),
-        // Small enough to confirm the stalled pull's admission is freed after RST_STREAM.
-        bytes_at_once: 20 << 20,
+        // Tighter than 2 x 4 MiB so Stream 4's fresh 4 MiB pull can ONLY succeed if Stream 1's
+        // exact 4 MiB response Admission was released immediately on RST_STREAM.
+        bytes_at_once: 6 << 20,
         ..CarrierPolicy::default()
     };
     let (config, cert) = configure_with(&state, carrier);
@@ -242,19 +245,20 @@ async fn h2_stalled_pull_resets_only_its_stream_while_membership_append_succeeds
     server.abort();
 }
 
-/// Disk exhaustion isolation: flooding `/sf/1/put` under a breached `--sf-min-free` floor returns
+/// Disk exhaustion isolation: flooding `/sf/1/put` under a breached hard free-space floor returns
 /// `507 Insufficient Storage` on Plane 2 while concurrent `/membership/6/{append,read}` requests
 /// experience ZERO `503`/`ENOSPC` failures.
 #[tokio::test(flavor = "multi_thread")]
 async fn carrier_disk_exhaustion_never_impacts_membership_plane() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    let (fs_free, _) = fs_space(dir.path()).unwrap();
 
-    // Force `hard_floor = soft_floor / 2 > fs_free` so every non-dedup PUT hits `507`.
+    // Simulate a 10 GiB partition with only 400 MiB free (< 512 MiB hard floor):
+    // startup passes cleanly (`disk 4 MiB <= 10 GiB - 512 MiB`), while every PUT hits `507`.
     let carrier = CarrierPolicy {
         disk: 4 << 20,
-        min_free: Some(fs_free.saturating_mul(2).saturating_add(128 << 20)),
+        min_free: Some(1 << 30),
+        space_probe: Some(Arc::new(|| Ok((400 << 20, 10 << 30)))),
         ..CarrierPolicy::default()
     };
     let (config, cert) = configure_with(&state, carrier);
@@ -569,6 +573,136 @@ async fn rapid_zero_timeout_watch_flood_hits_429() {
     let throttled = client.post(&url).body(watch_bytes).send().await.unwrap();
     assert_eq!(throttled.status(), 429);
     assert!(throttled.headers().contains_key("retry-after"));
+
+    server.abort();
+}
+
+/// Opus #6: PUT without Content-Length returns 411; per-IP connection cap blocks excess TCP
+/// connections before TLS; idle H2 connections close cleanly after `h2_idle_timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_requires_content_length_and_connection_caps_and_h2_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (mut config, cert) = configure_with(&state, CarrierPolicy::default());
+    config.max_connections_per_ip = 2;
+    config.h2_idle_timeout = Duration::from_millis(600);
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let keys = CarrierKeys::from_ikm(&[0x77; 32]);
+    let wire = seal_v1(
+        &keys.tag,
+        &keys.outer_aead_key,
+        &keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        b"chunked-put",
+    )
+    .unwrap();
+    let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
+
+    // 1. Chunked PUT without Content-Length returns 411 Length Required.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let mut h1_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    h1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let h1_connector = tokio_rustls::TlsConnector::from(Arc::new(h1_tls));
+
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let mut tls = h1_connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let chunked_req = format!(
+        "POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        hex::encode(keys.tag),
+        hex::encode(keys.write_pk),
+        hex::encode(sig),
+    );
+    tls.write_all(chunked_req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    let _ = tls.read_to_end(&mut resp).await;
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 411"), "{resp_str}");
+    drop(tls);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Per-IP connection cap (2): 2 open connections from 127.0.0.1 succeed, 3rd is dropped
+    // before TLS completes, while ::1 still gets 200 /ping.
+    let mut held_conns = Vec::new();
+    for _ in 0..2 {
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+        let tls = h1_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        held_conns.push(tls);
+    }
+    let tcp3 = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    assert!(
+        h1_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp3)
+            .await
+            .is_err(),
+        "3rd connection from same IP should be refused by per-IP cap"
+    );
+
+    let v6_tcp = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, https))
+        .await
+        .unwrap();
+    let mut v6_tls = h1_connector
+        .connect(ServerName::try_from("localhost").unwrap(), v6_tcp)
+        .await
+        .unwrap();
+    v6_tls
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut v6_resp = Vec::new();
+    let _ = v6_tls.read_to_end(&mut v6_resp).await;
+    assert!(
+        String::from_utf8_lossy(&v6_resp).starts_with("HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&v6_resp)
+    );
+    drop(held_conns);
+    drop(v6_tls);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. H2 idle connection timeout (600 ms): after 1 request + 0 active streams, connection closes.
+    let h2_connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h2(&cert)));
+    let h2_tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let h2_tls = h2_connector
+        .connect(ServerName::try_from("localhost").unwrap(), h2_tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Full<Bytes>>(TokioIo::new(h2_tls))
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(conn);
+
+    let ping_req = Request::builder()
+        .method(Method::GET)
+        .uri("/ping")
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let ping_resp = sender.send_request(ping_req).await.unwrap();
+    assert_eq!(ping_resp.status(), 200);
+    let _ = ping_resp.into_body().collect().await.unwrap();
+
+    // Idle connection must close cleanly well within 3 seconds (configured 600 ms timeout).
+    assert!(
+        timeout(Duration::from_secs(3), conn_task).await.is_ok(),
+        "idle H2 connection was not closed after h2_idle_timeout"
+    );
 
     server.abort();
 }

@@ -3,13 +3,13 @@
 //! Isolated from Plane 1 (`membership.db`) in a separate `<carrier_state>/carrier.db` file
 //! (or `:memory:` when `ram_only` is set), using `auto_vacuum=INCREMENTAL`, `WAL`,
 //! `synchronous=NORMAL`, a 4-connection read-only pool, global monotonic `AUTOINCREMENT`
-//! sequences, OS filesystem free-space guardrails, and fair-share-prioritized eviction with
-//! anti-Sybil global FIFO fallback.
+//! sequences (with power-loss reopen bump), freelist-aware OS free-space guardrails, and
+//! fair-share-prioritized eviction with anti-Sybil global FIFO fallback.
 
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
@@ -21,9 +21,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 pub const STORE_FORMAT: u32 = 1;
 /// Number of pooled read-only connections for `/sf/1/pull` and `/sf/1/watch`.
 pub const RO_POOL_SIZE: usize = 4;
+/// Default on-disk logical cap (`16 GiB`).
+pub const SF_DISK_DEFAULT: u64 = 16 << 30;
+/// Default in-memory logical cap when `--sf-ram-only` is set (`512 MiB`).
+pub const SF_RAM_DISK_DEFAULT: u64 = 512 << 20;
 
 const DAY_MS: u64 = 86_400_000;
 const IDLE_TAG_MIN_MS: u64 = 30 * DAY_MS;
+
+/// Bump applied to `sqlite_sequence` on reopening an existing disk DB (`synchronous=NORMAL`)
+/// so OS power-loss rollback can never reuse a previously observed `seq`.
+pub const POWER_LOSS_SEQ_BUMP: u64 = 1 << 24;
+/// Minimum tag payload bytes required to count toward `fair_active_tags` (Sybil 4 KiB defense).
+const FAIR_ACTIVE_TAG_MIN_BYTES: u64 = 64 << 10;
 
 /// Bounded work caps per inline PUT / background maintenance pass.
 const TTL_PASS_MAX_ROWS: usize = 1_024;
@@ -36,7 +46,7 @@ const FREELIST_VACUUM_THRESHOLD: i64 = 512;
 const INCREMENTAL_VACUUM_PAGES: i64 = 4_096;
 
 /// Indexed SQL statements audited for `FullscanStep == 0 && Sort == 0`.
-pub const SQL_DEDUP: &str = "SELECT id FROM items WHERE tag = ?1 AND sha256 = ?2";
+pub const SQL_DEDUP: &str = "SELECT id, created_at, size FROM items WHERE tag = ?1 AND sha256 = ?2";
 pub const SQL_PULL_ITEMS: &str =
     "SELECT id, size, wire FROM items WHERE tag = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3";
 pub const SQL_TAG_HEAD: &str = "SELECT head_seq FROM tag_meta WHERE tag = ?1";
@@ -51,8 +61,11 @@ pub const SQL_GLOBAL_OLDEST: &str =
 pub const SQL_IDLE_TAGS: &str =
     "SELECT tag FROM tag_meta WHERE item_count = 0 AND updated_at < ?1 ORDER BY updated_at ASC LIMIT ?2";
 
+/// Optional injectable filesystem space probe `(fs_free, fs_total)` for deterministic tests.
+pub type SpaceProbe = Arc<dyn Fn() -> Result<(u64, u64)> + Send + Sync>;
+
 /// Configuration for [`MailboxStore`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StoreConfig {
     /// Logical disk ceiling in bytes (eviction triggers at 85%, targets 70%).
     pub sf_disk: u64,
@@ -68,20 +81,38 @@ pub struct StoreConfig {
     pub tag_bytes: u64,
     /// Per-tag maximum live items before per-tag FIFO trim.
     pub tag_items: u64,
-    /// Upper cap on dynamic fair-share threshold (`min(fair_share_bytes, max(64 KiB, target / active_tags))`).
+    /// Upper cap on dynamic fair-share threshold (`min(fair_share_bytes, max(64 KiB, target / fair_active_tags))`).
     pub fair_share_bytes: u64,
+    /// Optional filesystem space probe override; `None` queries the OS via `fs_space`.
+    pub space_probe: Option<SpaceProbe>,
+}
+
+impl fmt::Debug for StoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreConfig")
+            .field("sf_disk", &self.sf_disk)
+            .field("sf_min_free", &self.sf_min_free)
+            .field("sf_ttl", &self.sf_ttl)
+            .field("ram_only", &self.ram_only)
+            .field("tag_bytes", &self.tag_bytes)
+            .field("tag_items", &self.tag_items)
+            .field("fair_share_bytes", &self.fair_share_bytes)
+            .field("has_space_probe", &self.space_probe.is_some())
+            .finish()
+    }
 }
 
 impl Default for StoreConfig {
     fn default() -> Self {
         Self {
-            sf_disk: 16 << 30,
+            sf_disk: SF_DISK_DEFAULT,
             sf_min_free: None,
             sf_ttl: Duration::from_secs(SF_TTL_SECS),
             ram_only: false,
             tag_bytes: 128 << 20,
             tag_items: 8_192,
             fair_share_bytes: 16 << 20,
+            space_probe: None,
         }
     }
 }
@@ -92,6 +123,9 @@ pub struct PutResult {
     pub seq: u64,
     pub is_new_tag: bool,
     pub deduplicated: bool,
+    /// True when soft-floor pressure freed rows or detected pending freelist pages and
+    /// background maintenance should run immediately to reclaim OS disk blocks.
+    pub trigger_maintain: bool,
 }
 
 /// Errors returned by [`MailboxStore::put`].
@@ -163,6 +197,9 @@ struct WriterState {
     conn: Connection,
     logical_bytes: u64,
     active_tags: u64,
+    /// Count of tags with `total_bytes >= 64 KiB` (used for dynamic fair share so 4 KiB Sybil
+    /// tags cannot collapse `fair` down to `64 KiB`).
+    fair_active_tags: u64,
 }
 
 struct ReadPool {
@@ -310,7 +347,7 @@ fn ensure_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn init_schema(conn: &mut Connection) -> Result<[u8; 8]> {
+fn init_schema(conn: &mut Connection, bump_existing_seq: bool) -> Result<[u8; 8]> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (
@@ -350,6 +387,22 @@ fn init_schema(conn: &mut Connection) -> Result<[u8; 8]> {
                 format == STORE_FORMAT,
                 "incompatible carrier.db format {format}, expected {STORE_FORMAT}"
             );
+            if bump_existing_seq {
+                // Bump AUTOINCREMENT sequence on reopening an existing disk DB (`synchronous=NORMAL`)
+                // so a crash/power-loss rollback can never reuse a previously observed `seq`.
+                // Insert a row when `sqlite_sequence` has no `'items'` entry yet (e.g. reopened
+                // before the first insert or after an uncheckpointed first insert).
+                let updated = tx.execute(
+                    "UPDATE sqlite_sequence SET seq = seq + ?1 WHERE name = 'items'",
+                    [POWER_LOSS_SEQ_BUMP as i64],
+                )?;
+                if updated == 0 {
+                    tx.execute(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES ('items', COALESCE((SELECT MAX(id) FROM items), 0) + ?1)",
+                        [POWER_LOSS_SEQ_BUMP as i64],
+                    )?;
+                }
+            }
             bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("invalid carrier.db store_epoch length"))?
@@ -367,15 +420,23 @@ fn init_schema(conn: &mut Connection) -> Result<[u8; 8]> {
     Ok(epoch)
 }
 
-fn load_totals(conn: &Connection) -> Result<(u64, u64)> {
-    let (bytes, active): (i64, i64) = conn.query_row(
-        "SELECT COALESCE(SUM(total_bytes), 0), COALESCE(SUM(CASE WHEN item_count > 0 THEN 1 ELSE 0 END), 0) FROM tag_meta",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+fn load_totals(conn: &Connection) -> Result<(u64, u64, u64)> {
+    let (bytes, active, fair_active): (i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(total_bytes), 0),
+                COALESCE(SUM(CASE WHEN item_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN total_bytes >= ?1 THEN 1 ELSE 0 END), 0)
+         FROM tag_meta",
+        [FAIR_ACTIVE_TAG_MIN_BYTES as i64],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok((bytes.max(0) as u64, active.max(0) as u64))
+    Ok((
+        bytes.max(0) as u64,
+        active.max(0) as u64,
+        fair_active.max(0) as u64,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_row_and_update_meta(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
@@ -384,37 +445,63 @@ fn delete_row_and_update_meta(
     now_ms: u64,
     logical_bytes: &mut u64,
     active_tags: &mut u64,
+    fair_active_tags: &mut u64,
 ) -> Result<()> {
     let deleted = tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
     if deleted == 0 {
         return Ok(());
     }
-    let new_count: i64 = tx.query_row(
-        "UPDATE tag_meta
-         SET item_count = MAX(0, item_count - 1),
-             total_bytes = MAX(0, total_bytes - ?2),
-             updated_at = CASE WHEN item_count - 1 <= 0 THEN ?3 ELSE updated_at END
-         WHERE tag = ?1
-         RETURNING item_count",
-        params![tag, size as i64, now_ms as i64],
-        |r| r.get(0),
-    )?;
+    let updated: Option<(i64, i64)> = tx
+        .query_row(
+            "UPDATE tag_meta
+             SET item_count = MAX(0, item_count - 1),
+                 total_bytes = MAX(0, total_bytes - ?2),
+                 updated_at = CASE WHEN item_count - 1 <= 0 THEN ?3 ELSE updated_at END
+             WHERE tag = ?1
+             RETURNING item_count, total_bytes",
+            params![tag, size.min(i64::MAX as u64) as i64, now_ms as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     *logical_bytes = logical_bytes.saturating_sub(size);
-    if new_count == 0 {
-        *active_tags = active_tags.saturating_sub(1);
+    if let Some((new_count, new_bytes)) = updated {
+        let new_bytes = new_bytes.max(0) as u64;
+        let old_bytes = new_bytes.saturating_add(size);
+        if new_count == 0 {
+            *active_tags = active_tags.saturating_sub(1);
+        }
+        if old_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes < FAIR_ACTIVE_TAG_MIN_BYTES {
+            *fair_active_tags = fair_active_tags.saturating_sub(1);
+        }
     }
     Ok(())
 }
 
+fn floors(sf_min_free: Option<u64>, fs_total: u64) -> (u64, u64) {
+    let soft = sf_min_free.unwrap_or_else(|| (fs_total / 10).max(1 << 30));
+    let hard = (soft / 2).max(512 << 20);
+    (soft, hard)
+}
+
+fn measure_fs_for(dir: &Path, probe: Option<&SpaceProbe>) -> Result<(u64, u64)> {
+    match probe {
+        Some(f) => f(),
+        None => fs_space(dir),
+    }
+}
+
 impl MailboxStore {
     /// Opens or initializes `<dir>/carrier.db` (or `:memory:` when `config.ram_only` is true).
-    pub fn open(dir: Option<PathBuf>, config: StoreConfig) -> Result<Self> {
+    pub fn open(dir: Option<PathBuf>, mut config: StoreConfig) -> Result<Self> {
         let min_ttl = Duration::from_secs(3_600);
         let max_ttl = Duration::from_secs(30 * 86_400);
         ensure!(
             config.sf_ttl >= min_ttl && config.sf_ttl <= max_ttl,
             "sf_ttl must be within 1h..=30d"
         );
+        if config.ram_only && config.sf_disk == SF_DISK_DEFAULT {
+            config.sf_disk = SF_RAM_DISK_DEFAULT;
+        }
         ensure!(config.sf_disk > 0, "sf_disk must be positive");
         ensure!(config.tag_items > 0, "tag_items must be positive");
         ensure!(config.tag_bytes > 0, "tag_bytes must be positive");
@@ -433,6 +520,18 @@ impl MailboxStore {
         } else {
             let dir = dir.context("carrier state directory required when ram_only is false")?;
             ensure_dir(&dir)?;
+
+            // Fail closed at startup if `sf_disk` exceeds usable partition capacity after hard reserve.
+            let (_, fs_total) = measure_fs_for(&dir, config.space_probe.as_ref())?;
+            let (_, hard_floor) = floors(config.sf_min_free, fs_total);
+            ensure!(
+                config.sf_disk <= fs_total.saturating_sub(hard_floor),
+                "sf_disk ({} MiB) exceeds usable partition capacity ({} MiB total, {} MiB hard reserve)",
+                config.sf_disk >> 20,
+                fs_total >> 20,
+                hard_floor >> 20,
+            );
+
             let db_path = dir.join("carrier.db");
             let conn = Connection::open_with_flags(
                 &db_path,
@@ -452,14 +551,14 @@ impl MailboxStore {
             (conn, Some(dir), Some(db_path))
         };
 
-        let store_epoch = init_schema(&mut conn)?;
+        let store_epoch = init_schema(&mut conn, !config.ram_only)?;
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
         ensure!(
             auto_vacuum == 2,
             "carrier.db must use auto_vacuum=INCREMENTAL (2), found {auto_vacuum}"
         );
 
-        let (logical_bytes, active_tags) = load_totals(&conn)?;
+        let (logical_bytes, active_tags, fair_active_tags) = load_totals(&conn)?;
         let readers = match &db_path {
             Some(path) => Some(ReadPool::open(path)?),
             None => None,
@@ -476,6 +575,7 @@ impl MailboxStore {
                 conn,
                 logical_bytes,
                 active_tags,
+                fair_active_tags,
             }),
             readers,
         })
@@ -505,13 +605,18 @@ impl MailboxStore {
         self.writer.lock().unwrap().active_tags
     }
 
+    pub fn fair_active_tags(&self) -> u64 {
+        self.writer.lock().unwrap().fair_active_tags
+    }
+
     fn ttl_ms(&self) -> u64 {
         self.config.sf_ttl.as_millis().min(u64::MAX as u128) as u64
     }
 
-    /// Inserts `(tag, sha256, wire)` idempotently with disk-guard and fair-share-prioritized
-    /// eviction. `allow_new_tag` is invoked ONLY when `tag` has no existing `tag_meta` row and
-    /// BEFORE any eviction runs so rate-limited callers cannot trigger evictions.
+    /// Inserts `(tag, sha256, wire)` idempotently with freelist-aware disk guard and
+    /// fair-share-prioritized eviction. `allow_new_tag` is invoked ONLY when `tag` has no
+    /// existing `tag_meta` row and BEFORE any eviction runs so rate-limited callers cannot
+    /// trigger evictions.
     pub fn put(
         &self,
         tag: &[u8; 32],
@@ -527,38 +632,54 @@ impl MailboxStore {
         }
 
         let mut state = self.writer.lock().unwrap();
+        let ttl_cutoff = now_ms.saturating_sub(self.ttl_ms());
 
-        // 0. Fast idempotent dedup check (succeeds even when storage is full).
-        let existing_id: Option<i64> = state
+        // 0. Fast idempotent dedup check (refreshes `created_at` on live hit unless at hard floor
+        //    so dedup stays strictly read-only at ENOSPC; purges expired ghost on re-upload).
+        let existing: Option<(i64, i64, i64)> = state
             .conn
             .prepare_cached(SQL_DEDUP)?
-            .query_row(params![tag.as_slice(), sha256.as_slice()], |r| r.get(0))
+            .query_row(params![tag.as_slice(), sha256.as_slice()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
-        if let Some(id) = existing_id {
-            return Ok(PutResult {
-                seq: id as u64,
-                is_new_tag: false,
-                deduplicated: true,
-            });
-        }
+        let expired_ghost = match existing {
+            Some((id, created_at, _)) if (created_at.max(0) as u64) >= ttl_cutoff => {
+                if (created_at.max(0) as u64) < now_ms {
+                    let can_refresh = match &self.dir {
+                        Some(dir) => measure_fs_for(dir, self.config.space_probe.as_ref())
+                            .ok()
+                            .is_some_and(|(free, total)| free >= floors(self.config.sf_min_free, total).1),
+                        None => true,
+                    };
+                    if can_refresh {
+                        state.conn.execute(
+                            "UPDATE items SET created_at = ?2 WHERE id = ?1 AND created_at < ?2",
+                            params![id, now_ms as i64],
+                        )?;
+                    }
+                }
+                return Ok(PutResult {
+                    seq: id as u64,
+                    is_new_tag: false,
+                    deduplicated: true,
+                    trigger_maintain: false,
+                });
+            }
+            Some((id, _, size)) => Some((id, size.max(0) as u64)),
+            None => None,
+        };
 
-        // 1. OS disk guard & hard cap (skipped in `ram_only`).
+        // 1. Incoming hard cap & OS free-space measurement (skipped in `ram_only`).
         if incoming > self.config.sf_disk {
             return Err(PutError::StorageFull);
         }
-        let (fs_free, soft_floor) = if let Some(dir) = &self.dir {
-            let (free, total) = fs_space(dir)?;
-            let soft = self
-                .config
-                .sf_min_free
-                .unwrap_or_else(|| (total / 10).max(1 << 30));
-            let hard = (soft / 2).max(512 << 20);
-            if free.saturating_sub(incoming) < hard {
-                return Err(PutError::StorageFull);
-            }
-            (free, soft)
+        let fs_info = if let Some(dir) = &self.dir {
+            let (free, total) = measure_fs_for(dir, self.config.space_probe.as_ref())?;
+            let (soft, hard) = floors(self.config.sf_min_free, total);
+            Some((free, soft, hard))
         } else {
-            (u64::MAX, 0)
+            None
         };
 
         // 2. Check new-tag quota BEFORE modifying/evicting anything.
@@ -579,28 +700,71 @@ impl MailboxStore {
             .saturating_mul(70)
             .saturating_add(((self.config.sf_disk % 100) * 70) / 100);
 
-        let over_logical = state.logical_bytes.saturating_add(incoming) > logical_cap;
-        let under_soft = !self.config.ram_only && fs_free.saturating_sub(incoming) < soft_floor;
-
         let mut logical_bytes = state.logical_bytes;
         let mut active_tags = state.active_tags;
+        let mut fair_active_tags = state.fair_active_tags;
+        let mut trigger_maintain = false;
 
         let tx = state
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Freelist-aware OS free-space guard inside the write transaction (Opus #7).
+        let mut need_soft = 0u64;
+        if let Some((fs_free, soft_floor, hard_floor)) = fs_info {
+            let (freelist_count, page_size): (i64, i64) = tx.query_row(
+                "SELECT (SELECT freelist_count FROM pragma_freelist_count),
+                        (SELECT page_size FROM pragma_page_size)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let freelist_bytes =
+                (freelist_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+            let effective_free = fs_free.saturating_add(freelist_bytes);
+
+            // Hard floor: refuse immediately with 507 WITHOUT wiping carrier.db.
+            if fs_free.saturating_sub(incoming) < hard_floor {
+                return Err(PutError::StorageFull);
+            }
+
+            // Soft floor: account for reclaimable freelist before evicting live items.
+            if fs_free.saturating_sub(incoming) < soft_floor && freelist_bytes > 0 {
+                // Pending freelist pages can cover or help cover the soft floor once vacuumed.
+                trigger_maintain = true;
+            }
+            if effective_free.saturating_sub(incoming) < soft_floor {
+                let deficit = soft_floor.saturating_sub(effective_free.saturating_sub(incoming));
+                // Only run soft-floor eviction when carrier.db's live bytes can actually recover
+                // the soft floor (never wipe carrier.db for an unrecoverable external disk fill).
+                if logical_bytes >= deficit {
+                    need_soft = deficit;
+                }
+            }
+        }
+
+        // Delete expired dedup ghost atomically before eviction/insert so `(tag, sha256)` is free.
+        if let Some((ghost_id, ghost_size)) = expired_ghost {
+            delete_row_and_update_meta(
+                &tx,
+                ghost_id,
+                tag.as_slice(),
+                ghost_size,
+                now_ms,
+                &mut logical_bytes,
+                &mut active_tags,
+                &mut fair_active_tags,
+            )?;
+        }
+
+        let over_logical = logical_bytes.saturating_add(incoming) > logical_cap;
+        let under_soft = need_soft > 0;
+
         if over_logical || under_soft {
             let need_logical = logical_bytes.saturating_add(incoming).saturating_sub(target);
-            let need_soft = if under_soft {
-                soft_floor.saturating_sub(fs_free.saturating_sub(incoming))
-            } else {
-                0
-            };
             let need = need_logical.max(need_soft);
             let mut freed: u64 = 0;
 
             // Phase A: TTL expiry first (bounded 1024 rows / 64 MiB).
-            let ttl_cutoff = now_ms.saturating_sub(self.ttl_ms());
             let expired: Vec<(i64, Vec<u8>, u64)> = {
                 let mut stmt = tx.prepare_cached(SQL_TTL_EXPIRE)?;
                 stmt.query_map(params![ttl_cutoff as i64, TTL_PASS_MAX_ROWS as i64], |r| {
@@ -625,17 +789,19 @@ impl MailboxStore {
                     now_ms,
                     &mut logical_bytes,
                     &mut active_tags,
+                    &mut fair_active_tags,
                 )?;
                 ttl_bytes = ttl_bytes.saturating_add(size);
                 freed = freed.saturating_add(size);
             }
 
             // Phase B1: Fair-share-prioritized eviction (capped 256 MiB / 4096 rows).
+            // Uses `fair_active_tags` (tags >= 64 KiB) so 4 KiB Sybil tags cannot collapse `fair`.
             let mut b_rows = 0usize;
             let mut b_bytes = 0u64;
             let fair_cap = self.config.fair_share_bytes.max(64 << 10);
             while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
-                let fair = (target / active_tags.max(1)).clamp(64 << 10, fair_cap);
+                let fair = (target / fair_active_tags.max(1)).clamp(64 << 10, fair_cap);
                 let fair_i64 = fair.min(i64::MAX as u64) as i64;
                 let victim: Option<(Vec<u8>, u64)> = tx
                     .prepare_cached(SQL_FAIR_VICTIM)?
@@ -666,6 +832,7 @@ impl MailboxStore {
                         now_ms,
                         &mut logical_bytes,
                         &mut active_tags,
+                        &mut fair_active_tags,
                     )?;
                     victim_bytes = victim_bytes.saturating_sub(size);
                     freed = freed.saturating_add(size);
@@ -681,8 +848,7 @@ impl MailboxStore {
                 }
             }
 
-            // Phase B2: Anti-Sybil global FIFO fallback (runs whenever Phase A + B1 did not satisfy
-            // `need`, including `under_soft` pressure when all tags are below fair share).
+            // Phase B2: Anti-Sybil global FIFO fallback.
             while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
                 let limit = EVICT_BATCH_ROWS.min(EVICT_PASS_MAX_ROWS - b_rows);
                 let rows: Vec<(i64, Vec<u8>, u64)> = {
@@ -708,6 +874,7 @@ impl MailboxStore {
                         now_ms,
                         &mut logical_bytes,
                         &mut active_tags,
+                        &mut fair_active_tags,
                     )?;
                     freed = freed.saturating_add(size);
                     b_rows += 1;
@@ -719,6 +886,10 @@ impl MailboxStore {
                         break;
                     }
                 }
+            }
+
+            if under_soft && freed > 0 {
+                trigger_maintain = true;
             }
         }
 
@@ -762,6 +933,7 @@ impl MailboxStore {
                     now_ms,
                     &mut logical_bytes,
                     &mut active_tags,
+                    &mut fair_active_tags,
                 )?;
                 cur_count = cur_count.saturating_sub(1);
                 cur_bytes = cur_bytes.saturating_sub(size);
@@ -776,7 +948,13 @@ impl MailboxStore {
         // 4. Insert item (`seq = items.id`, global monotonic AUTOINCREMENT).
         tx.execute(
             "INSERT INTO items (tag, sha256, size, created_at, wire) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![tag.as_slice(), sha256.as_slice(), incoming as i64, now_ms as i64, wire],
+            params![
+                tag.as_slice(),
+                sha256.as_slice(),
+                incoming as i64,
+                now_ms as i64,
+                wire
+            ],
         )?;
         let seq = tx.last_insert_rowid() as u64;
 
@@ -797,6 +975,9 @@ impl MailboxStore {
                 if cur_count == 0 {
                     active_tags = active_tags.saturating_add(1);
                 }
+                if cur_bytes < FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES {
+                    fair_active_tags = fair_active_tags.saturating_add(1);
+                }
             }
             None => {
                 tx.execute(
@@ -804,6 +985,9 @@ impl MailboxStore {
                     params![tag.as_slice(), seq as i64, incoming as i64, now_ms as i64],
                 )?;
                 active_tags = active_tags.saturating_add(1);
+                if incoming >= FAIR_ACTIVE_TAG_MIN_BYTES {
+                    fair_active_tags = fair_active_tags.saturating_add(1);
+                }
             }
         }
         logical_bytes = logical_bytes.saturating_add(incoming);
@@ -811,11 +995,13 @@ impl MailboxStore {
         tx.commit()?;
         state.logical_bytes = logical_bytes;
         state.active_tags = active_tags;
+        state.fair_active_tags = fair_active_tags;
 
         Ok(PutResult {
             seq,
             is_new_tag: !tag_exists,
             deduplicated: false,
+            trigger_maintain,
         })
     }
 
@@ -847,17 +1033,36 @@ impl MailboxStore {
         }
     }
 
-    /// Background maintenance pass (run every `10 s` by `CarrierService`):
+    /// Background maintenance pass (run every `10 s` by `CarrierService`).
+    pub fn maintain(&self, now_ms: u64) -> Result<MaintainReport> {
+        self.maintain_urgent(now_ms, false)
+    }
+
+    /// Background maintenance pass with explicit `urgent` flag (set when woken by soft-floor
+    /// eviction/freelist pressure):
     /// 1. Bounded TTL sweep (`<= 1024` rows / `64 MiB`),
     /// 2. Idle `tag_meta` GC (`item_count = 0` older than `max(sf_ttl, 30d)`),
     /// 3. `PRAGMA wal_checkpoint(TRUNCATE)`,
-    /// 4. ONLY when `busy == 0` and `freelist_count > 512`, `PRAGMA incremental_vacuum(4096)`
-    ///    followed by a second `PRAGMA wal_checkpoint(TRUNCATE)`.
-    pub fn maintain(&self, now_ms: u64) -> Result<MaintainReport> {
+    /// 4. ONLY when `busy == 0` and `freelist_count > threshold` (`0` when `urgent` or under
+    ///    soft floor; `512` otherwise), `PRAGMA incremental_vacuum(4096)` followed by a second
+    ///    `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub fn maintain_urgent(&self, now_ms: u64, urgent: bool) -> Result<MaintainReport> {
         let now_ms = now_ms.min(i64::MAX as u64);
+        let under_soft = match &self.dir {
+            Some(dir) => measure_fs_for(dir, self.config.space_probe.as_ref())
+                .ok()
+                .is_some_and(|(free, total)| free < floors(self.config.sf_min_free, total).0),
+            None => false,
+        };
+        let freelist_threshold = if urgent || under_soft {
+            0
+        } else {
+            FREELIST_VACUUM_THRESHOLD
+        };
         let mut state = self.writer.lock().unwrap();
         let mut logical_bytes = state.logical_bytes;
         let mut active_tags = state.active_tags;
+        let mut fair_active_tags = state.fair_active_tags;
         let mut report = MaintainReport::default();
 
         let tx = state
@@ -890,6 +1095,7 @@ impl MailboxStore {
                 now_ms,
                 &mut logical_bytes,
                 &mut active_tags,
+                &mut fair_active_tags,
             )?;
             ttl_bytes = ttl_bytes.saturating_add(size);
             report.expired_rows += 1;
@@ -914,13 +1120,14 @@ impl MailboxStore {
         tx.commit()?;
         state.logical_bytes = logical_bytes;
         state.active_tags = active_tags;
+        state.fair_active_tags = fair_active_tags;
 
         // 3 & 4. Checkpoint + conditional incremental vacuum + second checkpoint.
         if self.config.ram_only {
             let freelist: i64 = state
                 .conn
                 .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-            if freelist > FREELIST_VACUUM_THRESHOLD {
+            if freelist > freelist_threshold {
                 run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
                 report.vacuumed = true;
             }
@@ -935,7 +1142,7 @@ impl MailboxStore {
                 let freelist: i64 = state
                     .conn
                     .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-                if freelist > FREELIST_VACUUM_THRESHOLD {
+                if freelist > freelist_threshold {
                     run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
                     let (busy2, _, _): (i64, i64, i64) = state.conn.query_row(
                         "PRAGMA wal_checkpoint(TRUNCATE)",

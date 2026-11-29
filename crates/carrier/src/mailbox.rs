@@ -13,8 +13,8 @@ use reqwest::{StatusCode, header::HeaderMap};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, PullPage, PulledItem,
-    WatchResult, http::check_carrier_url_egress,
+    BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, HttpTransport, PullPage,
+    PulledItem, WatchResult, http::check_carrier_url_egress,
 };
 
 /// Default per-request timeout for `POST /sf/1/put` (covers up to `16 MiB + 64 KiB` uploads over Tor/slow links).
@@ -28,7 +28,10 @@ const PUT_RESP_MAX_BYTES: usize = 64 << 10;
 const WATCH_RESP_MAX_BYTES: usize = 256 << 10;
 const ERR_BODY_MAX_BYTES: usize = 1024;
 const ERR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_STORE_EPOCH_LEN: usize = 64;
+const STORE_EPOCH_HEX_LEN: usize = 16;
+const MIN_RETRY_AFTER_SECS: u64 = 1;
+const MAX_RETRY_AFTER_SECS: u64 = 3600;
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// HTTPS Store-and-Forward client speaking `/sf/1/{put,pull,watch}` over a preconfigured `reqwest::Client`.
 #[derive(Clone)]
@@ -63,6 +66,12 @@ impl HttpMailboxCarrier {
             pull_timeout: PULL_TIMEOUT,
             watch_extra: WATCH_EXTRA,
         })
+    }
+
+    /// Creates a new mailbox carrier from a bundled [`HttpTransport`], ensuring URL egress
+    /// validation always matches the transport's [`EgressPolicy`].
+    pub fn from_transport(transport: &HttpTransport, base_url: impl AsRef<str>) -> Result<Self> {
+        Self::new(transport.client().clone(), base_url, transport.egress())
     }
 
     /// Returns the canonical validated base URL (`https://<domain>`).
@@ -183,6 +192,18 @@ impl HttpMailboxCarrier {
             return Err(CarrierError::Protocol(format!(
                 "pull response returned {} items exceeding requested limit {effective_limit}",
                 raw_items.len()
+            )));
+        }
+        if next_seq < after {
+            return Err(CarrierError::Protocol(format!(
+                "pull response next_seq {next_seq} regressed below requested cursor {after}"
+            )));
+        }
+        if let Some(&(last_seq, _)) = raw_items.last()
+            && next_seq != last_seq
+        {
+            return Err(CarrierError::Protocol(format!(
+                "pull response next_seq {next_seq} does not match last item seq {last_seq}"
             )));
         }
 
@@ -326,11 +347,10 @@ fn extract_store_epoch(headers: &HeaderMap) -> Result<Option<String>, CarrierErr
     let s = raw
         .to_str()
         .map_err(|_| CarrierError::Protocol("non-ASCII x-lmk-store-epoch header".into()))?;
-    if s.is_empty()
-        || s.len() > MAX_STORE_EPOCH_LEN
-        || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'-' | b'_'))
-    {
-        return Err(CarrierError::Protocol("malformed x-lmk-store-epoch header".into()));
+    if s.len() != STORE_EPOCH_HEX_LEN || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(CarrierError::Protocol(
+            "malformed x-lmk-store-epoch header (expected 16 lowercase hex chars)".into(),
+        ));
     }
     Ok(Some(s.to_owned()))
 }
@@ -382,15 +402,18 @@ fn map_reqwest_err(err: reqwest::Error) -> CarrierError {
     }
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let val = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    let secs: u64 = val.trim().parse().ok()?;
-    Some(Duration::from_secs(secs))
+fn parse_retry_after(headers: &HeaderMap) -> Duration {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)))
+        .unwrap_or(DEFAULT_RETRY_AFTER)
 }
 
 fn map_status_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> CarrierError {
     match status.as_u16() {
-        429 => CarrierError::RateLimited { retry_after: parse_retry_after(headers) },
+        429 => CarrierError::RateLimited { retry_after: Some(parse_retry_after(headers)) },
         503 => CarrierError::Overloaded,
         507 => CarrierError::StorageFull,
         408 => CarrierError::Timeout,
@@ -920,6 +943,16 @@ mod tests {
                         .header(sf::HEADER_STORE_EPOCH, "bad epoch!")
                         .body(Full::new(HyperBytes::from_static(b"{\"ready\":[]}")))
                         .unwrap(),
+                    "bad_epoch_upper" => Response::builder()
+                        .status(200)
+                        .header(sf::HEADER_STORE_EPOCH, "000000000000000A")
+                        .body(Full::new(HyperBytes::from_static(b"{\"ready\":[]}")))
+                        .unwrap(),
+                    "bad_epoch_short" => Response::builder()
+                        .status(200)
+                        .header(sf::HEADER_STORE_EPOCH, "deadbeef")
+                        .body(Full::new(HyperBytes::from_static(b"{\"ready\":[]}")))
+                        .unwrap(),
                     "oversized_pull" => Response::builder()
                         .status(200)
                         .body(Full::new(HyperBytes::from(vec![0u8; sf::SF_PULL_MAX_BYTES + 1])))
@@ -932,6 +965,35 @@ mod tests {
                             .body(Full::new(HyperBytes::from(body)))
                             .unwrap()
                     }
+                    "regressed_empty_pull" => {
+                        let body = sf::encode_pull_response(4, false, &[]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
+                    "mismatched_next_seq_pull" => {
+                        let wire = vec![0u8; sf::SF_BUCKETS[0]];
+                        let body = sf::encode_pull_response(8, false, &[(6, &wire)]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
+                    "rate_limit_huge" => Response::builder()
+                        .status(429)
+                        .header("retry-after", "999999999999999")
+                        .body(Full::new(HyperBytes::new()))
+                        .unwrap(),
+                    "rate_limit_zero" => Response::builder()
+                        .status(429)
+                        .header("retry-after", "0")
+                        .body(Full::new(HyperBytes::new()))
+                        .unwrap(),
+                    "rate_limit_missing" => Response::builder()
+                        .status(429)
+                        .body(Full::new(HyperBytes::new()))
+                        .unwrap(),
                     _ => Response::builder()
                         .status(429)
                         .header("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT")
@@ -943,8 +1005,8 @@ mod tests {
 
         let (base_url, cert_pem, server) = start_tls_server(handler).await;
         let tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
-        let client = build_http_client(tls, EgressPolicy::AllowLoopback, None).unwrap();
-        let carrier = HttpMailboxCarrier::new(client, &base_url, EgressPolicy::AllowLoopback).unwrap();
+        let transport = HttpTransport::new(tls, EgressPolicy::AllowLoopback, None).unwrap();
+        let carrier = HttpMailboxCarrier::from_transport(&transport, &base_url).unwrap();
 
         // Watch rejects > SF_WATCH_MAX_TAGS.
         let too_many: Vec<([u8; 32], Cursor)> = (0..=sf::SF_WATCH_MAX_TAGS)
@@ -968,12 +1030,17 @@ mod tests {
         assert_eq!(*observed_timeout_ms.lock().unwrap(), Some(sf::SF_WATCH_MAX_TIMEOUT_MS));
         assert_eq!(res.store_epoch.as_deref(), Some("0000000000000007"));
 
-        // Malformed X-Lmk-Store-Epoch rejected as Protocol error.
-        *mode.lock().unwrap() = "bad_epoch";
-        assert!(matches!(
-            carrier.watch(&[(tag, Cursor::empty())], Duration::from_secs(1)).await,
-            Err(CarrierError::Protocol(_))
-        ));
+        // Malformed / non-16-lowercase-hex X-Lmk-Store-Epoch rejected as Protocol error.
+        for bad_mode in ["bad_epoch", "bad_epoch_upper", "bad_epoch_short"] {
+            *mode.lock().unwrap() = bad_mode;
+            assert!(
+                matches!(
+                    carrier.watch(&[(tag, Cursor::empty())], Duration::from_secs(1)).await,
+                    Err(CarrierError::Protocol(_))
+                ),
+                "expected rejection for {bad_mode}"
+            );
+        }
 
         // Oversized pull response body rejected fail-closed.
         *mode.lock().unwrap() = "oversized_pull";
@@ -989,10 +1056,41 @@ mod tests {
             Err(CarrierError::Protocol(_))
         ));
 
-        // 429 with non-integer Retry-After yields RateLimited { retry_after: None }.
+        // Empty pull response whose next_seq regressed below requested cursor rejected fail-closed.
+        *mode.lock().unwrap() = "regressed_empty_pull";
+        assert!(matches!(
+            carrier.pull(&tag, &Cursor::from_u64(10), 10).await,
+            Err(CarrierError::Protocol(_))
+        ));
+
+        // Non-empty pull response whose next_seq != last item seq rejected fail-closed.
+        *mode.lock().unwrap() = "mismatched_next_seq_pull";
+        assert!(matches!(
+            carrier.pull(&tag, &Cursor::from_u64(5), 10).await,
+            Err(CarrierError::Protocol(_))
+        ));
+
+        // 429 Retry-After clamping (1..=3600) and default (30s) on absent/unparseable values.
+        *mode.lock().unwrap() = "rate_limit_huge";
+        assert_eq!(
+            carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err(),
+            CarrierError::RateLimited { retry_after: Some(Duration::from_secs(3600)) }
+        );
+        *mode.lock().unwrap() = "rate_limit_zero";
+        assert_eq!(
+            carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err(),
+            CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) }
+        );
+        *mode.lock().unwrap() = "rate_limit_missing";
+        assert_eq!(
+            carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err(),
+            CarrierError::RateLimited { retry_after: Some(Duration::from_secs(30)) }
+        );
         *mode.lock().unwrap() = "rate_limit_date";
-        let err = carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err();
-        assert_eq!(err, CarrierError::RateLimited { retry_after: None });
+        assert_eq!(
+            carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err(),
+            CarrierError::RateLimited { retry_after: Some(Duration::from_secs(30)) }
+        );
 
         server.abort();
     }
