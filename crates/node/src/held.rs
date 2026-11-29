@@ -1,41 +1,53 @@
-//! Held messages: taken by the membership and seq their sealings claim in the clear, under their authors' signatures,
-//! opened in each membership's seq order within a window, kept by id and by membership and seq, and delivered in causal
-//! order once their requirements, `prev` and deps, are resolved: delivered, given up, lost, kept before this session
-//! joined, or past a final cut. A dep on what was sent before this session joined is not its to have, and requires
-//! nothing.
-//! Giving up releases dependents only: what was given up is still asked for, and is delivered `late` if it comes.
+//! Held messages: taken by the membership and seq their sealings claim in the clear (with O(1) pre-crypto drop and
+//! per-`(author, joined, epoch)` quotas), buffered unopened in SQLite with per-author isolated caps so `durable_cursor`
+//! never stalls, opened in each membership's seq order within a window, kept by id and by membership and seq, and
+//! delivered in causal order once their requirements are resolved. `give_up()` is gated on a full pull sweep across all
+//! non-`Open` servers started after `record.opened`.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use iroh::EndpointId;
 use lmk_core::group::{self as core, MAX_MESSAGE};
-use lmk_net::peers::ANSWER;
 use lmk_proto::Bytes;
 use lmk_proto::group::{Control, type_of};
 use lmk_proto::held::Header;
-use lmk_proto::peer::{Frame, Seqs};
+use lmk_proto::peer::Seqs;
 use lmk_proto::ranges::Ranges;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::carrier::{SUMMARY_REACK_COOLDOWN_MS, unopened_key, unopened_prefix};
 use crate::{Event, G, Inner, Lost, LostOf, Member, Message, Rule, State, Work, get, put};
 
 /// How far past a membership's lowest wanted seq ciphertexts are opened as they come: openmls opens none more than
 /// 1,000 behind the newest it opened of a sender.
 const WINDOW: u64 = 500;
-/// The bytes of ciphertexts a group keeps unopened of its epoch, and apart, of the next: each of those once, and at
-/// most `MAX_MESSAGE` of them from each peer.
-const UNOPENED: usize = 2 * MAX_MESSAGE;
+/// Per-author isolated caps for SQLite-persisted unopened ciphertexts (anti-cursor-stall).
+pub(crate) const MAX_UNOPENED_PER_AUTHOR_ITEMS: usize = 500;
+pub(crate) const MAX_UNOPENED_PER_AUTHOR_BYTES: usize = 4 << 20;
+/// Per-`(author, joined, epoch)` hard caps for non-`keep` messages (insider flood isolation, charged ONLY after
+/// signature verification so forged AADs can never burn an honest member's quota).
+pub(crate) const MAX_AUTHOR_EPOCH_MSGS: u32 = 2_000;
+pub(crate) const MAX_AUTHOR_EPOCH_BYTES: usize = 64 << 20;
 /// How many hashes of ciphertexts taken are remembered.
 const SEEN: usize = 8192;
-/// How long after a message opened a requirement this session does not hold holds it: while no connected member's
-/// summary shows that requirement held, and at most.
+/// Minimum wait after a message opened before giving up on unheld requirements after a full pull sweep.
 pub(crate) const HOLD_OFF: u64 = 2_000;
 pub(crate) const GIVE_UP: u64 = 30_000;
-/// The largest ciphertext pushed beyond a full mesh: a larger one is announced, and each member that lacks it asks one
-/// holder for it, rather than taking it from each of its neighbours.
-pub(crate) const PUSH: usize = 64 << 10;
+
+/// Per-`(author, joined, epoch)` post-verify flood accounting.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthorEpochQuota {
+    pub msgs: u32,
+    pub bytes: usize,
+}
+
+/// SQLite-persisted unopened ciphertext awaiting window/bucket room.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct SavedUnopened {
+    pub epoch: u64,
+    pub ciphertext: Bytes,
+}
 
 /// A membership of the group as this session knows it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -59,8 +71,7 @@ pub(crate) struct Author {
     pub lost: Ranges,
     pub shown: Ranges,
     pub reported: Ranges,
-    /// The seqs whose sealing this session holds for others: one they open while it is not kept, and the one of the
-    /// epoch whose cut kept it once it is.
+    /// The seqs whose sealing this session holds.
     pub servable: Ranges,
     /// The epochs of the sealings held of its seqs past its cut.
     pub sealed: BTreeMap<u64, u64>,
@@ -82,14 +93,8 @@ impl Author {
         Ranges::range(1, seq).difference(&self.resolved()).is_empty()
     }
 
-    /// The seqs it has that this session wants: known, neither held nor lost, past its baseline and within its final cut.
-    pub(crate) fn wanted(&self) -> Ranges {
-        let last = if self.ended { self.known.min(self.cut) } else { self.known };
-        Ranges::range(self.baseline + 1, last).difference(&self.held).difference(&self.lost)
-    }
-
     /// Its lowest seq this session neither holds nor lost.
-    fn lowest(&self) -> u64 {
+    pub(crate) fn lowest(&self) -> u64 {
         Ranges::range(self.baseline + 1, u64::MAX).difference(&self.held).difference(&self.lost).first().unwrap()
     }
 
@@ -123,6 +128,9 @@ pub(crate) struct Record {
     pub sealing: Option<(u64, Bytes)>,
     /// When it was opened here, or sent.
     pub opened: u64,
+    /// Sweep generation active when this record was opened (for sweep-gated `give_up`).
+    #[serde(default)]
+    pub opened_sweep_gen: u64,
     /// Waited `GIVE_UP` on a dep past what this session knows was sent: that dep is met once all known sent is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
@@ -230,44 +238,10 @@ impl G {
         author.known = author.known.max(seq);
     }
 
-    /// Seqs that became known: not asked for until `HOLD_OFF` passed, as their pushes are likely on the way.
-    pub(crate) fn learn(&mut self, key: &[u8], joined: u64, seq: u64, now: u64) {
+    /// Records a higher known sequence for an author.
+    pub(crate) fn learn(&mut self, key: &[u8], joined: u64, seq: u64) {
         let Some(author) = self.author_mut(key, joined) else { return };
-        if seq > author.known {
-            let fresh = Ranges::range(author.known + 1, seq);
-            author.known = seq;
-            self.fresh.push((Bytes(key.to_vec()), joined, fresh, now));
-        }
-    }
-
-    /// What this session wants of each membership now, and, second, the seqs it holds sealed in an ended epoch, which it
-    /// wants sealed again: known, neither held nor lost nor waiting unopened here, and not learned of within `HOLD_OFF`.
-    /// A commit keeps only what is sealed in its own epoch, so a holder must show the second sealed in this one. Only what
-    /// it can take: while what waits unopened leaves no room for a whole answer, what opens as it comes, within the window
-    /// and, but for resealings, while reading waits or the membership's bucket would open the largest message.
-    pub(crate) fn wanted(&mut self, now: u64, me: &[u8]) -> (Vec<Seqs>, Vec<Seqs>) {
-        self.fresh.retain(|(_, _, _, at)| now < at + HOLD_OFF);
-        let epoch = self.mls.epoch();
-        let room = self.unopened.values().map(|(_, c)| c.len()).sum::<usize>() + ANSWER + MAX_MESSAGE <= UNOPENED;
-        let (mut wanted, mut stale) = (Vec::new(), Vec::new());
-        for author in &self.rec.authors {
-            let ended: Ranges = match author.key.0 == me {
-                true => Ranges::default(),
-                false => author.sealed.iter().filter(|(_, sealed)| **sealed < epoch).map(|(seq, _)| *seq).collect(),
-            };
-            let learned = self.fresh.iter().filter(|(key, joined, _, _)| *key == author.key && *joined == author.joined).fold(Ranges::default(), |all, (_, _, seqs, _)| all.union(seqs));
-            let unopened: Ranges = self.unopened.keys().filter(|(k, j, _)| *k == author.key && *j == author.joined).map(|(_, _, s)| *s).collect();
-            let pending = |seqs: Ranges| {
-                let seqs = seqs.difference(&learned).difference(&unopened);
-                if room { seqs } else { seqs.through(author.lowest() + WINDOW - 1) }
-            };
-            let opens = || self.buckets.get(&(author.key.clone(), author.joined)).is_none_or(|b| b.clone().take(MAX_MESSAGE, 2.0, now));
-            if room || self.waiting || opens() {
-                wanted.extend(author.seqs(&pending(author.wanted())));
-            }
-            stale.extend(author.seqs(&pending(ended)));
-        }
-        (wanted, stale)
+        author.known = author.known.max(seq);
     }
 
     /// What the last commit kept above this session's baselines that it neither holds nor lost.
@@ -311,6 +285,96 @@ impl State {
         self.provider.delete(&record_key(gid, &record.id.0))
     }
 
+    /// Loads SQLite-persisted unopened queue metadata for `gid` into `g.unopened_meta`.
+    pub(crate) fn load_unopened_meta(&mut self, gid: &[u8]) -> Result<()> {
+        let prefix = unopened_prefix(gid);
+        let rows = self.provider.list_prefix(&prefix)?;
+        let g = self.group_mut(gid)?;
+        g.unopened_meta.clear();
+        for (key, value) in rows {
+            let Some(rest) = key.strip_prefix(prefix.as_slice()) else { continue };
+            // Suffix format: `<author_key>/<joined_be(8)>/<seq_be(8)>` => trailing `/`(1) + 8 + `/`(1) + 8 = 18 bytes.
+            if rest.len() < 19 {
+                continue;
+            }
+            let sep1 = rest.len() - 18;
+            let sep2 = rest.len() - 9;
+            if rest[sep1] != b'/' || rest[sep2] != b'/' {
+                continue;
+            }
+            let author = Bytes(rest[..sep1].to_vec());
+            let joined = u64::from_be_bytes(rest[sep1 + 1..sep2].try_into().unwrap());
+            let seq = u64::from_be_bytes(rest[sep2 + 1..].try_into().unwrap());
+            if let Ok(saved) = serde_json::from_slice::<SavedUnopened>(&value) {
+                g.unopened_meta.insert((author, joined, seq), (saved.epoch, saved.ciphertext.0.len()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Buffers an unopened ciphertext in SQLite subject to per-author isolated caps (`500` items / `4 MiB`).
+    /// Drops excess items cleanly so `durable_cursor` always advances.
+    pub(crate) fn put_unopened(
+        &mut self,
+        gid: &[u8],
+        author: Bytes,
+        joined: u64,
+        seq: u64,
+        epoch: u64,
+        ciphertext: Vec<u8>,
+    ) -> Result<bool> {
+        let len = ciphertext.len();
+        let claim = (author.clone(), joined, seq);
+        let g = self.group(gid)?;
+        let replaced = g.unopened_meta.get(&claim).copied();
+        if let Some((prev_epoch, _)) = replaced
+            && prev_epoch >= epoch
+        {
+            return Ok(false);
+        }
+        let mut author_items = 0usize;
+        let mut author_bytes = 0usize;
+        for ((k, j, _), (_, sz)) in &g.unopened_meta {
+            if *k == author && *j == joined {
+                author_items += 1;
+                author_bytes = author_bytes.saturating_add(*sz);
+            }
+        }
+        let (new_items, new_bytes) = match replaced {
+            Some((_, prev_len)) => (author_items, author_bytes.saturating_sub(prev_len).saturating_add(len)),
+            None => (author_items + 1, author_bytes.saturating_add(len)),
+        };
+        if new_items > MAX_UNOPENED_PER_AUTHOR_ITEMS || new_bytes > MAX_UNOPENED_PER_AUTHOR_BYTES {
+            return Ok(false);
+        }
+        let key = unopened_key(gid, &author.0, joined, seq);
+        put(&self.provider, &key, &SavedUnopened { epoch, ciphertext: Bytes(ciphertext) })?;
+        self.group_mut(gid)?.unopened_meta.insert(claim, (epoch, len));
+        Ok(true)
+    }
+
+    /// Removes and returns a persisted unopened ciphertext from SQLite.
+    pub(crate) fn take_unopened(&mut self, gid: &[u8], claim: &(Bytes, u64, u64)) -> Result<Option<(u64, Vec<u8>)>> {
+        let Some(_) = self.group_mut(gid)?.unopened_meta.remove(claim) else {
+            return Ok(None);
+        };
+        let key = unopened_key(gid, &claim.0.0, claim.1, claim.2);
+        let saved = get::<SavedUnopened>(&self.provider, &key)?;
+        self.provider.delete(&key)?;
+        self.scrub = true;
+        Ok(saved.map(|s| (s.epoch, s.ciphertext.0)))
+    }
+
+    /// Drops a persisted unopened ciphertext from SQLite without returning it.
+    pub(crate) fn drop_unopened(&mut self, gid: &[u8], claim: &(Bytes, u64, u64)) -> Result<()> {
+        if self.group_mut(gid)?.unopened_meta.remove(claim).is_some() {
+            let key = unopened_key(gid, &claim.0.0, claim.1, claim.2);
+            self.provider.delete(&key)?;
+            self.scrub = true;
+        }
+        Ok(())
+    }
+
     /// The group's delivered messages this session holds, in delivery order.
     pub(crate) fn messages(&self, gid: &[u8]) -> Result<Vec<Message>> {
         let rec = &self.group(gid)?.rec;
@@ -329,7 +393,7 @@ impl State {
     /// A member by its key: the current one, or a bare one if it is gone.
     pub(crate) fn member_by_key(&self, gid: &[u8], key: &[u8]) -> Member {
         let found = self.groups.get(gid).and_then(|g| g.mls.members().into_iter().find(|m| m.key == key));
-        found.map_or_else(|| Member { key: Bytes(key.to_vec()), iroh: Bytes::default(), home: String::new(), device: None }, |m| Member::from(&m))
+        found.map_or_else(|| Member { key: Bytes(key.to_vec()), device: None }, |m| Member::from(&m))
     }
 
     /// The deps of a message this session sends now: its frontier, of messages it still holds.
@@ -356,9 +420,16 @@ impl State {
             return Ok(());
         }
         let covers = |by: &Header, r: &lmk_proto::held::Ref| {
-            (by.author == r.key && by.joined == r.joined && by.seq > r.seq) || by.deps.iter().any(|d| d.key == r.key && d.joined == r.joined && d.seq >= r.seq)
+            (by.author == r.key && by.joined == r.joined && by.seq > r.seq)
+                || by.deps.iter().any(|d| d.key == r.key && d.joined == r.joined && d.seq >= r.seq)
         };
-        let shown = lmk_proto::held::Ref { key: h.author.clone(), joined: h.joined, seq: h.seq, id: record.id.clone(), epoch: h.epoch };
+        let shown = lmk_proto::held::Ref {
+            key: h.author.clone(),
+            joined: h.joined,
+            seq: h.seq,
+            id: record.id.clone(),
+            epoch: h.epoch,
+        };
         let mut covered = false;
         for r in self.group(gid)?.rec.frontier.clone() {
             let Some(by) = self.record_at(gid, &r.key.0, r.joined, r.seq)? else { continue };
@@ -378,132 +449,206 @@ impl State {
 mod tests;
 
 impl Inner {
-    /// Takes held ciphertexts a peer sent, or that came early: opens what is in order, keeps a while what is not, passes
-    /// on what it opened beyond a full mesh, to members that joined before it was sent: announces those over `PUSH`, and
-    /// pushes the rest unless they answered this session's `want`. Then delivers what is ready.
-    pub(crate) fn take(&self, st: &mut State, gid: &[u8], from: Option<EndpointId>, ciphertexts: Vec<Vec<u8>>, forward: bool) -> Result<()> {
-        let mut opened = Vec::new();
+    /// Takes held ciphertexts pulled from an S&F dropbox: opens what is in order, buffers out-of-window blobs in SQLite
+    /// under per-author caps, and delivers what is ready.
+    pub(crate) fn take(&self, st: &mut State, gid: &[u8], ciphertexts: Vec<Vec<u8>>) -> Result<()> {
         for ciphertext in ciphertexts {
-            opened.extend(self.take_one(st, gid, from, ciphertext)?);
+            self.take_one(st, gid, ciphertext)?;
         }
-        self.open_unopened(st, gid, &mut opened)?;
-        let group = Bytes(gid.to_vec());
-        if !opened.is_empty() && !st.peers.full_mesh(&group) {
-            let (large, small): (Vec<_>, Vec<_>) = opened.into_iter().partition(|(ciphertext, _)| ciphertext.len() > PUSH);
-            let large = large.iter().map(|(ciphertext, sent)| Ok((core::claim(gid, ciphertext)?, *sent))).collect::<Result<Vec<_>>>()?;
-            for peer in st.peers.neighbours(&group) {
-                let peer = EndpointId::from_bytes(&peer)?;
-                if Some(peer) == from {
-                    continue;
-                }
-                let joined = st.joined_of(gid, &peer);
-                let items: Vec<Bytes> = small.iter().filter(|(_, sent)| forward && *sent >= joined).map(|(ciphertext, _)| Bytes(ciphertext.clone())).collect();
-                let held: Vec<Seqs> = large.iter().filter(|(_, sent)| *sent >= joined).map(|(c, _)| Seqs { key: c.key.clone(), joined: c.joined, seqs: Ranges::range(c.seq, c.seq) }).collect();
-                if !items.is_empty() {
-                    st.emit(gid, peer, Frame::Held { group: group.clone(), items, answers: None });
-                }
-                if !held.is_empty() {
-                    st.emit(gid, peer, Frame::Have { group: group.clone(), held });
-                }
-            }
-        }
+        self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
-        if st.group(gid)?.fetch.is_some() {
-            self.work.send(Work::Duties(gid.to_vec())).ok();
-        }
         Ok(())
     }
 
-    /// Takes one ciphertext, unless its claimed author did not sign it; the ciphertext and the epoch its message was sent
-    /// in, if it opened.
-    fn take_one(&self, st: &mut State, gid: &[u8], from: Option<EndpointId>, ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
+    /// Takes one ciphertext with O(1) pre-crypto filtering, per-`(author, joined, epoch)` quotas, post-send joiner
+    /// entitlement guard, and Rule 2 wipe re-ack detection. Invalid payloads drop immediately with 0 ms cooldown.
+    fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
         let now = st.tick();
-        let g = st.group_mut(gid)?;
+        let me = st.me().to_vec();
+        if ciphertext.len() > MAX_MESSAGE {
+            return Ok(None);
+        }
         let hash: [u8; 32] = Sha256::digest(&ciphertext).into();
-        if ciphertext.len() > MAX_MESSAGE || g.seen.contains(&hash) {
+        let already_seen = st.group(gid)?.seen.contains(&hash);
+        // O(1) pre-crypto framing & AAD inspection BEFORE SHA-256 / Ed25519 signature verification.
+        let Ok((unverified_ref, sealed_epoch)) = core::claim_unverified(&ciphertext) else {
+            return Ok(None);
+        };
+        let (current, is_kept, reack_candidate, flood_capped) = {
+            let g = st.group(gid)?;
+            let current = g.mls.epoch();
+            if sealed_epoch > current || sealed_epoch + 1 < current {
+                return Ok(None);
+            }
+            let Some(author) = g.author(&unverified_ref.key.0, unverified_ref.joined) else {
+                return Ok(None);
+            };
+            if unverified_ref.seq <= author.baseline || (author.ended && unverified_ref.seq > author.cut) {
+                return Ok(None);
+            }
+            let newer = author.sealed.get(&unverified_ref.seq).is_some_and(|s| sealed_epoch > *s);
+            let wanted = !author.held.contains(unverified_ref.seq) && !author.lost.contains(unverified_ref.seq);
+            // Rule 2 wipe/eviction re-ack: author re-uploaded an unheld message we already hold at current_epoch.
+            let reack = unverified_ref.key.0 != me
+                && sealed_epoch == current
+                && unverified_ref.seq > author.cut
+                && author.sealed.get(&unverified_ref.seq) == Some(&current);
+            if already_seen {
+                if reack && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
+                    (current, false, true, false)
+                } else {
+                    return Ok(None);
+                }
+            } else if !(newer || wanted) {
+                if !reack {
+                    return Ok(None);
+                }
+                (current, false, true, false)
+            } else {
+                let is_kept = g.rec.keep.iter().any(|k| {
+                    k.key == unverified_ref.key && k.joined == unverified_ref.joined && k.seqs.contains(unverified_ref.seq)
+                });
+                let quota = g.epoch_quotas.get(&(unverified_ref.key.clone(), unverified_ref.joined, sealed_epoch));
+                let flood_capped = !is_kept
+                    && quota.is_some_and(|q| {
+                        q.msgs >= MAX_AUTHOR_EPOCH_MSGS
+                            || q.bytes.saturating_add(ciphertext.len()) > MAX_AUTHOR_EPOCH_BYTES
+                    });
+                (current, is_kept, false, flood_capped)
+            }
+        };
+        if flood_capped {
             return Ok(None);
         }
-        let Ok(claim) = core::claim(gid, &ciphertext) else { return Ok(None) };
-        let (epoch, current) = (claim.sealed, g.mls.epoch());
-        if let Some(peer) = from.filter(|_| epoch > current) {
-            st.peers.behind(peer.as_bytes());
-        }
-        let g = st.group_mut(gid)?;
-        if epoch == current + 1 {
-            let sent = |by: Option<EndpointId>| g.early.iter().filter(|(peer, _)| by.is_none_or(|by| *peer == by)).map(|(_, c)| c.len()).sum::<usize>();
-            if let Some(peer) = from
-                && !g.early.iter().any(|(_, c)| *c == ciphertext)
-                && sent(Some(peer)) + ciphertext.len() <= MAX_MESSAGE
-                && sent(None) + ciphertext.len() <= UNOPENED
-            {
-                g.early.push((peer, ciphertext));
+
+        // Verify author Ed25519 SEALING signature (0 ms cooldown on invalid sig; NEVER charges per-author quota on
+        // unverified AAD so forged blobs cannot burn an honest member's quota).
+        let Ok(claim) = core::claim(gid, &ciphertext) else {
+            return Ok(None);
+        };
+
+        if reack_candidate {
+            // Valid re-upload of a message we already hold at current_epoch (> cut): apply Rule 2 re-ack!
+            let g = st.group_mut(gid)?;
+            if now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
+                st.mark_summary_reack(gid, now)?;
             }
             return Ok(None);
         }
-        let Some(author) = g.author(&claim.key.0, claim.joined).filter(|_| epoch <= current && epoch + 1 >= current) else { return Ok(None) };
-        let newer = author.sealed.get(&claim.seq).is_some_and(|sealed| epoch > *sealed);
-        let wanted = !author.held.contains(claim.seq) && !author.lost.contains(claim.seq);
-        if claim.seq <= author.baseline || (author.ended && claim.seq > author.cut) || !(newer || wanted) {
+
+        // Post-send joiner entitlement guard (verified signature): never display pre-join resealings.
+        if claim.epoch < st.group(gid)?.rec.since {
+            st.group_mut(gid)?.before(&claim.key.0, claim.joined, claim.seq);
             return Ok(None);
         }
-        let lowest = author.lowest();
+
+        let (lowest, waiting, newer) = {
+            let g = st.group_mut(gid)?;
+            if !is_kept {
+                let q = g
+                    .epoch_quotas
+                    .entry((claim.key.clone(), claim.joined, claim.sealed))
+                    .or_default();
+                q.msgs = q.msgs.saturating_add(1);
+                q.bytes = q.bytes.saturating_add(ciphertext.len());
+            }
+            let author = g.author(&claim.key.0, claim.joined).context("an author")?;
+            let newer = author.sealed.get(&claim.seq).is_some_and(|s| claim.sealed > *s);
+            (author.lowest(), g.waiting, newer)
+        };
+
+        let _ = current;
         let membership = (claim.key.clone(), claim.joined);
-        let waiting = g.waiting;
-        let taken = claim.seq < lowest + WINDOW && (waiting || newer || g.buckets.entry(membership).or_default().take(ciphertext.len(), 2.0, now));
+        let taken = {
+            let g = st.group_mut(gid)?;
+            claim.seq < lowest + WINDOW
+                && (waiting || newer || g.buckets.entry(membership).or_default().take(ciphertext.len(), 2.0, now))
+        };
         if !taken {
-            let claim = (claim.key, claim.joined, claim.seq);
-            let replaced = g.unopened.get(&claim).map(|(sealed, c)| (*sealed, c.len()));
-            let room = g.unopened.values().map(|(_, c)| c.len()).sum::<usize>() + ciphertext.len() <= UNOPENED + replaced.map_or(0, |(_, size)| size);
-            if room && replaced.is_none_or(|(sealed, _)| sealed < epoch) {
-                remember(&mut g.seen, hash);
-                g.unopened.insert(claim, (epoch, ciphertext));
-            } else if let Some(peer) = from {
-                // Its sender holds it, and is asked for it again once there is room.
-                st.peers.unstrike(&Bytes(gid.to_vec()), peer.as_bytes(), (claim.0, claim.1), claim.2);
+            if st.put_unopened(gid, claim.key, claim.joined, claim.seq, claim.sealed, ciphertext)? {
+                remember(&mut st.group_mut(gid)?.seen, hash);
             }
             return Ok(None);
         }
-        remember(&mut g.seen, hash);
+        remember(&mut st.group_mut(gid)?.seen, hash);
         self.open_one(st, gid, ciphertext)
     }
 
-    /// Opens the unopened ciphertexts that are now in order, within the window, each once its membership's bucket
-    /// allows: one membership's spent bucket holds up no other's.
-    fn open_unopened(&self, st: &mut State, gid: &[u8], opened: &mut Vec<(Vec<u8>, u64)>) -> Result<()> {
+    /// Opens the SQLite-persisted unopened ciphertexts that are now in order within the window, each once its
+    /// membership's bucket allows.
+    pub(crate) fn open_unopened(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        let stale: Vec<_> = {
+            let g = st.group(gid)?;
+            g.unopened_meta
+                .keys()
+                .filter(|(key, joined, seq)| {
+                    g.author(&key.0, *joined).is_none_or(|a| *seq <= a.baseline || (a.ended && *seq > a.cut))
+                })
+                .cloned()
+                .collect()
+        };
+        for claim in stale {
+            st.drop_unopened(gid, &claim)?;
+        }
         loop {
             let now = st.tick();
-            let g = st.group_mut(gid)?;
-            let waiting = g.waiting;
-            let ready: Vec<_> = g.unopened.iter().filter(|((key, joined, seq), _)| g.author(&key.0, *joined).is_some_and(|a| *seq < a.lowest() + WINDOW)).map(|(claim, (_, c))| (claim.clone(), c.len())).collect();
-            let paid = ready.into_iter().find(|(claim, size)| waiting || g.buckets.entry((claim.0.clone(), claim.1)).or_default().take(*size, 2.0, now));
-            let Some((claim, _)) = paid else { return Ok(()) };
-            let (_, ciphertext) = g.unopened.remove(&claim).unwrap();
-            opened.extend(self.open_one(st, gid, ciphertext)?);
+            let next_claim = {
+                let g = st.group_mut(gid)?;
+                let waiting = g.waiting;
+                let ready: Vec<_> = g
+                    .unopened_meta
+                    .iter()
+                    .filter(|((key, joined, seq), _)| {
+                        g.author(&key.0, *joined)
+                            .is_some_and(|a| *seq > a.baseline && (!a.ended || *seq <= a.cut) && *seq < a.lowest() + WINDOW)
+                    })
+                    .map(|(claim, &(_, size))| (claim.clone(), size))
+                    .collect();
+                ready
+                    .into_iter()
+                    .find(|(claim, size)| waiting || g.buckets.entry((claim.0.clone(), claim.1)).or_default().take(*size, 2.0, now))
+                    .map(|(claim, _)| claim)
+            };
+            let Some(claim) = next_claim else { return Ok(()) };
+            if let Some((_, ciphertext)) = st.take_unopened(gid, &claim)? {
+                self.open_one(st, gid, ciphertext)?;
+            }
         }
     }
 
-    /// Opens the ciphertexts kept unopened of epoch `epoch` that are within the window, and drops the rest, as its keys
-    /// are about to go.
+    /// Opens the SQLite-persisted unopened ciphertexts of epoch `<= epoch` that are within the window, and drops the
+    /// rest if `going` is true (as its keys are about to be evicted).
     pub(crate) fn open_all(&self, st: &mut State, gid: &[u8], epoch: u64, going: bool) -> Result<()> {
-        let g = st.group_mut(gid)?;
-        let claims: Vec<_> = g.unopened.iter().filter(|(_, (sealed, _))| *sealed <= epoch).map(|(claim, _)| claim.clone()).collect();
+        let claims: Vec<_> = st
+            .group(gid)?
+            .unopened_meta
+            .iter()
+            .filter(|&(_, &(sealed, _))| sealed <= epoch)
+            .map(|(claim, _)| claim.clone())
+            .collect();
         for claim in claims {
-            let g = st.group_mut(gid)?;
-            let within = g.author(&claim.0.0, claim.1).is_some_and(|a| claim.2 < a.lowest() + WINDOW);
-            if within || going {
-                let (_, ciphertext) = g.unopened.remove(&claim).unwrap();
-                if within {
+            let (obsolete, within) = match st.group(gid)?.author(&claim.0.0, claim.1) {
+                None => (true, false),
+                Some(a) if claim.2 <= a.baseline || (a.ended && claim.2 > a.cut) => (true, false),
+                Some(a) => (false, claim.2 < a.lowest() + WINDOW),
+            };
+            if obsolete {
+                st.drop_unopened(gid, &claim)?;
+            } else if within {
+                if let Some((_, ciphertext)) = st.take_unopened(gid, &claim)? {
                     self.open_one(st, gid, ciphertext)?;
                 }
+            } else if going {
+                st.drop_unopened(gid, &claim)?;
             }
         }
         Ok(())
     }
 
-    /// Opens a ciphertext and keeps its message, or its newer sealing of a message not kept yet; the ciphertext and the
-    /// epoch its message was sent in, if either.
-    fn open_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
+    /// Opens a ciphertext and keeps its message, or its newer sealing of a message not kept yet.
+    pub(crate) fn open_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
         let now = st.tick();
+        let me = st.me().to_vec();
         let g = st.groups.get_mut(gid).context("this session is not in that group")?;
         let opened = match g.mls.open(&st.provider, &ciphertext) {
             Ok(opened) => opened,
@@ -514,6 +659,18 @@ impl Inner {
         };
         let h = opened.header;
         let id = opened.id;
+        let current_epoch = {
+            let g = st.group(gid)?;
+            let Some(author) = g.author(&h.author.0, h.joined) else {
+                return Ok(None);
+            };
+            if h.seq <= author.baseline || (author.ended && h.seq > author.cut) {
+                return Ok(None);
+            }
+            g.mls.epoch()
+        };
+        st.group_mut(gid)?.note_seen(&me, &h.author.0, now);
+
         match st.id_at(gid, &h.author.0, h.joined, h.seq)? {
             Some(held) if held.0 == id => {
                 let mut record = st.record(gid, &id)?.context("a held message without its record")?;
@@ -523,10 +680,12 @@ impl Inner {
                 }
                 author.sealed.insert(h.seq, opened.epoch);
                 author.servable.insert(h.seq);
-                st.group_mut(gid)?.changed = true;
                 record.sealing = Some((opened.epoch, Bytes(ciphertext.clone())));
                 st.store(gid, &record)?;
-                // A leaver's resealed messages may let the next cut keep its `leave`.
+                // Anti-storm Rule 1: mark summary_dirty ONLY for author != me sealed in current_epoch above cut.
+                if h.author.0 != me && opened.epoch == current_epoch {
+                    st.maybe_mark_summary_dirty(gid, now)?;
+                }
                 if st.group(gid)?.rec.leaves.iter().any(|(key, joined, _, _)| *key == h.author && *joined == h.joined) {
                     self.work.send(Work::Duties(gid.to_vec())).ok();
                 }
@@ -545,28 +704,42 @@ impl Inner {
             self.warn(Some(gid), format!("{} sent a held message whose prev is not its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq - 1));
             return Ok(None);
         }
-        let me = st.me().to_vec();
-        let g = st.group_mut(gid)?;
-        let own = g.mls.joined(&me).context("a member of its group")?;
-        if let Some((_, sent)) = &h.prev
-            && *sent < own
-        {
-            g.before(&h.author.0, h.joined, h.seq - 1);
-        }
-        g.learn(&h.author.0, h.joined, h.seq.saturating_sub(1), now);
-        for dep in g.deps(&h) {
-            g.learn(&dep.key.0, dep.joined, dep.seq, now);
-        }
-        let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
-        author.held.insert(h.seq);
-        author.known = author.known.max(h.seq);
-        author.servable.insert(h.seq);
-        if h.seq > author.cut {
-            author.sealed.insert(h.seq, opened.epoch);
-        }
-        g.changed = true;
-        let record = Record { id: Bytes(id.to_vec()), header: h, plaintext: None, sealing: Some((opened.epoch, Bytes(ciphertext.clone()))), opened: now, released: false, delivered: None };
+        let (sweep_gen, mark_dirty) = {
+            let g = st.group_mut(gid)?;
+            let own = g.mls.joined(&me).context("a member of its group")?;
+            if let Some((_, sent)) = &h.prev
+                && *sent < own
+            {
+                g.before(&h.author.0, h.joined, h.seq - 1);
+            }
+            g.learn(&h.author.0, h.joined, h.seq.saturating_sub(1));
+            for dep in g.deps(&h) {
+                g.learn(&dep.key.0, dep.joined, dep.seq);
+            }
+            let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
+            author.held.insert(h.seq);
+            author.known = author.known.max(h.seq);
+            author.servable.insert(h.seq);
+            let above_cut = h.seq > author.cut;
+            if above_cut {
+                author.sealed.insert(h.seq, opened.epoch);
+            }
+            (g.sweep_gen, h.author.0 != me && above_cut && opened.epoch == current_epoch)
+        };
+        let record = Record {
+            id: Bytes(id.to_vec()),
+            header: h,
+            plaintext: None,
+            sealing: Some((opened.epoch, Bytes(ciphertext.clone()))),
+            opened: now,
+            opened_sweep_gen: sweep_gen,
+            released: false,
+            delivered: None,
+        };
         st.store(gid, &record)?;
+        if mark_dirty {
+            st.maybe_mark_summary_dirty(gid, now)?;
+        }
         self.control(st, gid, &record.header)?;
         Ok(Some((ciphertext, record.header.epoch)))
     }
@@ -589,8 +762,6 @@ impl Inner {
                     rec.invites.push(Rule { hash, expires, by: h.author.clone(), joined: h.joined, to: None });
                 }
             }
-            // Each author is told of its own seqs lost, of those it knows it sent, with the ids of the chat messages among
-            // them: a control message is not its client's to send again.
             Control::Lost { lost } if h.author.0 != me => {
                 let mut messages = Vec::new();
                 for lost in lost.iter().filter(|lost| lost.key.0 == me) {
@@ -665,7 +836,6 @@ impl Inner {
         let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
         let late = author.given_up.contains(h.seq);
         author.delivered.insert(h.seq);
-        // A `present` stirs no update: updates would move the others past what they showed, and they would answer.
         if type_of(&h.payload) != "present" && !std::mem::replace(&mut g.rec.stirred, true) {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
@@ -680,43 +850,53 @@ impl Inner {
         Ok(())
     }
 
-    /// Gives up, at the log's head, on what the held messages next in line require and this session neither holds nor
-    /// waits to open, of what it knows was sent: after `HOLD_OFF` once no holder, by summaries, may still be asked, else
-    /// after `GIVE_UP`, when what waits unopened past the window counts as lacking, as it opens only once the seqs below
-    /// it come. Once all of them waited `GIVE_UP` with nothing else to give up, on held ones too, as two pending messages
-    /// may require each other. A dep past what it knows was sent is met after `GIVE_UP` once all it knows was sent is.
-    /// Then delivers.
+    /// Sweep-gated `give_up()`: never gives up while `0` healthy carrier servers; requires a full pull sweep across all
+    /// non-`Open` servers (`>= 1` healthy) that started strictly AFTER `record.opened` (`g.sweep_gen > 0
+    /// && g.sweep_gen != record.opened_sweep_gen && g.last_sweep_started_at > record.opened`) plus `waited >= HOLD_OFF`
+    /// (`2 s`, or `GIVE_UP` `30 s` when degraded).
     pub(crate) fn give_up(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         if !st.at_head(gid) {
             return Ok(());
         }
         let now = st.tick();
-        let group = Bytes(gid.to_vec());
         let g = st.group(gid)?;
+        if g.active_healthy_servers == 0 {
+            return Ok(());
+        }
         let (mut giving, mut cycles, mut releasing, mut settled) = (Vec::new(), Vec::new(), Vec::new(), true);
         for author in &g.rec.authors {
             let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
             let Some(record) = st.record_at(gid, &author.key.0, author.joined, seq)? else { continue };
             let waited = now.saturating_sub(record.opened);
-            settled &= waited >= GIVE_UP;
+            let swept = g.sweep_gen > 0 && g.sweep_gen != record.opened_sweep_gen && g.last_sweep_started_at > record.opened;
+            settled &= swept && waited >= GIVE_UP;
             if waited < HOLD_OFF {
                 continue;
             }
+            let ready_to_give_up = if g.carrier_degraded {
+                swept && waited >= GIVE_UP
+            } else {
+                swept && waited >= HOLD_OFF
+            };
             let mut requirements: Vec<(Bytes, u64, u64)> = g.deps(&record.header).map(|dep| (dep.key.clone(), dep.joined, dep.seq)).collect();
             requirements.push((author.key.clone(), author.joined, seq - 1));
             for (key, joined, seq) in requirements {
                 let Some(required) = g.author(&key.0, joined) else { continue };
-                if seq > required.evidence() && waited >= GIVE_UP && !record.released && !releasing.contains(&record.id) {
+                if seq > required.evidence() && swept && waited >= GIVE_UP && !record.released && !releasing.contains(&record.id) {
                     releasing.push(record.id.clone());
                 }
-                let unopened: Ranges = g.unopened.keys().filter(|(k, j, s)| *k == key && *j == joined && (waited < GIVE_UP || *s < required.lowest() + WINDOW)).map(|(_, _, s)| *s).collect();
+                let unopened: Ranges = g
+                    .unopened_meta
+                    .keys()
+                    .filter(|(k, j, s)| *k == key && *j == joined && (waited < GIVE_UP || *s < required.lowest() + WINDOW))
+                    .map(|(_, _, s)| *s)
+                    .collect();
                 let lacking = Ranges::range(1, seq.min(required.evidence())).difference(&required.resolved()).difference(&unopened);
                 let (pending, unheld) = (lacking.intersection(&required.held), lacking.difference(&required.held));
-                let untried = || required.seqs(&unheld).is_some_and(|unheld| st.peers.holder(&group, &[unheld], now));
-                if !unheld.is_empty() && (waited >= GIVE_UP || !untried()) {
+                if !unheld.is_empty() && ready_to_give_up {
                     giving.push((key.clone(), joined, unheld));
                 }
-                if !pending.is_empty() && waited >= GIVE_UP {
+                if !pending.is_empty() && swept && waited >= GIVE_UP {
                     cycles.push((key, joined, pending));
                 }
             }
@@ -740,7 +920,6 @@ impl Inner {
         self.deliver_ready(st, gid)
     }
 }
-
 
 fn remember(seen: &mut std::collections::VecDeque<[u8; 32]>, hash: [u8; 32]) {
     if seen.len() >= SEEN {

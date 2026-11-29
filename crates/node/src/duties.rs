@@ -1,40 +1,33 @@
 //! A group's duties, each derived from committed records and idempotent: a pass runs at the log's head after each
 //! advance, at start, at this session's next update, and one that failed again after `RETRY`. It drops what the group
-//! kept past H, and commits at most once, with every Remove due (members whose `leave` the cut it builds keeps; of a
-//! session that is no admin, only those leavers whose `leave` carries their leave) and this session's update if due: T after the last, at an offset of its own, once the group delivered a message or changed
-//! its members since. The update first fetches for at most `HEAR` what the last commit kept and connected members hold
-//! past the cut. T grows with the group, so that its members update about hourly between them, up to three days: an
-//! online member's update shows it is there well within the services' retention.
-//!
-//! A pass first reads the group's log again where its service let it go: `WAIT` after the session found that, at once
-//! if it starts later, and again after `RETRY` while the service does not answer. It reads the log too once the session
-//! has not seen it alive for `STALE`, a pass being timed for that moment: a read that finds nothing new lets it go.
+//! kept past H (and scrubs expired invite secret keys and pending admissions), runs 1 bounded `PullCurrent` (`<= 5 s`)
+//! before scheduled update commits, and commits at most once with every Remove due and this session's update if due.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use lmk_core::group::{self as core, Change, MAX_CUT_STEP};
 use lmk_proto::Bytes;
-use lmk_proto::group::Control;
 use lmk_proto::clock::corrected;
+use lmk_proto::group::Control;
 use lmk_proto::held::Cut;
-use n0_future::time::{Duration, sleep};
 use sha2::{Digest, Sha256};
+use tokio::time::sleep;
 
-use lmk_net::peers::{HEAR, WAIT};
-use lmk_proto::peer::Seqs;
-
+use crate::admission::{PendingAdmission, admitting_prefix};
+use crate::carrier::{CarrierOp, invite_sk_key};
 use crate::held::delivered_key;
+use crate::logs::LAPSE_WAIT;
 use crate::reading::commit_key;
 use crate::{G, Inner, State, Work, days, get, hex, now};
 
-/// How soon a pass runs again while an update waits for its fetch.
-const BLOCKED: u64 = 10_000;
 /// How soon a pass runs again after it failed, as while the service is down.
 const RETRY: u64 = 10 * 60 * 1000;
+/// Bounded current-epoch dropbox pull before a scheduled update commit (`5 s`).
+const UPDATE_PULL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long after this session last showed itself, by a commit or message of its own, it sends a `present`, once the
-/// group moved past the epoch it showed itself in: after the updates a message stirs, and well before the services let
-/// that epoch's log go, a week after the group moved past it, and sessions of 0.26.0 remove the members in it.
+/// group moved past the epoch it showed itself in.
 pub(crate) const PRESENT: u64 = 2 * 24 * 3600 * 1000;
 
 /// T, in milliseconds, for a group of `members` whose settings name `update` seconds: that, times the members past 24
@@ -43,9 +36,7 @@ pub(crate) fn interval(update: u32, members: usize) -> u64 {
     update.max(1) as u64 * 1000 * (members as u64).clamp(24, 72) / 24
 }
 
-/// When the leaf of the member with key `key`, last updated at `updated`, is next due an update, in milliseconds: at its
-/// first slot after `updated`, its slots every `t` milliseconds at an offset by a hash of its key, so that members
-/// update apart.
+/// When the leaf of the member with key `key`, last updated at `updated`, is next due an update, in milliseconds.
 pub(crate) fn next_update(updated: u64, t: u64, key: &[u8]) -> u64 {
     let offset = u64::from_be_bytes(Sha256::digest(key)[..8].try_into().unwrap()) % t;
     (updated + t - offset) / t * t + offset
@@ -62,11 +53,11 @@ fn next(g: &G, me: &[u8]) -> u64 {
 
 impl State {
     /// The cut a commit removing `removing` carries: per member of the epoch, from the cut state on, each seq this
-    /// session holds sealed in the current epoch whose `prev` chains to the last, by the proof of that sealing; its own
-    /// only as far as another member staying that may have them holds them.
+    /// session holds sealed in the current epoch whose `prev` chains to the last, by the proof of that sealing, ONLY
+    /// while EVERY staying active entitled member holds it sealed in the current epoch (1B all-members cut rule).
     pub(crate) fn cut_for(&self, gid: &[u8], removing: &[u32]) -> Result<Vec<Cut>> {
         let g = self.group(gid)?;
-        let (epoch, me) = (g.mls.epoch(), self.me());
+        let epoch = g.mls.epoch();
         let mut cut = Vec::new();
         for r in g.mls.cut() {
             let mut kept = r.clone();
@@ -74,7 +65,7 @@ impl State {
                 let Some(record) = self.record_at(gid, &r.key.0, r.joined, kept.seq + 1)? else { break };
                 let Some((_, sealing)) = record.sealing.as_ref().filter(|(sealed, _)| *sealed == epoch) else { break };
                 let chained = record.header.prev.as_ref().map(|(id, _)| id) == (kept.seq > 0).then_some(&kept.id);
-                if !chained || (r.key.0 == me && self.unheld(gid, &record, removing)?) {
+                if !chained || !self.all_active_entitled_hold(gid, &r.key.0, r.joined, &record, removing)? {
                     break;
                 }
                 kept = core::claim(gid, &sealing.0)?;
@@ -84,28 +75,52 @@ impl State {
         Ok(cut)
     }
 
-    /// When the fetch an update waits on ends, while it waits for what `fetchable` lists.
-    fn fetch_wait(&mut self, gid: &[u8], now: u64) -> Result<Option<u64>> {
-        let live = self.fetchable(gid)?;
-        let g = self.group_mut(gid)?;
-        if g.fetch.is_none() && !live.is_empty() {
-            g.fetch = Some((live.clone(), now));
-        }
-        Ok(g.fetch.as_ref().filter(|(fixed, since)| waits(fixed, *since, &live, now)).map(|(_, since)| since + HEAR))
-    }
-
     /// Drops what the group kept past H: delivered messages (but this session's own that no cut kept), commit entries,
-    /// invites, earlier logs, and memberships that ended with nothing left here.
+    /// invites, expired `node/invite_sk/*` and `node/admitting/*` records, earlier logs, and ended memberships.
+    /// Rule 3: NEVER sets `g.summary_dirty`.
     fn expire(&mut self, gid: &[u8]) -> Result<()> {
+        let now_corrected = corrected();
         let before = now().saturating_sub(days(self.group(gid)?.mls.settings().carry));
         self.drop_earlier(gid, before)?;
         let g = self.group_mut(gid)?;
         g.rec.invites.retain(|rule| rule.expires >= before);
+
+        // Scrub expired inviter-only `node/invite_sk/<gid>/<hash>` entries.
+        let expired_sks: Vec<[u8; 32]> = self
+            .invite_sks
+            .iter()
+            .filter(|((g, _), sk)| g == gid && now_corrected >= sk.expires)
+            .map(|((_, h), _)| *h)
+            .collect();
+        if !expired_sks.is_empty() {
+            for hash in expired_sks {
+                self.invite_sks.remove(&(gid.to_vec(), hash));
+                self.provider.delete(&invite_sk_key(gid, &hash))?;
+            }
+            self.scrub = true;
+            self.carrier_out.push(CarrierOp::SyncSubscriptions);
+        }
+
+        // Scrub expired `node/admitting/<gid>/*` entries.
+        let adm_prefix = admitting_prefix(gid);
+        for (key, val) in self.provider.list_prefix(&adm_prefix)? {
+            if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
+                && now_corrected >= pending.expires
+            {
+                self.provider.delete(&key)?;
+                self.scrub = true;
+            }
+        }
+
         let g = self.group(gid)?;
-        // A record of an Add stays while its member is in the group, while its invite admits, and for H, so that
-        // an invite told late finds itself used.
         let members: Vec<Vec<u8>> = g.mls.members().into_iter().map(|m| m.key).collect();
-        let usable: Vec<Bytes> = g.rec.invites.iter().filter(|rule| rule.expires > corrected()).map(|rule| rule.hash.clone()).collect();
+        let usable: Vec<Bytes> = g
+            .rec
+            .invites
+            .iter()
+            .filter(|rule| rule.expires > now_corrected)
+            .map(|rule| rule.hash.clone())
+            .collect();
         let keep = |added: &lmk_core::group::Added| {
             added.at >= before || members.contains(&added.member.0) || usable.contains(&added.invite)
         };
@@ -137,7 +152,6 @@ impl State {
                     author.servable.remove(h.seq);
                     author.sealed.remove(&h.seq);
                 }
-                g.changed = true;
                 self.unstore(gid, &record)?;
                 self.scrub = true;
             }
@@ -145,7 +159,13 @@ impl State {
         let rec = &mut self.group_mut(gid)?.rec;
         rec.first = first;
         let keep = rec.keep.clone();
-        rec.authors.retain(|a| !a.ended || a.ended_at >= before || !a.servable.is_empty() || a.held != a.delivered || keep.iter().any(|k| k.key == a.key && k.joined == a.joined));
+        rec.authors.retain(|a| {
+            !a.ended
+                || a.ended_at >= before
+                || !a.servable.is_empty()
+                || a.held != a.delivered
+                || keep.iter().any(|k| k.key == a.key && k.joined == a.joined)
+        });
         self.save(gid)
     }
 }
@@ -159,30 +179,31 @@ fn subgroup_departed(st: &State, g: &G) -> Vec<u32> {
     g.mls.members().into_iter().filter(|m| m.key != me && !parent_keys.contains(&m.key)).map(|m| m.index).collect()
 }
 
-/// What a pass commits on the group as it stands, if anything: the Removes due, which a session that is no admin may
-/// commit, and this session's update.
+/// What a pass commits on the group as it stands, if anything: the Removes due, and this session's update.
 fn due(st: &State, g: &G) -> Result<Option<Change>> {
     let gid = g.mls.id();
     let me = st.me();
     let admin = g.mls.admin(me);
-    let cut = st.cut_for(gid, &[])?;
     let mut change = Change::default();
-    let members = g.mls.members();
-    for m in members.iter().filter(|m| m.key != me) {
-        let kept = |seq: &u64| cut.iter().any(|r| r.key.0 == m.key && r.seq >= *seq);
-        match g.left(&m.key).filter(|(seq, _)| kept(seq)) {
-            Some((_, sig)) if admin || g.mls.left(&m.key, &sig.0) => {
-                change.remove.push(m.index);
-                change.left.push(sig.clone());
-            }
-            _ => {}
-        }
-    }
     if admin {
         for index in subgroup_departed(st, g) {
             if !change.remove.contains(&index) {
                 change.remove.push(index);
             }
+        }
+    }
+    let cut = st.cut_for(gid, &change.remove)?;
+    let members = g.mls.members();
+    for m in members.iter().filter(|m| m.key != me) {
+        let kept = |seq: &u64| cut.iter().any(|r| r.key.0 == m.key && r.seq >= *seq);
+        match g.left(&m.key).filter(|(seq, _)| kept(seq)) {
+            Some((_, sig)) if admin || g.mls.left(&m.key, &sig.0) => {
+                if !change.remove.contains(&m.index) {
+                    change.remove.push(m.index);
+                }
+                change.left.push(sig.clone());
+            }
+            _ => {}
         }
     }
     let Some(own) = members.iter().find(|m| m.index == g.mls.own_index()) else { return Ok(None) };
@@ -221,12 +242,11 @@ impl Inner {
     }
 
     async fn pass(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
-        // The log read again says whether it is still gone, and the group is left then.
         let (log, at) = {
             let st = self.lock();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
             let log = &st.logs[&g.rec.log.0];
-            (g.rec.log.0.clone(), log.lapsed.map_or(log.stale_at(), |(since, _)| since + WAIT))
+            (g.rec.log.0.clone(), log.lapsed.map_or(log.stale_at(), |(since, _)| since + LAPSE_WAIT))
         };
         if now() < at {
             self.time(gid, at);
@@ -244,7 +264,7 @@ impl Inner {
                 self.time(gid, at);
             }
         }
-        let (commit, next) = {
+        let (commit_kind, next_at) = {
             let mut st = self.lock();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
             if !g.mls.active() || !st.at_head(gid) || g.waiting {
@@ -254,8 +274,6 @@ impl Inner {
                 self.gone(&mut st, gid, None);
                 return Ok(());
             }
-            // Subgroup level-triggered cascade: exit locally if the parent is gone or a member left the parent and we
-            // cannot keep a >=2-member subgroup as admin.
             if let Some(sub) = g.mls.settings().subgroup {
                 let parent_ok = st.groups.get(&sub.parent.0).is_some_and(|p| p.mls.active());
                 let departed = subgroup_departed(&st, g);
@@ -286,7 +304,6 @@ impl Inner {
             if behind && tick >= g.rec.presented + PRESENT {
                 self.send(&mut st, gid, &serde_json::to_value(Control::Present)?, None, None)?;
             }
-            // Sole-member subgroup ages out once nothing has been delivered for `carry` days.
             let mut sole_expire = u64::MAX;
             let g = st.group(gid)?;
             if g.mls.settings().subgroup.is_some() && g.mls.members().len() == 1 {
@@ -307,27 +324,24 @@ impl Inner {
             }
             let g = st.group(gid)?;
             let present = if g.rec.present < g.mls.epoch() { g.rec.presented + PRESENT } else { u64::MAX };
-            let next = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }.min(present).min(sole_expire);
+            let next_at = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }.min(present).min(sole_expire);
             let pending = due(&st, g)?;
-            // A pass that removes commits at once.
-            let removing = pending.as_ref().is_some_and(|change| !change.remove.is_empty());
-            let fetch = if pending.is_some() && !removing { st.fetch_wait(gid, tick)? } else { None };
-            let next = match fetch {
-                Some(until) => (now() + BLOCKED).min(until),
-                None => next,
-            };
-            (pending.is_some() && fetch.is_none(), next)
+            let commit_kind = pending.map(|change| !change.remove.is_empty());
+            (commit_kind, next_at)
         };
-        self.time(gid, next);
-        if !commit {
+        self.time(gid, next_at);
+        let Some(removing) = commit_kind else {
             return Ok(());
+        };
+        // Before a scheduled update commit (not a removal), run 1 bounded current-epoch pull (`<= 5 s`).
+        if !removing {
+            self.carrier.pull_current(self, gid, UPDATE_PULL_TIMEOUT).await;
         }
         self.commit(gid, due).await?;
         Ok(())
     }
 
-    /// Commits this session's update at once, as a joiner does to merge its leaf, which its Add left unmerged, into the
-    /// tree: what it costs each later commit then grows with the log of the group's size, not with its size.
+    /// Commits this session's update at once, as a joiner does to merge its leaf into the tree.
     pub(crate) async fn merge(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
         self.commit(gid, due).await.map(drop)
     }
@@ -359,15 +373,11 @@ impl Inner {
     }
 }
 
-/// Whether an update waits on its fetch: while `live`, the seqs connected members list that it lacks, still holds any of
-/// `fixed`, those it listed when it first waited in this epoch `since`, for at most `HEAR`.
-fn waits(fixed: &[Seqs], since: u64, live: &[Seqs], now: u64) -> bool {
-    now < since + HEAR && live.iter().any(|want| fixed.iter().any(|f| f.key == want.key && f.joined == want.joined && !f.seqs.intersection(&want.seqs).is_empty()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestNet;
+    use lmk_proto::peer::Seqs;
     use lmk_proto::ranges::Ranges;
 
     fn seqs(key: &[u8], joined: u64, seqs: &[u64]) -> Seqs {
@@ -376,29 +386,25 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn expiry_passes_own_unkept_messages_and_starts_at_the_first_still_held() {
-        use crate::{Config, INVITE_VALID, Node};
+        use crate::{INVITE_VALID, Node};
         use lmk_core::provider::SqliteProvider;
-        use lmk_proto::group::{PROTOCOL, Settings, UPDATE};
         use serde_json::json;
 
-        let relay = lmk_testing::relay().await;
-        let mut nodes = Vec::new();
-        for _ in 0..2 {
-            let config = Config { home: relay.domain.clone(), post: relay.post(), ca: relay.ca(), device: ed25519_dalek::SigningKey::from_bytes(&[9; 32]) };
-            nodes.push(Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap().0);
-        }
-        let (alice, bob) = (&nodes[0], &nodes[1]);
-        let settings = Settings { protocol: PROTOCOL, carry: 7, update: UPDATE, membership: relay.service.clone(), admins: vec![], admitted: vec![], subgroup: None };
-        let gid = alice.create(settings).unwrap();
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
         bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         let own = alice.send(&gid.0, &json!({ "type": "message", "content": "unkept" }), None).await.unwrap();
         let old = bob.send(&gid.0, &json!({ "type": "message", "content": "old" }), None).await.unwrap();
         let recent = bob.send(&gid.0, &json!({ "type": "message", "content": "recent" }), None).await.unwrap();
-        n0_future::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while alice.message(&gid.0, &recent.0).unwrap().is_none() {
                 sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         {
             let mut st = alice.inner.lock();
             let messages = st.messages(&gid.0).unwrap();
@@ -416,11 +422,12 @@ mod tests {
             assert!(st.record(&gid.0, &own.0).unwrap().unwrap().plaintext.is_some());
             let recent_index = st.message(&gid.0, &recent.0).unwrap().unwrap().index;
             let old_seq = st.record(&gid.0, &old.0).unwrap().unwrap().header.seq;
-            st.group_mut(&gid.0).unwrap().changed = false;
+            st.group_mut(&gid.0).unwrap().summary_dirty = false;
             st.expire(&gid.0).unwrap();
             assert!(st.record(&gid.0, &old.0).unwrap().is_none(), "an unkept message holds up no later expiry");
             let g = st.group(&gid.0).unwrap();
-            assert!(g.changed && !g.current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
+            // Rule 3: expire() NEVER sets summary_dirty.
+            assert!(!g.summary_dirty && !g.current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
             assert!(st.message(&gid.0, &own.0).unwrap().is_some());
             assert!(st.message(&gid.0, &recent.0).unwrap().is_some());
             assert_eq!(st.group(&gid.0).unwrap().rec.first, first);
@@ -439,25 +446,21 @@ mod tests {
             assert_eq!(st.group(&gid.0).unwrap().rec.first, recent_index + 1);
             assert!(st.messages(&gid.0).unwrap().is_empty());
         }
-        for node in nodes {
-            node.shutdown().await.unwrap();
-        }
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_pass_is_timed_again_after_retry() {
-        use crate::{Config, Event, Node};
+        use crate::{Event, Node};
         use lmk_core::provider::SqliteProvider;
-        use lmk_proto::group::{PROTOCOL, Settings, UPDATE};
 
-        let relay = lmk_testing::relay().await;
-        let config = Config { home: relay.domain.clone(), post: relay.post(), ca: relay.ca(), device: ed25519_dalek::SigningKey::from_bytes(&[9; 32]) };
-        let (alice, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap();
+        let net = TestNet::new();
+        let (alice, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap();
         for task in alice.inner.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
-        let settings = Settings { protocol: PROTOCOL, carry: 7, update: UPDATE, membership: relay.service.clone(), admins: vec![], admitted: vec![], subgroup: None };
-        let gid = alice.create(settings).unwrap();
+        let gid = alice.create(net.settings()).unwrap();
         {
             let mut st = alice.inner.lock();
             let g = st.group_mut(&gid.0).unwrap();
@@ -476,7 +479,7 @@ mod tests {
                 st.save(&gid.0).unwrap();
             }
             alice.inner.duties(&gid.0);
-            let warn = n0_future::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+            let warn = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
             assert!(matches!(&warn, Event::Warning { group: Some(group), text } if *group == gid && text.starts_with("rate:")), "{warn:?}");
             let due = alice.inner.timers.lock().unwrap().get(&gid.0).copied();
             assert!(due.is_some_and(|due| due.abs_diff(now() + RETRY) < 5_000), "lost={lost}: {due:?}");
@@ -487,25 +490,19 @@ mod tests {
         alice.shutdown().await.unwrap();
     }
 
-    /// The pass for when a group's log turns stale, by its service's clock, is timed by this session's own clock, which
-    /// timers run on: with the service's a day behind, a day later than by this session's, not at a moment when a read
-    /// would still find the log alive.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_pass_for_a_log_turning_stale_is_timed_by_the_sessions_own_clock() {
-        use crate::{Config, Node};
+        use crate::Node;
         use lmk_core::provider::SqliteProvider;
         use lmk_proto::clock::heard;
-        use lmk_proto::group::{PROTOCOL, Settings, UPDATE};
         use lmk_proto::membership::STALE;
 
-        let relay = lmk_testing::relay().await;
-        let config = Config { home: relay.domain.clone(), post: relay.post(), ca: relay.ca(), device: ed25519_dalek::SigningKey::from_bytes(&[9; 32]) };
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap().0;
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
         for task in alice.inner.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
-        let settings = Settings { protocol: PROTOCOL, carry: 7, update: UPDATE, membership: relay.service.clone(), admins: vec![], admitted: vec![], subgroup: None };
-        let gid = alice.create(settings).unwrap();
+        let gid = alice.create(net.settings()).unwrap();
         heard(now(), now(), now() - days(1));
         alice.inner.pass(&gid.0).await.unwrap();
         let stale = {
@@ -516,14 +513,6 @@ mod tests {
         let due = alice.inner.timers.lock().unwrap().get(&gid.0).copied();
         assert!(due.is_some_and(|due| due.abs_diff(stale + days(1)) < 5_000), "{due:?}, stale at {stale} by the service's clock");
         alice.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn an_update_waits_for_what_was_listed_when_it_first_waited_for_at_most_hear() {
-        let fixed = [seqs(b"a", 0, &[3, 4])];
-        assert!(waits(&fixed, 1_000, &[seqs(b"a", 0, &[4]), seqs(b"b", 0, &[9])], 5_000), "seq 4 still lacking");
-        assert!(!waits(&fixed, 1_000, &[seqs(b"b", 0, &[9])], 5_000), "nothing fixed is still lacking");
-        assert!(!waits(&fixed, 1_000, &[seqs(b"a", 0, &[3])], 1_000 + HEAR), "HEAR is up");
     }
 
     #[test]

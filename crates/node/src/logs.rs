@@ -1,30 +1,30 @@
-//! The logs this session follows: each group's log of its current epoch, of its commits and held messages' entries, and
-//! the earlier epochs' logs it still reads. A capability names each at its membership service, which keeps it under the
-//! reference `head::reference` derives from it, the log's id here. Each is read from its service, chained, held entry by
-//! entry, shown to peers by its newest signed head and caught up from them, and handed to its group once held. A
-//! session asks a service about its logs on pinned sends, as it commits, and when a normal send's in-memory verification
-//! of the current log is missing or older than `REFRESH_TTL`: online members bring it the rest.
+//! The logs this session follows: each group's log of its current epoch, of its commits, and the earlier epochs' logs
+//! it still keeps. A capability names each at its membership service, which keeps it under the reference
+//! `head::reference` derives from it, the log's id here. Each is read from its service, chained, held entry by entry,
+//! and handed to its group once held.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use lmk_core::provider::SqliteProvider;
 use lmk_membership::client::{Post, ServeClient};
 use lmk_membership::{Contradiction, Expired, Frontier, Refused, Unsupported, WrongDirectory};
-use lmk_net::peers::WAIT;
 use lmk_proto::Bytes;
+use lmk_proto::clock::corrected;
 use lmk_proto::group::Service;
 use lmk_proto::head::{self, Head};
 use lmk_proto::membership::STALE;
-use lmk_proto::clock::corrected;
-use n0_future::time::{Duration, Instant, timeout};
 use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, timeout};
 
 use crate::{Inner, SendError, State, Work, get, hex, put};
 
 pub(crate) const NOT_FOLLOWED: &str = "this session does not follow that log";
+/// Membership-service log-lapse grace period (120 s).
+pub(crate) const LAPSE_WAIT: u64 = 120_000;
 
 /// How long a send waits for the service: chat works while it is down.
 const SEND_WAIT: Duration = Duration::from_secs(5);
@@ -37,9 +37,7 @@ pub(crate) enum Check {
     /// Ordinary send: reuse a direct service observation of the current log within `REFRESH_TTL` while not stale,
     /// lapsed, or behind locally held entries; fail open within `STALE` if unreachable.
     Cached,
-    /// Rare membership check (e.g. subgroup setup): always ask `/heads`, fail open within `STALE` if unreachable.
-    BestEffort,
-    /// Pinned send (`--only` / `dm`): always ask `/heads` and fail closed (`SendError::Unverified`) if unreachable.
+    /// Pinned send (`--only`): always ask `/heads` and fail closed (`SendError::Unverified`) if unreachable.
     Strict,
 }
 
@@ -90,8 +88,7 @@ pub(crate) struct Log {
     pub service: Service,
     /// The newest head held, which covers every entry held; none before the first.
     pub head: Option<Head>,
-    /// When it was last read from its service, or the time of the newest head a peer's entries ended at, in
-    /// milliseconds.
+    /// When it was last read from its service, in milliseconds.
     pub at: u64,
     /// When this session began to follow it, in milliseconds.
     pub since: u64,
@@ -199,14 +196,23 @@ impl State {
     }
 
     /// Records an in-memory monotonic timestamp of a direct service observation confirming `id`, unless `id` is lapsed,
-    /// contradicted, or behind a newer signed head.
+    /// contradicted, or behind a newer signed head. Also resets the group's unbatched `/heads` safety timer when `id`
+    /// is the group's current log.
     pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) {
-        if let Some(log) = self.logs.get_mut(id)
+        let group = if let Some(log) = self.logs.get_mut(id)
             && !log.contradicted
             && !log.behind_seen()
             && log.lapsed.is_none()
         {
             log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
+            Some(log.group.0.clone())
+        } else {
+            None
+        };
+        if let Some(gid) = group
+            && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
+        {
+            self.reset_heads_timer(&gid);
         }
     }
 
@@ -241,11 +247,6 @@ impl State {
             return Ok(Some(head::start(&authority(&self.log(id)?.service)?, id.try_into()?)));
         }
         Ok(self.provider.get(&entry_key(id, position))?.map(|held| held[..32].try_into().unwrap()))
-    }
-
-    /// The entries held after position `after`.
-    pub(crate) fn entries(&self, id: &[u8], after: u64) -> Vec<Bytes> {
-        (after + 1..).map_while(|position| self.entry(id, position).ok()?.map(Bytes)).collect()
     }
 
     /// The capability that names a log at its service, from the MLS state of the epoch the log is of, while the group is
@@ -300,18 +301,11 @@ impl State {
         }
         Ok(())
     }
-
 }
 
 impl Inner {
     /// Checks the group's current log against its membership service according to `check` and returns the id of the
     /// log cleared for sending.
-    ///
-    /// For `Check::Cached`, reuses an in-memory service verification within `REFRESH_TTL` while the log is neither
-    /// stale nor lapsed; if locally held commits have not been applied yet, waits via `caught_up`. For
-    /// `Check::BestEffort` and `Check::Strict`, always queries `/heads`; `Check::Strict` fails closed with
-    /// `SendError::Unverified` if the service does not answer, while non-strict modes fail open within `STALE` only
-    /// when the log is not known lapsed and has no unapplied held commits.
     pub(crate) async fn refresh(self: &Arc<Self>, gid: &[u8], check: Check) -> Result<Cleared> {
         loop {
             let (id, service, capability, cache_hit, at_head) = {
@@ -400,9 +394,6 @@ impl Inner {
                                 self.contradicted(&mut st, &id, &contradiction, "this session");
                                 return Err(contradiction.into());
                             }
-                            // Any longer checkpoint already recorded before this request began proves rollback;
-                            // an overlapping shorter response merely raced with an append, but if it is ahead of
-                            // `held` we still retain it as a checkpoint before catching up.
                             if let Some(seen) = st
                                 .log(&id)?
                                 .seen_heads
@@ -554,7 +545,6 @@ impl Inner {
                     return Err(contradiction.into());
                 }
                 if st.logs.get(id).is_some_and(|log| log.seen_heads.range(above).next().is_some()) {
-                    // This empty read started before every longer checkpoint was recorded; retry for the newer entries.
                     continue;
                 }
             }
@@ -584,9 +574,9 @@ impl Inner {
         }
     }
 
-    /// Holds entries of a log that follow position `after` and end at `head`, a head its service signed, from the
-    /// service or a peer: the new ones, if they chain on to this session's copy; a head that contradicts it is
-    /// reported. Hands the new ones to the group, while it is the group's current log.
+    /// Holds entries of a log that follow position `after` and end at `head`, a head its service signed:
+    /// the new ones, if they chain on to this session's copy; a head that contradicts it is reported.
+    /// Hands the new ones to the group, while it is the group's current log.
     pub(crate) fn take_entries(&self, st: &mut State, id: &[u8], after: u64, entries: Vec<Bytes>, head: Head) -> Result<()> {
         let length = st.log(id)?.length();
         if after > length {
@@ -606,7 +596,6 @@ impl Inner {
             self.contradicted(st, id, &Contradiction { ours, theirs: head }, "this session");
             return Ok(());
         }
-        // Verify every retained checkpoint covered by `head` before writing entries or advancing the group.
         let checkpoints: Vec<(u64, Head)> = st
             .log(id)?
             .seen_heads
@@ -646,10 +635,9 @@ impl Inner {
         Ok(())
     }
 
-    /// The service let a log go, as it answered. A group's current log that stays gone for `WAIT`, with no entry of it
-    /// brought meanwhile, is left once it is found gone again, as it is read again then: the commit that moves the group
-    /// on is in it, and no member can read it.
-    fn lapse(&self, st: &mut State, id: &[u8]) -> Result<()> {
+    /// The service let a log go, as it answered. A group's current log that stays gone for `LAPSE_WAIT`, with no entry
+    /// of it brought meanwhile, is left once it is found gone again.
+    pub(crate) fn lapse(&self, st: &mut State, id: &[u8]) -> Result<()> {
         let now = crate::now();
         let log = st.logs.get_mut(id).context(NOT_FOLLOWED)?;
         log.verified = None;
@@ -666,7 +654,7 @@ impl Inner {
         if !st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id) {
             return Ok(());
         }
-        if now >= since + WAIT {
+        if now >= since + LAPSE_WAIT {
             self.work.send(Work::Gone(group)).ok();
         } else if since == now {
             self.work.send(Work::Duties(group)).ok();

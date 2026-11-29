@@ -1,46 +1,40 @@
-//! The node's public API, but for admission (`admission`) and the peers' summaries (`peering`).
+//! The node's public API, but for admission (`admission`) and the carrier summaries/presence (`carrier`).
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use iroh::RelayUrl;
 use lmk_core::group::{Change, Group};
 use lmk_membership::Expired;
-use lmk_net::Net;
-use lmk_proto::directory::relay_url;
-use lmk_proto::group::{Control, Settings};
 use lmk_proto::Bytes;
+use lmk_proto::group::{Control, Settings};
 use serde_json::Value;
 
 use crate::logs::Check;
 use crate::{G, Leave, Member, Message, Node, Rec, Seen, SendError, State, Work, now};
 
 /// What a member that is no admin is told as it asks what only admins do.
-const NOT_ADMIN: &str = "this session is no admin of the group: only its admins (`admins` lists them) remove members, and change its admins and admitted devices";
+const NOT_ADMIN: &str = "this session is no admin of the group: only its admins (`admins` lists them) remove members, and change its admins, admitted devices, and carrier";
 
 impl Node {
-    /// Stops the peers and every task, and closes the provider.
+    /// Stops all carrier and background tasks, zeroizes in-memory keys, and closes the provider.
     pub async fn shutdown(&self) -> Result<()> {
         for task in self.inner.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
-        self.inner.net().shutdown().await?;
+        self.inner.carrier.shutdown();
         // Not a step (`lock`), which commits when it ends: after the close.
-        self.inner.state.lock().unwrap().provider.close()
+        let mut st = self.inner.state.lock().unwrap();
+        for g in st.groups.values_mut() {
+            g.epochs.clear();
+        }
+        st.invite_sks.clear();
+        st.pending_joins.clear();
+        st.provider.close()
     }
 
     /// This session's key: its MLS signature key.
     pub fn key(&self) -> Bytes {
         Bytes(self.inner.lock().session.key().to_vec())
-    }
-
-    pub fn net(&self) -> &Net {
-        self.inner.net()
-    }
-
-    /// This session's iroh key and the relay it lives on.
-    pub fn address(&self) -> ([u8; 32], RelayUrl) {
-        (*self.inner.net().id().as_bytes(), relay_url(&self.inner.home).parse().expect("parsed as the node started"))
     }
 
     pub fn groups(&self) -> Vec<Bytes> {
@@ -59,21 +53,24 @@ impl Node {
         self.inner.lock().members(gid)
     }
 
-    /// Each member, with when it was last known online: none for this session, and for a member no one it heard from
-    /// knew online.
+    /// Each member, with when it was last passively seen (`max(at)` across verified `Summary`, opened `HeldInline`,
+    /// `Intro`, and applied `Commit` `by`): none for this session, and for a member not yet observed.
     pub fn presence(&self, gid: &[u8]) -> Result<Vec<(Member, Option<Seen>)>> {
-        let mut st = self.inner.lock();
-        let now = st.tick();
-        let presence = st.peers.presence(&Bytes(gid.to_vec()), now);
-        let seen = |m: &Member| <[u8; 32]>::try_from(m.iroh.0.as_slice()).ok().and_then(|key| presence.get(&key)).map(|&(at, connected)| Seen { at, connected });
-        Ok(st.members(gid)?.into_iter().map(|m| (m.clone(), seen(&m))).collect())
-    }
-
-    /// The members this session is connected to now: above seven members, only some of those online.
-    pub fn connected(&self, gid: &[u8]) -> Result<Vec<Member>> {
-        let connected = self.inner.net().connected();
-        let members = self.members(gid)?;
-        Ok(members.into_iter().filter(|m| connected.iter().any(|peer| peer.as_bytes()[..] == m.iroh.0[..])).collect())
+        let st = self.inner.lock();
+        let me = st.me();
+        let g = st.group(gid)?;
+        let members = st.members(gid)?;
+        Ok(members
+            .into_iter()
+            .map(|m| {
+                let seen = if m.key.0 == me {
+                    None
+                } else {
+                    g.rec.last_seen.get(&m.key).map(|&at| Seen { at, connected: false })
+                };
+                (m, seen)
+            })
+            .collect())
     }
 
     /// A new group with this session its only member.
@@ -93,8 +90,8 @@ impl Node {
         Ok(self.inner.lock().group(gid)?.mls.admin(key))
     }
 
-    /// Changes the group's admins and admitted devices as `edit` does, in one commit, as an admin. Returns whether it
-    /// committed: not once they are as `edit` leaves them.
+    /// Changes the group's admins, admitted devices, or carrier as `edit` does, in one commit, as an admin. Returns
+    /// whether it committed: not once they are as `edit` leaves them.
     pub async fn change_settings(&self, gid: &[u8], edit: impl Fn(&mut Settings)) -> Result<bool> {
         self.ensure_admin(gid)?;
         let change = |_: &State, g: &G| {
@@ -144,7 +141,7 @@ impl Node {
         Ok(self.inner.lock().group(gid)?.left(key).is_some())
     }
 
-    /// Sets what this session says of itself to the group, signed, for its neighbours to pass on.
+    /// Sets what this session says of itself to the group, signed, and uploads it to the group's current carrier tag.
     pub fn set_intro(&self, gid: &[u8], text: Option<String>) -> Result<()> {
         self.inner.lock().introduce(gid, text)
     }
@@ -207,13 +204,7 @@ impl Node {
         Ok(ended)
     }
 
-    /// Sends a held payload, a reply to the delivered message `reply_to` if given. When this session has not verified
-    /// the group's current log with the membership service within `REFRESH_TTL` (or the log is stale or lapsed), the
-    /// node first asks the service, waiting at most 5 seconds for its answer, and catches up if it moved or if locally
-    /// held commits are waiting to apply. Then it seals the payload to the members as of then, keeps it, delivers it to
-    /// this session and pushes it to the members online, and seals it again in each epoch until a cut keeps it. Answers
-    /// its id. Fails with `SendError` when this session sends faster than members take, the message is too large, or
-    /// the service let the log go.
+    /// Sends a held payload, a reply to the delivered message `reply_to` if given.
     pub async fn send(&self, gid: &[u8], payload: &Value, reply_to: Option<&[u8]>) -> Result<Bytes> {
         self.send_pinned(gid, payload, reply_to, None).await
     }
@@ -258,7 +249,7 @@ impl Node {
         self.inner.lock().messages(gid)
     }
 
-    /// Replaces a held message's payload, as when its text is forgotten; it is still served to members as ciphertext.
+    /// Replaces a held message's payload, as when its text is forgotten; it is still kept as ciphertext.
     pub fn redact(&self, gid: &[u8], id: &[u8], payload: Value) -> Result<()> {
         let mut st = self.inner.lock();
         let Some(mut record) = st.record(gid, id)? else { return Ok(()) };

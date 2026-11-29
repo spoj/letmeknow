@@ -1,23 +1,53 @@
 //! Changing a group: commits built on its current epoch, retried until one wins (`commit`), and leaving the group
-//! behind.
+//! behind with an atomic SQLite prefix scrub.
 
 use anyhow::{Context, Result, bail, ensure};
 use lmk_core::group::Change;
 use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
 
-use crate::held::delivered_key;
-use crate::{Event, G, Inner, Leave, Member, State, Work, get, reading, rec_key};
+use crate::admission::{PendingAdmission, admitting_key, admitting_prefix};
+use crate::carrier::{
+    CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix, unopened_prefix,
+};
+use crate::{Event, G, Inner, Leave, Member, State, Work, get, rec_key};
 
 const COMMIT_TRIES: u32 = 5;
+
+/// Wraps an MLS `Group::commit()` validation rejection so callers (e.g. `admission.rs`) can distinguish definitive
+/// MLS commit validation failures from transient network / membership-service errors.
+#[derive(Debug)]
+pub(crate) struct CommitRejected(pub(crate) anyhow::Error);
+
+impl std::fmt::Display for CommitRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for CommitRejected {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 impl Inner {
     /// Commits a change built on the group's current epoch, with the cut this session can make, posts its entry to the
     /// epoch's log, and reads the log until it is known whether it won its epoch; if another commit won, builds it
-    /// again. Returns the epoch it ended; none once the change has no effect (`None`), and it commits nothing. An entry
-    /// posted before, which the log may or may not have taken, as when the service's answer was lost, is posted again
-    /// first: only a refusal that will not pass drops it.
+    /// again. Returns the epoch it ended; none once the change has no effect (`None`), and it commits nothing.
     pub(crate) async fn commit(&self, gid: &[u8], change: impl Fn(&State, &G) -> Result<Option<Change>>) -> Result<Option<u64>> {
+        self.commit_with(gid, change, None::<fn(&mut State, u64) -> Result<()>>).await
+    }
+
+    /// Like [`Self::commit`], additionally executing an optional pre-`append` hook `on_staged(st, epoch)` inside the
+    /// SAME SQLite `Step` transaction that stages `g.mls.commit()` (used to persist `PendingAdmission` atomically
+    /// before `append()`).
+    pub(crate) async fn commit_with(
+        &self,
+        gid: &[u8],
+        change: impl Fn(&State, &G) -> Result<Option<Change>>,
+        on_staged: Option<impl Fn(&mut State, u64) -> Result<()>>,
+    ) -> Result<Option<u64>> {
         let lock = self.committing.lock().unwrap().entry(gid.to_vec()).or_default().clone();
         let _committing = lock.lock().await;
         let mut built = None;
@@ -35,7 +65,14 @@ impl Inner {
                         let Some(mut change) = change(st, g)? else { return Ok(None) };
                         change.cut = st.cut_for(gid, &change.remove)?;
                         let g = st.groups.get_mut(gid).unwrap();
-                        let commit = g.mls.commit(&st.provider, &st.session, change)?;
+                        let commit = g.mls.commit(&st.provider, &st.session, change).map_err(CommitRejected)?;
+                        if let Some(hook) = &on_staged
+                            && let Err(err) = hook(st, epoch)
+                        {
+                            // Never leave a staged MLS Add persisted without its pre-append PendingAdmission.
+                            let _ = st.groups.get_mut(gid).unwrap().mls.cancel(&st.provider);
+                            return Err(err);
+                        }
                         built = Some(commit.entry.clone());
                         (commit.entry, false, service, capability, epoch)
                     }
@@ -49,6 +86,12 @@ impl Inner {
                     let mut st = self.lock();
                     let st = &mut *st;
                     st.groups.get_mut(gid).context("left the group")?.mls.cancel(&st.provider)?;
+                    // On permanent refusal, delete any pre-append PendingAdmission for this epoch.
+                    let key = admitting_key(gid, epoch);
+                    if get::<PendingAdmission>(&st.provider, &key)?.is_some() {
+                        st.provider.delete(&key)?;
+                        st.scrub = true;
+                    }
                     return Err(error);
                 }
                 Err(error) => tracing::debug!("appending a commit, which the log may show: {error:#}"),
@@ -84,6 +127,8 @@ impl Inner {
         let mut read = Vec::new();
         loop {
             let advanced = self.advanced.notified();
+            tokio::pin!(advanced);
+            advanced.as_mut().enable();
             let (log, at_head) = {
                 let st = self.lock();
                 let g = st.group(gid)?;
@@ -101,39 +146,44 @@ impl Inner {
         }
     }
 
-    /// Leaves a group behind: its state and records go.
+    /// Leaves a group behind in ONE atomic SQLite transaction: all MLS, log, record, carrier, admitting, invite_sk,
+    /// and matching joining keys are purged via prefix deletes, `scrub` is set, and `CarrierManager` aborts/zeroizes
+    /// all tasks for `gid`.
     pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         for log in st.group_logs(gid) {
             st.drop_log(&log)?;
         }
-        let rec = &st.group(gid)?.rec;
-        let (authors, commits, delivered) = (rec.authors.clone(), rec.commits.clone(), rec.first.max(1)..=rec.index);
-        for index in delivered {
-            if let Some(id) = get::<Bytes>(&st.provider, &delivered_key(gid, index))?
-                && let Some(record) = st.record(gid, &id.0)?
-            {
-                st.unstore(gid, &record)?;
-            }
+        // Atomic prefix purge of all message/seq/delivered/commit/carrier/admitting/invite_sk state for `gid`.
+        st.provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
+        st.provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
+        st.provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
+        st.provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
+        st.provider.delete_prefix(&epoch_prefix(gid))?;
+        st.provider.delete_prefix(&cursor_prefix(gid))?;
+        st.provider.delete_prefix(&summary_prefix(gid))?;
+        st.provider.delete_prefix(&unopened_prefix(gid))?;
+        st.provider.delete_prefix(&admitting_prefix(gid))?;
+        st.provider.delete_prefix(&invite_sk_prefix(gid))?;
+        st.invite_sks.retain(|(g, _), _| g != gid);
+        // Also cancel & scrub any `node/joining/*` entries matching `gid`.
+        let matching_joins: Vec<[u8; 32]> = st
+            .pending_joins
+            .iter()
+            .filter(|(_, p)| p.group.as_slice() == gid)
+            .map(|(h, _)| *h)
+            .collect();
+        for hash in matching_joins {
+            st.cancel_pending_join(&hash)?;
         }
-        for author in authors {
-            for seq in author.held.iter() {
-                if let Some(record) = st.record_at(gid, &author.key.0, author.joined, seq)? {
-                    st.unstore(gid, &record)?;
-                }
-            }
-        }
-        for (epoch, _) in commits {
-            st.provider.delete(&reading::commit_key(gid, epoch))?;
-        }
-        st.forget_heard(gid)?;
+
         let g = st.groups.remove(gid).context("this session is not in that group")?;
-        st.peers.forget(&Bytes(gid.to_vec()));
-        st.gate = true;
         st.provider.delete(&rec_key(gid))?;
         self.committing.lock().unwrap().remove(gid);
+        self.timers.lock().unwrap().remove(gid);
         g.mls.delete(&st.provider)?;
         st.save_groups()?;
         st.scrub = true;
+        st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
         self.advanced.notify_waiters();
         Ok(())
     }

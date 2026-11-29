@@ -1,24 +1,29 @@
-//! Reading a group's logs of commits strictly in order, each epoch's from the commit that moved the group to it, its
-//! entries after that epoch's first valid commit passed over. A commit deletes the keys of the epoch before the current
-//! one, whose messages the last commit kept: before it applies, this session waits for those it lacks as
-//! `Peers::wait` decides, whatever the commit's age, and what it still lacks then is lost to it. A commit held within
-//! `HEAR` of the one before it applying shares that one's wait, the time between them not counted: the commits this
-//! session missed while away, which arrive in a run, wait once.
-//! Applying a commit moves the cuts: what they kept, and the memberships that ended and began; the same step tells who
-//! joined and left, or forgets the group if it removed this session.
+//! Reading a group's logs of commits strictly in order, each epoch's from the commit that moved the group to it.
+//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a strictly non-blocking async `EvictPull`
+//! (with bounded offline wait: `<= 30 s` on carrier change or self-removal, `<= 60 s` otherwise; `0 ms` skip if the
+//! ending epoch is `> 8 d` old). Applying a commit moves cuts, derives and persists new-epoch carrier keys while
+//! evicting and zeroizing `e - 1`, publishes `EpochMoved` and `SfJoinResponse::Admitted` ONLY when `applied.own`, and
+//! suppresses background watch/reseal/summary/duties while `!st.at_head(gid)`.
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
-use lmk_net::peers::HEAR;
 use lmk_proto::Bytes;
-use lmk_proto::peer::{Admitted, Frame, Seqs};
+use lmk_proto::clock::corrected;
+use lmk_proto::peer::{Admitted, Seqs};
 use lmk_proto::ranges::Ranges;
+use lmk_proto::sf::SF_TTL_SECS;
 
+use crate::admission::admitting_key;
+use crate::carrier::{CarrierOp, EvictTarget};
 use crate::held::Author;
-use crate::{Event, Inner, Lost, LostOf, Member, Out, State, Work, put};
+use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put};
 
-/// How many of a group's last logs a commit tells the connected members it removes.
-pub(crate) const TOLD: usize = 8;
+/// Extra margin beyond the dropbox's 7-day TTL before skipping `EvictPull` on stale offline runs (8 days total).
+const EVICT_TTL_SKIP_MS: u64 = (SF_TTL_SECS + 86_400) * 1000;
+/// Bounded offline wait when a commit mutates `Settings.carrier` or removes this session (`30 s`).
+pub(crate) const EVICT_WAIT_FAST_MS: u64 = 30_000;
+/// Bounded offline wait on normal commits (`60 s`).
+pub(crate) const EVICT_WAIT_NORMAL_MS: u64 = 60_000;
 
 /// The answer to the Add that ended an epoch, which its committer keeps for H for a joiner whose answer was lost.
 pub(crate) fn commit_key(gid: &[u8], epoch: u64) -> Vec<u8> {
@@ -32,6 +37,7 @@ mod tests;
 impl Inner {
     /// Reads the stored entries of a group's log this session has not judged yet, in order.
     pub(crate) fn advance(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        let mut did_advance = false;
         while let Some(g) = st.groups.get(gid)
             && g.mls.active()
             && g.rec.position < st.held_to(gid)?
@@ -41,10 +47,17 @@ impl Inner {
             if !self.judge(st, gid, position, &entry)? {
                 break;
             }
+            did_advance = true;
         }
         if st.groups.contains_key(gid) {
             st.save(gid)?;
             if st.at_head(gid) {
+                if did_advance && st.group(gid)?.mls.active() {
+                    self.reseal(st, gid)?;
+                    let _ = st.enqueue_unheld_uploads(gid);
+                    st.enqueue_own_intro(gid)?;
+                }
+                st.carrier_out.push(CarrierOp::SyncSubscriptions);
                 self.work.send(Work::Duties(gid.to_vec())).ok();
             }
         }
@@ -52,7 +65,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Judges and applies the entry at the next position; false if it waits, or the group is gone from this session.
+    /// Judges and applies the entry at the next position; false if it waits on `EvictPull`, or the group is gone.
     fn judge(&self, st: &mut State, gid: &[u8], position: u64, entry: &[u8]) -> Result<bool> {
         let g = st.groups.get_mut(gid).unwrap();
         match g.mls.judge(&st.provider, entry)? {
@@ -63,57 +76,226 @@ impl Inner {
                 self.work.send(Work::Gone(gid.to_vec())).ok();
                 return Ok(false);
             }
-            Verdict::Commit { removes } => return self.apply(st, gid, position, entry, removes),
+            Verdict::Commit { removes, carrier_changed } => {
+                return self.apply(st, gid, position, entry, removes, carrier_changed);
+            }
         }
         st.group_mut(gid)?.rec.position = position;
         Ok(true)
     }
 
-    /// Whether the commit at `position` may apply now: while this session lacks messages the last commit kept, which it
-    /// deletes the keys of, it waits as `Peers::wait` decides, asking for them meanwhile.
-    fn cleared(&self, st: &mut State, gid: &[u8], position: u64) -> Result<bool> {
+    /// Strictly non-blocking `EvictPull` gate inside a synchronous `Step`.
+    ///
+    /// - Skips immediately (`Ok(true)`) if `e == 0 && !removes`, or `prev_epoch_ended_at` is `> 8 d` old, or
+    ///   `evict_pulled` already covers all target epochs (`{e-1}` normal; `{e-1, e}` on `removes`).
+    /// - Enforces bounded offline wait (`<= 30 s` on `carrier_changed || removes`; `<= 60 s` otherwise) so failover
+    ///   commits and security removals never deadlock.
+    /// - Otherwise emits `CarrierOp::EvictPull` (using each target epoch's snapshotted `carrier_urls`) and returns
+    ///   `Ok(false)` without blocking `MutexGuard<State>`.
+    pub(crate) fn cleared(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        position: u64,
+        removes: bool,
+        carrier_changed: bool,
+    ) -> Result<bool> {
         let now = st.tick();
-        let g = st.group_mut(gid)?;
-        let read = match g.reading {
-            Some((read, at, _)) if at == position => read,
-            Some((read, _, applied)) if now < applied + HEAR => read + (now - applied),
-            _ => now,
-        };
-        g.waiting = true;
-        let prior = g.mls.epoch().saturating_sub(1);
-        // What waits past the window stays while this waits, as the lowest seqs may yet come: it goes as the commit applies.
+        let epoch = st.group(gid)?.mls.epoch();
+        if epoch == 0 && !removes {
+            let g = st.group_mut(gid)?;
+            g.waiting = false;
+            g.evict_wait_since = None;
+            g.evict_in_flight = None;
+            return Ok(true);
+        }
+        let prior = epoch.saturating_sub(1);
+        // Open any already-buffered unopened ciphertexts within window before checking lacking/evict status.
         self.open_all(st, gid, prior, false)?;
         self.deliver_ready(st, gid)?;
-        st.refresh(gid);
-        let lacking = st.group(gid)?.lacking();
-        let waiting = st.peers.wait(&Bytes(gid.to_vec()), &lacking, read, now);
-        if waiting {
-            tracing::debug!("waiting at position {position} for {} memberships' kept messages", lacking.len());
+
+        let g = st.group(gid)?;
+        let candidate_epochs: Vec<u64> = if removes {
+            if epoch == 0 { vec![0] } else { vec![epoch - 1, epoch] }
+        } else {
+            vec![epoch - 1]
+        };
+
+        let stale_prior = g.rec.prev_epoch_ended_at > 0
+            && corrected().saturating_sub(g.rec.prev_epoch_ended_at) > EVICT_TTL_SKIP_MS;
+
+        let mut targets = Vec::new();
+        for ep in candidate_epochs {
+            if ep < epoch && stale_prior {
+                continue;
+            }
+            if g.evict_pulled.contains(&ep) {
+                continue;
+            }
+            if let Some(ec) = g.epochs.get(&ep)
+                && !ec.carrier_urls.is_empty()
+            {
+                targets.push(EvictTarget {
+                    epoch: ep,
+                    tag: ec.keys.tag,
+                    outer_aead_key: ec.keys.outer_aead_key,
+                    carrier_urls: ec.carrier_urls.clone(),
+                });
+            }
         }
+
+        if targets.is_empty() {
+            let g = st.group_mut(gid)?;
+            g.waiting = false;
+            g.evict_wait_since = None;
+            g.evict_in_flight = None;
+            return Ok(true);
+        }
+
+        let limit = if carrier_changed || removes {
+            EVICT_WAIT_FAST_MS
+        } else {
+            EVICT_WAIT_NORMAL_MS
+        };
         let g = st.group_mut(gid)?;
-        (g.waiting, g.reading) = (waiting, Some((read, position, now)));
-        Ok(!waiting)
+        let since = *g.evict_wait_since.get_or_insert(now);
+        g.evict_wait_limit = limit;
+        if now.saturating_sub(since) >= limit {
+            tracing::debug!(
+                "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}); proceeding"
+            );
+            g.waiting = false;
+            g.evict_wait_since = None;
+            g.evict_wait_limit = 0;
+            g.evict_in_flight = None;
+            return Ok(true);
+        }
+
+        g.waiting = true;
+        if g.evict_in_flight != Some(position) {
+            g.evict_in_flight = Some(position);
+            st.carrier_out.push(CarrierOp::EvictPull {
+                gid: gid.to_vec(),
+                position,
+                targets,
+            });
+        }
+        Ok(false)
     }
 
-    /// Applies the commit at `position`, unless it waits (`cleared`); false if it waits, or removed this session.
-    fn apply(&self, st: &mut State, gid: &[u8], position: u64, entry: &[u8], removes: bool) -> Result<bool> {
-        if !self.cleared(st, gid, position)? {
+    /// Applies the commit at `position`, unless it waits on async `EvictPull`; false if it waits or removed this session.
+    fn apply(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        position: u64,
+        entry: &[u8],
+        removes: bool,
+        carrier_changed: bool,
+    ) -> Result<bool> {
+        if !self.cleared(st, gid, position, removes, carrier_changed)? {
             return Ok(false);
         }
         let now = st.tick();
         let ending = st.group(gid)?.mls.epoch();
-        self.open_all(st, gid, ending.saturating_sub(1), true)?;
+        let ending_log_id = st.group(gid)?.rec.log.0.clone();
+        let ending_head = st.logs.get(&ending_log_id).and_then(|l| l.head.clone());
+
+        // Non-destructive pre-savepoint pass: open any in-window unopened items and deliver ready messages,
+        // and snapshot `lacking` / `Event::Lost` WITHOUT mutating `g.rec` or `st.events` or dropping rows yet.
+        self.open_all(st, gid, ending.saturating_sub(1), false)?;
         if removes {
-            self.open_all(st, gid, ending, true)?;
+            self.open_all(st, gid, ending, false)?;
         }
-        self.lose(st, gid)?;
+        self.deliver_ready(st, gid)?;
+        st.save(gid)?;
+        let lacking = st.group(gid)?.lacking();
+        let lost_event = (!lacking.is_empty()).then(|| {
+            let messages: Vec<LostOf> = lacking
+                .iter()
+                .map(|lost| LostOf {
+                    from: st.member_by_key(gid, &lost.key.0),
+                    joined: lost.joined,
+                    seqs: lost.seqs.iter().collect(),
+                    ids: Vec::new(),
+                })
+                .collect();
+            let member = st.member_by_key(gid, st.me());
+            Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages })
+        });
+
+        // Wrap `mls.apply` + `ensure_epoch_keys` (and pruning `< e-1`) inside a SQLite savepoint so `Step::drop`
+        // can NEVER commit a half-applied epoch if key derivation or storage fails.
+        st.provider.savepoint()?;
+        let applied_res = (|| -> Result<(Vec<u8>, core::Applied)> {
+            let (inner, applied) = {
+                let g = st.groups.get_mut(gid).unwrap();
+                let inner = g.mls.open_entry(&st.provider, entry)?;
+                let applied = g.mls.apply(&st.provider, entry)?;
+                (inner, applied)
+            };
+            if !applied.gone {
+                st.ensure_epoch_keys(gid)?;
+            }
+            Ok((inner, applied))
+        })();
+        let (inner, mut applied) = match applied_res {
+            Ok(pair) => {
+                st.provider.release()?;
+                pair
+            }
+            Err(err) => {
+                let _ = st.provider.rollback_to();
+                if let Ok(reloaded) = core::Group::load(&st.provider, gid) {
+                    if let Some(g) = st.groups.get_mut(gid) {
+                        g.mls = reloaded;
+                    }
+                    let _ = st.load_epoch_keys(gid);
+                }
+                return Err(err);
+            }
+        };
+
+        let current = st.group(gid)?.mls.epoch();
+        // Destructive cleanup deferred until AFTER savepoint release: drop out-of-window unopened rows of evicted
+        // epochs (`sealed < current - 1`, or all on `gone`) and apply deferred `lose()` mutations.
+        let evicted_claims: Vec<_> = st
+            .group(gid)?
+            .unopened_meta
+            .iter()
+            .filter(|&(_, &(sealed, _))| applied.gone || sealed < current.saturating_sub(1))
+            .map(|(claim, _)| claim.clone())
+            .collect();
+        for claim in evicted_claims {
+            st.drop_unopened(gid, &claim)?;
+        }
+        if !lacking.is_empty() {
+            let g = st.group_mut(gid)?;
+            for Seqs { key, joined, seqs } in &lacking {
+                let author = g.author_mut(&key.0, *joined).context("an author")?;
+                author.lost = author.lost.union(seqs);
+            }
+            // Rule 3: lose() NEVER sets g.summary_dirty.
+            g.rec.lost.extend(lacking);
+            if let Some(ev) = lost_event {
+                st.events.push(ev);
+            }
+        }
+
         let g = st.groups.get_mut(gid).unwrap();
-        let inner = g.mls.open_entry(&st.provider, entry)?;
-        let mut applied = g.mls.apply(&st.provider, entry)?;
-        let current = g.mls.epoch();
-        g.fetch = None;
-        g.changed = true;
+        // Rule 3: apply() NEVER sets g.summary_dirty.
+        g.waiting = false;
+        g.evict_in_flight = None;
+        g.evict_wait_since = None;
+        g.evict_wait_limit = 0;
+        g.evict_pulled.retain(|&ep| ep >= ending);
+        g.rec.prev_epoch_ended_at = ending_head.as_ref().map_or_else(corrected, |h| h.time);
+
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
+        let me = st.me().to_vec();
+        st.group_mut(gid)?.note_seen(&me, &by.key.0, now);
+
+        let g = st.group_mut(gid)?;
         if !applied.added.is_empty() || !applied.removed.is_empty() {
             g.rec.stirred = true;
         }
@@ -123,44 +305,51 @@ impl Inner {
                 (g.rec.updated, g.rec.stirred) = (now, false);
             }
         }
-        if let Some(core::Admission { welcome, cut, sig }) = applied.admission.take() {
-            put(&st.provider, &commit_key(gid, ending), &Admitted { commit: Bytes(inner), welcome: Bytes(welcome), cut, sig: Bytes(sig) })?;
+
+        // Durable crash-safe `#16.` admission: ONLY publish SfJoinResponse::Admitted when `applied.own && admission.is_some()`.
+        // Whenever `!applied.own` (lost race) or no admission, delete any orphaned `node/admitting/<gid>/<ending_be>`.
+        if applied.own
+            && let Some(core::Admission { welcome, cut, sig }) = applied.admission.take()
+        {
+            let admitted = Admitted { commit: Bytes(inner), welcome: Bytes(welcome), cut, sig: Bytes(sig) };
+            put(&st.provider, &commit_key(gid, ending), &admitted)?;
             st.group_mut(gid)?.rec.commits.push((ending, now));
+            st.on_admission_applied(gid, ending, &admitted)?;
+        } else {
+            let adm_key = admitting_key(gid, ending);
+            if st.provider.get(&adm_key)?.is_some() {
+                st.provider.delete(&adm_key)?;
+                st.scrub = true;
+            }
         }
+
+        // Verified `EpochMoved`: persisted & emitted using `ending`'s snapshotted carrier_urls (retained in `g.epochs`).
+        if applied.own
+            && let Some(head) = ending_head
+        {
+            st.group_mut(gid)?.rec.pending_epoch_moved = Some((ending, head));
+            st.enqueue_pending_epoch_moved(gid)?;
+        }
+
         self.cuts(st, gid, &applied, ending)?;
         self.deliver_ready(st, gid)?;
         if applied.own {
             st.present(gid)?;
         }
         st.scrub = true;
-        st.gate = true;
+
         let core::Applied { added, removed, gone, .. } = applied;
         for member in &removed {
             st.unhear(gid, &member.key)?;
-        }
-        // The members it removed that are connected are told at once, by the group's last logs, as one may be a commit or
-        // two behind: it keeps those of logs it does not follow yet, and takes them once it does.
-        let mut logs: Vec<(u64, Vec<u8>)> = st.group_logs(gid).into_iter().filter_map(|id| Some((st.logs.get(&id)?.since, id))).collect();
-        logs.sort();
-        let told = logs.len().saturating_sub(TOLD);
-        let frames: Vec<Frame> = logs[told..].iter().filter_map(|(_, id)| {
-            let head = st.logs.get(id)?.head.clone()?;
-            Some(Frame::Entries { log: Bytes(id.clone()), entries: st.entries(id, 0), head })
-        }).collect();
-        for peer in removed.iter().filter_map(|member| crate::endpoint_id(&member.leaf.key.0)).filter(|peer| st.peers.is_connected(peer.as_bytes())) {
-            for frame in &frames {
-                st.out.push(Out::Frame { peer, frame: frame.clone() });
-            }
         }
         st.group_mut(gid)?.rec.position = position;
         if gone {
             self.gone(st, gid, Some(by));
             return Ok(false);
         }
-        let next = st.next_log(gid, position)?;
-        st.refresh(gid);
-        // Once `Peers` knows the joiners, whose early summaries it takes, and before the early messages of the new epoch.
-        st.reverify(gid)?;
+
+        st.next_log(gid, position)?;
+
         let group = Bytes(gid.to_vec());
         for member in &added {
             st.events.push(Event::Joined { group: group.clone(), member: Member::from(member), by: by.clone() });
@@ -175,44 +364,11 @@ impl Inner {
                 }
             }
         }
-        let g = st.group_mut(gid)?;
-        let (early, later): (Vec<_>, Vec<_>) = std::mem::take(&mut g.early).into_iter().partition(|(_, ciphertext)| core::claim(gid, ciphertext).is_ok_and(|claim| claim.sealed == current));
-        g.early = later;
-        for (peer, ciphertext) in early {
-            self.take(st, gid, Some(peer), vec![ciphertext], true)?;
-        }
-        let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut st.early_entries).into_iter().partition(|(_, log, _, _)| log.0 == next);
-        st.early_entries = later;
-        for (peer, log, entries, head) in ready {
-            if self.vouched(st, &head, &peer) {
-                self.take_entries(st, &log.0, head.length.saturating_sub(entries.len() as u64), entries, head)?;
-            }
-        }
         Ok(true)
     }
 
-    /// What this session lacks of what the last commit kept is lost to it, as the next commit applies.
-    fn lose(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        let lacking = st.group(gid)?.lacking();
-        if lacking.is_empty() {
-            return Ok(());
-        }
-        let g = st.group_mut(gid)?;
-        for Seqs { key, joined, seqs } in &lacking {
-            let author = g.author_mut(&key.0, *joined).context("an author")?;
-            author.lost = author.lost.union(seqs);
-        }
-        g.changed = true;
-        g.rec.lost.extend(lacking.iter().cloned());
-        let messages = lacking.iter().map(|lost| LostOf { from: st.member_by_key(gid, &lost.key.0), joined: lost.joined, seqs: lost.seqs.iter().collect(), ids: Vec::new() });
-        let member = st.member_by_key(gid, st.me());
-        st.events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages: messages.collect() }));
-        Ok(())
-    }
-
     /// Moves the memberships as an applied commit says: each cut, what it kept above this session's baselines to hold
-    /// before the next commit, the kept sealings frozen, the memberships that ended (their messages past their final
-    /// cuts dropped, their leaves forgotten) and began.
+    /// before the next commit, the kept sealings frozen, the memberships that ended and began.
     fn cuts(&self, st: &mut State, gid: &[u8], applied: &core::Applied, ending: u64) -> Result<()> {
         let now = st.tick();
         let me = st.me().to_vec();
@@ -224,8 +380,6 @@ impl Inner {
             if g.author(&r.key.0, r.joined).is_none() {
                 g.rec.authors.push(Author::new(r.key.clone(), r.joined, 0));
             }
-            // A cut names only its last message's epoch; if an earlier one in it was sent before this session joined,
-            // opening the first sent since puts it behind `baseline`.
             if own.is_some_and(|own| r.epoch < own) {
                 g.before(&r.key.0, r.joined, r.seq);
             }

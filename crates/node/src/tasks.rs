@@ -1,71 +1,59 @@
 //! Starting a session and its background tasks: what steps produced goes out in order (`send_out`), the work the
 //! group logic hands on runs one item at a time (`drive`), and the session catches up as it starts (`resume`) and runs
-//! each group's duties.
+//! each group's duties, S&F carrier watchers, directory refresh, and unbatched `/heads` safety timer.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use iroh::{EndpointId, RelayUrl};
 use lmk_core::group::{Group, Session};
 use lmk_core::provider::SqliteProvider;
-use lmk_net::peers::Peers;
-use lmk_net::Net;
-use lmk_proto::directory::relay_url;
-use lmk_proto::group::{Device, LEAF, Leaf};
 use lmk_proto::Bytes;
-use n0_future::task::spawn;
+use lmk_proto::group::{Device, Leaf};
 use tokio::sync::mpsc;
 
-use crate::{Config, Event, G, Inner, Leave, Node, Out, Rec, State, Work, admission, get, hex, iroh_key, logs, now, rec_key};
+use crate::carrier::{CarrierManager, CarrierOp};
+use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
-    /// Opens the session in `provider`, creating it on first use, and starts its peers.
-    pub async fn start(provider: SqliteProvider, mut config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
-        let ca = std::mem::take(&mut config.ca);
-        let relay: RelayUrl = relay_url(&config.home).parse()?;
-        let endpoint = lmk_net::builder([relay]).secret_key(iroh_key(&provider)?).ca_tls_config(ca).bind().await?;
+    /// Opens the session in `provider`, creating it on first use, and starts its S&F carrier tasks.
+    pub async fn start(provider: SqliteProvider, config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let state = State::open(provider, &config.home, &config.device)?;
+        let state = State::open(provider, &config.device)?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
+        let carrier = Arc::new(CarrierManager::new(config.carriers));
         let inner = Arc::new(Inner {
             state: Mutex::new(state),
-            net: OnceLock::new(),
+            carrier,
             clients,
-            home: config.home.clone(),
+            resolve: config.resolve,
             events,
             work,
             outbox,
             committing: Mutex::default(),
             advanced: tokio::sync::Notify::new(),
             heard: tokio::sync::Notify::new(),
+            join_notify: tokio::sync::Notify::new(),
+            join_refusals: Mutex::default(),
+            admitting_inflight: Mutex::default(),
             poke: tokio::sync::Notify::new(),
             passing: Mutex::default(),
             timers: Mutex::default(),
             tasks: Mutex::default(),
             contradictions: Mutex::default(),
             warned: Mutex::default(),
-            subgroup_offers: Mutex::default(),
         });
-        let (net, net_events) = Net::spawn(endpoint, inner.clone(), Arc::new(admission::Admitter(inner.clone()))).await?;
-        inner.net.set(net).ok();
-        inner.run(net_events, work_rx, outbox_rx);
+        inner.run(work_rx, outbox_rx);
         Ok((Node { inner }, events_rx))
     }
 }
 
-/// Makes a new session in `provider`, living on the relay of `home`, which `Node::start` opens: answers its key. Its leaf
-/// names its iroh key, which signs the session's key.
-pub fn create(provider: &SqliteProvider, home: &str) -> Result<Bytes> {
-    let iroh = iroh_key(provider)?;
-    let leaf = |session: &[u8]| Leaf {
-        key: Bytes(iroh.public().as_bytes().to_vec()),
-        proof: Bytes(iroh.sign(&[LEAF, session].concat()).to_bytes().to_vec()),
-        home: home.into(),
-        device: None,
-    };
+/// Makes a new session in `provider`, which `Node::start` opens: answers its MLS session key.
+pub fn create(provider: &SqliteProvider) -> Result<Bytes> {
+    let leaf = |_: &[u8]| Leaf { device: None };
     Ok(Bytes(Session::create(provider, leaf)?.key().to_vec()))
 }
 
@@ -87,14 +75,14 @@ pub fn leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
 }
 
 impl State {
-    /// The session in `provider`, created on first use, with its leaf at `home`, certified by `device`; its logs and
-    /// groups.
-    fn open(provider: SqliteProvider, home: &str, device: &ed25519_dalek::SigningKey) -> Result<Self> {
+    /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
+    /// persisted epoch carrier keys, verified summaries, unopened queue metadata, invite secrets, and pending joins.
+    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey) -> Result<Self> {
         if provider.get(b"session")?.is_none() {
-            create(&provider, home)?;
+            create(&provider)?;
         }
         let mut session = Session::load(&provider)?;
-        let leaf = Leaf { home: home.into(), device: Some(Device::sign(device, session.key())), ..session.leaf.clone() };
+        let leaf = Leaf { device: Some(Device::sign(device, session.key())) };
         if session.leaf != leaf {
             session.set_leaf(&provider, leaf)?;
         }
@@ -105,27 +93,29 @@ impl State {
             let rec: Rec = get(&provider, &rec_key(&gid.0))?.context("a group without its record")?;
             groups.insert(gid.0, G::new(mls, rec));
         }
-        let peers = Peers::new(*iroh_key(&provider)?.public().as_bytes());
         let mut state = State {
             provider,
-            out: Vec::new(),
+            carrier_out: Vec::new(),
             scrub: false,
             events: Vec::new(),
             session,
             groups,
             logs,
-            peers,
-            gate: true,
+            dir_carriers: HashMap::new(),
+            invite_sks: BTreeMap::new(),
+            pending_joins: BTreeMap::new(),
             quiet: false,
-            early_hellos: Vec::new(),
-            joins: Vec::new(),
-            early_entries: Vec::new(),
             time: now(),
         };
-        for gid in state.groups.keys().cloned().collect::<Vec<_>>() {
-            state.refresh(&gid);
-            state.load_heard(&gid)?;
+        let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
+        for gid in gids {
+            state.load_epoch_keys(&gid)?;
+            state.ensure_epoch_keys(&gid)?;
+            state.load_summaries(&gid)?;
+            state.load_unopened_meta(&gid)?;
         }
+        state.load_invite_sks()?;
+        state.load_pending_joins()?;
         Ok(state)
     }
 }
@@ -134,21 +124,12 @@ impl Inner {
     /// Starts the tasks, opens the logs, and picks up where the session stopped: its groups it was removed from told.
     fn run(
         self: &Arc<Self>,
-        mut net_events: mpsc::Receiver<lmk_net::Event>,
         work: mpsc::UnboundedReceiver<Work>,
-        outbox: mpsc::UnboundedReceiver<(Vec<Out>, Vec<Event>)>,
+        outbox: mpsc::UnboundedReceiver<(Vec<CarrierOp>, Vec<Event>)>,
     ) {
-        let peering = self.clone();
-        self.spawn(async move {
-            while let Some(event) = net_events.recv().await {
-                peering.peer_event(event);
-            }
-        });
         self.spawn(self.clone().drive(work));
         self.spawn(self.clone().send_out(outbox));
         let st = self.lock();
-        // A session removed by a commit it applied but could not forget the group at is told so now. A group its log's
-        // reading dropped meanwhile is gone already.
         for (gid, g) in &st.groups {
             let work = if g.mls.active() { Work::Duties(gid.clone()) } else { Work::Gone(gid.clone()) };
             self.work.send(work).ok();
@@ -156,52 +137,79 @@ impl Inner {
         drop(st);
         self.spawn(self.clone().resume());
         self.spawn(self.clone().polling());
+        self.spawn(self.clone().directory_refresh_loop());
+        self.spawn(self.clone().heads_safety_loop());
     }
 
     /// Sends what steps produced, in order.
-    async fn send_out(self: Arc<Self>, mut outbox: mpsc::UnboundedReceiver<(Vec<Out>, Vec<Event>)>) {
-        while let Some((out, events)) = outbox.recv().await {
+    async fn send_out(self: Arc<Self>, mut outbox: mpsc::UnboundedReceiver<(Vec<CarrierOp>, Vec<Event>)>) {
+        while let Some((ops, events)) = outbox.recv().await {
             for event in events {
                 self.events.send(event).ok();
             }
-            for out in out {
-                let Some(net) = self.net.get() else { continue };
-                match out {
-                    Out::Frame { peer, frame } => drop(net.frame(peer, frame)),
-                    Out::Dial(peer) => self.dial(peer),
-                    Out::Close(peer) => net.close(peer),
-                }
+            for op in ops {
+                self.carrier.dispatch(&self, op);
             }
         }
     }
 
-    /// Catches up as this session starts: the entries it stored and had not applied, as while waiting before a commit.
+    /// Catches up as this session starts: resolves directories, applies stored logs, runs one unbatched `/heads` check
+    /// per active group (so commits missed while offline or after a dropbox wipe are discovered immediately), and
+    /// re-enqueues any durable unheld uploads, committed admissions, pending EpochMoved hints, and pending joins.
     async fn resume(self: Arc<Self>) {
+        self.refresh_directories().await;
         let gids: Vec<Vec<u8>> = self.lock().groups.keys().cloned().collect();
         for gid in &gids {
             if let Err(error) = self.advance(&mut self.lock(), gid) {
                 tracing::debug!("applying the stored log of {}: {error:#}", hex(gid));
             }
         }
-    }
-
-
-    /// Dials a member at the relay its leaves name, and tells `Peers` if that failed: a connection made goes to it as its
-    /// `Connected`, which ends the dial there.
-    fn dial(self: &Arc<Self>, peer: EndpointId) {
-        let relays = self.lock().relays_of(&peer);
-        let inner = self.clone();
-        spawn(async move {
-            if let Err(error) = inner.net().dial(peer, relays).await {
-                tracing::debug!("dialing {}: {error:#}", peer.fmt_short());
-                let mut st = inner.lock();
-                let now = st.tick();
-                st.peers.failed(peer.as_bytes(), now);
+        // One unbatched `/heads` check per active group on startup so offline nodes catch up even if `EpochMoved`
+        // was wiped or expired from the dropbox.
+        for gid in &gids {
+            self.check_group_head_once(gid).await;
+        }
+        // Scan durable state for startup recovery.
+        {
+            let mut st = self.lock();
+            let now_ms = st.tick();
+            let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
+            for gid in &gids {
+                if !st.groups.get(gid).is_some_and(|g| g.mls.active()) {
+                    continue;
+                }
+                if let Err(error) = st.enqueue_pending_epoch_moved(gid) {
+                    tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
+                }
+                if st.at_head(gid) {
+                    if let Err(error) = st.enqueue_unheld_uploads(gid) {
+                        tracing::debug!("resuming unheld uploads for {}: {error:#}", hex(gid));
+                    }
+                    if let Err(error) = st.maybe_mark_summary_dirty(gid, now_ms) {
+                        tracing::debug!("resuming pending summary for {}: {error:#}", hex(gid));
+                    }
+                }
             }
-        });
+            if let Err(error) = st.resume_committed_admissions() {
+                tracing::debug!("resuming committed admissions: {error:#}");
+            }
+            if let Err(error) = st.resume_pending_joins() {
+                tracing::debug!("resuming pending joins: {error:#}");
+            }
+            st.carrier_out.push(CarrierOp::SyncSubscriptions);
+        }
     }
 
-    /// Handles what the group logic and the peers hand on, one at a time.
+    /// Periodically refreshes `Directory.carriers` for domains used by `Carrier::Directory` groups.
+    async fn directory_refresh_loop(self: Arc<Self>) {
+        const DIR_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+        loop {
+            tokio::time::sleep(DIR_REFRESH_INTERVAL).await;
+            self.refresh_directories().await;
+        }
+    }
+
+    /// Handles what the group logic hands on, one at a time.
     async fn drive(self: Arc<Self>, mut work: mpsc::UnboundedReceiver<Work>) {
         while let Some(item) = work.recv().await {
             match item {
@@ -211,4 +219,3 @@ impl Inner {
         }
     }
 }
-
