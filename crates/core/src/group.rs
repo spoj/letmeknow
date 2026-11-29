@@ -84,6 +84,16 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
+/// Parses the clear framing and AAD `Ref` of a sealing WITHOUT checking its Ed25519 signature, returning `(ref, sealed_epoch)`.
+/// Used for O(1) pre-crypto filtering and bad-signature quota attribution before calling [`claim`].
+pub fn claim_unverified(sealing: &[u8]) -> Result<(Ref, u64)> {
+    let (bytes, _) = sealing.split_at(sealing.len().checked_sub(64).context("a sealing without its signature")?);
+    let MlsMessageBodyIn::PrivateMessage(message) = parse::<MlsMessageIn>(bytes)?.extract() else { bail!("not a private message") };
+    ensure!(message.content_type() == ContentType::Application, "not an application message");
+    let claim_ref: Ref = serde_json::from_slice(message.aad()).context("a held message's claim")?;
+    Ok((claim_ref, message.epoch().as_u64()))
+}
+
 /// Which message a sealing of the group `group` claims to be, as the clear framing of its MLS ciphertext shows it, with
 /// the epoch it was sealed in and the signature that follows the ciphertext, once that verifies by the key the claim
 /// names (`SEALING`): the cut entry the sealing proves. `open` checks the claim.

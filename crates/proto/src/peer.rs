@@ -78,7 +78,7 @@ pub struct Shown {
     pub capability: [u8; 32],
 }
 
-/// A signed summary, intro, or want: `body` its JSON, `sig` its member's signature over `<DOMAIN> ‖ body`.
+/// A signed summary or intro: `body` its JSON, `sig` its member's signature over `<DOMAIN> ‖ body`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
     pub body: Bytes,

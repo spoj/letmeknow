@@ -8,9 +8,9 @@ pub use crate::carrier::MAX_CARRIER_URLS;
 use crate::{Bytes, directory};
 
 pub const PROTOCOL: u32 = 16;
-/// Minimum and maximum values for `Settings.carry` (days).
+/// Minimum and maximum values for `Settings.carry` (days, bounded by the 7-day carrier TTL).
 pub const MIN_CARRY: u32 = 1;
-pub const MAX_CARRY: u32 = 30;
+pub const MAX_CARRY: u32 = 7;
 /// What a device's certificate of a session covers, before the session's key.
 pub const DEVICE: &[u8] = b"letmeknow device v1\0";
 /// What a member's leave covers, before the group's id and the epoch its membership began in.
@@ -142,20 +142,17 @@ pub enum Control {
     /// The sender asks to be removed: `sig` is its signature over `LEAVE ‖ group ‖ joined`, its membership's first epoch
     /// as 8 bytes, with which any member may commit its removal.
     Leave { sig: Bytes },
-    /// A shared invite the sender made, which any authorized member admits a joiner by once: its hash, over the group,
-    /// the sender's membership and what its secret gives (`Invited::new`), when it expires (milliseconds), and its
-    /// ephemeral 32-byte X25519 secret key (MLS-encrypted to members) for opening `SfJoinRequest` envelopes.
-    Invite { hash: Bytes, expires: u64, invite_sk: Bytes },
+    /// An invite the sender made, recorded for the group: its hash, over the group, the sender's membership and what
+    /// its secret gives (`Invited::new`), and when it expires (milliseconds).
+    Invite { hash: Bytes, expires: u64 },
     /// The sender gave up on these seqs: each author is told of its own.
     Lost { lost: Vec<crate::peer::Seqs> },
     /// The sender is in the epoch it sealed this in, as no commit or message of its own showed lately.
     Present,
-    /// A targeted `#16.` invite link offering a co-member entry into a subgroup of this group.
-    SubgroupOffer { subgroup: Bytes, link: String },
 }
 
 impl Control {
-    pub const TYPES: [&str; 5] = ["leave", "invite", "lost", "present", "subgroup_offer"];
+    pub const TYPES: [&str; 4] = ["leave", "invite", "lost", "present"];
 }
 
 /// A payload's `type`.
@@ -197,18 +194,8 @@ mod tests {
         let invite = serde_json::to_string(&Control::Invite {
             hash: Bytes(vec![1]),
             expires: 42,
-            invite_sk: Bytes(vec![2]),
         }).unwrap();
-        assert_eq!(invite, r#"{"type":"invite","hash":"AQ","expires":42,"invite_sk":"Ag"}"#);
-        let offer = serde_json::to_string(&Control::SubgroupOffer {
-            subgroup: Bytes(vec![3]),
-            link: "https://letmeknow.dev/i#16.x".into(),
-        }).unwrap();
-        assert_eq!(offer, r#"{"type":"subgroup_offer","subgroup":"Aw","link":"https://letmeknow.dev/i#16.x"}"#);
-        assert_eq!(serde_json::from_str::<Control>(&offer).unwrap(), Control::SubgroupOffer {
-            subgroup: Bytes(vec![3]),
-            link: "https://letmeknow.dev/i#16.x".into(),
-        });
+        assert_eq!(invite, r#"{"type":"invite","hash":"AQ","expires":42}"#);
         let message = ChatMessage { content: "hi".into(), to: vec![], urgent: false, attachment: None, sent_at: Some(5) };
         assert_eq!(serde_json::to_string(&message).unwrap(), r#"{"type":"message","content":"hi","sent_at":5}"#);
         let service = Service::Serve { key: Bytes(vec![1]), domain: "localhost:8443".into(), rest: Default::default() };

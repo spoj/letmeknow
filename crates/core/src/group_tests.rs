@@ -1704,9 +1704,9 @@ fn subgroup_settings_lock_roster_and_are_immutable() {
 #[test]
 fn settings_carrier_and_carry_bounds_are_enforced() {
     let mut w = World::new(&["A", "B"]);
-    // Invalid carry bounds (0 or > 30) are refused.
+    // Invalid carry bounds (0 or > MAX_CARRY = 7) are refused.
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 0, ..settings() }).is_err());
-    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 31, ..settings() }).is_err());
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 8, ..settings() }).is_err());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MIN_CARRY, ..settings() }).is_ok());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MAX_CARRY, ..settings() }).is_ok());
 

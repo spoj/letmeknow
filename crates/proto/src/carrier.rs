@@ -25,6 +25,10 @@ const BLOCKED_SUFFIXES: &[&str] = &[
     "corp",
     "intranet",
     "onion",
+    "test",
+    "invalid",
+    "home",
+    "alt",
 ];
 
 /// Layer 1 deterministic syntax validator for a carrier base URL (`https://<domain>`).
@@ -33,7 +37,8 @@ const BLOCKED_SUFFIXES: &[&str] = &[
 /// - `<= MAX_CARRIER_URL_LEN` (256) bytes
 /// - Canonical `https://<domain>` (no path, no trailing `/`, no userinfo, no query, no fragment)
 /// - `<domain>` passes [`directory::check_domain`] (lowercase LDH labels, optional canonical non-443 non-0 port, no IP literals)
-/// - Host suffix is not one of `.local`, `.internal`, `.arpa`, `.localdomain`, `.lan`, `.corp`, `.intranet`, `.onion`
+/// - Host suffix is not one of `.local`, `.internal`, `.arpa`, `.localdomain`, `.lan`, `.corp`, `.intranet`, `.onion`,
+///   `.test`, `.invalid`, `.home`, `.alt`
 ///
 /// Note: `localhost` / `localhost:<port>` is permitted at Layer 1 for deterministic consensus & local tests;
 /// Layer 2 (`lmk-carrier` `EgressPolicy`) blocks loopback egress unless explicitly opted in.
@@ -136,6 +141,10 @@ mod tests {
             "https://git.corp",
             "https://wiki.intranet",
             "https://abc123.onion",
+            "https://relay.test",
+            "https://relay.invalid",
+            "https://box.home",
+            "https://relay.alt",
             &too_long,
         ];
         for url in cases {

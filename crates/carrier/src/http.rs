@@ -123,6 +123,27 @@ pub fn parse_proxy_url(cli_or_env: Option<&str>) -> Result<Option<ProxyConfig>> 
         "proxy URL is missing a host"
     );
 
+    // Defense-in-depth: hyper-util parses proxy URLs via `http::Uri` and silently ignores
+    // inputs that `url::Url` accepts but `http::Uri` rejects (falling back to direct egress).
+    // Validate both the raw and normalized forms with `http::Uri` so we always fail closed.
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("proxy URL is not a valid HTTP URI"))?;
+    ensure!(
+        uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case(&scheme))
+            && uri.authority().is_some(),
+        "proxy URI must include scheme and authority"
+    );
+    let norm_uri: http::Uri = parsed
+        .as_str()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("normalized proxy URL is not a valid HTTP URI"))?;
+    ensure!(
+        norm_uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case(&scheme))
+            && norm_uri.authority().is_some(),
+        "normalized proxy URI must include scheme and authority"
+    );
+
     // Verify reqwest accepts the proxy URL as well so build_http_client cannot disagree.
     reqwest::Proxy::all(trimmed).context("proxy URL rejected by HTTP client")?;
 
@@ -527,7 +548,7 @@ mod tests {
         let err4 = parse_proxy_url(Some("socks4://127.0.0.1:9050")).unwrap_err().to_string();
         assert!(err4.contains("socks4a://"), "unexpected error: {err4}");
 
-        // Invalid / unsupported schemes and empty-host URLs MUST fail closed.
+        // Invalid / unsupported schemes, empty-host URLs, and url::Url-vs-http::Uri mismatches MUST fail closed.
         for bad in [
             "not a url",
             "ftp://127.0.0.1:21",
@@ -536,6 +557,10 @@ mod tests {
             "socks5h://",
             "socks5h:///path",
             "socks4a:///path",
+            "socks5h://proxy%20host:9050",
+            "http://127.0.0.1:8118/`bad`",
+            "http:8080",
+            "https:443",
         ] {
             assert!(parse_proxy_url(Some(bad)).is_err(), "expected rejection for {bad}");
         }

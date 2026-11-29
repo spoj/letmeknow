@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{Bytes, head::Head, peer::Seqs, random::random};
+use crate::{head::Head, random::random};
 
-// ── Domain separation strings (all 12 disjoint from existing `letmeknow ` strings) ──────────────────────────
+// ── Domain separation strings (all 11 disjoint from existing `letmeknow ` strings) ──────────────────────────
 
 /// MLS exporter label for per-epoch Plane 2 `CarrierKeys` IKM.
 pub const CARRIER_LABEL: &str = "letmeknow epoch carrier v1";
@@ -44,8 +44,6 @@ pub const SF_PUT_DOMAIN: &[u8] = b"letmeknow sf put v1\0";
 pub const SF_JOIN_REQ_DOMAIN: &[u8] = b"letmeknow sf join req v1\0";
 /// HKDF-SHA256 salt for invite `join_resp_tag` write key derivation.
 pub const SF_JOIN_RESP_DOMAIN: &[u8] = b"letmeknow sf join resp v1\0";
-/// Ed25519 signature domain prefix for `SfWant` repair requests.
-pub const SF_WANT_DOMAIN: &[u8] = b"letmeknow sf want v1\0";
 
 // ── HTTP `/sf/1/*` header & bound constants ─────────────────────────────────────────────────────────────────
 
@@ -101,8 +99,6 @@ pub const SF_KIND_EPOCH_MOVED: u8 = 4;
 pub const SF_KIND_JOIN_REQUEST: u8 = 5;
 /// Inner kind 6: JSON `Answer<peer::Admitted>`, invite `join_resp_tag`.
 pub const SF_KIND_JOIN_RESPONSE: u8 = 6;
-/// Inner kind 7: JSON `peer::Signed` over `SfWant` (`SF_WANT_DOMAIN`), group `tag_e` / `tag_{e-1}`.
-pub const SF_KIND_WANT: u8 = 7;
 
 /// Minimum wire bucket for a v1 envelope carrying `inner_len` bytes, or `None` if it exceeds the top bucket.
 pub fn canonical_bucket(inner_len: usize) -> Option<usize> {
@@ -610,18 +606,6 @@ pub struct EpochMoved {
     pub head: Head,
 }
 
-/// Post-wipe / eviction repair request (`SF_KIND_WANT`), carried inside `peer::Signed` signed with `SF_WANT_DOMAIN`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SfWant {
-    pub group: Bytes,
-    /// The requesting member's leaf signature key, and the epoch its membership began in.
-    pub member: Bytes,
-    pub joined: u64,
-    /// The epoch whose sealings are requested (`e` or `e - 1`).
-    pub epoch: u64,
-    pub wants: Vec<Seqs>,
-}
-
 /// Response carried inside `SF_KIND_JOIN_RESPONSE` on `join_resp_tag`.
 pub type SfJoinResponse = crate::Answer<crate::peer::Admitted>;
 
@@ -630,7 +614,6 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::ranges::Ranges;
 
     #[test]
     fn domain_separation_strings_are_distinct() {
@@ -646,7 +629,6 @@ mod tests {
             SF_PUT_DOMAIN,
             SF_JOIN_REQ_DOMAIN,
             SF_JOIN_RESP_DOMAIN,
-            SF_WANT_DOMAIN,
             crate::group::DEVICE,
             crate::group::LEAVE,
             crate::held::SEALING,
@@ -913,14 +895,5 @@ mod tests {
         let head = Head::sign(&sk, &[1; 32], 3, [2; 32], 1234);
         let moved = EpochMoved { epoch: 5, head };
         assert_eq!(serde_json::from_slice::<EpochMoved>(&serde_json::to_vec(&moved).unwrap()).unwrap(), moved);
-
-        let want = SfWant {
-            group: Bytes(vec![1; 16]),
-            member: Bytes(vec![2; 32]),
-            joined: 0,
-            epoch: 5,
-            wants: vec![Seqs { key: Bytes(vec![3; 32]), joined: 0, seqs: Ranges::from(vec![(1, 4)]) }],
-        };
-        assert_eq!(serde_json::from_slice::<SfWant>(&serde_json::to_vec(&want).unwrap()).unwrap(), want);
     }
 }

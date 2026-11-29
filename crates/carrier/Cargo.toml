@@ -9,6 +9,7 @@ lmk-proto.workspace = true
 anyhow.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
