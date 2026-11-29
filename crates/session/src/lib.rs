@@ -8,11 +8,15 @@ mod tests;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ed25519_dalek::SigningKey;
+use lmk_carrier::{
+    EgressPolicy, HttpTransport, ProxyConfig, build_tls_config_from_roots, check_carrier_url_egress,
+    parse_proxy_url, resolve_proxy_from_env, root_store_from_pem_path,
+};
 use lmk_core::provider::SqliteProvider;
-use lmk_membership::client::{Post, Resolve, https};
+use lmk_membership::client::{DIRECT_TIMEOUT, PROXIED_TIMEOUT, Post, Resolve, https_with_timeout};
 use lmk_node::Node;
 use lmk_proto::Bytes;
-use lmk_proto::directory::{Directory, MAX_BYTES, check_domain};
+use lmk_proto::directory::{Directory, MAX_BYTES, carrier_url, check_domain};
 use lmk_proto::group::Service;
 use lmk_proto::links::{DOMAIN, MEMBERSHIP_KEY};
 use n0_future::boxed::BoxFuture;
@@ -24,11 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// How long a fetched directory answers without another fetch, and how long a fetch of one may take.
+/// How long a fetched directory answers without another fetch.
 const FRESH: Duration = Duration::from_secs(10 * 60);
-const FETCH: Duration = Duration::from_secs(5);
-/// How long a connection to a service is kept idle: within the 150 seconds the service waits.
-const IDLE: Duration = Duration::from_secs(140);
 /// How long a domain whose last fetch failed, or is still under way, is not fetched again.
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -54,80 +55,139 @@ pub fn shown(member: &Value) -> String {
 }
 
 pub async fn serve(serve: cli::Serve) -> Result<()> {
-    let policy = serve.policy();
+    ensure!(serve.membership || serve.carrier, "at least one of --membership or --carrier must be enabled");
+    let membership = serve.membership.then(|| serve.policy());
+    let carrier = serve.carrier.then(|| serve.carrier_policy());
     let mut config = lmk_serve::ServeConfig::new(serve.domain, serve.state);
     config.https_port = serve.https_port;
     config.http_port = Some(serve.http_port);
-    config.qad_port = serve.qad_port;
-    config.policy = policy;
-    config.relay_rate_limit = std::num::NonZeroU32::new(serve.relay_kib_per_second << 10).expect("a parsed rate is at least 1 KiB");
+    config.membership = membership;
+    config.carrier = carrier;
+    config.advertise_carriers = serve.advertise_carrier;
     if let (Some(chain), Some(key)) = (serve.cert, serve.key) {
         config.certificate = lmk_serve::Certificate::Files { chain, key };
     }
-    let service = if serve.initialize { config.initialize()? } else { config.service()? };
-    if let Service::Serve { key, domain, .. } = service {
-        println!("membership: {domain}\nkey: {}", hex::encode(&key.0));
+    // Validate advertised carrier URLs before initializing or printing membership info.
+    config.advertised_carriers()?;
+    if serve.initialize {
+        let service = config.initialize()?;
+        if let Service::Serve { key, domain, .. } = service {
+            println!("membership: {domain}\nkey: {}", hex::encode(&key.0));
+        }
+        return Ok(());
     }
-    if serve.initialize { return Ok(()); }
+    if config.membership.is_some() {
+        let service = config.service()?;
+        if let Service::Serve { key, domain, .. } = service {
+            println!("membership: {domain}\nkey: {}", hex::encode(&key.0));
+        }
+    }
     lmk_serve::serve(config).await
 }
 
-/// The certificate authorities a session process trusts, the directories it resolves and how it posts to services.
+/// The network handles a session process uses: Plane 1 directory resolution and membership posting,
+/// and Plane 2 blind Store-and-Forward carrier factory.
+///
+/// Built from two independent [`HttpTransport`] instances so Plane 1 and Plane 2 never share
+/// connection pools and, when routed through a credential-less `socks5h://` or `socks4a://` proxy,
+/// present distinct random SOCKS usernames so Tor's `IsolateSOCKSAuth` routes them over separate
+/// circuits.
 #[derive(Clone)]
 pub struct Network {
-    pub ca: iroh::tls::CaTlsConfig,
     pub resolve: Resolve,
     pub post: Post,
+    pub carriers: lmk_node::CarrierFactory,
 }
 
 impl Network {
-    /// The network of the session at `home`, trusting `ca`.
-    pub fn new(home: &Path, ca: iroh::tls::CaTlsConfig) -> Result<Self> {
-        let tls = ca.client_config(Arc::new(rustls::crypto::ring::default_provider()))?;
-        let mut builder = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_idle_timeout(IDLE)
-            .timeout(FETCH);
-        if let Some(proxy) = proxy() {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
-        }
-        let http = builder.build()?;
+    /// Builds the session's Plane 1 and Plane 2 transports from environment (`LETMEKNOW_CA`,
+    /// `--proxy` / `LETMEKNOW_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY`) and `egress`.
+    /// Fails closed on any invalid or DNS-leaking proxy URL.
+    pub fn from_env(home: &Path, cli_proxy: Option<&str>, egress: EgressPolicy) -> Result<Self> {
+        let roots = roots()?;
+        let proxy = resolve_proxy_from_env(cli_proxy)?;
+        Self::with_roots(home, roots, egress, proxy.as_ref())
+    }
+
+    /// Builds the session's Plane 1 and Plane 2 transports from explicit trust anchors,
+    /// [`EgressPolicy`], and optional validated [`ProxyConfig`].
+    pub fn with_roots(
+        home: &Path,
+        roots: Arc<rustls::RootCertStore>,
+        egress: EgressPolicy,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self> {
+        let (p1_proxy, p2_proxy) = plane_proxies(proxy)?;
+        let p1_tls = build_tls_config_from_roots(roots.clone())?;
+        let p2_tls = build_tls_config_from_roots(roots)?;
+        let p1 = HttpTransport::new(p1_tls, egress, p1_proxy.as_ref())?;
+        let p2 = HttpTransport::new(p2_tls, egress, p2_proxy.as_ref())?;
+        let p1_timeout = if p1.is_proxied() { PROXIED_TIMEOUT } else { DIRECT_TIMEOUT };
+        let p1_egress = p1.egress();
         Ok(Network {
-            ca,
-            resolve: cached(home.join("directories"), fetch(http.clone())),
-            post: https(http),
+            resolve: cached(home.join("directories"), fetch(p1.client().clone(), p1_timeout, p1_egress)),
+            post: guarded_post(https_with_timeout(p1.client().clone(), p1_timeout), p1_egress),
+            carriers: lmk_node::http_carriers(p2.client().clone(), p2.egress()),
         })
     }
 }
 
-/// The certificate authorities a session process trusts: the built-in ones, and those in the PEM file `LETMEKNOW_CA`
-/// names, as a relay of one's own with a self-signed certificate needs.
-pub fn ca() -> Result<iroh::tls::CaTlsConfig> {
-    let mut ca = iroh::tls::CaTlsConfig::embedded();
-    if let Some(path) = std::env::var_os("LETMEKNOW_CA") {
-        use rustls_pki_types::{CertificateDer, pem::PemObject};
-        let roots: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_file_iter(&path)?.collect::<Result<_, _>>().context("reading LETMEKNOW_CA")?;
-        ca = ca.with_extra_roots(roots);
+/// The certificate authorities a session process trusts: `webpki-roots`, plus the PEM file
+/// `LETMEKNOW_CA` names if set (e.g. for a self-signed service certificate).
+pub fn roots() -> Result<Arc<rustls::RootCertStore>> {
+    let path = std::env::var_os("LETMEKNOW_CA").map(PathBuf::from);
+    root_store_from_pem_path(path.as_deref())
+}
+
+/// Derives separate Plane 1 and Plane 2 proxy configs from `proxy`.
+///
+/// When `proxy` is a credential-less `socks5h://` or `socks4a://` URL, injects two distinct random
+/// usernames (`lmk-p1-<hex>` and `lmk-p2-<hex>`) — plus a non-empty dummy password for `socks5h://`
+/// per RFC 1929 §2 — so Tor's default `IsolateSOCKSAuth` isolates Plane 1 (membership) and Plane 2
+/// (carrier) onto independent circuits.
+pub(crate) fn plane_proxies(proxy: Option<&ProxyConfig>) -> Result<(Option<ProxyConfig>, Option<ProxyConfig>)> {
+    let Some(proxy) = proxy else {
+        return Ok((None, None));
+    };
+    let parsed = url::Url::parse(proxy.as_str()).context("parsing validated proxy URL")?;
+    let is_socks = matches!(proxy.scheme(), "socks5h" | "socks4a");
+    if !is_socks || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Ok((Some(proxy.clone()), Some(proxy.clone())));
     }
-    Ok(ca)
+    let with_user = |plane: &str| -> Result<ProxyConfig> {
+        let mut copy = parsed.clone();
+        let nonce: [u8; 8] = rand::random();
+        let user = format!("lmk-{plane}-{}", hex::encode(nonce));
+        copy.set_username(&user)
+            .map_err(|_| anyhow!("failed to set SOCKS isolation username on proxy URL"))?;
+        if proxy.scheme() == "socks5h" {
+            copy.set_password(Some("x"))
+                .map_err(|_| anyhow!("failed to set SOCKS5 isolation password on proxy URL"))?;
+        }
+        parse_proxy_url(Some(copy.as_str()))?.context("isolated proxy URL is empty")
+    };
+    Ok((Some(with_user("p1")?), Some(with_user("p2")?)))
 }
 
-/// The proxy iroh uses: the first of HTTP_PROXY, http_proxy, HTTPS_PROXY and https_proxy that is a URL. NO_PROXY is ignored.
-fn proxy() -> Option<String> {
-    ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|url| reqwest::Url::parse(url).is_ok()))
+/// Enforces Layer 1 + Layer 2 egress checks on Plane 1 `Post` domains before any HTTP/proxy egress.
+fn guarded_post(post: Post, egress: EgressPolicy) -> Post {
+    Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> BoxFuture<Result<Vec<u8>>> {
+        let post = post.clone();
+        Box::pin(async move {
+            check_carrier_url_egress(&carrier_url(&domain), egress)?;
+            post(domain, route, body).await
+        })
+    })
 }
 
-/// Fetches a domain's directory over https, reading no more than a directory may be.
-fn fetch(http: reqwest::Client) -> Resolve {
+/// Fetches a domain's directory over https with an explicit per-request timeout and egress guard,
+/// reading no more than a directory may be.
+fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Resolve {
     Arc::new(move |domain: String| -> BoxFuture<Result<Directory>> {
         let http = http.clone();
         Box::pin(async move {
-            let mut response = http.get(Directory::url(&domain)).send().await?.error_for_status()?;
+            check_carrier_url_egress(&carrier_url(&domain), egress)?;
+            let mut response = http.get(Directory::url(&domain)).timeout(timeout).send().await?.error_for_status()?;
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await? {
                 body.extend_from_slice(&chunk);
@@ -241,7 +301,13 @@ pub async fn listen(
     cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
     let db = store::open(&config.dir.join("session.db"))?;
     let provider = SqliteProvider::open(&config.dir.join("session.db"))?;
-    let node_config = lmk_node::Config { home: config.membership.clone(), post: network.post.clone(), ca: network.ca.clone(), device };
+    let node_config = lmk_node::Config {
+        home: config.membership.clone(),
+        post: network.post.clone(),
+        resolve: network.resolve.clone(),
+        carriers: network.carriers.clone(),
+        device,
+    };
     let (node, events) = Node::start(provider, node_config).await?;
     let dir = config.dir.clone();
     let mut session = session::Session::open(config, db, node, held, membership).await?;
@@ -287,26 +353,26 @@ fn own_format(home: &Path) -> Result<()> {
     let format = home.join("format");
     let found = std::fs::read_to_string(&format).ok().map(|found| found.trim().to_owned());
     match found.as_deref() {
-        Some("15") => return Ok(()),
+        Some("16") => return Ok(()),
         None => {}
-        Some(newer) if newer.parse::<u32>().is_ok_and(|format| format > 15) => bail!(
+        Some(newer) if newer.parse::<u32>().is_ok_and(|format| format > 16) => bail!(
             "{home} holds state that a newer letmeknow wrote (format {newer}), which this one cannot read: run the newest release, `npx -y @letmeknow/cli@latest --home {home} listen`, or use another --home for this one",
             home = home.display()
         ),
         _ => bail!("{} holds the state of an earlier letmeknow, which this one cannot read: move it away, or use another --home", home.display()),
     }
     cli::private_dir(home)?;
-    cli::private_file(&format, b"15\n")
+    cli::private_file(&format, b"16\n")
 }
 
-/// Makes a new session in `home`, living on the relay of `membership`, in a directory named by its fingerprint.
-pub fn new_session(home: &Path, membership: &str) -> Result<PathBuf> {
+/// Makes a new session in `home`, in a directory named by its fingerprint.
+pub fn new_session(home: &Path) -> Result<PathBuf> {
     own_format(home)?;
     let sessions = home.join("sessions");
     cli::private_dir(&sessions)?;
     let new = sessions.join(format!(".new-{:08x}", rand::random::<u32>()));
     cli::private_dir(&new)?;
-    let key = lmk_node::create(&SqliteProvider::open(&new.join("session.db"))?, membership)?;
+    let key = lmk_node::create(&SqliteProvider::open(&new.join("session.db"))?)?;
     let dir = sessions.join(lmk_node::fp(&key.0));
     std::fs::rename(&new, &dir)?;
     Ok(dir)

@@ -1,47 +1,62 @@
-//! What `letmeknow serve` runs, in a test's process: membership services with self-signed certificates, each with its relay
-//! beside it, on a local port of its own that is its domain.
+//! In-process dual-plane `letmeknow serve` test harness with self-signed TLS certificates.
+//!
+//! Runs the real `lmk-serve` HTTPS (HTTP/2 + HTTP/1.1) server on an ephemeral reserved port,
+//! supporting dual-plane (Plane 1 membership + Plane 2 S&F carrier), carrier-only, and
+//! membership-only split-host topologies.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes as Body, Incoming};
-use hyper::service::Service as HyperService;
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use iroh::endpoint::presets;
-use iroh::tls::CaTlsConfig;
-use iroh::{Endpoint, RelayMap, RelayMode, RelayUrl, SecretKey};
-use iroh_relay::KeyCache;
-use iroh_relay::server::http_server::{BytesBody, HyperError, RelayServiceWithNotify};
-use iroh_relay::server::streams::MaybeTlsStream;
-use iroh_relay::server::{AllowAll, Handlers, Metrics, RelayService};
-use lmk_membership::client::{Post, Resolve, https};
-use lmk_membership::service::{Policy, Route, Service as Membership};
-use lmk_membership::store::Store;
-use lmk_proto::Bytes;
-use lmk_proto::directory::{Directory, relay_url};
-use lmk_proto::group::Service;
-use lmk_proto::membership::MAX_BODY;
-use n0_future::boxed::BoxFuture;
-use n0_future::task::AbortOnDropHandle;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::net::TcpListener;
-use tokio::sync::Notify;
-use tokio_rustls::TlsAcceptor;
+use anyhow::{Context, Result, bail, ensure};
+use lmk_carrier::{EgressPolicy, HttpMailboxCarrier, build_http_client, build_tls_config};
+use lmk_membership::{
+    client::{Post, Resolve, https},
+    service::Policy,
+    store::{DAY_MS, Store},
+};
+use lmk_proto::{
+    clock::now,
+    directory::Directory,
+    group::Service,
+};
+use lmk_serve::{CarrierPolicy, Certificate, ServeConfig};
+use tokio::task::JoinHandle;
+
+/// Maximum time [`TestBackendBuilder::start`] waits for `lmk_serve` to bind and listen.
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Monotonic counter so each self-signed test certificate has a distinct issuer CommonName.
+///
+/// Rustls matches a server certificate against trust anchors sharing its issuer name and caps
+/// verification attempts; distinct CommonNames avoid collisions when tests combine many CAs.
+static CERT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The file whose lock reserves a port among test processes. The files stay: unlinking one would let another process
 /// lock a different file for the same port.
 fn reservation(port: &str) -> std::fs::File {
     let dir = std::env::temp_dir().join("lmk-test-ports");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::File::options().read(true).write(true).create(true).truncate(false).open(dir.join(port)).unwrap()
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(port))
+        .unwrap()
 }
 
-/// A port free for TCP and UDP on [::], below the ephemeral range, reserved until this process exits: its file's lock
-/// keeps other test processes from choosing it before the service binds it.
+/// A port free for TCP on `[::]` (below the ephemeral range), reserved until this process exits:
+/// its file's lock keeps other test processes from choosing it before the service binds it.
 pub fn free_port() -> u16 {
     static TAKEN: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
     loop {
@@ -52,193 +67,739 @@ pub fn free_port() -> u16 {
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(error)) => panic!("{error}"),
         }
-        if std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok() && std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok() {
+        if std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).is_ok() {
             TAKEN.lock().unwrap().push(reservation);
             return port;
         }
     }
 }
 
-#[test]
-fn a_chosen_port_is_reserved_in_other_processes() {
-    if let Ok(port) = std::env::var("LMK_TEST_RESERVED_PORT") {
-        assert!(matches!(reservation(&port).try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-        assert_ne!(free_port().to_string(), port);
-        return;
-    }
-    let port = free_port();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_chosen_port_is_reserved_in_other_processes", "--nocapture"])
-        .env("LMK_TEST_RESERVED_PORT", port.to_string())
-        .output().unwrap();
-    assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
-}
-
-/// The certificates of the services made here, each of which `post` trusts.
-static CERTS: Mutex<Vec<CertificateDer<'static>>> = Mutex::new(Vec::new());
-
-/// The directories the test services' domains publish, as a shell's fetches would answer.
+/// In-memory directory table used by [`publish`], [`withdraw`], and [`resolve`].
 static DIRECTORIES: Mutex<BTreeMap<String, Directory>> = Mutex::new(BTreeMap::new());
 
-/// Publishes the directory a domain answers with.
+/// Publishes the directory a domain answers with in [`resolve`].
 pub fn publish(domain: &str, directory: Directory) {
     DIRECTORIES.lock().unwrap().insert(domain.into(), directory);
 }
 
-/// Makes a domain answer with no directory, as one that is down.
+/// Removes a domain from [`resolve`] so lookups fail as if it were unreachable.
 pub fn withdraw(domain: &str) {
     DIRECTORIES.lock().unwrap().remove(domain);
 }
 
-/// Resolves domains to the directories published here.
+/// Resolves domains from the in-memory table populated by [`publish`] and [`TestBackend`].
 pub fn resolve() -> Resolve {
-    Arc::new(|domain: String| -> BoxFuture<anyhow::Result<Directory>> {
-        let found = DIRECTORIES.lock().unwrap().get(&domain).cloned();
-        Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no directory for {domain}")) })
-    })
-}
-
-/// A membership service, for the groups and identities a test makes, and the relay it runs beside it.
-pub struct Relay {
-    pub url: RelayUrl,
-    /// The service's domain, `localhost:<port>`.
-    pub domain: String,
-    pub cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
-    pub service: Service,
-    /// The membership service of `service`, to expire its history.
-    pub membership: Membership,
-    _task: AbortOnDropHandle<()>,
-    _state: tempfile::TempDir,
-}
-
-impl Relay {
-    pub fn ca(&self) -> CaTlsConfig {
-        CaTlsConfig::custom_roots([self.cert.clone()])
-    }
-
-    /// Posts to the membership services made here, over https as a shell does.
-    pub fn post(&self) -> Post {
-        let roots = CERTS.lock().unwrap().clone();
-        let tls = CaTlsConfig::custom_roots(roots).client_config(Arc::new(rustls::crypto::ring::default_provider())).unwrap();
-        https(reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy().build().unwrap())
-    }
-
-    /// An endpoint that reaches others through this relay.
-    pub async fn endpoint(&self, secret: SecretKey) -> Endpoint {
-        endpoint(&self.url, &self.cert, secret).await
-    }
-
-    /// Another membership service with its relay, its store at `db`, with this one's certificate, so that whoever trusts
-    /// one trusts both; it runs while the guard lives.
-    pub async fn serve(&self, db: &Path) -> (Service, AbortOnDropHandle<()>) {
-        let (service, _, task) = serve(&self.cert, &self.key, db).await;
-        (service, task)
-    }
-}
-
-/// A service with a self-signed certificate of its own, named apart from the others' (which `post` trusts too): a client
-/// checks a certificate against the roots of its issuer's name, and gives up past 100 checks.
-pub async fn relay() -> Relay {
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    params.distinguished_name.push(rcgen::DnType::CommonName, format!("relay {}", CERTS.lock().unwrap().len()));
-    let signing_key = rcgen::KeyPair::generate().unwrap();
-    let cert = CertificateDer::from(params.self_signed(&signing_key).unwrap().der().to_vec());
-    let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
-    CERTS.lock().unwrap().push(cert.clone());
-    let state = tempfile::tempdir().unwrap();
-    let (service, membership, task) = serve(&cert, &key, &state.path().join("membership")).await;
-    let Service::Serve { domain, .. } = &service else { unreachable!() };
-    let (url, domain) = (relay_url(domain).parse().unwrap(), domain.clone());
-    Relay { url, domain, cert, key, service, membership, _task: task, _state: state }
-}
-
-fn server_config(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> rustls::ServerConfig {
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap()
-}
-
-async fn endpoint(url: &RelayUrl, cert: &CertificateDer<'static>, secret: SecretKey) -> Endpoint {
-    let relays = RelayMap::from(iroh::RelayConfig::new(url.clone(), Some(Default::default())));
-    let ca = CaTlsConfig::custom_roots([cert.clone()]);
-    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(relays)).ca_tls_config(ca).secret_key(secret).bind().await.unwrap()
-}
-
-/// Serves a membership service from `db`, and a relay, over https on a port of its own, which is its domain. The service
-/// limits nothing.
-async fn serve(cert: &CertificateDer<'static>, key: &PrivateKeyDer<'static>, db: &Path) -> (Service, Membership, AbortOnDropHandle<()>) {
-    let store = Store::initialize(db).unwrap();
-    let public = store.key().verifying_key().to_bytes();
-    let membership = Membership::new(store, unlimited());
-    let handle = membership.clone();
-    let relay = RelayService::new(Handlers::default(), HeaderMap::new(), None, KeyCache::new(1024), Arc::new(AllowAll), Arc::new(Metrics::default()));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let acceptor = TlsAcceptor::from(Arc::new(server_config(cert.clone(), key.clone_key())));
-    let task = AbortOnDropHandle::new(n0_future::task::spawn(async move {
-        loop {
-            let Ok((tcp, peer)) = listener.accept().await else { return };
-            let (acceptor, membership, relay) = (acceptor.clone(), membership.clone(), relay.clone());
-            n0_future::task::spawn(async move {
-                let Ok(tls) = acceptor.accept(tcp).await else { return };
-                let site = Site { relay: RelayServiceWithNotify::new(relay, Arc::new(Notify::new())), membership, peer: peer.ip() };
-                _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(MaybeTlsStream::Tls(tls)), site).with_upgrades().await;
-            });
-        }
-    }));
-    let domain = format!("localhost:{port}");
-    publish(&domain, Directory { key: public });
-    (Service::Serve { key: Bytes(public.to_vec()), domain, rest: Default::default() }, handle, task)
-}
-
-struct Site {
-    relay: RelayServiceWithNotify,
-    membership: Membership,
-    peer: IpAddr,
-}
-
-impl HyperService<Request<Incoming>> for Site {
-    type Response = Response<BytesBody>;
-    type Error = HyperError;
-    type Future = BoxFuture<Result<Response<BytesBody>, HyperError>>;
-
-    fn call(&self, req: Request<Incoming>) -> Self::Future {
-        match req.uri().path() {
-            "/relay" => Box::pin(self.relay.call(req)),
-            "/ping" => Box::pin(std::future::ready(Ok(Response::new(Box::new(Full::new(Body::new())) as BytesBody)))),
-            _ => Box::pin(answer(self.membership.clone(), self.peer, req)),
-        }
-    }
-}
-
-/// The membership routes, as `letmeknow serve` answers them: the service's answer as its body, or 404 and 503 alone.
-async fn answer(membership: Membership, peer: IpAddr, req: Request<Incoming>) -> Result<Response<BytesBody>, HyperError> {
-    let (status, body) = match Route::parse(req.uri().path()) {
-        Some(route) if req.method() == Method::POST => match membership.admit(peer, route, MAX_BODY) {
-            None => (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
-            Some(admission) => match Limited::new(req.into_body(), MAX_BODY).collect().await {
-                Ok(collected) => match membership.post(route, &admission, &collected.to_bytes()).await {
-                    Ok(answer) => (StatusCode::OK, answer),
-                    Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Vec::new()),
-                },
-                Err(_) => (StatusCode::BAD_REQUEST, Vec::new()),
-            },
+    Arc::new(
+        |domain: String| -> Pin<Box<dyn Future<Output = Result<Directory>> + Send>> {
+            let found = DIRECTORIES.lock().unwrap().get(&domain).cloned();
+            Box::pin(async move {
+                found.ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
+            })
         },
-        _ => (StatusCode::NOT_FOUND, b"not found".to_vec()),
-    };
-    Ok(Response::builder().status(status).body(Box::new(Full::new(Body::from(body))) as BytesBody).unwrap())
+    )
 }
 
-/// Limits no test's traffic: no test counts its appends.
-fn unlimited() -> Policy {
+/// Membership policy that imposes no test-disrupting rate or concurrency limits.
+pub fn unlimited_membership_policy() -> Policy {
     let big = 1 << 40;
     Policy {
-        appends_per_minute: u32::MAX, append_bytes_per_day: big, reads_per_minute: u32::MAX, read_bytes_per_minute: big,
+        appends_per_minute: u32::MAX,
+        append_bytes_per_day: big,
+        reads_per_minute: u32::MAX,
+        read_bytes_per_minute: big,
         new_logs_per_day: big,
-        requests_at_once: 1 << 20, bytes_at_once: big, bytes_at_once_in_all: big, ..Policy::default()
+        requests_at_once: 1 << 20,
+        bytes_at_once: big,
+        bytes_at_once_in_all: big,
+        ..Policy::default()
+    }
+}
+
+/// Carrier policy that imposes no test-disrupting rate, concurrency, or free-space limits.
+pub fn unlimited_carrier_policy() -> CarrierPolicy {
+    let big = 1 << 40;
+    CarrierPolicy {
+        min_free: Some(0),
+        bytes_at_once: big,
+        bytes_at_once_in_all: big,
+        requests_at_once: 1 << 16,
+        watches_total: 1 << 16,
+        watches_per_source: 1 << 16,
+        watches_per_minute: u32::MAX,
+        put_bytes_per_day: big,
+        put_bytes_per_hour: big,
+        puts_per_minute: u32::MAX,
+        pulls_per_minute: u32::MAX,
+        pull_bytes_per_minute: big,
+        new_tags_per_day: big,
+        ..CarrierPolicy::default()
+    }
+}
+
+/// Concatenates the PEM-encoded CA certificates of all given `backends`.
+pub fn combined_ca_pem(backends: &[&TestBackend]) -> String {
+    let mut out = String::new();
+    for backend in backends {
+        out.push_str(backend.ca_pem());
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Builds a `rustls::ClientConfig` trusting all `backends`' CA certificates (plus `webpki-roots`).
+pub fn tls_config_trusting(backends: &[&TestBackend]) -> rustls::ClientConfig {
+    let pem = combined_ca_pem(backends);
+    let extra = (!pem.is_empty()).then_some(pem.as_bytes());
+    build_tls_config(extra).expect("valid test CA PEM bundle")
+}
+
+/// Builds a `reqwest::Client` via [`lmk_carrier::build_http_client`] with
+/// [`EgressPolicy::AllowLoopback`] trusting all `backends`' CA certificates.
+pub fn http_client_trusting(backends: &[&TestBackend]) -> reqwest::Client {
+    build_http_client(tls_config_trusting(backends), EgressPolicy::AllowLoopback, None)
+        .expect("building test HTTP client")
+}
+
+/// Builds an [`lmk_membership::client::Post`] trusting all `backends`' CA certificates.
+pub fn post_trusting(backends: &[&TestBackend]) -> Post {
+    https(http_client_trusting(backends))
+}
+
+fn generate_self_signed(host: &str) -> Result<(String, String)> {
+    let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
+    let id = CERT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("lmk-test-{id}"));
+    let signing_key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&signing_key)?;
+    Ok((cert.pem(), signing_key.serialize_pem()))
+}
+
+/// Builder for a [`TestBackend`] running the real `lmk_serve::serve` server.
+#[derive(Debug, Clone)]
+pub struct TestBackendBuilder {
+    host: String,
+    port: Option<u16>,
+    membership: Option<Policy>,
+    carrier: Option<CarrierPolicy>,
+    advertise_carriers: Vec<String>,
+    state_dir: Option<PathBuf>,
+    cert_key_pem: Option<(String, String)>,
+}
+
+impl Default for TestBackendBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestBackendBuilder {
+    /// Creates a builder defaulting to dual-plane (`membership` + `carrier`) on `localhost:<free_port>`.
+    pub fn new() -> Self {
+        Self {
+            host: "localhost".to_owned(),
+            port: None,
+            membership: Some(unlimited_membership_policy()),
+            carrier: Some(unlimited_carrier_policy()),
+            advertise_carriers: Vec::new(),
+            state_dir: None,
+            cert_key_pem: None,
+        }
+    }
+
+    /// Overrides the certificate SAN and server domain host (defaults to `"localhost"`).
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    /// Pins a specific HTTPS port instead of reserving a fresh one via [`free_port`].
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    /// Configures Plane 1 membership (`None` disables `/membership/*` and `/.well-known/letmeknow.json`).
+    pub fn membership(mut self, policy: Option<Policy>) -> Self {
+        self.membership = policy;
+        self
+    }
+
+    /// Configures Plane 2 carrier (`None` disables `/sf/1/*`).
+    pub fn carrier(mut self, policy: Option<CarrierPolicy>) -> Self {
+        self.carrier = policy;
+        self
+    }
+
+    /// Sets explicit `Directory.carriers` base URLs (`1..=4`) advertised by `/.well-known/letmeknow.json`.
+    pub fn advertise_carriers(mut self, urls: Vec<String>) -> Self {
+        self.advertise_carriers = urls;
+        self
+    }
+
+    /// Uses a caller-provided state directory (fresh or previously initialized) instead of a fresh temp dir.
+    pub fn state_dir(mut self, path: PathBuf) -> Self {
+        self.state_dir = Some(path);
+        self
+    }
+
+    /// Reuses the certificate and private key from `other` so clients trusting `other` also trust this backend.
+    pub fn cert_from(mut self, other: &TestBackend) -> Self {
+        self.cert_key_pem = Some((other.ca_pem.clone(), other.key_pem.clone()));
+        self
+    }
+
+    /// Supplies explicit PEM-encoded certificate chain and private key.
+    pub fn cert_pem(mut self, cert_pem: impl Into<String>, key_pem: impl Into<String>) -> Self {
+        self.cert_key_pem = Some((cert_pem.into(), key_pem.into()));
+        self
+    }
+
+    /// Initializes state as needed, spawns `lmk_serve::serve`, and waits until the HTTPS listener is ready.
+    pub async fn start(self) -> Result<TestBackend> {
+        ensure!(
+            self.membership.is_some() || self.carrier.is_some(),
+            "at least one of membership or carrier must be enabled"
+        );
+
+        let root = tempfile::Builder::new()
+            .prefix("lmk-test-backend-")
+            .tempdir()
+            .context("creating TestBackend temp directory")?;
+
+        let (ca_pem, key_pem) = match self.cert_key_pem {
+            Some(pair) => pair,
+            None => generate_self_signed(&self.host)?,
+        };
+        let ca_path = root.path().join("cert.pem");
+        let key_path = root.path().join("key.pem");
+        std::fs::write(&ca_path, &ca_pem).context("writing test cert.pem")?;
+        std::fs::write(&key_path, &key_pem).context("writing test key.pem")?;
+
+        let state_dir = self.state_dir.unwrap_or_else(|| root.path().join("state"));
+        let port = self.port.unwrap_or_else(free_port);
+        let retention_days = self.membership.as_ref().map(|p| p.retention_days);
+
+        let mut config = ServeConfig::new(&self.host, &state_dir);
+        config.https_port = port;
+        config.http_port = None;
+        config.certificate = Certificate::Files {
+            chain: ca_path.clone(),
+            key: key_path.clone(),
+        };
+        config.membership = self.membership;
+        config.carrier = self.carrier;
+        config.advertise_carriers = self.advertise_carriers;
+
+        let domain = config.domain();
+        let base_url = config.base_url();
+        let advertised_carriers = config.advertised_carriers()?;
+
+        let (service, directory) = if config.membership.is_some() {
+            let svc = if state_dir.join("membership.ready").exists() {
+                config.service()?
+            } else {
+                config.initialize()?
+            };
+            let Service::Serve { ref key, .. } = svc else {
+                unreachable!("ServeConfig::service always returns Service::Serve");
+            };
+            let key_bytes: [u8; 32] = key
+                .0
+                .as_slice()
+                .try_into()
+                .expect("membership verifying key is 32 bytes");
+            let dir = Directory {
+                key: key_bytes,
+                carriers: advertised_carriers,
+            };
+            (Some(svc), Some(dir))
+        } else {
+            std::fs::create_dir_all(&state_dir).context("creating carrier-only state directory")?;
+            (None, None)
+        };
+
+        let task = tokio::spawn(lmk_serve::serve(config));
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        loop {
+            if task.is_finished() {
+                match task.await {
+                    Ok(Ok(())) => bail!("lmk_serve exited unexpectedly before listening on {port}"),
+                    Ok(Err(err)) => return Err(err).context("lmk_serve failed to start"),
+                    Err(join_err) => bail!("lmk_serve task panicked: {join_err}"),
+                }
+            }
+            if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                task.abort();
+                bail!("timed out waiting for lmk_serve to listen on port {port}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        if let Some(dir) = directory.as_ref() {
+            publish(&domain, dir.clone());
+        }
+
+        Ok(TestBackend {
+            domain,
+            base_url,
+            port,
+            state_dir,
+            ca_pem,
+            ca_path,
+            key_pem,
+            key_path,
+            service,
+            directory,
+            retention_days,
+            task: Mutex::new(Some(task)),
+            _root: root,
+        })
+    }
+}
+
+/// Running in-process `lmk_serve` test server (dual-plane, carrier-only, or membership-only).
+///
+/// Dropping `TestBackend` aborts the background server task and removes its entry from [`resolve`].
+/// Call [`TestBackend::shutdown`] to await clean termination before checking closed-port behavior.
+pub struct TestBackend {
+    domain: String,
+    base_url: String,
+    port: u16,
+    state_dir: PathBuf,
+    ca_pem: String,
+    ca_path: PathBuf,
+    key_pem: String,
+    key_path: PathBuf,
+    service: Option<Service>,
+    directory: Option<Directory>,
+    retention_days: Option<u64>,
+    task: Mutex<Option<JoinHandle<Result<()>>>>,
+    _root: tempfile::TempDir,
+}
+
+impl TestBackend {
+    /// Starts a dual-plane (membership + carrier) test backend on `localhost:<port>`.
+    pub async fn start() -> Self {
+        Self::builder()
+            .start()
+            .await
+            .expect("starting dual-plane TestBackend")
+    }
+
+    /// Starts a carrier-only test backend (`membership = None`, `carrier = Some(...)`)
+    /// for split-host and carrier-failover tests.
+    pub async fn start_carrier_only() -> Self {
+        Self::builder()
+            .membership(None)
+            .start()
+            .await
+            .expect("starting carrier-only TestBackend")
+    }
+
+    /// Starts a membership-only test backend (`membership = Some(...)`, `carrier = None`)
+    /// advertising the given external carrier base URL(s) in `Directory.carriers`.
+    pub async fn start_membership_only(advertise_carriers: Vec<String>) -> Self {
+        Self::builder()
+            .carrier(None)
+            .advertise_carriers(advertise_carriers)
+            .start()
+            .await
+            .expect("starting membership-only TestBackend")
+    }
+
+    /// Returns a [`TestBackendBuilder`] for custom host, port, policies, state dir, or shared certs.
+    pub fn builder() -> TestBackendBuilder {
+        TestBackendBuilder::new()
+    }
+
+    /// The Plane 1 membership [`Service`] descriptor.
+    ///
+    /// # Panics
+    /// Panics if membership is disabled on this backend (e.g. [`TestBackend::start_carrier_only`]).
+    pub fn service(&self) -> Service {
+        self.service
+            .clone()
+            .expect("membership role is disabled on this TestBackend")
+    }
+
+    /// The Plane 1 membership [`Service`] descriptor, or `None` for carrier-only backends.
+    pub fn try_service(&self) -> Option<Service> {
+        self.service.clone()
+    }
+
+    /// The [`Directory`] published at `/.well-known/letmeknow.json`, or `None` for carrier-only backends.
+    pub fn directory(&self) -> Option<Directory> {
+        self.directory.clone()
+    }
+
+    /// Canonical service domain (`<host>:<port>`, e.g. `localhost:12345`).
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Canonical HTTPS base URL (`https://<domain>`).
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Canonical Plane 2 carrier base URL (`https://<domain>`).
+    pub fn carrier_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Bound HTTPS port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Path to the `lmk_serve` state directory (`membership.db` / `carrier.db`).
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// PEM-encoded self-signed CA certificate trusted for this backend.
+    pub fn ca_pem(&self) -> &str {
+        &self.ca_pem
+    }
+
+    /// Path on disk to the PEM-encoded CA certificate (directly usable as `LETMEKNOW_CA`).
+    pub fn ca_path(&self) -> &Path {
+        &self.ca_path
+    }
+
+    /// PEM-encoded private key matching [`Self::ca_pem`].
+    pub fn key_pem(&self) -> &str {
+        &self.key_pem
+    }
+
+    /// Path on disk to the PEM-encoded private key.
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    /// Builds a `rustls::ClientConfig` trusting this backend's CA certificate (and `webpki-roots`).
+    pub fn tls_config(&self) -> rustls::ClientConfig {
+        build_tls_config(Some(self.ca_pem.as_bytes())).expect("valid test CA PEM")
+    }
+
+    /// Builds a `reqwest::Client` via [`lmk_carrier::build_http_client`] with
+    /// [`EgressPolicy::AllowLoopback`] trusting this backend's CA certificate.
+    pub fn http_client(&self) -> reqwest::Client {
+        build_http_client(self.tls_config(), EgressPolicy::AllowLoopback, None)
+            .expect("building test HTTP client")
+    }
+
+    /// Builds an [`HttpMailboxCarrier`] pointed at this backend using [`Self::http_client`].
+    pub fn carrier(&self) -> HttpMailboxCarrier {
+        self.carrier_with_client(self.http_client())
+    }
+
+    /// Builds an [`HttpMailboxCarrier`] pointed at this backend using a caller-supplied `reqwest::Client`.
+    pub fn carrier_with_client(&self, client: reqwest::Client) -> HttpMailboxCarrier {
+        HttpMailboxCarrier::new(client, self.carrier_url(), EgressPolicy::AllowLoopback)
+            .expect("valid test carrier URL")
+    }
+
+    /// Builds an [`lmk_membership::client::Post`] using [`Self::http_client`].
+    pub fn post(&self) -> Post {
+        https(self.http_client())
+    }
+
+    /// Fetches `GET /health` from this backend and parses the JSON body.
+    pub async fn health(&self) -> Result<serde_json::Value> {
+        let resp = self
+            .http_client()
+            .get(format!("{}/health", self.base_url))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("GET /health")?;
+        ensure!(
+            resp.status().is_success(),
+            "GET /health returned HTTP {}",
+            resp.status()
+        );
+        let bytes = resp.bytes().await.context("reading /health body")?;
+        serde_json::from_slice(&bytes).context("parsing /health JSON")
+    }
+
+    /// Runs one bounded expiry pass on the Plane 1 membership store, matching
+    /// `lmk_membership::service::Service::expire`.
+    ///
+    /// Returns `Ok(true)` if additional logs or entries remain to be reaped.
+    pub fn expire_membership(&self) -> Result<bool> {
+        let Some(retention_days) = self.retention_days else {
+            bail!("membership role is disabled on this TestBackend");
+        };
+        let store = Store::open(&self.state_dir).context("opening membership store for expiry")?;
+        let before = now().saturating_sub(retention_days * DAY_MS);
+        store.expire(before)
+    }
+
+    /// Stops the background `lmk_serve` server task and awaits its shutdown so the listener socket
+    /// is closed before returning. Safe to call multiple times.
+    pub async fn shutdown(&self) {
+        let handle = self.task.lock().unwrap().take();
+        if let Some(handle) = handle {
+            if self.directory.is_some() {
+                withdraw(&self.domain);
+            }
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TestBackend {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.task.lock()
+            && let Some(handle) = guard.take()
+        {
+            if self.directory.is_some() {
+                withdraw(&self.domain);
+            }
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lmk_carrier::{Cursor, EnvelopeCarrier, root_store_from_pem_path};
+    use lmk_membership::{Frontier, client::ServeClient};
+    use lmk_proto::{
+        head,
+        sf::{CarrierKeys, SF_KIND_HELD_INLINE, open_v1, seal_v1},
+    };
+
+    #[test]
+    fn a_chosen_port_is_reserved_in_other_processes() {
+        if let Ok(port) = std::env::var("LMK_TEST_RESERVED_PORT") {
+            assert!(matches!(
+                reservation(&port).try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            assert_ne!(free_port().to_string(), port);
+            return;
+        }
+        let port = free_port();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_chosen_port_is_reserved_in_other_processes",
+                "--nocapture",
+            ])
+            .env("LMK_TEST_RESERVED_PORT", port.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dual_plane_backend_serves_health_directory_membership_and_carrier() {
+        let backend = TestBackend::start().await;
+
+        // CA file exists and parses cleanly for LETMEKNOW_CA usage.
+        let _roots = root_store_from_pem_path(Some(backend.ca_path())).unwrap();
+
+        // /health reports both roles active.
+        let health = backend.health().await.unwrap();
+        assert_eq!(health["roles"]["membership"], true);
+        assert_eq!(health["roles"]["carrier"], true);
+
+        // /.well-known/letmeknow.json serves the Directory with carriers = [base_url].
+        let dir_bytes = backend
+            .http_client()
+            .get(Directory::url(backend.domain()))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let dir = Directory::parse(&dir_bytes).unwrap();
+        assert_eq!(Some(dir.clone()), backend.directory());
+        assert_eq!(dir.carriers, vec![backend.carrier_url().to_owned()]);
+        assert_eq!(resolve()(backend.domain().to_owned()).await.unwrap(), dir);
+
+        // Plane 1 membership append + read over HTTPS.
+        let svc = backend.service();
+        let client = ServeClient::for_service(backend.post(), &svc, false).unwrap();
+        let cap = [0x42u8; 32];
+        let appended = client.append(&cap, &[b"hello-membership".to_vec()]).await.unwrap();
+        assert_eq!(appended.head.length, 1);
+        let Service::Serve { key, .. } = &svc else { unreachable!() };
+        let key_arr: [u8; 32] = key.0.as_slice().try_into().unwrap();
+        let anchor = Frontier::empty(key_arr, head::reference(&key_arr, &cap));
+        let page = client.read(&cap, &anchor).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].0, b"hello-membership");
+
+        // Plane 2 carrier put + watch + pull round-trip over HTTPS.
+        let carrier = backend.carrier();
+        let keys = CarrierKeys::from_ikm(&[0x11u8; 32]);
+        let wire = seal_v1(
+            &keys.tag,
+            &keys.outer_aead_key,
+            &keys.nonce_key,
+            SF_KIND_HELD_INLINE,
+            b"hello-carrier",
+        )
+        .unwrap();
+        let epoch = carrier.put(&keys.tag, &keys.write_sk, wire).await.unwrap();
+        assert!(epoch.is_some());
+
+        let watched = carrier
+            .watch(&[(keys.tag, Cursor::empty())], Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(watched.ready.len(), 1);
+        assert_eq!(watched.ready[0].0, keys.tag);
+
+        let pulled = carrier.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap();
+        assert_eq!(pulled.items.len(), 1);
+        let (kind, plain) =
+            open_v1(&keys.tag, &keys.outer_aead_key, &pulled.items[0].wire).unwrap();
+        assert_eq!(kind, SF_KIND_HELD_INLINE);
+        assert_eq!(plain, b"hello-carrier");
+
+        // Shutdown closes the listener cleanly.
+        let port = backend.port();
+        backend.shutdown().await;
+        assert!(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err());
+        assert!(resolve()(backend.domain().to_owned()).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn carrier_only_and_split_host_membership_backends() {
+        let carrier1 = TestBackend::start_carrier_only().await;
+        let carrier2 = TestBackend::start_carrier_only().await;
+
+        assert!(carrier1.try_service().is_none());
+        assert!(carrier1.directory().is_none());
+        let h1 = carrier1.health().await.unwrap();
+        assert_eq!(h1["roles"]["membership"], false);
+        assert_eq!(h1["roles"]["carrier"], true);
+
+        // Directory route is 404 on carrier-only backend.
+        let wk = carrier1
+            .http_client()
+            .get(Directory::url(carrier1.domain()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wk.status().as_u16(), 404);
+
+        // Split-host membership backend advertises both external carriers.
+        let hub = TestBackend::start_membership_only(vec![
+            carrier1.carrier_url().to_owned(),
+            carrier2.carrier_url().to_owned(),
+        ])
+        .await;
+
+        let hub_health = hub.health().await.unwrap();
+        assert_eq!(hub_health["roles"]["membership"], true);
+        assert_eq!(hub_health["roles"]["carrier"], false);
+        assert_eq!(
+            hub.directory().unwrap().carriers,
+            vec![
+                carrier1.carrier_url().to_owned(),
+                carrier2.carrier_url().to_owned(),
+            ]
+        );
+
+        // Single HTTP client trusting all three backends works across all hosts.
+        let multi = http_client_trusting(&[&hub, &carrier1, &carrier2]);
+        for b in [&hub, &carrier1, &carrier2] {
+            let status = multi
+                .get(format!("{}/ping", b.base_url()))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status.as_u16(), 200);
+        }
+
+        // Carrier route is 404 on membership-only backend.
+        let sf_status = multi
+            .post(format!("{}/sf/1/pull", hub.base_url()))
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(sf_status.as_u16(), 404);
+
+        // Carrier-only backend serves PUT/PULL via shared client.
+        let c1 = carrier1.carrier_with_client(multi);
+        let keys = CarrierKeys::from_ikm(&[0x33u8; 32]);
+        let wire = seal_v1(
+            &keys.tag,
+            &keys.outer_aead_key,
+            &keys.nonce_key,
+            SF_KIND_HELD_INLINE,
+            b"split-host",
+        )
+        .unwrap();
+        c1.put(&keys.tag, &keys.write_sk, wire).await.unwrap();
+        let page = c1.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_cert_and_membership_expiry_work() {
+        let a = TestBackend::start().await;
+        let b = TestBackend::builder().cert_from(&a).start().await.unwrap();
+
+        // Client trusting only `a` also trusts `b` because they share a certificate.
+        let resp = a
+            .http_client()
+            .get(format!("{}/ping", b.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // Membership expiry helper succeeds cleanly on dual-plane backend and errors on carrier-only.
+        assert!(!a.expire_membership().unwrap());
+        let c = TestBackend::start_carrier_only().await;
+        assert!(c.expire_membership().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_shutdown_backend_preserves_restarted_directory_on_same_port() {
+        let mut b = TestBackend::start().await;
+        let port = b.port();
+        let domain = b.domain().to_owned();
+        let original_dir = b.directory().unwrap();
+        assert_eq!(resolve()(domain.clone()).await.unwrap(), original_dir);
+
+        b.shutdown().await;
+        assert!(resolve()(domain.clone()).await.is_err());
+
+        // Reassigning drops the shut-down `b` AFTER the restarted backend has published on `domain`.
+        b = TestBackend::builder().port(port).start().await.unwrap();
+        let restarted_dir = b.directory().unwrap();
+        assert_ne!(restarted_dir.key, original_dir.key);
+        assert_eq!(resolve()(domain.clone()).await.unwrap(), restarted_dir);
+
+        b.shutdown().await;
+        assert!(resolve()(domain).await.is_err());
     }
 }

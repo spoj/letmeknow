@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lmk_node::{Event, Member, Message, Node, RECENT, Seen, fp};
 use lmk_proto::Bytes;
-use lmk_proto::group::{Attachment, ChatMessage, PROTOCOL, Service, Settings, UPDATE};
+use lmk_proto::group::{Attachment, Carrier, ChatMessage, PROTOCOL, Service, Settings, UPDATE};
 use lmk_proto::links::Invite;
 use lmk_proto::peer::MAX_INTRO;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,7 +33,7 @@ pub struct Config {
     pub dir: PathBuf,
     /// Where the key of the device it runs on is kept (`cli::device_dir`).
     pub device: PathBuf,
-    /// The domain of the membership service for groups this session creates, and of the relay it lives on.
+    /// The domain of the membership service for groups this session creates.
     pub membership: String,
     /// Whether it runs without a reader of its own: what concerns the agent goes to the reader attached, or waits for one.
     pub detached: bool,
@@ -388,75 +388,7 @@ impl Session {
                     Err(error) => Err(error),
                 }
             }
-            Request::Subgroup { group, carry, members } => {
-                let parent = self.resolve(group);
-                let subgroup = async move {
-                    let parent = parent?;
-                    let parent_settings = node.settings(&parent.0)?;
-                    ensure!(parent_settings.subgroup.is_none(), "cannot create a subgroup of a subgroup");
-                    let me = node.key();
-                    let mut keys = Vec::new();
-                    for member in &members {
-                        let resolved = member_by_fp(&node, &parent, member)?;
-                        ensure!(resolved.key != me, "cannot include yourself in subgroup members");
-                        if !keys.contains(&resolved.key) {
-                            keys.push(resolved.key);
-                        }
-                    }
-                    let res = node.subgroup(&parent.0, &keys, carry, parent_settings.membership).await?;
-                    let joined: Vec<String> = res.joined.iter().map(|k| fp(&k.0)).collect();
-                    let failed: Vec<Value> = res.failed.iter().map(|(k, r)| json!({ "member": fp(&k.0), "error": r })).collect();
-                    let mut out = json!({ "group": b64(&res.group.0), "via_group": b64(&parent.0), "joined": joined });
-                    if !failed.is_empty() {
-                        out["failed"] = json!(failed);
-                    }
-                    Ok(out)
-                };
-                _ = self.running.spawn_local(async move { Answered(subgroup.await, Some(reply)) });
-                return;
-            }
-            Request::Dm { group, to, attach, attach_name, text } => {
-                let parent = self.resolve(group);
-                let attachment = attach.map(|data| B64.decode(data).map(|data| Attachment { name: attach_name, data: Bytes(data) })).transpose();
-                let dm = async move {
-                    let parent = parent?;
-                    let attachment = attachment?;
-                    let parent_settings = node.settings(&parent.0)?;
-                    ensure!(parent_settings.subgroup.is_none(), "cannot send a dm scoped to a subgroup; pass the parent --group");
-                    let me = node.key();
-                    let peer = member_by_fp(&node, &parent, &to)?;
-                    ensure!(peer.key != me, "cannot dm yourself");
-                    let mut pair = vec![me.clone(), peer.key.clone()];
-                    pair.sort();
-                    let mut existing: Vec<Bytes> = node
-                        .groups()
-                        .into_iter()
-                        .filter(|gid| {
-                            !node.leaving(&gid.0)
-                                && !node.left(&gid.0, &peer.key.0).unwrap_or(false)
-                                && node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_some_and(|sub| sub.parent == parent && sub.members == pair)
-                                && node.members(&gid.0).ok().is_some_and(|ms| ms.iter().any(|m| m.key == peer.key))
-                        })
-                        .collect();
-                    existing.sort();
-                    let (sub_gid, reused) = match existing.into_iter().next() {
-                        Some(gid) => (gid, true),
-                        None => (node.subgroup(&parent.0, std::slice::from_ref(&peer.key), 1, parent_settings.membership).await?.group, false),
-                    };
-                    let to_fp = Bytes(Sha256::digest(&peer.key.0)[..8].to_vec());
-                    let payload = ChatMessage { content: text, to: vec![to_fp], urgent: false, attachment, sent_at: None };
-                    let mut answer = send(&node, &sub_gid, payload, None, Some(vec![peer.key.clone()])).await?;
-                    answer["group"] = json!(b64(&sub_gid.0));
-                    answer["via_group"] = json!(b64(&parent.0));
-                    if reused {
-                        answer["reused"] = json!(true);
-                    }
-                    Ok(answer)
-                };
-                _ = self.running.spawn_local(async move { Answered(dm.await, Some(reply)) });
-                return;
-            }
-            Request::Invite { group, for_member, carry, valid } => {
+            Request::Invite { group, for_member, carry, valid, carrier } => {
                 let target = for_member.map(|fp| known_member(&node, &fp)).transpose();
                 let gid = match (target, group) {
                     (Err(error), _) => Err(error),
@@ -470,17 +402,33 @@ impl Session {
                         }
                         Ok((gid, target))
                     }),
-                    (Ok(target), None) => node.create(Settings { protocol: PROTOCOL, carry, update: UPDATE, membership: self.membership.clone(), admins: vec![], admitted: vec![], subgroup: None }).map(|gid| (gid, target)),
+                    (Ok(target), None) => {
+                        let carrier = if carrier.is_empty() {
+                            Ok(Carrier::Directory)
+                        } else {
+                            lmk_proto::carrier::check_carrier_urls(&carrier).map(|()| Carrier::Mailbox { urls: carrier, rest: Default::default() })
+                        };
+                        carrier.and_then(|carrier| {
+                            node.create(Settings {
+                                protocol: PROTOCOL,
+                                carry,
+                                update: UPDATE,
+                                membership: self.membership.clone(),
+                                carrier: Some(carrier),
+                                admins: vec![],
+                                admitted: vec![],
+                                subgroup: None,
+                            })
+                            .map(|gid| (gid, target))
+                        })
+                    }
                 };
                 let invite = async move {
                     let (gid, target) = gid?;
-                    let valid = valid * 60_000;
-                    let expires = short::iso(lmk_proto::clock::corrected() + valid);
+                    let valid = valid.saturating_mul(60_000);
+                    let expires = short::iso(lmk_proto::clock::corrected().saturating_add(valid));
                     let invite = node.invite(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
-                    let (me, members) = (node.key(), node.members(&gid.0)?);
-                    let via: Vec<Value> =
-                        invite.members.iter().filter_map(|(key, _)| members.iter().find(|m| m.iroh.0 == key)).map(|m| describe(&me, m)).collect();
-                    Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": expires, "via": via, "for": target.map(|m| fp(&m.key.0)) }))
+                    Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": expires, "for": target.map(|m| fp(&m.key.0)) }))
                 };
                 _ = self.running.spawn_local(async move { Answered(invite.await, Some(reply)) });
                 return;
@@ -913,7 +861,7 @@ async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, l
         .max_by_key(|leave| leave.joined);
     let joined = node.join(&invite, leave.map(|leave| leave.sig)).await;
     joining.borrow_mut().remove(&key);
-    listed_members(node, &joined?.0, false)
+    listed_members(node, &joined?, false)
 }
 
 struct Prepared {
@@ -1000,12 +948,8 @@ fn known_member(node: &Node, fp: &str) -> Result<Member> {
     }
 }
 
-/// A member as the agent sees it: by its fingerprint, and whether it is this session; a peer that is no member, by its
-/// iroh key.
+/// A member as the agent sees it: by its fingerprint, and whether it is this session.
 fn describe(me: &Bytes, member: &Member) -> Value {
-    if member.key.0.is_empty() {
-        return json!({ "iroh": member.iroh });
-    }
     describe_key(me, &[], &member.key)
 }
 
@@ -1035,10 +979,9 @@ fn listed_members(node: &Node, gid: &Bytes, all: bool) -> Result<Value> {
         if node.admin(&gid.0, &member.key.0)? {
             item["admin"] = json!(true);
         }
-        if let Some(Seen { at, connected }) = seen {
+        if let Some(Seen { at, .. }) = seen {
             let minutes = now.saturating_sub(at) / 60_000;
             item["last_seen"] = json!(match minutes {
-                _ if connected => "now".to_owned(),
                 0..60 => format!("{minutes}m"),
                 60..1440 => format!("{}h", minutes / 60),
                 _ => format!("{}d", minutes / 1440),
@@ -1132,13 +1075,12 @@ mod tests {
 
     #[test]
     fn a_member_shows_by_its_fingerprint() {
-        let member = |key: u8| Member { key: Bytes(vec![key]), iroh: Bytes(vec![key]), home: "h.example".into(), device: None };
+        let member = |key: u8| Member { key: Bytes(vec![key]), device: None };
         let me = Bytes(vec![1]);
         assert_eq!(describe(&me, &member(1)), json!({ "fp": fp(&[1]), "you": true }));
         assert_eq!(describe(&me, &member(2)), json!({ "fp": fp(&[2]) }));
         assert_eq!(shown(&describe(&me, &member(1))), "you");
         assert_eq!(shown(&describe(&me, &member(2))), fp(&[2]));
-        assert_eq!(describe(&me, &Member { key: Bytes::default(), ..member(9) }), json!({ "iroh": "CQ" }));
         assert_eq!(describe_key(&me, &[], &Bytes(vec![3])), json!({ "fp": fp(&[3]) }), "a former member");
     }
 }

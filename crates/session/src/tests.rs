@@ -1,18 +1,17 @@
-//! Session processes in one test process, each in a home of its own (sessions may share one), living on the relay of a
-//! local membership service with a self-signed certificate, which keeps their logs. The CLI talks to them over their
-//! command channels.
+//! Session processes in one test process, each in a home of its own (sessions may share one), talking to a local
+//! dual-plane `lmk-serve` backend (`TestBackend`) over HTTPS with a self-signed certificate. The CLI talks to them
+//! over their command channels.
 
 use anyhow::Result;
+use lmk_carrier::{EgressPolicy, parse_proxy_url, root_store_from_pem};
 use lmk_proto::directory::Directory;
-use lmk_serve::{Certificate, ServeConfig};
-use lmk_testing::free_port;
+use lmk_testing::{TestBackend, free_port};
 use n0_future::boxed::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,6 +22,7 @@ use crate::session::Config;
 const WAIT: Duration = Duration::from_secs(60);
 
 struct World {
+    _backend: TestBackend,
     network: crate::Network,
     root: tempfile::TempDir,
     /// The membership service its own `serve` runs at: its domain, and its key in hex.
@@ -33,36 +33,12 @@ struct World {
 async fn world(test: &str) -> World {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let root = tempfile::Builder::new().prefix(&format!("lmk-session-{test}-")).tempdir().unwrap();
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    std::fs::write(root.path().join("cert.pem"), certified.cert.pem()).unwrap();
-    std::fs::write(root.path().join("key.pem"), certified.signing_key.serialize_pem()).unwrap();
-    let (domain, key) = service(root.path(), "service", &tokio::runtime::Handle::current()).await;
-    let ca = iroh::tls::CaTlsConfig::custom_roots([certified.cert.der().clone()]);
-    let network = crate::Network::new(root.path(), ca).unwrap();
-    World { network, root, domain, key }
-}
-
-/// A membership service run by `serve` on `runtime`, its state in `root`'s directory `name`, at a localhost domain of its
-/// own with `root`'s certificate: its domain and its key in hex.
-async fn service(root: &Path, name: &str, runtime: &tokio::runtime::Handle) -> (String, String) {
-    let mut config = ServeConfig::new("localhost", root.join(name));
-    (config.https_port, config.qad_port) = (free_port(), free_port());
-    config.http_port = Some(free_port());
-    config.policy.appends_per_minute = u32::MAX;
-    let lmk_proto::group::Service::Serve { key, .. } = config.initialize().unwrap() else { unreachable!() };
-    config.certificate = Certificate::Files { chain: root.join("cert.pem"), key: root.join("key.pem") };
-    let (domain, https) = (config.domain(), config.https_port);
-    let mut serving = runtime.spawn(lmk_serve::serve(config));
-    let listening = async {
-        while std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, https)).is_err() {
-            if serving.is_finished() {
-                (&mut serving).await.unwrap().unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(WAIT, listening).await.expect("the service listens");
-    (domain, hex::encode(key.0))
+    let backend = TestBackend::start().await;
+    let domain = backend.domain().to_owned();
+    let key = hex::encode(backend.directory().unwrap().key);
+    let roots = root_store_from_pem(Some(backend.ca_pem().as_bytes())).unwrap();
+    let network = crate::Network::with_roots(root.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
+    World { _backend: backend, network, root, domain, key }
 }
 
 struct Agent {
@@ -91,7 +67,7 @@ impl World {
 
     /// A new session process in the home `home`, in a directory named by its fingerprint, as `listen` makes one.
     async fn start_new(&self, home: &str) -> Agent {
-        let dir = crate::new_session(&self.root.path().join(home), &self.domain).unwrap();
+        let dir = crate::new_session(&self.root.path().join(home)).unwrap();
         self.start_in(home, &dir.file_name().unwrap().to_string_lossy()).await
     }
 
@@ -117,7 +93,8 @@ impl World {
         let node_config = lmk_node::Config {
             home: config.membership.clone(),
             post: self.network.post.clone(),
-            ca: self.network.ca.clone(),
+            resolve: self.network.resolve.clone(),
+            carriers: self.network.carriers.clone(),
             device: crate::device(&config.device).unwrap(),
         };
         let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
@@ -237,10 +214,9 @@ async fn pair(world: &World) -> (Agent, Agent, String) {
     let mut alice = world.start("alice").await;
     let bob = world.start("bob").await;
     let invite = alice.cmd(&["invite"]).await.unwrap();
-    assert_eq!(keys(&invite), keys(&json!({ "link": 0, "group": 0, "expires": 0, "via": 0 })));
-    assert_eq!(invite["via"], json!(["you"]));
+    assert_eq!(keys(&invite), keys(&json!({ "link": 0, "group": 0, "expires": 0 })));
     let link = invite["link"].as_str().unwrap();
-    assert!(link.starts_with("https://letmeknow.dev/i#15."));
+    assert!(link.starts_with("https://letmeknow.dev/i#16."));
     let joined = bob.cmd(&["join", link]).await.unwrap();
     assert_eq!(joined["group"], invite["group"]);
     assert_eq!(joined["members"].as_array().unwrap().len() + joined["offline"].as_u64().unwrap_or(0) as usize, 2);
@@ -288,16 +264,23 @@ fn send_answers_its_id_and_refuses_a_message_too_large() {
         let refused = alice.cmd(&["send", "--to", &bob.fp, &big]).await.unwrap_err().to_string();
         assert!(refused.contains("members take"), "{refused}");
         let bob_fp = bob.fp.clone();
-        let last_seen = |members: &Value| members["members"].as_array().unwrap().iter().find(|m| m["fp"] == bob_fp).unwrap()["last_seen"].clone();
-        assert_eq!(last_seen(&alice.cmd(&["members"]).await.unwrap()), "now");
+        // Bob announces himself so Alice has a passive `last_seen` observation for him.
+        bob.cmd(&["intro", "online"]).await.unwrap();
+        let last_seen = |members: &Value| {
+            members["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["fp"] == bob_fp)
+                .map(|m| m["last_seen"].clone())
+                .unwrap_or(Value::Null)
+        };
+        let members = until(|| async { alice.cmd(&["members"]).await.unwrap() }, |members| last_seen(members) == "0m").await;
+        assert_eq!((last_seen(&members), members.get("offline")), (json!("0m"), None), "{members}");
         bob.stop().await;
         let before = lmk_node::now();
         let sent = alice.cmd(&["send", "--urgent", "anyone?"]).await.unwrap();
         assert!(sent["id"].is_string() && sent.get("pos").is_none(), "{sent}");
-        // Alice finds out that Bob's connection closed once his close reaches her: he was seen until then, and is listed
-        // for two hours.
-        let members = until(|| async { alice.cmd(&["members"]).await.unwrap() }, |members| last_seen(members) == "0m").await;
-        assert_eq!((last_seen(&members), members.get("offline")), (json!("0m"), None), "{members}");
         // Once Bob is back, he takes it.
         let mut bob = world.start("bob").await;
         let message = bob.expect("message").await;
@@ -356,7 +339,7 @@ fn membership_changes_are_told_and_a_removed_session_learns_it() {
         let world = world("remove").await;
         let (mut alice, mut bob, group) = pair(&world).await;
         let members = bob.cmd(&["members", "--all", "--group", &group[..6]]).await.unwrap();
-        assert_eq!((&members["members"][0]["fp"], &members["members"][0]["last_seen"]), (&json!(alice.fp), &json!("now")));
+        assert_eq!((&members["members"][0]["fp"], &members["members"][0]["last_seen"]), (&json!(alice.fp), &json!("0m")));
         assert_eq!(members["members"][1], json!({ "fp": bob.fp, "you": true, "device": world.device("bob") }));
         let other = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
         assert_eq!(alice.cmd(&["groups"]).await.unwrap()["groups"].as_array().unwrap().len(), 2);
@@ -975,7 +958,8 @@ fn a_session_goes_on_while_a_join_waits() {
         let (alice, mut bob, _) = pair(&world).await;
         let link = world.start("carol").await.cmd(&["invite"]).await.unwrap()["link"].as_str().unwrap().to_owned();
         let mut invite = lmk_proto::links::Invite::parse(&link).unwrap();
-        invite.members[0].0 = *iroh::SecretKey::generate().public().as_bytes();
+        // Tamper the secret so the join request lands on a tag nobody watches, keeping join pending.
+        invite.secret[0] ^= 1;
         let (home, name) = (bob.home.clone(), bob.name.clone());
         let join = Request::Join { link: invite.link() };
         let joining = tokio::task::spawn_local(async move { crate::cli::call(&home, &name, join).await });
@@ -1015,7 +999,7 @@ fn messages_not_for_a_session_are_logged_in_order_and_print_not() {
 fn a_home_of_another_format_is_refused() {
     local(async {
         let world = world("format").await;
-        for (format, names) in [("14", "an earlier letmeknow"), ("16", "a newer letmeknow")] {
+        for (format, names) in [("15", "an earlier letmeknow"), ("17", "a newer letmeknow")] {
             let home = world.root.path().join(format!("format-{format}"));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join("format"), format!("{format}\n")).unwrap();
@@ -1065,9 +1049,9 @@ fn sessions_starting_at_once_in_one_home_read_whole_files() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let network = crate::Network {
-        ca: iroh::tls::CaTlsConfig::embedded(),
-        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32] }) })),
+        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32], carriers: vec![] }) })),
         post: Arc::new(|_, _, _| Box::pin(async { unreachable!() })),
+        carriers: Arc::new(|_| unreachable!()),
     };
     std::thread::scope(|scope| {
         for worker in 0..4 {
@@ -1093,7 +1077,7 @@ fn sessions_starting_at_once_in_one_home_read_whole_files() {
 #[tokio::test]
 async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() {
     let dir = tempfile::tempdir().unwrap();
-    let served = Directory { key: [1; 32] };
+    let served = Directory { key: [1; 32], carriers: vec![] };
     let calls = Arc::new(AtomicU32::new(0));
     let fetch: lmk_membership::client::Resolve = {
         let (served, calls) = (served.clone(), calls.clone());
@@ -1175,7 +1159,7 @@ async fn stopped_sessions_a_week_behind_the_newest_other_are_deleted_but_each_gr
         let dir = session_dir(home.path(), name).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
-        lmk_node::create(&db, "relay.example.com").unwrap();
+        lmk_node::create(&db).unwrap();
         db.put(b"node/groups", in_db.as_bytes()).unwrap();
         drop(db);
         for (file, days) in [("groups.json", days), ("session.db", days), ("session.lock", days), ("log.jsonl", log_days)] {
@@ -1201,9 +1185,9 @@ async fn stopped_sessions_a_week_behind_the_newest_other_are_deleted_but_each_gr
 #[tokio::test]
 async fn unopened_session_directories_are_kept_while_recent_and_deleted_a_week_behind() {
     let home = tempfile::tempdir().unwrap();
-    let newest = crate::new_session(home.path(), "Relay.example.com").unwrap();
-    let starting = crate::new_session(home.path(), "Relay.example.com").unwrap();
-    let failed = crate::new_session(home.path(), "Relay.example.com").unwrap();
+    let newest = crate::new_session(home.path()).unwrap();
+    let starting = crate::new_session(home.path()).unwrap();
+    let failed = crate::new_session(home.path()).unwrap();
     let making = home.path().join("sessions/.new-00000001");
     let crashed = home.path().join("sessions/.new-00000002");
     for dir in [&making, &crashed] {
@@ -1770,9 +1754,15 @@ fn a_chat_message_with_a_malformed_to_and_attachment_shows_without_them() {
         let mut alice = world.start("alice").await;
         let invite = alice.cmd(&["invite"]).await.unwrap();
         let device = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let config = lmk_node::Config { home: world.domain.clone(), post: world.network.post.clone(), ca: world.network.ca.clone(), device };
+        let config = lmk_node::Config {
+            home: world.domain.clone(),
+            post: world.network.post.clone(),
+            resolve: world.network.resolve.clone(),
+            carriers: world.network.carriers.clone(),
+            device,
+        };
         let (mallory, _events) = lmk_node::Node::start(lmk_core::provider::SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap();
-        let (gid, _) = mallory.join(&lmk_proto::links::Invite::parse(invite["link"].as_str().unwrap()).unwrap(), None).await.unwrap();
+        let gid = mallory.join(&lmk_proto::links::Invite::parse(invite["link"].as_str().unwrap()).unwrap(), None).await.unwrap();
         mallory.send(&gid.0, &json!({ "type": "message", "content": "hi", "to": "all", "attachment": { "name": 7 } }), None).await.unwrap();
         let message = alice.told(&["message"]).await;
         assert_eq!((message["content"].as_str(), message.get("to"), message.get("attachment")), (Some("hi"), None, None));
@@ -1807,7 +1797,7 @@ async fn a_killed_session_read_under_its_lock_did_not_run() {
     std::fs::create_dir_all(&dir).unwrap();
     // The database and WAL as a kill left them: copied while the connection that wrote them is open.
     let db = lmk_core::provider::SqliteProvider::open(&scratch.path().join("session.db")).unwrap();
-    lmk_node::create(&db, "relay.example.com").unwrap();
+    lmk_node::create(&db).unwrap();
     db.put(b"node/groups", br#"["AAAA"]"#).unwrap();
     for file in ["session.db", "session.db-wal"] {
         std::fs::copy(scratch.path().join(file), dir.join(file)).unwrap();
@@ -1832,9 +1822,9 @@ fn sessions_starting_at_once_on_different_services_each_pin_their_key() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let network = crate::Network {
-        ca: iroh::tls::CaTlsConfig::embedded(),
-        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32] }) })),
+        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32], carriers: vec![] }) })),
         post: Arc::new(|_, _, _| Box::pin(async { unreachable!() })),
+        carriers: Arc::new(|_| unreachable!()),
     };
     crate::own_format(&home).unwrap();
     std::thread::scope(|scope| {
@@ -1852,13 +1842,12 @@ fn sessions_starting_at_once_on_different_services_each_pin_their_key() {
     assert_eq!(pinned.len(), 400, "pins lost");
 }
 
-/// `dm`, `subgroup`, and `send --only`: `dm` opens and reuses a 2-member subgroup with `via_group`, does not leak to
-/// other parent members, keeps default `--group`-less commands resolving to the parent group, and excludes subgroups
-/// from `groups.json`.
+/// `send --only` enforces exact recipient membership (failing closed if any member is omitted) and
+/// uses the dedicated `send_only` wire command tag.
 #[test]
-fn dm_subgroup_and_send_only_work_end_to_end() {
+fn send_only_works_end_to_end() {
     local(async {
-        let world = world("dm-subgroup").await;
+        let world = world("send-only").await;
         let (mut alice, mut bob, parent) = pair(&world).await;
         let mut carol = world.start("carol").await;
         let link = alice.cmd(&["invite", "--group", &parent]).await.unwrap()["link"].as_str().unwrap().to_owned();
@@ -1866,64 +1855,18 @@ fn dm_subgroup_and_send_only_work_end_to_end() {
         alice.told(&["joined"]).await;
         bob.told(&["joined"]).await;
 
-        // `send --only` fails in 3-member parent when only Bob is listed, succeeds when both Bob and Carol are listed.
+        // `send --only` fails in 3-member group when only Bob is listed, succeeds when both Bob and Carol are listed.
         assert!(alice.cmd(&["send", "--to", &bob.fp, "--only", "nope"]).await.is_err());
         alice.cmd(&["send", "--to", &bob.fp, "--to", &carol.fp, "--only", "everyone"]).await.unwrap();
         assert_eq!(bob.expect("message").await["content"], "everyone");
         assert_eq!(carol.expect("message").await["content"], "everyone");
 
-        // `dm` creates a 2-member subgroup and wakes Bob with `via_group`.
-        let first = alice.cmd(&["dm", "--to", &bob.fp, "just us"]).await.unwrap();
-        let sub = first["group"].as_str().unwrap().to_owned();
-        assert_eq!(first["via_group"], parent);
-        assert!(first.get("reused").is_none(), "{first}");
-        let msg = bob.expect("message").await;
-        assert_eq!((&msg["group"], &msg["via_group"], &msg["content"]), (&json!(sub), &json!(parent), &json!("just us")));
-
-        // Second `dm` reuses the same subgroup.
-        let second = alice.cmd(&["dm", "--to", &bob.fp, "again"]).await.unwrap();
-        assert_eq!((&second["group"], &second["reused"]), (&json!(sub), &json!(true)));
-        let msg2 = bob.expect("message").await;
-        assert_eq!(msg2["content"], "again");
-
-        // Bob replies in the subgroup without `--to`; subgroup defaults to addressing Alice so Alice wakes up.
-        bob.cmd(&["send", "--group", &sub, "--reply-to", msg2["id"].as_str().unwrap(), "got it"]).await.unwrap();
-        let reply = alice.expect("message").await;
-        assert_eq!((&reply["group"], &reply["via_group"], &reply["content"]), (&json!(sub), &json!(parent), &json!("got it")));
-
-        // Default `--group`-less commands still resolve to the parent group (subgroups excluded from default).
-        let members = alice.cmd(&["members"]).await.unwrap();
-        assert_eq!(members["group"], parent);
-        let bob_members = bob.cmd(&["members"]).await.unwrap();
-        assert_eq!(bob_members["group"], parent);
-
-        // `groups` lists both parent and subgroup (with `via_group`), `groups.json` keeps the full baseline, and
-        // `subgroups.json` lists the subgroup so `delete_stopped` ignores it when deciding who ran last of a group.
-        let listed = alice.cmd(&["groups"]).await.unwrap();
-        assert!(listed["groups"].as_array().unwrap().iter().any(|g| g["group"] == sub && g["via_group"] == parent), "{listed}");
-        let alice_dir = session_dir(&alice.home, &alice.name).unwrap();
-        let alice_groups_file: Vec<String> = serde_json::from_slice(&std::fs::read(alice_dir.join("groups.json")).unwrap()).unwrap();
-        assert!(alice_groups_file.contains(&parent) && alice_groups_file.contains(&sub), "{alice_groups_file:?}");
-        let alice_subs_file: Vec<String> = serde_json::from_slice(&std::fs::read(alice_dir.join("subgroups.json")).unwrap()).unwrap();
-        assert_eq!(alice_subs_file, vec![sub.clone()]);
-        let bob_dir = session_dir(&bob.home, &bob.name).unwrap();
-        let bob_subs_file: Vec<String> = serde_json::from_slice(&std::fs::read(bob_dir.join("subgroups.json")).unwrap()).unwrap();
-        assert_eq!(bob_subs_file, vec![sub.clone()]);
-
-        // Wire compatibility: `Request::SendOnly` uses a distinct `cmd` tag so <=0.26.3 sessions reject it, and
-        // subgroup failure entries survive `short::compact` with their error text intact.
+        // Wire compatibility: `Request::SendOnly` uses a distinct `cmd` tag so older sessions reject it.
         let wire = serde_json::to_value(Request::SendOnly {
             group: None, to: vec![bob.fp.clone()], reply_to: None, urgent: false, attach: None, attach_name: String::new(), text: "hi".into(),
         })
         .unwrap();
         assert_eq!(wire["cmd"], "send_only");
-        let mut failed_sample = json!({ "group": sub, "failed": [{ "member": carol.fp, "error": "offline" }] });
-        crate::short::compact(&mut failed_sample);
-        assert_eq!(failed_sample["failed"][0]["error"], "offline");
-
-        // Carol never joined the subgroup and received no DM.
-        let carol_groups = carol.cmd(&["groups"]).await.unwrap();
-        assert_eq!(carol_groups["groups"].as_array().unwrap().len(), 1);
     });
 }
 
@@ -1938,7 +1881,7 @@ async fn delete_stopped_ignores_subgroups_when_checking_last() {
     for (dir, in_db) in [(&old, "[]"), (&kept, r#"["AAAA","BBBB"]"#), (&newer, r#"["AAAA"]"#)] {
         std::fs::create_dir_all(dir).unwrap();
         let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
-        lmk_node::create(&db, "relay.example.com").unwrap();
+        lmk_node::create(&db).unwrap();
         db.put(b"node/groups", in_db.as_bytes()).unwrap();
         std::fs::write(dir.join("session.lock"), "").unwrap();
     }
@@ -1956,5 +1899,198 @@ async fn delete_stopped_ignores_subgroups_when_checking_last() {
     assert!(!old.exists(), "stale session kept alive only by a subgroup must be deleted");
     assert!(kept.exists(), "stale session that ran last of a top-level group must stay");
     assert!(newer.exists());
+}
+
+/// Fail-closed proxy handling: DNS-leaking `socks5://` / `socks4://` and unparseable proxy URLs
+/// error immediately instead of falling back to direct egress.
+#[test]
+fn proxy_fails_closed_on_dns_leaking_or_unparseable_urls() {
+    let home = tempfile::tempdir().unwrap();
+    let err_socks5 = crate::Network::from_env(home.path(), Some("socks5://127.0.0.1:9050"), EgressPolicy::PublicOnly)
+        .err()
+        .expect("socks5:// must fail closed");
+    assert!(format!("{err_socks5:#}").contains("socks5h://"), "{err_socks5:#}");
+
+    let err_socks4 = crate::Network::from_env(home.path(), Some("socks4://127.0.0.1:9050"), EgressPolicy::PublicOnly)
+        .err()
+        .expect("socks4:// must fail closed");
+    assert!(format!("{err_socks4:#}").contains("socks4a://"), "{err_socks4:#}");
+
+    let err_bad = crate::Network::from_env(home.path(), Some(":::not-a-proxy-url:::"), EgressPolicy::PublicOnly)
+        .err()
+        .expect("unparseable proxy URL must fail closed");
+    assert!(format!("{err_bad:#}").contains("invalid"), "{err_bad:#}");
+
+    // Valid DNS-safe proxy builds cleanly.
+    crate::Network::from_env(home.path(), Some("socks5h://127.0.0.1:9050"), EgressPolicy::PublicOnly)
+        .expect("socks5h:// builds cleanly");
+}
+
+/// Credential-less `socks5h://` and `socks4a://` proxies derive two distinct random SOCKS usernames
+/// for Plane 1 (`lmk-p1-*`) vs Plane 2 (`lmk-p2-*`) so Tor's `IsolateSOCKSAuth` routes them on
+/// separate circuits; user-supplied credentials and HTTP(S) proxies are preserved verbatim.
+#[test]
+fn tor_socks5h_generates_distinct_usernames_per_plane_and_preserves_explicit_credentials() {
+    let (none1, none2) = crate::plane_proxies(None).unwrap();
+    assert!(none1.is_none() && none2.is_none());
+
+    for scheme in ["socks5h", "socks4a"] {
+        let base = parse_proxy_url(Some(&format!("{scheme}://127.0.0.1:9050"))).unwrap().unwrap();
+        let (p1, p2) = crate::plane_proxies(Some(&base)).unwrap();
+        let (p1, p2) = (p1.unwrap(), p2.unwrap());
+        let u1 = url::Url::parse(p1.as_str()).unwrap();
+        let u2 = url::Url::parse(p2.as_str()).unwrap();
+        assert!(u1.username().starts_with("lmk-p1-"), "unexpected p1 username: {}", u1.username());
+        assert!(u2.username().starts_with("lmk-p2-"), "unexpected p2 username: {}", u2.username());
+        assert_ne!(u1.username(), u2.username());
+        assert_eq!(u1.host_str(), Some("127.0.0.1"));
+        assert_eq!(u1.port(), Some(9050));
+        assert_eq!(u2.host_str(), Some("127.0.0.1"));
+        assert_eq!(u2.port(), Some(9050));
+        if scheme == "socks5h" {
+            assert_eq!(u1.password(), Some("x"), "RFC 1929 requires non-empty password");
+            assert_eq!(u2.password(), Some("x"), "RFC 1929 requires non-empty password");
+            let dbg = format!("{p1:?}");
+            assert!(!dbg.contains(":x@") && dbg.contains("redacted"), "Debug must redact isolated proxy credentials: {dbg}");
+        } else {
+            assert_eq!(u1.password(), None);
+            assert_eq!(u2.password(), None);
+        }
+    }
+
+    // Explicit credentials are preserved untouched.
+    let explicit = parse_proxy_url(Some("socks5h://alice:secret@127.0.0.1:9050")).unwrap().unwrap();
+    let (ep1, ep2) = crate::plane_proxies(Some(&explicit)).unwrap();
+    assert_eq!(ep1.as_ref(), Some(&explicit));
+    assert_eq!(ep2.as_ref(), Some(&explicit));
+
+    // HTTP proxy is preserved untouched.
+    let http = parse_proxy_url(Some("http://127.0.0.1:8118")).unwrap().unwrap();
+    let (hp1, hp2) = crate::plane_proxies(Some(&http)).unwrap();
+    assert_eq!(hp1.as_ref(), Some(&http));
+    assert_eq!(hp2.as_ref(), Some(&http));
+}
+
+/// `letmeknow serve --membership=false --carrier=true` starts without `membership.db` (and refuses
+/// `--initialize`), serving `/health` with `"membership": null` and `404` on `/.well-known/letmeknow.json`.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_carrier_only_starts_without_membership_db_and_refuses_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("carrier-only-state");
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+    // Both roles disabled fails cleanly before touching disk or sockets.
+    let both_off_cli = crate::cli::parse([
+        "letmeknow", "serve",
+        "--domain", "localhost",
+        "--state", state.to_str().unwrap(),
+        "--membership=false",
+        "--carrier=false",
+    ])
+    .unwrap();
+    let Command::Serve(both_off) = both_off_cli.command else { panic!("not serve") };
+    let both_off_err = crate::serve(both_off).await.unwrap_err().to_string();
+    assert!(both_off_err.contains("at least one"), "{both_off_err}");
+
+    // `--initialize` with `--membership=false` fails cleanly.
+    let init_cli = crate::cli::parse([
+        "letmeknow", "serve",
+        "--domain", "localhost",
+        "--state", state.to_str().unwrap(),
+        "--membership=false",
+        "--carrier=true",
+        "--initialize",
+    ])
+    .unwrap();
+    let Command::Serve(init_serve) = init_cli.command else { panic!("not serve") };
+    let init_err = crate::serve(init_serve).await.unwrap_err().to_string();
+    assert!(init_err.contains("membership"), "{init_err}");
+    assert!(!state.join("membership.db").exists());
+
+    // Carrier-only starts cleanly with NO membership.db present.
+    let https_port = free_port();
+    let http_port = free_port();
+    let cli = crate::cli::parse([
+        "letmeknow", "serve",
+        "--domain", "localhost",
+        "--https-port", &https_port.to_string(),
+        "--http-port", &http_port.to_string(),
+        "--state", state.to_str().unwrap(),
+        "--membership=false",
+        "--carrier=true",
+        "--sf-ram-only",
+        "--cert", cert_path.to_str().unwrap(),
+        "--key", key_path.to_str().unwrap(),
+    ])
+    .unwrap();
+    let Command::Serve(serve_args) = cli.command else { panic!("not serve") };
+    let mut task = tokio::spawn(crate::serve(serve_args));
+
+    let listening = async {
+        while tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, https_port)).await.is_err() {
+            if task.is_finished() {
+                (&mut task).await.unwrap().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), listening).await.expect("carrier-only serve listens");
+
+    let tls = lmk_carrier::build_tls_config(Some(certified.cert.pem().as_bytes())).unwrap();
+    let client = lmk_carrier::build_http_client(tls, EgressPolicy::AllowLoopback, None).unwrap();
+
+    let health_resp = client.get(format!("https://localhost:{https_port}/health")).send().await.unwrap();
+    assert_eq!(health_resp.status().as_u16(), 200);
+    let health: Value = serde_json::from_slice(&health_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(health["membership"], Value::Null);
+    assert_eq!(health["roles"]["membership"], json!(false));
+    assert_eq!(health["roles"]["carrier"], json!(true));
+
+    let wk_resp = client.get(format!("https://localhost:{https_port}/.well-known/letmeknow.json")).send().await.unwrap();
+    assert_eq!(wk_resp.status().as_u16(), 404);
+    assert!(!state.join("membership.db").exists());
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Plane 1 (`resolve` and `post`) enforces Layer 1 + Layer 2 SSRF egress checks BEFORE any HTTP
+/// or proxy egress, blocking `localhost`, `.internal`, `.local`, and IP literals even when proxied.
+#[tokio::test]
+async fn plane1_resolve_and_post_enforce_ssrf_egress_even_when_proxied() {
+    let home = tempfile::tempdir().unwrap();
+    let roots = lmk_carrier::root_store_from_pem(None).unwrap();
+    let proxy = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
+    let network = crate::Network::with_roots(home.path(), roots, EgressPolicy::PublicOnly, Some(&proxy)).unwrap();
+
+    for blocked in ["localhost:8443", "metadata.google.internal", "printer.local", "169.254.169.254"] {
+        let is_egress_rejection = |msg: &str| {
+            msg.contains("blocked")
+                || msg.contains("canonical host")
+                || msg.contains("suffix")
+                || msg.contains("reserved")
+                || msg.contains("IP")
+        };
+
+        let resolve_err = (network.resolve)(blocked.to_owned())
+            .await
+            .expect_err(&format!("resolve must reject {blocked} under PublicOnly"));
+        assert!(
+            is_egress_rejection(&resolve_err.to_string()),
+            "unexpected resolve error for {blocked}: {resolve_err:#}"
+        );
+
+        let post_err = (network.post)(blocked.to_owned(), "/membership/6/heads", b"{}".to_vec())
+            .await
+            .expect_err(&format!("post must reject {blocked} under PublicOnly"));
+        assert!(
+            is_egress_rejection(&post_err.to_string()),
+            "unexpected post error for {blocked}: {post_err:#}"
+        );
+    }
 }
 

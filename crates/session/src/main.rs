@@ -32,11 +32,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let device = device_dir(cli.home.as_deref())?;
     let home = home_dir(cli.home)?;
     match cli.command {
-        Command::Listen { membership, detached } => {
-            let network = Network::new(&home, letmeknow::ca()?)?;
+        Command::Listen { membership, detached, allow_private } => {
+            let egress = if allow_private {
+                lmk_carrier::EgressPolicy::AllowPrivate
+            } else {
+                lmk_carrier::EgressPolicy::from_env()
+            };
+            let network = Network::from_env(&home, cli.proxy.as_deref(), egress)?;
             let dir = match cli.session {
                 Some(session) => session_dir(&home, &session_named(&home, session)?)?,
-                None => letmeknow::new_session(&home, &membership)?,
+                None => letmeknow::new_session(&home)?,
             };
             let config = Config { dir, device, membership, detached };
             let print = |line: String| {

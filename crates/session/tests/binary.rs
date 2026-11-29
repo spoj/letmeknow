@@ -40,7 +40,6 @@ fn the_binary_logs_what_rust_log_asks_without_colour_in_a_pipe() {
         let home = seeded_home(dir.path());
         let mut command = Command::new(env!("CARGO_BIN_EXE_letmeknow"));
         command.arg("--home").arg(&home).args(["listen", "--membership", "localhost:1"]).env_remove("LETMEKNOW_SESSION").env_remove("RUST_LOG");
-        command.env("LETMEKNOW_REGISTRY", "http://127.0.0.1:1");
         if let Some(rust_log) = rust_log {
             command.env("RUST_LOG", rust_log);
         }
@@ -63,7 +62,6 @@ fn the_binary_names_itself_as_termux_names_it() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_letmeknow"));
     command.arg("--home").arg(seeded_home(dir.path())).args(["listen", "--membership", "localhost:1"]).env_remove("LETMEKNOW_SESSION");
     command.env("TERMUX_EXEC__PROC_SELF_EXE", "/data/data/com.termux/files/home/letmeknow");
-    command.env("LETMEKNOW_REGISTRY", "http://127.0.0.1:1");
     let mut child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut ready = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
@@ -105,7 +103,7 @@ fn the_binary_refuses_an_earlier_home_in_the_default_device_directory() {
         assert!(error.contains(&format!("{} holds the state of an earlier letmeknow, which this one cannot read: move it away", home.display())), "{error}");
         assert_eq!(std::fs::read_to_string(home.join("format")).unwrap(), "4\n");
         assert_eq!(std::fs::read_to_string(home.join("device.json")).unwrap(), r#"{"name":"old device"}"#);
-        assert!(!dir.path().join("letmeknow-v15").exists());
+        assert!(!dir.path().join("letmeknow-v16").exists());
     }
 }
 
@@ -132,13 +130,13 @@ fn the_binary_runs_skill_and_serve_with_an_earlier_home_in_the_default_device_di
     assert!(serve.status.success(), "{}", String::from_utf8_lossy(&serve.stderr));
     assert!(String::from_utf8(serve.stdout).unwrap().starts_with("membership: relay.example\nkey: "));
     assert!(String::from_utf8(run(&["sessions"]).stderr).unwrap().contains("earlier letmeknow"));
-    assert!(!dir.path().join("letmeknow-v15").exists());
+    assert!(!dir.path().join("letmeknow-v16").exists());
 }
 
 #[test]
 fn the_binary_reuses_the_device_key_in_an_explicit_current_home() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("format"), "15\n").unwrap();
+    std::fs::write(dir.path().join("format"), "16\n").unwrap();
     let first = letmeknow(dir.path(), &["device"]);
     assert!(first.status.success());
     let again = letmeknow(dir.path(), &["device"]);
@@ -155,7 +153,6 @@ fn the_command_channel_recovers_after_running_out_of_file_descriptors() {
     let mut listen = Command::new("sh")
         .args(["-c", "ulimit -n 128 && exec \"$1\" --home \"$2\" listen --membership localhost:1", "sh", env!("CARGO_BIN_EXE_letmeknow"), home.to_str().unwrap()])
         .env_remove("LETMEKNOW_SESSION")
-        .env("LETMEKNOW_REGISTRY", "http://127.0.0.1:1")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -194,7 +191,7 @@ fn the_binary_attaches_one_reader_to_a_detached_session() {
     let home = seeded_home(dir.path());
     let spawn = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_letmeknow"));
-        command.arg("--home").arg(&home).args(args).env_remove("LETMEKNOW_SESSION").env("LETMEKNOW_REGISTRY", "http://127.0.0.1:1");
+        command.arg("--home").arg(&home).args(args).env_remove("LETMEKNOW_SESSION");
         command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap()
     };
     let ready = |child: &mut std::process::Child| {

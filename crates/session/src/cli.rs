@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use lmk_membership::service::Policy;
+use lmk_serve::CarrierPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -27,6 +28,9 @@ pub struct Cli {
     /// Where sessions keep their state [default: the user's local data directory]
     #[arg(long, env = "LETMEKNOW_HOME", global = true)]
     pub home: Option<PathBuf>,
+    /// Proxy URL for outbound HTTPS (socks5h://, socks4a://, http://, https://; fails closed on invalid or DNS-leaking schemes)
+    #[arg(long, env = "LETMEKNOW_PROXY", value_name = "URL", global = true)]
+    pub proxy: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -35,12 +39,15 @@ pub struct Cli {
 pub enum Command {
     /// Run the session process: log what arrives as NDJSON, and print what concerns this session
     Listen {
-        /// The domain of the membership service for groups this session creates, and of the relay it lives on in every group
+        /// The domain of the membership service for groups this session creates
         #[arg(long, env = "LETMEKNOW_MEMBERSHIP", default_value = lmk_proto::links::DOMAIN)]
         membership: String,
         /// Print only `ready`, and run on without a reader: what concerns this session waits for the one that attaches
         #[arg(long)]
         detached: bool,
+        /// Allow connecting directly to private LAN / Tailscale (RFC 1918, 100.64/10, ULA) hosts
+        #[arg(long)]
+        allow_private: bool,
     },
     /// Be the reader of a session that runs detached, one at a time: print its `ready`, what concerned it since its last reader, and what comes
     Attach,
@@ -50,10 +57,14 @@ pub enum Command {
     Device,
     /// Print instructions for agents
     Skill,
-    /// Run a membership service and an iroh relay
+    /// Run a membership authority and/or store-and-forward carrier
     Serve(Serve),
     #[command(flatten)]
     Request(Request),
+}
+
+fn parse_carrier_url(raw: &str) -> Result<String, String> {
+    lmk_proto::carrier::check_carrier_url_syntax(raw).map_err(|e| format!("{e:#}"))
 }
 
 #[derive(clap::Args, Debug)]
@@ -68,12 +79,21 @@ pub struct Serve {
     pub https_port: u16,
     #[arg(long, default_value_t = 80)]
     pub http_port: u16,
-    /// QUIC address discovery's UDP port
-    #[arg(long, default_value_t = 7842)]
-    pub qad_port: u16,
-    /// Logs, keys and certificates
+    /// Logs, keys, certificates, and default carrier state directory
     #[arg(long)]
     pub state: PathBuf,
+    /// Enable the Plane 1 membership authority (/membership/* and /.well-known/letmeknow.json)
+    #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub membership: bool,
+    /// Enable the Plane 2 blind store-and-forward carrier (/sf/1/*)
+    #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub carrier: bool,
+    /// Carrier base URL(s) advertised in /.well-known/letmeknow.json (1..=4 canonical https:// URLs)
+    #[arg(long, value_name = "URL", value_parser = parse_carrier_url)]
+    pub advertise_carrier: Vec<String>,
+    /// Directory for carrier.db (defaults to --state)
+    #[arg(long, value_name = "PATH")]
+    pub carrier_state: Option<PathBuf>,
     /// MiB the membership database may use: its pages in use and its WAL. Appends past it are refused as quota
     #[arg(long, default_value_t = Policy::default().disk >> 20)]
     pub disk: u64,
@@ -110,9 +130,30 @@ pub struct Serve {
     /// Sources each rate limit tracks at once; past them, new sources are refused
     #[arg(long, default_value_t = Policy::default().sources)]
     pub sources: usize,
-    /// KiB a second the relay reads from each connection
-    #[arg(long, default_value_t = lmk_serve::RELAY_RATE >> 10, value_parser = clap::value_parser!(u32).range(1..=(u32::MAX >> 10) as i64))]
-    pub relay_kib_per_second: u32,
+    /// Logical storage cap for carrier.db in MiB [default: 16384, or 512 with --sf-ram-only]
+    #[arg(long, value_name = "MiB")]
+    pub sf_disk: Option<u64>,
+    /// Soft OS partition free-space floor for the carrier in MiB [default: max(1024, fs_total/10)]
+    #[arg(long, value_name = "MiB")]
+    pub sf_min_free: Option<u64>,
+    /// Uniform retention TTL for carrier blobs in hours (1 to 720)
+    #[arg(long, value_name = "HOURS", default_value_t = lmk_proto::sf::SF_TTL_SECS / 3600, value_parser = clap::value_parser!(u64).range(1..=720))]
+    pub sf_ttl_hours: u64,
+    /// Run the carrier mailbox store in SQLite :memory: (default 512 MiB cap unless --sf-disk is set)
+    #[arg(long)]
+    pub sf_ram_only: bool,
+    /// MiB of carrier requests and answers each source may have in flight
+    #[arg(long, value_name = "MiB", default_value_t = CarrierPolicy::default().bytes_at_once >> 20)]
+    pub sf_mib_at_once: u64,
+    /// MiB of carrier requests and answers in flight over all sources
+    #[arg(long, value_name = "MiB", default_value_t = CarrierPolicy::default().bytes_at_once_in_all >> 20)]
+    pub sf_mib_at_once_in_all: u64,
+    /// Maximum concurrent /sf/1/watch long-polls across all sources
+    #[arg(long, default_value_t = CarrierPolicy::default().watches_total)]
+    pub sf_watches_total: usize,
+    /// MiB each source may PUT to the carrier per day
+    #[arg(long, value_name = "MiB", default_value_t = CarrierPolicy::default().put_bytes_per_day >> 20)]
+    pub sf_put_mib_per_day: u64,
     /// A certificate (PEM) to use instead of Let's Encrypt, with --key
     #[arg(long, requires = "key")]
     pub cert: Option<PathBuf>,
@@ -125,18 +166,39 @@ impl Serve {
     pub fn policy(&self) -> Policy {
         Policy {
             retention_days: self.retention,
-            disk: self.disk << 20,
+            disk: self.disk.saturating_mul(1 << 20),
             appends_per_minute: self.appends_per_minute,
-            append_bytes_per_day: self.append_mib_per_day << 20,
+            append_bytes_per_day: self.append_mib_per_day.saturating_mul(1 << 20),
             reads_per_minute: self.reads_per_minute,
-            read_bytes_per_minute: self.read_mib_per_minute << 20,
+            read_bytes_per_minute: self.read_mib_per_minute.saturating_mul(1 << 20),
             new_logs_per_day: self.new_logs_per_day,
             requests_at_once: self.requests_at_once,
-            bytes_at_once: self.mib_at_once << 20,
-            bytes_at_once_in_all: self.mib_at_once_in_all << 20,
+            bytes_at_once: self.mib_at_once.saturating_mul(1 << 20),
+            bytes_at_once_in_all: self.mib_at_once_in_all.saturating_mul(1 << 20),
             db_work: self.db_work,
             sources: self.sources,
         }
+    }
+
+    /// The store-and-forward carrier's limits, as the flags set them.
+    pub fn carrier_policy(&self) -> CarrierPolicy {
+        let mut policy = if self.sf_ram_only {
+            CarrierPolicy::ram_only_default()
+        } else {
+            CarrierPolicy::default()
+        };
+        policy.state = self.carrier_state.clone();
+        if let Some(mib) = self.sf_disk {
+            policy.disk = mib.saturating_mul(1 << 20);
+        }
+        policy.min_free = self.sf_min_free.map(|mib| mib.saturating_mul(1 << 20));
+        policy.ttl = Duration::from_secs(self.sf_ttl_hours.saturating_mul(3600));
+        policy.ram_only = self.sf_ram_only;
+        policy.bytes_at_once = self.sf_mib_at_once.saturating_mul(1 << 20);
+        policy.bytes_at_once_in_all = self.sf_mib_at_once_in_all.saturating_mul(1 << 20);
+        policy.watches_total = self.sf_watches_total;
+        policy.put_bytes_per_day = self.sf_put_mib_per_day.saturating_mul(1 << 20);
+        policy
     }
 }
 
@@ -145,7 +207,8 @@ impl Serve {
 #[derive(Subcommand, Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    /// Make a one-time invite link into a chat: a new one unless --group is given
+    /// Make a one-time invite link into a chat: a new one unless --group is given.
+    /// Note: this session must be online to admit the joiner before the link expires.
     #[command(display_order = 10)]
     Invite {
         #[arg(long)]
@@ -154,14 +217,18 @@ pub enum Request {
         #[arg(long = "for", value_name = "FP")]
         #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
         for_member: Option<String>,
-        /// Days members carry a new group's messages for one another
-        #[arg(long, default_value_t = CARRY, conflicts_with = "group")]
+        /// Days members carry a new group's messages for one another (1 to 7)
+        #[arg(long, default_value_t = CARRY, conflicts_with = "group", value_parser = clap::value_parser!(u32).range(lmk_proto::group::MIN_CARRY as i64..=lmk_proto::group::MAX_CARRY as i64))]
         #[serde(default = "carry")]
         carry: u32,
         /// Minutes the link is valid for
         #[arg(long, value_name = "MINUTES", default_value_t = VALID)]
         #[serde(default = "valid")]
         valid: u64,
+        /// Explicit store-and-forward carrier base URLs for a new group (1..=4, https://; defaults to the membership service's directory)
+        #[arg(long, value_name = "URL", conflicts_with = "group", value_parser = parse_carrier_url)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        carrier: Vec<String>,
     },
     /// Join a group through an invite link
     #[command(display_order = 11)]
@@ -274,36 +341,6 @@ pub enum Request {
         attach_name: String,
         text: String,
     },
-    /// Create a subgroup of an existing group with selected co-members (they join automatically)
-    #[command(display_order = 12)]
-    Subgroup {
-        #[arg(long)]
-        group: Option<String>,
-        /// Days members carry the subgroup's messages for one another
-        #[arg(long, default_value_t = SUBGROUP_CARRY)]
-        #[serde(default = "subgroup_carry")]
-        carry: u32,
-        /// Co-members of the parent group, by fingerprint
-        #[arg(required = true)]
-        members: Vec<String>,
-    },
-    /// Direct-message one co-member (reuses or creates a 2-member subgroup, pinned with --only; "-" reads stdin)
-    #[command(display_order = 12)]
-    Dm {
-        #[arg(long)]
-        group: Option<String>,
-        /// Recipient co-member, by fingerprint
-        #[arg(long)]
-        to: String,
-        /// File to attach ("-" reads stdin), up to about 12 MiB
-        #[arg(long, value_name = "FILE")]
-        attach: Option<String>,
-        /// The attached file's name, set from its path
-        #[arg(skip)]
-        #[serde(default)]
-        attach_name: String,
-        text: String,
-    },
 }
 
 /// A change to a list of a group's settings.
@@ -315,15 +352,10 @@ pub enum Action {
 }
 
 const CARRY: u32 = 7;
-const SUBGROUP_CARRY: u32 = 1;
 const VALID: u64 = lmk_node::INVITE_VALID / 60_000;
 
 fn carry() -> u32 {
     CARRY
-}
-
-fn subgroup_carry() -> u32 {
-    SUBGROUP_CARRY
 }
 
 fn valid() -> u64 {
@@ -369,7 +401,11 @@ pub fn parse<T: Into<OsString> + Clone>(args: impl IntoIterator<Item = T>) -> Re
 /// Lets every value start with '-', as ids in base64url do, and text may. Known flags stay flags. A positional that takes
 /// several values, as `remove`'s fingerprints, which are hex, takes none: it would take the flags after it.
 fn hyphens(command: clap::Command) -> clap::Command {
-    let hyphenated = |arg: &clap::Arg| arg.get_action().takes_values() && !(arg.is_positional() && matches!(arg.get_action(), ArgAction::Append));
+    let hyphenated = |arg: &clap::Arg| {
+        arg.get_action().takes_values()
+            && arg.get_num_args().is_none_or(|r| r.min_values() > 0)
+            && !(arg.is_positional() && matches!(arg.get_action(), ArgAction::Append))
+    };
     command.mut_args(|arg| if hyphenated(&arg) { arg.allow_hyphen_values(true) } else { arg }).mut_subcommands(hyphens)
 }
 
@@ -389,7 +425,7 @@ pub fn device_dir(home: Option<&Path>) -> Result<PathBuf> {
 pub fn home_dir(home: Option<PathBuf>) -> Result<PathBuf> {
     match home {
         Some(home) => Ok(home),
-        None => Ok(dirs::data_local_dir().context("no local data directory")?.join("letmeknow-v15")),
+        None => Ok(dirs::data_local_dir().context("no local data directory")?.join("letmeknow-v16")),
     }
 }
 
@@ -548,8 +584,7 @@ pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Va
     };
     match &mut request {
         Request::Send { text, attach, attach_name, .. }
-        | Request::SendOnly { text, attach, attach_name, .. }
-        | Request::Dm { text, attach, attach_name, .. } => {
+        | Request::SendOnly { text, attach, attach_name, .. } => {
             read_inputs(text, attach, attach_name)?;
         }
         _ => {}
@@ -727,5 +762,89 @@ mod tests {
         assert_eq!(format!("{:?}", policy(&[])), format!("{:?}", Policy::default()));
         let set = policy(&["--append-mib-per-day", "1", "--new-logs-per-day", "50000", "--sources", "10"]);
         assert_eq!((set.append_bytes_per_day, set.new_logs_per_day, set.sources), (1 << 20, 50_000, 10));
+    }
+
+    #[test]
+    fn serve_dual_plane_and_carrier_flags_parse_correctly() {
+        let parse_serve = |flags: &[&str]| {
+            parse([&["letmeknow", "serve", "--domain", "relay.example", "--state", "s"], flags].concat()).map(|cli| match cli.command {
+                Command::Serve(serve) => serve,
+                _ => panic!("not serve"),
+            })
+        };
+
+        let def = parse_serve(&[]).unwrap();
+        assert!(def.membership && def.carrier);
+        let cp = def.carrier_policy();
+        assert_eq!(cp.disk, 16_384 << 20);
+        assert_eq!(cp.ttl, std::time::Duration::from_secs(168 * 3600));
+        assert!(!cp.ram_only);
+        assert_eq!(cp.bytes_at_once, 64 << 20);
+        assert_eq!(cp.bytes_at_once_in_all, 512 << 20);
+        assert_eq!(cp.watches_total, 16_384);
+        assert_eq!(cp.put_bytes_per_day, 2_048 << 20);
+
+        let carrier_only = parse_serve(&["--membership=false", "--carrier=true"]).unwrap();
+        assert!(!carrier_only.membership && carrier_only.carrier);
+
+        let membership_only = parse_serve(&["--membership", "--carrier=false"]).unwrap();
+        assert!(membership_only.membership && !membership_only.carrier);
+
+        let bare_both = parse_serve(&["--membership", "--carrier"]).unwrap();
+        assert!(bare_both.membership && bare_both.carrier);
+
+        let neither = parse_serve(&["--membership=false", "--carrier=false"]).unwrap();
+        assert!(!neither.membership && !neither.carrier);
+
+        let ram = parse_serve(&["--sf-ram-only"]).unwrap();
+        assert_eq!(ram.carrier_policy().disk, 512 << 20);
+        assert!(ram.carrier_policy().ram_only);
+
+        let custom = parse_serve(&[
+            "--carrier-state", "/var/lib/lmk-sf",
+            "--sf-disk", "4096",
+            "--sf-min-free", "512",
+            "--sf-ttl-hours", "24",
+            "--sf-mib-at-once", "32",
+            "--sf-mib-at-once-in-all", "128",
+            "--sf-watches-total", "2048",
+            "--sf-put-mib-per-day", "1024",
+            "--advertise-carrier", "https://sf1.example.com",
+            "--advertise-carrier", "https://sf2.example.com",
+        ])
+        .unwrap();
+        let cp = custom.carrier_policy();
+        assert_eq!(cp.state.as_deref(), Some(std::path::Path::new("/var/lib/lmk-sf")));
+        assert_eq!(cp.disk, 4_096 << 20);
+        assert_eq!(cp.min_free, Some(512 << 20));
+        assert_eq!(cp.ttl, std::time::Duration::from_secs(24 * 3600));
+        assert_eq!(cp.bytes_at_once, 32 << 20);
+        assert_eq!(cp.bytes_at_once_in_all, 128 << 20);
+        assert_eq!(cp.watches_total, 2_048);
+        assert_eq!(cp.put_bytes_per_day, 1_024 << 20);
+        assert_eq!(custom.advertise_carrier, vec!["https://sf1.example.com", "https://sf2.example.com"]);
+
+        assert!(parse_serve(&["--sf-ttl-hours", "0"]).is_err());
+        assert!(parse_serve(&["--sf-ttl-hours", "721"]).is_err());
+        assert!(parse_serve(&["--advertise-carrier", "http://bad.example.com"]).is_err());
+        assert!(parse_serve(&["--qad-port", "7842"]).is_err());
+    }
+
+    #[test]
+    fn listen_proxy_and_invite_carrier_flags_parse() {
+        let cli = parse(["letmeknow", "--proxy", "socks5h://127.0.0.1:9050", "listen", "--allow-private"]).unwrap();
+        assert_eq!(cli.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+        assert!(matches!(cli.command, Command::Listen { allow_private: true, .. }));
+
+        let inv = parse(["letmeknow", "invite", "--carry", "3", "--carrier", "https://sf.example.com"]).unwrap();
+        let Command::Request(Request::Invite { carry, carrier, .. }) = inv.command else { panic!("not invite") };
+        assert_eq!(carry, 3);
+        assert_eq!(carrier, vec!["https://sf.example.com"]);
+
+        assert!(parse(["letmeknow", "invite", "--carry", "0"]).is_err());
+        assert!(parse(["letmeknow", "invite", "--carry", "8"]).is_err());
+        assert!(parse(["letmeknow", "invite", "--group", "g", "--carrier", "https://sf.example.com"]).is_err());
+        assert!(parse(["letmeknow", "subgroup", "ab"]).is_err());
+        assert!(parse(["letmeknow", "dm", "--to", "ab", "hi"]).is_err());
     }
 }
