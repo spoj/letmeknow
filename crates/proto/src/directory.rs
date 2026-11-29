@@ -4,16 +4,27 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Host;
 
-use crate::links::MEMBERSHIP_KEY;
+use crate::links::{DOMAIN, MEMBERSHIP_KEY};
 
 /// The largest body `parse` reads.
 pub const MAX_BYTES: usize = 64 << 10;
 
-/// The service's key.
+/// The service's key and advertised carrier URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Directory {
     #[serde(with = "hex_key")]
     pub key: [u8; 32],
+    /// Default Plane 2 carrier URL(s); when empty, clients default to `https://<domain>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_carriers")]
+    pub carriers: Vec<String>,
+}
+
+fn deserialize_carriers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let urls = Vec::<String>::deserialize(d)?;
+    if !urls.is_empty() {
+        crate::carrier::check_carrier_urls(&urls).map_err(serde::de::Error::custom)?;
+    }
+    Ok(urls)
 }
 
 impl Directory {
@@ -29,11 +40,19 @@ impl Directory {
 
     /// letmeknow.dev's directory, used while no fetch has succeeded.
     pub fn builtin() -> Self {
-        Directory { key: hex::decode(MEMBERSHIP_KEY).expect("MEMBERSHIP_KEY is hex").try_into().expect("MEMBERSHIP_KEY is 32 bytes") }
+        Directory {
+            key: hex::decode(MEMBERSHIP_KEY).expect("MEMBERSHIP_KEY is hex").try_into().expect("MEMBERSHIP_KEY is 32 bytes"),
+            carriers: vec![carrier_url(DOMAIN)],
+        }
     }
 }
 
-/// The relay a service runs beside it, at its domain: the sessions whose own service it is live on it.
+/// The default carrier base URL for a service at `domain`.
+pub fn carrier_url(domain: &str) -> String {
+    format!("https://{domain}")
+}
+
+/// The base HTTPS URL of a service at `domain`.
 pub fn relay_url(domain: &str) -> String {
     format!("https://{domain}")
 }
@@ -80,17 +99,36 @@ mod tests {
     #[test]
     fn builtin_round_trips() {
         let builtin = Directory::builtin();
+        assert_eq!(builtin.carriers, vec!["https://relay.letmeknow.dev"]);
         assert_eq!(Directory::parse(&serde_json::to_vec(&builtin).unwrap()).unwrap(), builtin);
     }
 
     #[test]
     fn parses_what_serve_publishes() {
         let key = "ab".repeat(32);
-        assert_eq!(Directory::parse(format!(r#"{{"key":"{key}"}}"#).as_bytes()).unwrap().key, [0xab; 32]);
+        let dir = Directory::parse(format!(r#"{{"key":"{key}"}}"#).as_bytes()).unwrap();
+        assert_eq!(dir.key, [0xab; 32]);
+        assert!(dir.carriers.is_empty());
+        let empty_carriers = Directory::parse(format!(r#"{{"key":"{key}","carriers":[]}}"#).as_bytes()).unwrap();
+        assert!(empty_carriers.carriers.is_empty());
+        let with_carriers = Directory::parse(format!(r#"{{"key":"{key}","carriers":["https://sf.example"]}}"#).as_bytes()).unwrap();
+        assert_eq!(with_carriers.carriers, vec!["https://sf.example"]);
         let refused = |text: String| Directory::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "ab".repeat(31))).contains("32 bytes of hex"));
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "zz".repeat(32))).contains("32 bytes of hex"));
         assert!(refused(format!(r#"{{"key":"{key}","pad":"{}"}}"#, "x".repeat(MAX_BYTES))).contains("64 KB"));
+        for bad_carriers in [
+            r#"["https://127.0.0.1"]"#,
+            r#"["https://metadata"]"#,
+            r#"["https://box.local"]"#,
+            r#"["https://sf.example","https://sf.example"]"#,
+            r#"["https://a.example","https://b.example","https://c.example","https://d.example","https://e.example"]"#,
+        ] {
+            assert!(
+                Directory::parse(format!(r#"{{"key":"{key}","carriers":{bad_carriers}}}"#).as_bytes()).is_err(),
+                "expected rejection for carriers {bad_carriers}"
+            );
+        }
     }
 
     #[test]

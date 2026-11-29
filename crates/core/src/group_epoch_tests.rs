@@ -74,7 +74,7 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
     assert_ne!(exports(&w.m[0]).0, zero.0);
     let changes = [
         ("update", Change::default()),
-        ("leaf", Change { leaf: Some(leaf("new route", w.m[0].session.key())), ..Change::default() }),
+        ("leaf", Change { leaf: Some(Leaf { device: Some(Device::sign(&device(2), w.m[0].session.key())) }), ..Change::default() }),
     ];
     for (label, change) in changes {
         let before = exports(&w.m[0]);
@@ -97,7 +97,7 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
     }
     let before = exports(&w.m[2]);
     let mut retained = w.m[2].copy();
-    let removed = w.m[0].index_of("C");
+    let removed = w.m[0].index_of_key(w.m[2].session.key());
     let cut = w.m[0].cut();
     let commit = w.m[0].commit(Change { cut, remove: vec![removed], ..Change::default() });
     let a = &w.m[0];
@@ -118,6 +118,41 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
     retained.read(&w.log);
     assert!(!retained.g().active());
     assert!(retained.group.as_ref().unwrap().capability(&retained.provider).is_err());
+    assert!(retained.group.as_ref().unwrap().carrier_keys(&retained.provider).is_err());
+}
+
+#[test]
+fn carrier_keys_agree_across_members_and_rotate_each_epoch() {
+    let mut w = World::new(&["A", "B", "C"]);
+    w.found(0, &[1, 2]);
+    let k0_a = w.m[0].group.as_ref().unwrap().carrier_keys(&w.m[0].provider).unwrap();
+    let k0_b = w.m[1].group.as_ref().unwrap().carrier_keys(&w.m[1].provider).unwrap();
+    let k0_c = w.m[2].group.as_ref().unwrap().carrier_keys(&w.m[2].provider).unwrap();
+    assert_eq!(k0_a.tag, k0_b.tag);
+    assert_eq!(k0_a.tag, k0_c.tag);
+    assert_eq!(k0_a.write_pk, k0_b.write_pk);
+    assert_eq!(k0_a.outer_aead_key, k0_b.outer_aead_key);
+    assert_eq!(k0_a.nonce_key, k0_b.nonce_key);
+    assert_eq!(k0_a.tag, lmk_proto::sf::tag_from_pk(&k0_a.write_pk));
+
+    // Envelope sealed by A opens cleanly on B with the same epoch's carrier keys.
+    let wire = lmk_proto::sf::seal_v1(&k0_a.tag, &k0_a.outer_aead_key, &k0_a.nonce_key, lmk_proto::sf::SF_KIND_SUMMARY, b"sync").unwrap();
+    let (kind, body) = lmk_proto::sf::open_v1(&k0_b.tag, &k0_b.outer_aead_key, &wire).unwrap();
+    assert_eq!((kind, body.as_slice()), (lmk_proto::sf::SF_KIND_SUMMARY, b"sync".as_slice()));
+
+    // Removing C rotates carrier keys; A and B agree on new keys; C becomes inactive and cannot derive keys.
+    let c = w.m[0].index_of_key(w.m[2].session.key());
+    let cut = w.m[0].cut();
+    let commit = w.m[0].commit(Change { cut, remove: vec![c], ..Change::default() });
+    w.post(commit.entry);
+    w.read(&[0, 1, 2]);
+    let k1_a = w.m[0].group.as_ref().unwrap().carrier_keys(&w.m[0].provider).unwrap();
+    let k1_b = w.m[1].group.as_ref().unwrap().carrier_keys(&w.m[1].provider).unwrap();
+    assert_eq!(k1_a.tag, k1_b.tag);
+    assert_ne!(k0_a.tag, k1_a.tag);
+    assert_ne!(k0_a.outer_aead_key, k1_a.outer_aead_key);
+    assert_ne!(k0_a.nonce_key, k1_a.nonce_key);
+    assert!(w.m[2].group.as_ref().unwrap().carrier_keys(&w.m[2].provider).is_err());
 }
 
 #[test]
@@ -374,7 +409,7 @@ fn a_multi_package_welcome_cannot_select_another_saved_package() {
     let other = stranger();
     let other_package = KeyPackage::builder()
         .leaf_node_capabilities(capabilities())
-        .leaf_node_extensions(leaf_extensions(&leaf("other", other.public())).unwrap())
+        .leaf_node_extensions(leaf_extensions(&leaf()).unwrap())
         .key_package_lifetime(Lifetime::init(0, u64::MAX))
         .build(CIPHERSUITE, &b.provider, &other, CredentialWithKey { credential: BasicCredential::new(other.public().to_vec()).into(), signature_key: other.public().into() })
         .unwrap();

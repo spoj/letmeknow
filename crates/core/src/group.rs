@@ -7,11 +7,13 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail, ensure};
 use chacha20poly1305::{XChaCha20Poly1305, aead::{Aead, KeyInit, Payload}};
 use lmk_proto::Bytes;
+use lmk_proto::carrier::check_carrier_urls;
 use lmk_proto::clock::now;
-use lmk_proto::directory::check_domain;
 use lmk_proto::entry::{Entry, signed, welcome_signed};
-use lmk_proto::group::{LEAF, LEAF_EXTENSION, LEAVE, Leaf, PROTOCOL, SETTINGS_EXTENSION, Service, Settings, Subgroup, is_key};
+use lmk_proto::group::{Carrier, LEAF_EXTENSION, LEAVE, Leaf, MAX_CARRY, MIN_CARRY, PROTOCOL, SETTINGS_EXTENSION, Service, Settings, Subgroup, is_key};
 use lmk_proto::held::{self, Cut, Header, Ref, SEALING};
+pub use lmk_proto::sf::CarrierKeys;
+use lmk_proto::sf::CARRIER_LABEL;
 use openmls::prelude::*;
 use openmls::schedule::{ExternalPsk, PreSharedKeyId, Psk};
 use openmls_basic_credential::SignatureKeyPair;
@@ -19,6 +21,7 @@ use openmls_traits::signatures::Signer;
 use openmls_traits::storage::StorageProvider as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::provider::SqliteProvider;
 
@@ -205,7 +208,7 @@ pub struct Change {
     /// no admin may remove them.
     pub left: Vec<Bytes>,
     pub leaf: Option<Leaf>,
-    /// New settings, which only an admin commits: its admins and admitted devices changed.
+    /// New settings, which only an admin commits: its admins, admitted devices, and (on top-level groups) carrier changed.
     pub settings: Option<Settings>,
     /// The cut of the epoch the commit ends: for each member, by key, the seq up to which the committer holds every
     /// held message, sealed in this epoch, and the id there with its author's proof of that sealing (`claim`; see
@@ -284,13 +287,10 @@ fn leaf_of(extensions: &Extensions<LeafNode>) -> Option<Leaf> {
     serde_json::from_slice(&extensions.unknown(LEAF_EXTENSION)?.0).ok()
 }
 
-/// A leaf node's data, which must hold of its session: a home that is a domain, the proof of its iroh key (`LEAF`), and
-/// the certificate of the device it names, if any.
+/// A leaf node's data, which must hold of its session: the certificate of the device it names, if any.
 fn proven(leaf: &LeafNode) -> Result<Leaf> {
     let key = leaf.signature_key().as_slice();
     let data = leaf_of(leaf.extensions()).context("a leaf without its data")?;
-    ensure!(check_domain(&data.home).is_ok(), "a leaf whose home is no domain");
-    ensure!(verify(&data.key.0, LEAF, key, &data.proof.0), "a leaf its iroh key did not sign");
     ensure!(data.device.as_ref().is_none_or(|device| device.verify(key)), "a leaf its device did not certify");
     Ok(data)
 }
@@ -320,6 +320,8 @@ pub enum Verdict {
     Commit {
         /// It removes this session.
         removes: bool,
+        /// It changes `Settings.carrier`.
+        carrier_changed: bool,
     },
     /// A commit from this session's own leaf, signed with its key, that this session did not make: its state was copied.
     Copied,
@@ -403,6 +405,27 @@ fn creator_lifetime() -> Lifetime {
     Lifetime::init(now - 3600, now + 12 * 7 * 86400)
 }
 
+fn check_carry(carry: u32) -> Result<()> {
+    ensure!(
+        (MIN_CARRY..=MAX_CARRY).contains(&carry),
+        "settings carry {carry} must be between {MIN_CARRY} and {MAX_CARRY} days"
+    );
+    Ok(())
+}
+
+fn check_group_carrier(settings: &Settings) -> Result<()> {
+    if settings.subgroup.is_some() {
+        ensure!(settings.carrier.is_none(), "a subgroup must not set carrier");
+        return Ok(());
+    }
+    match &settings.carrier {
+        Some(Carrier::Directory) => Ok(()),
+        Some(Carrier::Mailbox { urls, .. }) => check_carrier_urls(urls),
+        Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
+        None => bail!("a top-level group must set a carrier"),
+    }
+}
+
 fn check_subgroup(sub: &Subgroup) -> Result<()> {
     ensure!(sub.parent.0.len() == 16, "a subgroup whose parent id is not 16 bytes");
     ensure!(sub.members.len() >= 2, "a subgroup needs at least two members");
@@ -416,7 +439,9 @@ impl Group {
     /// `settings` name.
     pub fn create(provider: &SqliteProvider, session: &Session, settings: &Settings) -> Result<Self> {
         ensure!(settings.protocol == PROTOCOL, "settings name protocol {}", settings.protocol);
+        check_carry(settings.carry)?;
         service_key(settings)?;
+        check_group_carrier(settings)?;
         let admins = if let Some(sub) = &settings.subgroup {
             check_subgroup(sub)?;
             ensure!(sub.members.iter().any(|key| key.0 == session.key()), "a subgroup whose creator is not among its members");
@@ -450,7 +475,8 @@ impl Group {
     /// sender, its committer, and whose cut is where it starts: the whole cut of the epoch the Add ended, which the Add
     /// binds into the epoch it begins (`bind`), so that a Welcome into the members' epoch opens only with theirs, and
     /// every member that cut does not name, as the Add added it, at seq 0 of the new epoch. Every leaf of the group is
-    /// proven (`proven`), and names an iroh key no other names; its settings hold keys each in its one form (`is_key`).
+    /// proven (`proven`), every member has a unique session signature key, and its settings hold valid carrier, carry
+    /// bounds, and keys each in its one form (`is_key`).
     /// OpenMLS consumes a package during `build_from_welcome`, before `into_group`, so an error here rolls back this
     /// call's writes, the package's consumption included.
     pub fn join(provider: &SqliteProvider, entry: &[u8], admission: &Admission, expected_package: &[u8; 32], gid: &[u8; 16], domain: &str, key: &[u8; 32]) -> Result<Self> {
@@ -475,7 +501,9 @@ impl Group {
                 "this group runs protocol {}; this client runs {PROTOCOL}",
                 settings.protocol
             );
+            check_carry(settings.carry)?;
             service_key(&settings)?;
+            check_group_carrier(&settings)?;
             ensure!(settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)), "a group whose settings hold a key that is neither Ed25519 nor compressed P-256");
             if let Some(sub) = &settings.subgroup {
                 check_subgroup(sub)?;
@@ -486,13 +514,16 @@ impl Group {
                 "a Welcome into a group of another service than the link names"
             );
             let mls = staged.into_group(provider)?;
-            ensure!(mls.members().all(|m| names_its_key(&m.credential, &m.signature_key)), "a member whose credential names another key");
+            let members: Vec<_> = mls.members().collect();
+            ensure!(members.iter().all(|m| names_its_key(&m.credential, &m.signature_key)), "a member whose credential names another key");
+            let mut session_keys: BTreeSet<&[u8]> = BTreeSet::new();
+            ensure!(members.iter().all(|m| session_keys.insert(m.signature_key.as_slice())), "a group with duplicate session keys");
             if let Some(sub) = &settings.subgroup {
-                ensure!(mls.members().all(|m| sub.members.iter().any(|key| key.0 == m.signature_key)), "a subgroup with a member outside its declared members");
+                ensure!(members.iter().all(|m| sub.members.iter().any(|key| key.0 == m.signature_key)), "a subgroup with a member outside its declared members");
             }
-            let leaves = mls.members().filter_map(|m| mls.public_group().leaf(m.index)).map(proven).collect::<Result<Vec<_>>>()?;
-            let irohs: BTreeSet<&Bytes> = leaves.iter().map(|leaf| &leaf.key).collect();
-            ensure!(irohs.len() == leaves.len(), "a group whose leaves name one iroh key twice");
+            for m in &members {
+                proven(mls.public_group().leaf(m.index).context("a member without a leaf")?)?;
+            }
             let epoch = mls.epoch().as_u64();
             ensure!(message.group_id() == mls.group_id() && message.epoch().as_u64() + 1 == epoch, "a commit entry of another group or epoch");
             ensure!(
@@ -642,6 +673,15 @@ impl Group {
         Ok(self.mls.export_secret(provider.crypto(), ADDRESS_LABEL, &context, 32)?.try_into().unwrap())
     }
 
+    /// Derives this epoch's Plane 2 Store-and-Forward carrier keys via one MLS exporter call (`CARRIER_LABEL`) and
+    /// HKDF-SHA256. Callers must persist these keys upon entering an epoch because OpenMLS exporters are current-epoch only.
+    pub fn carrier_keys(&self, provider: &SqliteProvider) -> Result<CarrierKeys> {
+        let (_, context) = self.epoch_context()?;
+        let exported = Zeroizing::new(self.mls.export_secret(provider.crypto(), CARRIER_LABEL, &context, 32)?);
+        let ikm: &[u8; 32] = exported.as_slice().try_into().expect("32-byte MLS exporter");
+        Ok(CarrierKeys::from_ikm(ikm))
+    }
+
     fn seal_entry(&self, provider: &SqliteProvider, inner: &[u8]) -> Result<Vec<u8>> {
         ensure!(inner.len() <= MAX_INNER, "entry exceeds the 1 MiB envelope limit");
         Entry::parse(inner)?;
@@ -780,7 +820,10 @@ impl Group {
                 self.save(provider)?;
                 return Ok(Verdict::Skipped { reason: error.to_string() });
             }
-            return Ok(Verdict::Commit { removes: false });
+            let carrier_changed = settings_of(staged.group_context().extensions())
+                .ok()
+                .is_some_and(|next| next.carrier != self.settings().carrier);
+            return Ok(Verdict::Commit { removes: false, carrier_changed });
         }
         match Entry::parse(&entry) {
             Err(error) => Ok(skipped(error)),
@@ -788,7 +831,12 @@ impl Group {
                 let staged = self.guarded(provider, |_| false, |g| g.stage(provider, &commit, &sig))?;
                 Ok(match staged {
                     Ok(Staged::Copied) => Verdict::Copied,
-                    Ok(Staged::Commit(staged, _, _)) => Verdict::Commit { removes: staged.self_removed() },
+                    Ok(Staged::Commit(staged, _, _)) => {
+                        let carrier_changed = settings_of(staged.group_context().extensions())
+                            .ok()
+                            .is_some_and(|next| next.carrier != self.settings().carrier);
+                        Verdict::Commit { removes: staged.self_removed(), carrier_changed }
+                    }
                     Err(error) => skipped(error),
                 })
             }
@@ -997,19 +1045,23 @@ fn bind(provider: &SqliteProvider, cut: &[Cut]) -> Result<PreSharedKeyId> {
 /// the kinds we make: Adds, of KeyPackages that never expire, which name the invite they came in by, and none of a key
 /// it removes, of sessions whose device is admitted or an admin unless the committer is an admin, with one PSK, by
 /// which the commit binds the cut it ends (`bind`); Removes, of members that signed their leave unless the committer is
-/// an admin; and settings, by an admin, that change only the admins and admitted devices, to keys each in its one form
-/// (`is_key`), and leave an admin; the committer's key unchanged; every leaf it brings, by an Add or its update path,
-/// proven (`proven`), and no two members' leaves naming one iroh key once it applies; and cut entries that each name a
-/// member of the cut state `cut` once, by key, in order, at its membership, past its entry there by at most
-/// `MAX_CUT_STEP`, each its member's proof of a sealing in the epoch the commit ends.
+/// an admin; and settings, by an admin, that change only the admins, admitted devices, and (on top-level groups)
+/// carrier, to valid keys each in its one form (`is_key`) and valid carrier, and leave an admin; the committer's key
+/// unchanged; every leaf it brings, by an Add or its update path, proven (`proven`), and every active member having a
+/// unique session signature key once it applies; and cut entries that each name a member of the cut state `cut` once,
+/// by key, in order, at its membership, past its entry there by at most `MAX_CUT_STEP`, each its member's proof of a
+/// sealing in the epoch the commit ends.
 fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, cut: &[Cut]) -> Result<()> {
     let settings = settings_of(group.extensions())?;
     let committer = Member::of(group, by).context("not a member")?;
     let admin = admin(&settings, &committer.key, Some(&committer.leaf));
     let removed: Vec<Vec<u8>> = staged.remove_proposals().filter_map(|r| group.member_at(r.remove_proposal().removed())).map(|m| m.signature_key).collect();
-    // The leaves once it applies: of the members it keeps, its committer's as its update path leaves it, and its Adds'.
-    let kept = group.members().filter(|m| m.index != by && !removed.contains(&m.signature_key));
-    let mut leaves: Vec<Leaf> = kept.filter_map(|m| Member::of(group, m.index)).map(|m| m.leaf).collect();
+    // The session signature keys once it applies: kept members, the committer, and Adds.
+    let mut session_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for m in group.members().filter(|m| m.index != by && !removed.contains(&m.signature_key)) {
+        ensure!(session_keys.insert(m.signature_key), "a commit after which two members share one session key");
+    }
+    ensure!(session_keys.insert(committer.key.clone()), "a commit after which two members share one session key");
     for proposal in staged.queued_proposals() {
         ensure!(proposal.proposal_or_ref_type() == ProposalOrRefType::Proposal, "a proposal by reference");
         match proposal.proposal() {
@@ -1024,7 +1076,7 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
                 }
                 let leaf = proven(leaf)?;
                 ensure!(admin || admits(&settings, &leaf), "an Add by a member that is no admin, of a session whose device is neither admitted nor an admin");
-                leaves.push(leaf);
+                ensure!(session_keys.insert(key.to_vec()), "a commit after which two members share one session key");
             }
             Proposal::Remove(remove) => {
                 let key = group.member_at(remove.removed()).context("a Remove of no member")?.signature_key;
@@ -1036,7 +1088,8 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
                 let new = settings_of(staged.group_context().extensions())?;
                 ensure!(*staged.group_context().extensions() == context_extensions(&new)?, "a settings change with other context extensions");
                 let fixed = |s: &Settings| (s.protocol, s.carry, s.update, s.membership.clone(), s.subgroup.clone());
-                ensure!(fixed(&new) == fixed(&settings), "a settings change of more than the admins and admitted devices");
+                ensure!(fixed(&new) == fixed(&settings), "a settings change of more than the admins, admitted devices, and carrier");
+                check_group_carrier(&new)?;
                 ensure!(!new.admins.is_empty(), "a settings change that leaves the group no admin");
                 ensure!(new.admins.iter().chain(&new.admitted).all(|key| is_key(&key.0)), "a settings change with a key that is neither Ed25519 nor compressed P-256");
             }
@@ -1053,17 +1106,12 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
         ensure!(new.sealed == group.epoch().as_u64(), "a cut of a sealing of another epoch than the one the commit ends");
         ensure!(well_formed(group.group_id().as_slice(), new), "a cut its member did not sign");
     }
-    match staged.update_path_leaf_node() {
-        Some(leaf) => {
-            let member = group.member_at(by).context("not a member")?;
-            ensure!(leaf.signature_key().as_slice() == member.signature_key, "an update changed the member's key");
-            ensure!(names_its_key(leaf.credential(), &member.signature_key), "a credential that names another key");
-            leaves.push(proven(leaf)?);
-        }
-        None => leaves.push(committer.leaf),
+    if let Some(leaf) = staged.update_path_leaf_node() {
+        let member = group.member_at(by).context("not a member")?;
+        ensure!(leaf.signature_key().as_slice() == member.signature_key, "an update changed the member's key");
+        ensure!(names_its_key(leaf.credential(), &member.signature_key), "a credential that names another key");
+        proven(leaf)?;
     }
-    let irohs: BTreeSet<&Bytes> = leaves.iter().map(|leaf| &leaf.key).collect();
-    ensure!(irohs.len() == leaves.len(), "a commit after which two leaves name one iroh key");
     // The one PSK an Add's joiner can join by is `bind`'s: members hold no other external PSK, and a Welcome takes no
     // resumption PSK of the kind a commit may propose.
     ensure!(staged.psk_proposals().count() == usize::from(staged.add_proposals().next().is_some()), "an Add that does not bind the cut it ends, or a PSK with no Add");

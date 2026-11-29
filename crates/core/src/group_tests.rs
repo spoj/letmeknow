@@ -21,20 +21,21 @@ fn key() -> [u8; 32] {
 }
 
 pub(crate) fn settings() -> Settings {
-    Settings { protocol: PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: service(DOMAIN), admins: vec![], admitted: vec![], subgroup: None }
+    Settings {
+        protocol: PROTOCOL,
+        carry: 7,
+        update: lmk_proto::group::UPDATE,
+        membership: service(DOMAIN),
+        carrier: Some(Carrier::Directory),
+        admins: vec![],
+        admitted: vec![],
+        subgroup: None,
+    }
 }
 
-/// The iroh key of the session named `name`.
-fn iroh(name: &str) -> ed25519_dalek::SigningKey {
-    ed25519_dalek::SigningKey::from_bytes(&Sha256::digest(name).into())
-}
-
-/// The leaf of the session with key `session`, by the iroh key of `name`, which proves it, naming no device.
-pub(crate) fn leaf(name: &str, session: &[u8]) -> Leaf {
-    use ed25519_dalek::Signer as _;
-    let iroh = iroh(name);
-    let proof = iroh.sign(&[LEAF, session].concat()).to_bytes().to_vec();
-    Leaf { key: Bytes(iroh.verifying_key().to_bytes().to_vec()), proof: Bytes(proof), home: DOMAIN.into(), device: None }
+/// An empty keyless leaf naming no device.
+pub(crate) fn leaf() -> Leaf {
+    Leaf { device: None }
 }
 
 /// A device key, by a byte of its seed: the 0th is every test member's, unless it moves (`Member::on`).
@@ -73,8 +74,8 @@ pub(crate) struct Member {
 
 impl Member {
     /// A member on device 0, as all are by default: the founder's device makes them all admins.
-    pub fn new(provider: SqliteProvider, name: &str) -> Self {
-        let session = Session::create(&provider, |session| leaf(name, session)).unwrap();
+    pub fn new(provider: SqliteProvider, _name: &str) -> Self {
+        let session = Session::create(&provider, |_| leaf()).unwrap();
         let mut member = Member { provider, session, group: None, pos: 0, sent: Vec::new() };
         member.on(Some(&device(0)));
         member
@@ -84,7 +85,7 @@ impl Member {
     /// certificate of it.
     pub fn on(&mut self, device: Option<&ed25519_dalek::SigningKey>) {
         let certified = device.map(|device| Device::sign(device, self.session.key()));
-        let leaf = Leaf { device: certified, ..self.session.leaf.clone() };
+        let leaf = Leaf { device: certified };
         self.session.set_leaf(&self.provider, leaf).unwrap();
     }
 
@@ -156,10 +157,9 @@ impl Member {
         self.group.as_ref().unwrap().seal_entry(&self.provider, inner).unwrap()
     }
 
-    pub fn index_of(&self, name: &str) -> u32 {
+    pub fn index_of_key(&self, key: &[u8]) -> u32 {
         let group = self.group.as_ref().unwrap();
-        let key = iroh(name).verifying_key().to_bytes();
-        group.members().iter().find(|m| m.leaf.key.0 == key).unwrap().index
+        group.members().iter().find(|m| m.key == key).unwrap().index
     }
 
     /// Joins by the inner entry of the commit that added this member, and the Welcome of its Add, which its committer
@@ -397,7 +397,7 @@ fn junk_is_skipped() {
     let foreign = w.m[4].commit(Change { cut, ..Change::default() });
     w.post(foreign.entry);
     // A removes C; C, not having read it, commits a key update and then a removal of A.
-    let c = w.m[0].index_of("C");
+    let c = w.m[0].index_of_key(w.m[2].session.key());
     let cut = w.m[0].cut();
     let remove_c = w.m[0].commit(Change { cut, remove: vec![c], ..Change::default() });
     w.post(remove_c.entry);
@@ -405,7 +405,7 @@ fn junk_is_skipped() {
     let c_update = w.m[2].commit(Change { cut, ..Change::default() });
     w.post(c_update.entry);
     w.m[2].cancel();
-    let a = w.m[2].index_of("A");
+    let a = w.m[2].index_of_key(w.m[0].session.key());
     let cut = w.m[2].cut();
     let c_remove_a = w.m[2].commit(Change { cut, remove: vec![a], ..Change::default() });
     w.post(c_remove_a.entry);
@@ -631,8 +631,8 @@ fn leaf_data() {
     w.found(0, &[1, 2]);
     let leaves: Vec<_> = w.m[0].g().members().into_iter().map(|m| m.leaf).collect();
     assert_eq!(leaves, [0, 1, 2].map(|i| w.m[i].session.leaf.clone()));
-    let b = w.m[2].index_of("B");
-    let moved = Leaf { home: "moved.example".into(), ..w.m[1].session.leaf.clone() };
+    let b = w.m[2].index_of_key(w.m[1].session.key());
+    let moved = Leaf { device: Some(Device::sign(&device(2), w.m[1].session.key())) };
     let cut = w.m[1].cut();
     let commit = w.m[1].commit(Change { cut, leaf: Some(moved.clone()), ..Change::default() });
     w.post(commit.entry);
@@ -680,7 +680,7 @@ fn rules_bind_everyone() {
     let wire = unruled(&mut w.m[1], Aad::default(), |b| b.propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap());
     w.post(wire);
     let read = w.read(&[0, 1, 2]);
-    assert!(matches!(&read[1][0].0, Verdict::Skipped { reason } if reason.contains("more than the admins and admitted devices")));
+    assert!(matches!(&read[1][0].0, Verdict::Skipped { reason } if reason.contains("more than the admins, admitted devices, and carrier")));
     assert!(read.iter().all(|reader| !is_commit(&reader[0])));
     w.agree(&[0, 1, 2]);
 
@@ -717,7 +717,7 @@ fn a_removed_members_messages_open_up_to_its_final_cut() {
     w.found(0, &[1, 2]);
     let early = w.m[2].send("before my removal");
     let past = w.m[2].send("past my final cut");
-    let (c, key) = (w.m[1].index_of("C"), w.m[2].session.key().to_vec());
+    let (c, key) = (w.m[1].index_of_key(w.m[2].session.key()), w.m[2].session.key().to_vec());
     let mut cut = w.m[1].cut();
     *at(&mut cut, &key) = claim(w.m[1].g().id(), &early).unwrap();
     let commit = w.m[1].commit(Change { cut, remove: vec![c], ..Change::default() });
@@ -935,7 +935,7 @@ fn cuts_advance_and_refuse_what_rules_refuse() {
     // B sends in the new epoch, and A commits a cut that takes it, adds D and removes C.
     let mut cut = w.m[0].cut();
     *at(&mut cut, &b) = claim(&gid, &w.m[1].send("b1")).unwrap();
-    let c_index = w.m[0].index_of("C");
+    let c_index = w.m[0].index_of_key(w.m[2].session.key());
     let kp_d = w.key_package(3);
     let next = w.m[0].g().epoch() + 1;
     let commit = w.m[0].commit(Change { cut: cut.clone(), add: vec![kp_d], remove: vec![c_index], invite: Some(invite()), ..Change::default() });
@@ -1068,7 +1068,7 @@ fn a_removed_key_cannot_be_added_back_in_the_same_commit() {
     let mut w = World::new(&["A", "B", "C"]);
     w.found(0, &[1, 2]);
     let package = w.m[1].session.key_package(&w.m[1].provider).unwrap();
-    let b = w.m[0].index_of("B");
+    let b = w.m[0].index_of_key(w.m[1].session.key());
     let cut = w.m[0].cut();
     let error = refused(&mut w.m[0], Change { cut, add: vec![package], invite: Some(invite()), remove: vec![b], ..Change::default() });
     assert!(error.contains("adds a key it removes"), "{error}");
@@ -1137,7 +1137,7 @@ fn a_credential_that_names_another_key_is_refused() {
     let naming_b = |key: &[u8]| CredentialWithKey { credential: BasicCredential::new(b.session.key().to_vec()).into(), signature_key: key.into() };
     let package = KeyPackage::builder()
         .leaf_node_capabilities(capabilities())
-        .leaf_node_extensions(leaf_extensions(&leaf("forger", forger.public())).unwrap())
+        .leaf_node_extensions(leaf_extensions(&leaf()).unwrap())
         .key_package_lifetime(Lifetime::init(0, u64::MAX))
         .build(CIPHERSUITE, &b.provider, &forger, naming_b(forger.public()))
         .unwrap();
@@ -1171,85 +1171,98 @@ fn a_credential_that_names_another_key_is_refused() {
     assert!(matches!(&read[0][0].0, Verdict::Skipped { reason, .. } if reason.contains("a credential that names another key")), "{:?}", read[0][0].0);
 }
 
-/// Every leaf a commit brings, by an Add or an update, has a domain as its home, the proof of the iroh key it names, and
-/// a device certificate of its session if it names one, and no two members' leaves name one iroh key once the commit
-/// applies: any other is refused by the commit's builder, an Add's as its joiner asks too, and skipped by every member.
+/// Every leaf a commit brings, by an Add or an update, has a valid device certificate of its session if it names one,
+/// and no two active members share a session signature key once the commit applies: any other is refused by the
+/// commit's builder, an Add's as its joiner asks too, and skipped by every member.
 #[test]
-fn a_commit_bringing_an_unproven_leaf_or_a_shared_iroh_key_is_refused() {
+fn a_commit_bringing_an_unproven_leaf_or_duplicate_session_key_is_refused() {
     let mut w = World::new(&["A", "B", "C", "D"]);
     w.found(0, &[1, 2]);
-    let c = (w.m[2].session.key().to_vec(), w.m[2].session.leaf.key.clone());
-    // Leaves of `m`, each with a word of its refusal: one naming C's iroh key, which did not sign it; one whose home is no
-    // domain; one whose device certified C; and one that C's iroh key signed.
-    let bad = |m: &Member| {
-        let own = m.session.leaf.clone();
-        [
-            (Leaf { key: c.1.clone(), ..own.clone() }, "iroh key did not sign"),
-            (Leaf { home: "Relay.example".into(), ..own.clone() }, "no domain"),
-            (Leaf { device: Some(Device::sign(&device(0), &c.0)), ..own.clone() }, "device did not certify"),
-            (Leaf { device: own.device.clone(), ..leaf("C", m.session.key()) }, "one iroh key"),
-        ]
-    };
-    for (leaf, why) in bad(&w.m[1]) {
-        let cut = w.m[1].cut();
-        let error = refused(&mut w.m[1], Change { cut, leaf: Some(leaf.clone()), ..Change::default() });
-        assert!(error.contains(why), "{error}");
-        let update = LeafNodeParameters::builder().with_extensions(leaf_extensions(&leaf).unwrap()).build();
-        w.refused_past_rules(1, Aad::default(), |b| b.leaf_node_parameters(update), &[0, 2], why);
-    }
+    let c_key = w.m[2].session.key().to_vec();
+    let bad_device = Leaf { device: Some(Device::sign(&device(0), &c_key)) };
+
+    // Update path bringing a device cert for another session is refused.
+    let cut = w.m[1].cut();
+    let error = refused(&mut w.m[1], Change { cut, leaf: Some(bad_device.clone()), ..Change::default() });
+    assert!(error.contains("device did not certify"), "{error}");
+    let update = LeafNodeParameters::builder().with_extensions(leaf_extensions(&bad_device).unwrap()).build();
+    w.refused_past_rules(1, Aad::default(), |b| b.leaf_node_parameters(update), &[0, 2], "device did not certify");
     w.read(&[1]);
-    for (leaf, why) in bad(&w.m[3]) {
-        let d = &mut w.m[3];
-        d.session.set_leaf(&d.provider, leaf).unwrap();
-        let package = w.key_package(3);
-        // A KeyPackage alone shows all but whose iroh key its leaf names too.
-        match key_package_leaf(&w.m[0].provider, &package) {
-            Err(error) => assert!(error.to_string().contains(why), "{error}"),
-            Ok(_) => assert_eq!(why, "one iroh key"),
-        }
-        let cut = w.m[0].cut();
-        let error = refused(&mut w.m[0], Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
-        assert!(error.contains(why), "{error}");
-        let add = key_package_in(&w.m[0].provider, &package).unwrap();
-        w.refused_past_rules(0, Aad { invite: Some(invite()), ..Aad::default() }, |b| b.propose_adds([add]), &[1, 2], why);
-    }
+
+    // Add bringing a device cert for another session is refused.
+    let d = &mut w.m[3];
+    d.session.set_leaf(&d.provider, bad_device).unwrap();
+    let package = w.key_package(3);
+    assert!(key_package_leaf(&w.m[0].provider, &package).unwrap_err().to_string().contains("device did not certify"));
+    let cut = w.m[0].cut();
+    let error = refused(&mut w.m[0], Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
+    assert!(error.contains("device did not certify"), "{error}");
+    let add = key_package_in(&w.m[0].provider, &package).unwrap();
+    w.refused_past_rules(0, Aad { invite: Some(invite()), ..Aad::default() }, |b| b.propose_adds([add]), &[1, 2], "device did not certify");
     w.read(&[0]);
+
+    // Adding an already-present member (duplicate MLS session signature key) is refused (enforced by both OpenMLS and rules).
+    let dup_kp = w.key_package(2);
+    let cut = w.m[0].cut();
+    let error = refused(&mut w.m[0], Change { cut, add: vec![dup_kp], invite: Some(invite()), ..Change::default() });
+    assert!(error.to_lowercase().contains("duplicate") || error.contains("share one session key"), "{error}");
+
+    // Adding two KeyPackages for the same new session in one commit is also refused.
+    w.m[3].on(Some(&device(0)));
+    let d_kp1 = w.key_package(3);
+    let d_kp2 = w.key_package(3);
+    let cut = w.m[0].cut();
+    let error = refused(&mut w.m[0], Change { cut, add: vec![d_kp1, d_kp2], invite: Some(invite()), ..Change::default() });
+    assert!(error.to_lowercase().contains("duplicate") || error.contains("share one session key"), "{error}");
     w.agree(&[0, 1, 2]);
 }
 
-/// A joiner refuses a group with a leaf that is not proven, as its founder's, which no commit brought, can be, or with two
-/// leaves that name one iroh key, as an Add built past the rules can make.
+/// A joiner refuses a group with a leaf that is not proven, or with invalid `Settings.carrier` / `Settings.carry`
+/// built past `rules()`.
 #[test]
-fn a_joiner_refuses_a_group_with_an_unproven_leaf_or_a_shared_iroh_key() {
+fn a_joiner_refuses_a_group_with_an_unproven_leaf_or_invalid_settings() {
     let mut w = World::new(&["A", "B"]);
+    let b_key = w.m[1].session.key().to_vec();
     let a = &mut w.m[0];
-    let homeless = Leaf { home: "Relay.example".into(), ..a.session.leaf.clone() };
-    a.session.set_leaf(&a.provider, homeless).unwrap();
+    let bad = Leaf { device: Some(Device::sign(&device(0), &b_key)) };
+    a.session.set_leaf(&a.provider, bad).unwrap();
     a.group = Some(Group::create(&a.provider, &a.session, &settings()).unwrap());
     let package = w.key_package(1);
     let cut = w.m[0].cut();
     let commit = w.m[0].commit(Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
     let (inner, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
-    assert!(join_error(&w.m[1], &inner, &admission, &package).contains("no domain"));
+    assert!(join_error(&w.m[1], &inner, &admission, &package).contains("device did not certify"));
 
-    let mut w = World::new(&["A", "B"]);
-    let a = &mut w.m[0];
-    a.group = Some(Group::create(&a.provider, &a.session, &settings()).unwrap());
-    let b = &mut w.m[1];
-    let shared = Leaf { device: b.session.leaf.device.clone(), ..leaf("A", b.session.key()) };
-    b.session.set_leaf(&b.provider, shared).unwrap();
-    let package = w.key_package(1);
-    let cut = w.m[0].cut();
-    let m = &mut w.m[0];
-    let g = m.group.as_mut().unwrap();
-    g.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), ..Aad::default() }).unwrap());
-    let bundle = g.mls.commit_builder().propose_adds(vec![key_package_in(&m.provider, &package).unwrap()]);
-    let bundle = bundle.load_psks(m.provider.storage()).unwrap().build(m.provider.rand(), m.provider.crypto(), &m.session.signer, |_| true).unwrap();
-    let (commit, welcome, _) = bundle.stage_commit(&m.provider).unwrap().into_messages();
-    let entry = entry_of(&m.session.signer, commit.to_bytes().unwrap());
-    let welcome = welcome.unwrap().to_bytes().unwrap();
-    let admission = Admission { sig: m.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&cut).unwrap(), &welcome)).unwrap(), welcome, cut };
-    assert!(join_error(&w.m[1], &entry, &admission, &package).contains("one iroh key"));
+    // A Welcome built past `rules()` with an invalid carrier or carry is refused by the joiner.
+    for (bad_settings, expected) in [
+        (Settings { carrier: None, ..settings() }, "must set a carrier"),
+        (Settings { carry: 0, ..settings() }, "settings carry 0"),
+    ] {
+        let mut w = World::new(&["A", "B"]);
+        let a = &mut w.m[0];
+        a.group = Some(Group::create(&a.provider, &a.session, &settings()).unwrap());
+        let pkg_b = w.key_package(1);
+        let cut = w.m[0].cut();
+        let m = &mut w.m[0];
+        let g = m.group.as_mut().unwrap();
+        let mut mutated = g.settings();
+        mutated.carrier = bad_settings.carrier;
+        mutated.carry = bad_settings.carry;
+        g.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), ..Aad::default() }).unwrap());
+        let psk = bind(&m.provider, &cut).unwrap();
+        let bundle = g.mls.commit_builder()
+            .propose_adds(vec![key_package_in(&m.provider, &pkg_b).unwrap()])
+            .propose_group_context_extensions(context_extensions(&mutated).unwrap()).unwrap()
+            .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(psk))))
+            .load_psks(m.provider.storage()).unwrap()
+            .build(m.provider.rand(), m.provider.crypto(), &m.session.signer, |_| true).unwrap();
+        let (commit, welcome, _) = bundle.stage_commit(&m.provider).unwrap().into_messages();
+        let entry = entry_of(&m.session.signer, commit.to_bytes().unwrap());
+        let welcome = welcome.unwrap().to_bytes().unwrap();
+        let admission = Admission { sig: m.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&cut).unwrap(), &welcome)).unwrap(), welcome, cut };
+        let err = join_error(&w.m[1], &entry, &admission, &pkg_b);
+        assert!(err.contains(expected), "{err}");
+    }
 }
 
 /// A KeyPackage must carry the unbounded lifetime `Session::key_package` gives: none with a bounded lifetime is taken in,
@@ -1364,7 +1377,7 @@ fn a_forgotten_group_leaves_no_epoch_keys() {
     assert!(keys(&path) > 0, "the current epoch's keys are stored");
     assert!(keys(&other) > 0, "the joiner's current epoch's keys are stored");
     let cut = a.cut();
-    let remove = a.index_of("B");
+    let remove = a.index_of_key(b.session.key());
     log.push(a.commit(Change { cut, remove: vec![remove], ..Change::default() }).entry);
     a.read(&log);
     b.read(&log);
@@ -1490,7 +1503,7 @@ fn a_member_that_is_no_admin_removes_only_members_that_signed_their_leave() {
         m.on(None);
     }
     w.found(0, &[1, 2, 3]);
-    let (c, d) = (w.m[0].index_of("C"), w.m[0].index_of("D"));
+    let (c, d) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[0].index_of_key(w.m[3].session.key()));
     let [leave, other] = [2, 3].map(|i| w.m[i].group.as_ref().unwrap().leave(&w.m[i].session).unwrap());
     let key = w.m[2].session.key().to_vec();
     assert!(w.m[1].g().left(&key, &leave.0) && !w.m[1].g().left(&key, &other.0));
@@ -1511,7 +1524,7 @@ fn a_member_that_is_no_admin_removes_only_members_that_signed_their_leave() {
     let gone = w.m[2].group.take().unwrap();
     gone.delete(&w.m[2].provider).unwrap();
     w.add(0, 2, &[0, 1, 3]);
-    let c = w.m[0].index_of("C");
+    let c = w.m[0].index_of_key(w.m[2].session.key());
     let cut = w.m[1].cut();
     let error = refused(&mut w.m[1], Change { cut, remove: vec![c], left: vec![leave], ..Change::default() });
     assert!(error.contains("did not sign its leave"), "{error}");
@@ -1550,7 +1563,7 @@ fn only_an_admin_changes_the_admins_and_admitted_devices() {
         change(&mut changed);
         let cut = w.m[1].cut();
         let error = refused(&mut w.m[1], Change { cut, settings: Some(changed), ..Change::default() });
-        assert!(error.contains("more than the admins and admitted devices"), "{error}");
+        assert!(error.contains("more than the admins, admitted devices, and carrier"), "{error}");
     }
     let (cut, settings) = (w.m[1].cut(), w.m[1].g().settings());
     let error = refused(&mut w.m[1], Change { cut, settings: Some(Settings { admins: vec![], ..settings }), ..Change::default() });
@@ -1644,12 +1657,15 @@ fn subgroup_settings_lock_roster_and_are_immutable() {
     let parent = Bytes(vec![7; 16]);
 
     // Invalid subgroup configs are rejected at creation.
-    let bad_unsorted = Settings { subgroup: Some(Subgroup { parent: parent.clone(), members: vec![members[1].clone(), members[0].clone()] }), ..settings() };
+    let bad_unsorted = Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members: vec![members[1].clone(), members[0].clone()] }), ..settings() };
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &bad_unsorted).is_err());
-    let bad_solo = Settings { subgroup: Some(Subgroup { parent: parent.clone(), members: vec![a.clone()] }), ..settings() };
+    let bad_solo = Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members: vec![a.clone()] }), ..settings() };
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &bad_solo).is_err());
+    // Subgroups must set carrier: None.
+    let bad_carrier = Settings { carrier: Some(Carrier::Directory), subgroup: Some(Subgroup { parent: parent.clone(), members: members.clone() }), ..settings() };
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &bad_carrier).is_err());
 
-    let sub_settings = Settings { subgroup: Some(Subgroup { parent: parent.clone(), members: members.clone() }), ..settings() };
+    let sub_settings = Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members: members.clone() }), ..settings() };
     let group = Group::create(&w.m[0].provider, &w.m[0].session, &sub_settings).unwrap();
     w.m[0].group = Some(group);
     w.m[0].pos = 0;
@@ -1673,12 +1689,69 @@ fn subgroup_settings_lock_roster_and_are_immutable() {
     let err = bad_add.err().expect("must fail").to_string();
     assert!(err.contains("subgroup"), "{err}");
 
-    // Changing subgroup settings is refused as immutable.
+    // Changing subgroup settings (or adding a carrier to a subgroup) is refused.
     let mut widened = sub_settings.clone();
     widened.subgroup = None;
     let cut = w.m[0].cut();
     let m0 = &mut w.m[0];
-    let bad_cfg = m0.group.as_mut().unwrap().commit(&m0.provider, &m0.session, Change { cut, settings: Some(widened), ..Change::default() });
-    assert!(bad_cfg.is_err());
+    assert!(m0.group.as_mut().unwrap().commit(&m0.provider, &m0.session, Change { cut: cut.clone(), settings: Some(widened), ..Change::default() }).is_err());
+    let mut with_carrier = m0.group.as_ref().unwrap().settings();
+    with_carrier.carrier = Some(Carrier::Directory);
+    assert!(m0.group.as_mut().unwrap().commit(&m0.provider, &m0.session, Change { cut, settings: Some(with_carrier), ..Change::default() }).is_err());
+    w.agree(&[0, 1]);
+}
+
+#[test]
+fn settings_carrier_and_carry_bounds_are_enforced() {
+    let mut w = World::new(&["A", "B"]);
+    // Invalid carry bounds (0 or > 30) are refused.
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 0, ..settings() }).is_err());
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 31, ..settings() }).is_err());
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MIN_CARRY, ..settings() }).is_ok());
+    assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MAX_CARRY, ..settings() }).is_ok());
+
+    // Invalid top-level carriers are refused.
+    for bad_carrier in [
+        None,
+        Some(Carrier::Newer(serde_json::json!({"future": true}))),
+        Some(Carrier::Mailbox { urls: vec![], rest: Default::default() }),
+        Some(Carrier::Mailbox { urls: vec!["https://box.local".into()], rest: Default::default() }),
+        Some(Carrier::Mailbox { urls: vec!["https://127.0.0.1".into()], rest: Default::default() }),
+        Some(Carrier::Mailbox { urls: vec!["https://a.example".into(), "https://a.example".into()], rest: Default::default() }),
+        Some(Carrier::Mailbox { urls: (1..=5).map(|i| format!("https://sf{i}.example")).collect(), rest: Default::default() }),
+    ] {
+        assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carrier: bad_carrier, ..settings() }).is_err());
+    }
+
+    // Valid top-level group starts on Directory; admin can migrate to Mailbox and back.
+    w.m[1].on(Some(&device(1)));
+    w.found(0, &[1]);
+    let mailbox = Carrier::Mailbox { urls: vec!["https://sf1.example".into(), "https://sf2.example:8443".into()], rest: Default::default() };
+    let mut next = w.m[0].g().settings();
+    next.carrier = Some(mailbox.clone());
+    // Non-admin B cannot mutate carrier.
+    let cut = w.m[1].cut();
+    assert!(refused(&mut w.m[1], Change { cut, settings: Some(next.clone()), ..Change::default() }).contains("no admin"));
+    // Admin A cannot set invalid carrier.
+    let mut invalid = next.clone();
+    invalid.carrier = Some(Carrier::Mailbox { urls: vec!["https://meta.internal".into()], rest: Default::default() });
+    let cut = w.m[0].cut();
+    assert!(refused(&mut w.m[0], Change { cut, settings: Some(invalid), ..Change::default() }).contains("reserved suffix"));
+    // Admin A migrates carrier to Mailbox; both committer and receiver see carrier_changed == true.
+    let cut = w.m[0].cut();
+    let commit = w.m[0].commit(Change { cut, settings: Some(next), ..Change::default() });
+    w.post(commit.entry);
+    let read = w.read(&[0, 1]);
+    assert_eq!(read[0][0].0, Verdict::Commit { removes: false, carrier_changed: true });
+    assert_eq!(read[1][0].0, Verdict::Commit { removes: false, carrier_changed: true });
+    assert_eq!(w.m[0].g().settings().carrier, Some(mailbox.clone()));
+    assert_eq!(w.m[1].g().settings().carrier, Some(mailbox));
+    // A normal update commit reports carrier_changed == false on both sides.
+    let cut = w.m[0].cut();
+    let update = w.m[0].commit(Change { cut, ..Change::default() });
+    w.post(update.entry);
+    let read = w.read(&[0, 1]);
+    assert_eq!(read[0][0].0, Verdict::Commit { removes: false, carrier_changed: false });
+    assert_eq!(read[1][0].0, Verdict::Commit { removes: false, carrier_changed: false });
     w.agree(&[0, 1]);
 }

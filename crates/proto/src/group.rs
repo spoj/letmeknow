@@ -4,13 +4,15 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use crate::carrier::MAX_CARRIER_URLS;
 use crate::{Bytes, directory};
 
-pub const PROTOCOL: u32 = 15;
+pub const PROTOCOL: u32 = 16;
+/// Minimum and maximum values for `Settings.carry` (days).
+pub const MIN_CARRY: u32 = 1;
+pub const MAX_CARRY: u32 = 30;
 /// What a device's certificate of a session covers, before the session's key.
 pub const DEVICE: &[u8] = b"letmeknow device v1\0";
-/// What a session's iroh key signs in its leaf, before the session's key.
-pub const LEAF: &[u8] = b"letmeknow leaf v1\0";
 /// What a member's leave covers, before the group's id and the epoch its membership began in.
 pub const LEAVE: &[u8] = b"letmeknow leave v1\0";
 /// The private-use extension types: settings in the group context, and leaf data.
@@ -36,6 +38,23 @@ pub enum Service {
     Newer(Value),
 }
 
+/// Where a group's Store-and-Forward envelopes travel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Carrier {
+    /// Follow Plane 1 `/.well-known/letmeknow.json` `carriers` (defaulting to `https://<membership.domain>`).
+    Directory,
+    /// Explicitly pinned carrier base URLs (1..=4 unique canonical `https://` URLs).
+    Mailbox {
+        urls: Vec<String>,
+        #[serde(flatten)]
+        rest: Map<String, Value>,
+    },
+    /// A kind of carrier a newer letmeknow made, kept as it is.
+    #[serde(untagged)]
+    Newer(Value),
+}
+
 /// A subgroup scoped to a parent group, locked to a fixed set of parent member session keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subgroup {
@@ -44,16 +63,19 @@ pub struct Subgroup {
     pub members: Vec<Bytes>,
 }
 
-/// The group context extension `SETTINGS_EXTENSION`. Only its admins change it, and only its lists, of keys each in its
-/// one form (`is_key`).
+/// The group context extension `SETTINGS_EXTENSION`. Only its admins change it, and only its lists (of keys each in its
+/// one form, `is_key`) and, on top-level groups, its `carrier`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub protocol: u32,
-    /// H: how many days members carry the group's messages for others.
+    /// H: how many days members carry the group's messages for others (`MIN_CARRY..=MAX_CARRY`).
     pub carry: u32,
     /// T: how many seconds a member's leaf goes between updates.
     pub update: u32,
     pub membership: Service,
+    /// Required (`Some`) for top-level groups; forbidden (`None`) for subgroups (which inherit the parent's live carrier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<Carrier>,
     /// Session keys and device keys: a member is an admin by its own, or by the device that certified it.
     pub admins: Vec<Bytes>,
     /// Device keys whose sessions any member may add.
@@ -64,15 +86,10 @@ pub struct Settings {
 }
 
 /// The leaf node extension `LEAF_EXTENSION`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Leaf {
-    /// The session's iroh key.
-    pub key: Bytes,
-    /// That the session holds the iroh key: the iroh key's signature over `LEAF ‖ session key`.
-    pub proof: Bytes,
-    /// The domain of the session's own membership service, whose relay it lives on.
-    pub home: String,
     /// The certificate of the session by the device it runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Device>,
 }
 
@@ -125,17 +142,20 @@ pub enum Control {
     /// The sender asks to be removed: `sig` is its signature over `LEAVE ‖ group ‖ joined`, its membership's first epoch
     /// as 8 bytes, with which any member may commit its removal.
     Leave { sig: Bytes },
-    /// An invite the sender made, which any member admits a joiner by once: its hash, over the group, the sender's
-    /// membership and what its secret gives (`Invited::new`), and when it expires (milliseconds).
-    Invite { hash: Bytes, expires: u64 },
+    /// A shared invite the sender made, which any authorized member admits a joiner by once: its hash, over the group,
+    /// the sender's membership and what its secret gives (`Invited::new`), when it expires (milliseconds), and its
+    /// ephemeral 32-byte X25519 secret key (MLS-encrypted to members) for opening `SfJoinRequest` envelopes.
+    Invite { hash: Bytes, expires: u64, invite_sk: Bytes },
     /// The sender gave up on these seqs: each author is told of its own.
     Lost { lost: Vec<crate::peer::Seqs> },
     /// The sender is in the epoch it sealed this in, as no commit or message of its own showed lately.
     Present,
+    /// A targeted `#16.` invite link offering a co-member entry into a subgroup of this group.
+    SubgroupOffer { subgroup: Bytes, link: String },
 }
 
 impl Control {
-    pub const TYPES: [&str; 4] = ["leave", "invite", "lost", "present"];
+    pub const TYPES: [&str; 5] = ["leave", "invite", "lost", "present", "subgroup_offer"];
 }
 
 /// A payload's `type`.
@@ -174,10 +194,30 @@ mod tests {
     fn payload_shapes() {
         let leave = serde_json::to_string(&Control::Leave { sig: Bytes(vec![1]) }).unwrap();
         assert_eq!(leave, r#"{"type":"leave","sig":"AQ"}"#);
+        let invite = serde_json::to_string(&Control::Invite {
+            hash: Bytes(vec![1]),
+            expires: 42,
+            invite_sk: Bytes(vec![2]),
+        }).unwrap();
+        assert_eq!(invite, r#"{"type":"invite","hash":"AQ","expires":42,"invite_sk":"Ag"}"#);
+        let offer = serde_json::to_string(&Control::SubgroupOffer {
+            subgroup: Bytes(vec![3]),
+            link: "https://letmeknow.dev/i#16.x".into(),
+        }).unwrap();
+        assert_eq!(offer, r#"{"type":"subgroup_offer","subgroup":"Aw","link":"https://letmeknow.dev/i#16.x"}"#);
+        assert_eq!(serde_json::from_str::<Control>(&offer).unwrap(), Control::SubgroupOffer {
+            subgroup: Bytes(vec![3]),
+            link: "https://letmeknow.dev/i#16.x".into(),
+        });
         let message = ChatMessage { content: "hi".into(), to: vec![], urgent: false, attachment: None, sent_at: Some(5) };
         assert_eq!(serde_json::to_string(&message).unwrap(), r#"{"type":"message","content":"hi","sent_at":5}"#);
         let service = Service::Serve { key: Bytes(vec![1]), domain: "localhost:8443".into(), rest: Default::default() };
         assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"serve":{"key":"AQ","domain":"localhost:8443"}}"#);
+        assert_eq!(serde_json::to_string(&Carrier::Directory).unwrap(), r#""directory""#);
+        let mailbox = Carrier::Mailbox { urls: vec!["https://sf.example".into()], rest: Default::default() };
+        assert_eq!(serde_json::to_string(&mailbox).unwrap(), r#"{"mailbox":{"urls":["https://sf.example"]}}"#);
+        assert_eq!(serde_json::from_str::<Carrier>(r#""directory""#).unwrap(), Carrier::Directory);
+        assert_eq!(serde_json::from_str::<Carrier>(r#"{"mailbox":{"urls":["https://sf.example"]}}"#).unwrap(), mailbox);
     }
 
     #[test]
@@ -187,16 +227,26 @@ mod tests {
         assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"s3":{"bucket":"b"}}"#);
         let uncanonical: Service = serde_json::from_str(r#"{"serve":{"key":"AQ","domain":"Relay.example"}}"#).unwrap();
         assert!(matches!(uncanonical, Service::Newer(_)), "a domain that is not canonical is not a service this version knows");
+
+        let carrier: Carrier = serde_json::from_str(r#"{"s3":{"bucket":"b"}}"#).unwrap();
+        assert!(matches!(carrier, Carrier::Newer(_)));
+        assert_eq!(serde_json::to_string(&carrier).unwrap(), r#"{"s3":{"bucket":"b"}}"#);
+        let future_str: Carrier = serde_json::from_str(r#""nostr""#).unwrap();
+        assert!(matches!(future_str, Carrier::Newer(_)));
     }
 
     #[test]
     fn records_take_fields_this_version_does_not_know() {
-        let text = r#"{"protocol":4,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
+        let text = r#"{"protocol":16,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"urls":["https://sf.example"],"future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
         let settings: Settings = serde_json::from_str(text).unwrap();
         let Service::Serve { rest, .. } = &settings.membership else { panic!("a service this version knows") };
         assert_eq!((&rest["future"], &settings.admins[..]), (&serde_json::json!("t"), &[Bytes(vec![1])][..]));
-        let leaf: Leaf = serde_json::from_str(r#"{"key":"AQ","proof":"Ag","home":"h.example","device":null,"later":1}"#).unwrap();
-        assert_eq!(leaf.home, "h.example");
+        let Some(Carrier::Mailbox { urls, rest: c_rest }) = &settings.carrier else { panic!("a mailbox carrier") };
+        assert_eq!(urls, &["https://sf.example"]);
+        assert_eq!(&c_rest["future"], &serde_json::json!(1));
+        let leaf: Leaf = serde_json::from_str(r#"{"device":null,"later":1}"#).unwrap();
+        assert_eq!(leaf, Leaf { device: None });
+        assert_eq!(serde_json::to_string(&leaf).unwrap(), "{}");
     }
 
     #[test]
@@ -238,21 +288,25 @@ mod tests {
             carry: 7,
             update: UPDATE,
             membership: Service::Serve { domain: "relay.example.com".into(), key: Bytes(vec![1; 32]), rest: Default::default() },
+            carrier: Some(Carrier::Directory),
             admins: vec![],
             admitted: vec![],
             subgroup: None,
         };
         let encoded = serde_json::to_string(&base).unwrap();
         assert!(!encoded.contains("subgroup"), "{encoded}");
+        assert!(encoded.contains(r#""carrier":"directory""#), "{encoded}");
         let decoded: Settings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, base);
 
         let with_sub = Settings {
+            carrier: None,
             subgroup: Some(Subgroup { parent: Bytes(vec![9; 16]), members: vec![Bytes(vec![1; 32]), Bytes(vec![2; 32])] }),
             ..base
         };
         let encoded = serde_json::to_string(&with_sub).unwrap();
         assert!(encoded.contains("subgroup"), "{encoded}");
+        assert!(!encoded.contains("carrier"), "{encoded}");
         let decoded: Settings = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with_sub);
     }

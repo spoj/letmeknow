@@ -94,6 +94,44 @@ impl SqliteProvider {
         Ok(())
     }
 
+    /// Deletes every row in `lmk` whose key starts with `prefix`, using a half-open range `[prefix, next_prefix)`.
+    /// Returns the number of rows deleted.
+    pub fn delete_prefix(&self, prefix: &[u8]) -> Result<usize> {
+        let deleted = if prefix.is_empty() {
+            self.db.execute("DELETE FROM lmk", [])?
+        } else if let Some(upper) = next_prefix(prefix) {
+            self.db.execute("DELETE FROM lmk WHERE key >= ?1 AND key < ?2", (prefix, upper.as_slice()))?
+        } else {
+            self.db.execute("DELETE FROM lmk WHERE key >= ?1", [prefix])?
+        };
+        Ok(deleted)
+    }
+
+    /// Returns every `(key, value)` row in `lmk` whose key starts with `prefix`, ordered by key.
+    pub fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        if prefix.is_empty() {
+            let mut stmt = self.db.prepare("SELECT key, value FROM lmk ORDER BY key")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else if let Some(upper) = next_prefix(prefix) {
+            let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
+            let rows = stmt.query_map((prefix, upper.as_slice()), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 ORDER BY key")?;
+            let rows = stmt.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Starts a step: every write until `commit` is kept or lost together.
     pub fn begin(&self) -> Result<()> {
         // A deferred transaction that reads and then writes after the session's other connection wrote fails at
@@ -171,6 +209,14 @@ impl SqliteProvider {
     }
 }
 
+/// Smallest byte string strictly greater than every byte string starting with `prefix`, or `None` if `prefix` is all `0xff`.
+fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let pos = prefix.iter().rposition(|&b| b < 0xff)?;
+    let mut upper = prefix[..=pos].to_vec();
+    upper[pos] += 1;
+    Some(upper)
+}
+
 impl OpenMlsProvider for SqliteProvider {
     type CryptoProvider = RustCrypto;
     type RandProvider = RustCrypto;
@@ -241,5 +287,42 @@ mod tests {
         // Windows cannot delete a database that is still open.
         drop(provider);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_and_list_prefix_handle_ranges_and_boundaries() {
+        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+        provider.put(b"node/carrier/epoch/g1/0", b"e0").unwrap();
+        provider.put(b"node/carrier/epoch/g1/1", b"e1").unwrap();
+        provider.put(b"node/carrier/epoch/g2/0", b"other").unwrap();
+        provider.put(&[0x01, 0xff, 0x00], b"ff0").unwrap();
+        provider.put(&[0x01, 0xff, 0xff], b"ffff").unwrap();
+        provider.put(&[0x02, 0x00], b"after_ff").unwrap();
+        provider.put(&[0xff, 0xff], b"max1").unwrap();
+        provider.put(&[0xff, 0xff, 0x01], b"max2").unwrap();
+
+        let listed = provider.list_prefix(b"node/carrier/epoch/g1/").unwrap();
+        assert_eq!(listed, vec![
+            (b"node/carrier/epoch/g1/0".to_vec(), b"e0".to_vec()),
+            (b"node/carrier/epoch/g1/1".to_vec(), b"e1".to_vec()),
+        ]);
+        assert_eq!(provider.delete_prefix(b"node/carrier/epoch/g1/").unwrap(), 2);
+        assert!(provider.list_prefix(b"node/carrier/epoch/g1/").unwrap().is_empty());
+        assert_eq!(provider.get(b"node/carrier/epoch/g2/0").unwrap(), Some(b"other".to_vec()));
+
+        // Trailing 0xff byte in prefix increments preceding byte.
+        assert_eq!(provider.list_prefix(&[0x01, 0xff]).unwrap().len(), 2);
+        assert_eq!(provider.delete_prefix(&[0x01, 0xff]).unwrap(), 2);
+        assert_eq!(provider.get(&[0x02, 0x00]).unwrap(), Some(b"after_ff".to_vec()));
+
+        // All-0xff prefix deletes everything >= prefix with no upper bound.
+        assert_eq!(provider.list_prefix(&[0xff, 0xff]).unwrap().len(), 2);
+        assert_eq!(provider.delete_prefix(&[0xff, 0xff]).unwrap(), 2);
+        assert!(provider.list_prefix(&[0xff, 0xff]).unwrap().is_empty());
+
+        // Remaining rows still present; empty prefix clears all.
+        assert_eq!(provider.list_prefix(b"").unwrap().len(), 2);
+        assert_eq!(provider.delete_prefix(b"").unwrap(), 2);
+        assert!(provider.list_prefix(b"").unwrap().is_empty());
     }
 }
