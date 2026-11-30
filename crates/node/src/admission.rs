@@ -125,6 +125,26 @@ fn classify_admit_commit_error(error: anyhow::Error) -> AdmitError {
     AdmitError::Transient(error)
 }
 
+/// Identifies one persisted `node/admitting/<gid>/<epoch_be>` row and its matching `admitting_retry` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AdmittingKey {
+    pub gid: Vec<u8>,
+    pub epoch: u64,
+}
+
+/// Disposition of a persisted `node/admitting/<gid>/<epoch>` row across startup recovery, polling retries,
+/// and URL recovery/wipe re-enqueue.
+enum AdmissionDisposition {
+    /// Delete the row, remove its retry entry, and mark `scrub = true`.
+    /// Invariant (F23): NEVER returned while `g.mls.posted().is_some()`, `g.mls.epoch() <= pending.epoch`,
+    /// or an upload for the row is currently in flight.
+    Drop,
+    /// Keep the SQLite row untouched; remove any stale `admitting_retry` entry if `clear_retry` is true.
+    Keep { clear_retry: bool },
+    /// Committed and unexpired with its `Admitted` payload present: ready to enqueue.
+    Enqueue(Box<Admitted>),
+}
+
 pub(crate) fn joining_prefix() -> &'static [u8] {
     b"node/joining/"
 }
@@ -218,19 +238,10 @@ impl Node {
         // Resolve `Directory.carriers` before snapshotting `SavedInviteSk.carrier_urls` so fresh split-host
         // `Carrier::Directory` inviters watch and advertise the real external carriers instead of a 404 fallback.
         let dir_target = {
-            let mut st = self.inner.lock();
-            st.quiet = true;
+            let st = self.inner.read_state();
             let g = st.group(gid)?;
-            let settings = g.mls.settings();
-            let effective_carrier = match settings.carrier {
-                Some(c) => Some(c),
-                None => settings
-                    .subgroup
-                    .and_then(|sub| st.groups.get(&sub.parent.0))
-                    .and_then(|parent| parent.mls.settings().carrier),
-            };
-            if matches!(effective_carrier, Some(Carrier::Directory) | None)
-                && let Service::Serve { domain, key, .. } = settings.membership
+            if matches!(st.effective_carrier(gid), Some(Carrier::Directory) | None)
+                && let Service::Serve { domain, key, .. } = g.mls.settings().membership
                 && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
             {
                 Some((domain, key_arr))
@@ -253,16 +264,7 @@ impl Node {
             let joined = g.mls.joined(&by.0).context("a member of its group")?;
             let hash = Invited::new(by.clone(), joined, &secret).hash(gid);
             let hash_arr: [u8; 32] = hash.0.as_slice().try_into().context("invite hash is 32 bytes")?;
-            let effective_carrier = match g.mls.settings().carrier {
-                Some(c) => Some(c),
-                None => g
-                    .mls
-                    .settings()
-                    .subgroup
-                    .and_then(|sub| st.groups.get(&sub.parent.0))
-                    .and_then(|parent| parent.mls.settings().carrier),
-            };
-            let link_carriers = match effective_carrier {
+            let link_carriers = match st.effective_carrier(gid) {
                 Some(Carrier::Mailbox { urls, .. }) => urls,
                 Some(Carrier::Directory) | None => Vec::new(),
                 Some(Carrier::Newer(_)) => bail!("unsupported carrier"),
@@ -295,7 +297,7 @@ impl Node {
                 self.send(gid, &rule, None).await?;
             }
         }
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let g = st.group(gid)?;
         let Service::Serve { domain, key, .. } = g.mls.settings().membership else {
             bail!("unsupported membership service");
@@ -461,6 +463,53 @@ impl State {
             .finish_always_advance(now_ms, ladder);
     }
 
+    /// Single cleanup path for a `node/admitting/<gid>/<epoch>` row: deletes the SQLite row, removes its in-process
+    /// retry entry, and marks `scrub = true`.
+    pub(crate) fn drop_admission(&mut self, key: &AdmittingKey) -> Result<()> {
+        self.provider.delete(&admitting_key(&key.gid, key.epoch))?;
+        self.admitting_retry.remove(&(key.gid.clone(), key.epoch));
+        self.scrub = true;
+        Ok(())
+    }
+
+    /// Shared disposition logic for `node/admitting/*` rows across `resume_committed_admissions`,
+    /// `poll_admission_outbox`, and `reenqueue_admission_outbox_for_url`.
+    ///
+    /// F23 invariant: NEVER returns [`AdmissionDisposition::Drop`] while `g.mls.posted().is_some()`,
+    /// `g.mls.epoch() <= pending.epoch`, or an upload for `key` is currently in flight.
+    fn admission_disposition(
+        &self,
+        key: &AdmittingKey,
+        pending: &PendingAdmission,
+        now_corrected: u64,
+    ) -> Result<AdmissionDisposition> {
+        let mls_in_flight = self
+            .groups
+            .get(&key.gid)
+            .is_some_and(|g| g.mls.posted().is_some() || g.mls.epoch() <= pending.epoch);
+        let upload_in_flight = self
+            .admitting_retry
+            .get(&(key.gid.clone(), key.epoch))
+            .is_some_and(|r| r.is_in_flight());
+        let still_in_flight = mls_in_flight || upload_in_flight;
+
+        if now_corrected >= pending.expires {
+            return Ok(if still_in_flight {
+                AdmissionDisposition::Keep { clear_retry: false }
+            } else {
+                AdmissionDisposition::Drop
+            });
+        }
+        if !pending.committed {
+            return Ok(AdmissionDisposition::Keep { clear_retry: true });
+        }
+        match get::<Admitted>(&self.provider, &commit_key(&key.gid, pending.epoch))? {
+            Some(admitted) => Ok(AdmissionDisposition::Enqueue(Box::new(admitted))),
+            None if still_in_flight => Ok(AdmissionDisposition::Keep { clear_retry: false }),
+            None => Ok(AdmissionDisposition::Drop),
+        }
+    }
+
     /// Handles post-PUT completion for a committed `node/admitting/<gid>/<epoch>` response.
     pub(crate) fn finish_join_response_upload(&mut self, gid: &[u8], epoch: u64, ok: bool, now_ms: u64) {
         let retry_key = (gid.to_vec(), epoch);
@@ -470,10 +519,10 @@ impl State {
         }
         let key = admitting_key(gid, epoch);
         if ok {
-            self.admitting_retry.remove(&retry_key);
             if self.provider.get(&key).ok().flatten().is_some() {
-                let _ = self.provider.delete(&key);
-                self.scrub = true;
+                let _ = self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch });
+            } else {
+                self.admitting_retry.remove(&retry_key);
             }
         } else if self.provider.get(&key).ok().flatten().is_some() {
             self.admitting_retry
@@ -501,9 +550,7 @@ impl State {
             .iter()
             .any(|a| a.epoch == ending + 1 && a.key_package_ref == pending.key_package_ref);
         if !matches_add {
-            self.provider.delete(&key)?;
-            self.admitting_retry.remove(&(gid.to_vec(), ending));
-            self.scrub = true;
+            self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch: ending })?;
             return Ok(());
         }
         pending.committed = true;
@@ -541,38 +588,28 @@ impl State {
     }
 
     /// Scans `node/admitting/*` on startup `resume()`: re-enqueues `UploadJoinResponse` for any `committed == true`
-    /// record whose HTTP upload was interrupted by a crash, and scrubs expired records only once no commit is posted
-    /// and the group has moved past `pending.epoch`.
+    /// record whose HTTP upload was interrupted by a crash, drops stale retry entries for uncommitted rows, and scrubs
+    /// expired records only once no commit is posted and the group has moved past `pending.epoch`.
     pub(crate) fn resume_committed_admissions(&mut self) -> Result<()> {
         let now_corrected = corrected();
         let rows = self.provider.list_prefix(b"node/admitting/")?;
-        for (key, value) in rows {
+        for (raw_key, value) in rows {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else {
                 continue;
             };
-            let Some((gid, _)) = parse_admitting_key(&key) else { continue };
-            let still_in_flight = self
-                .groups
-                .get(&gid)
-                .is_some_and(|g| g.mls.posted().is_some() || g.mls.epoch() <= pending.epoch);
-            if now_corrected >= pending.expires {
-                if !still_in_flight {
-                    self.provider.delete(&key)?;
-                    self.admitting_retry.remove(&(gid, pending.epoch));
-                    self.scrub = true;
+            let Some((gid, epoch)) = parse_admitting_key(&raw_key) else { continue };
+            let key = AdmittingKey { gid, epoch };
+            match self.admission_disposition(&key, &pending, now_corrected)? {
+                AdmissionDisposition::Drop => self.drop_admission(&key)?,
+                AdmissionDisposition::Keep { clear_retry } => {
+                    if clear_retry {
+                        self.admitting_retry.remove(&(key.gid, key.epoch));
+                    }
                 }
-                continue;
+                AdmissionDisposition::Enqueue(admitted) => {
+                    self.enqueue_committed_admission(&key.gid, &pending, &admitted)?;
+                }
             }
-            if !pending.committed {
-                continue;
-            }
-            let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
-                self.provider.delete(&key)?;
-                self.admitting_retry.remove(&(gid, pending.epoch));
-                self.scrub = true;
-                continue;
-            };
-            self.enqueue_committed_admission(&gid, &pending, &admitted)?;
         }
         Ok(())
     }
@@ -587,34 +624,22 @@ impl State {
             .map(|(k, _)| k.clone())
             .collect();
         for (gid, epoch) in due_admissions {
-            let key = admitting_key(&gid, epoch);
-            let Some(pending) = get::<PendingAdmission>(&self.provider, &key)? else {
-                self.admitting_retry.remove(&(gid, epoch));
+            let key = AdmittingKey { gid, epoch };
+            let Some(pending) = get::<PendingAdmission>(&self.provider, &admitting_key(&key.gid, key.epoch))? else {
+                self.admitting_retry.remove(&(key.gid, key.epoch));
                 continue;
             };
-            let still_in_flight = self
-                .groups
-                .get(&gid)
-                .is_some_and(|g| g.mls.posted().is_some() || g.mls.epoch() <= pending.epoch);
-            if now_corrected >= pending.expires {
-                if !still_in_flight {
-                    self.provider.delete(&key)?;
-                    self.admitting_retry.remove(&(gid, epoch));
-                    self.scrub = true;
+            match self.admission_disposition(&key, &pending, now_corrected)? {
+                AdmissionDisposition::Drop => self.drop_admission(&key)?,
+                AdmissionDisposition::Keep { clear_retry } => {
+                    if clear_retry {
+                        self.admitting_retry.remove(&(key.gid, key.epoch));
+                    }
                 }
-                continue;
+                AdmissionDisposition::Enqueue(admitted) => {
+                    self.enqueue_committed_admission(&key.gid, &pending, &admitted)?;
+                }
             }
-            if !pending.committed {
-                self.admitting_retry.remove(&(gid, epoch));
-                continue;
-            }
-            let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
-                self.provider.delete(&key)?;
-                self.admitting_retry.remove(&(gid, epoch));
-                self.scrub = true;
-                continue;
-            };
-            self.enqueue_committed_admission(&gid, &pending, &admitted)?;
         }
 
         let due_joins: Vec<[u8; 32]> = self
@@ -641,24 +666,33 @@ impl State {
     }
 
     /// Immediately re-enqueues any committed `node/admitting/*` and unexpired `pending_joins` targeting `url`
-    /// (called on `on_url_recovered()` and `on_store_epoch_changed()`).
+    /// (called on `on_url_recovered()` and `on_store_epoch_changed()`), while scrubbing expired non-in-flight rows
+    /// and rows missing `commit_key`.
     pub(crate) fn reenqueue_admission_outbox_for_url(&mut self, url: &str) -> Result<()> {
         let now_corrected = corrected();
         let rows = self.provider.list_prefix(b"node/admitting/")?;
-        for (key, value) in rows {
+        for (raw_key, value) in rows {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else { continue };
-            if !pending.committed || now_corrected >= pending.expires || !pending.carrier_urls.iter().any(|u| u == url) {
-                continue;
+            let Some((gid, epoch)) = parse_admitting_key(&raw_key) else { continue };
+            let key = AdmittingKey { gid, epoch };
+            match self.admission_disposition(&key, &pending, now_corrected)? {
+                AdmissionDisposition::Drop => self.drop_admission(&key)?,
+                AdmissionDisposition::Keep { clear_retry } => {
+                    if clear_retry {
+                        self.admitting_retry.remove(&(key.gid, key.epoch));
+                    }
+                }
+                AdmissionDisposition::Enqueue(admitted) => {
+                    if !pending.carrier_urls.iter().any(|u| u == url) {
+                        continue;
+                    }
+                    if self.admitting_retry.get(&(key.gid.clone(), key.epoch)).is_some_and(|r| r.is_in_flight()) {
+                        continue;
+                    }
+                    self.admitting_retry.entry((key.gid.clone(), key.epoch)).or_default().rearm();
+                    self.enqueue_committed_admission(&key.gid, &pending, &admitted)?;
+                }
             }
-            let Some((gid, _)) = parse_admitting_key(&key) else { continue };
-            if self.admitting_retry.get(&(gid.clone(), pending.epoch)).is_some_and(|r| r.is_in_flight()) {
-                continue;
-            }
-            let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
-                continue;
-            };
-            self.admitting_retry.entry((gid.clone(), pending.epoch)).or_default().rearm();
-            self.enqueue_committed_admission(&gid, &pending, &admitted)?;
         }
 
         let join_keys: Vec<[u8; 32]> = self
@@ -811,7 +845,7 @@ impl Inner {
             let notified = self.join_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.lock().groups.contains_key(link.group.as_slice()) {
+            if self.read_state().groups.contains_key(link.group.as_slice()) {
                 return Ok(Bytes(link.group.to_vec()));
             }
             if let Some(reason) = self.join_refusals.lock().unwrap().remove(&secret_hash) {
@@ -832,7 +866,7 @@ impl Inner {
         sender_eph_pk: [u8; 32],
         resp: SfJoinResponse,
     ) {
-        let Some(pending) = self.lock().pending_joins.get(&secret_hash).cloned() else {
+        let Some(pending) = self.read_state().pending_joins.get(&secret_hash).cloned() else {
             return;
         };
         match resp {
@@ -868,11 +902,7 @@ impl Inner {
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
         // Ensure `st.dir_carriers` is populated before `add_group()` / `merge()` snapshot carrier URLs
         // (crucial after a restart on split-host `Carrier::Directory` deployments).
-        let needs_dir = {
-            let mut st = self.lock();
-            st.quiet = true;
-            !st.dir_carriers.contains_key(&pending.domain)
-        };
+        let needs_dir = !self.read_state().dir_carriers.contains_key(&pending.domain);
         if needs_dir {
             let _ = self.resolve_directory_urls(&pending.domain, &pending.service_key).await;
         }
@@ -974,8 +1004,7 @@ impl Inner {
                         return;
                     }
                     let still_active = {
-                        let mut st = self.lock();
-                        st.quiet = true;
+                        let st = self.read_state();
                         st.groups.contains_key(&gid) && st.invite_sks.contains_key(&(gid.clone(), invite_hash))
                     };
                     if !still_active {
@@ -1065,7 +1094,7 @@ impl Inner {
         }
 
         let (rule, joiner, kp_ref, carrier_urls) = {
-            let st = self.lock();
+            let st = self.read_state();
             let me = st.me();
             if invited.by.0 != me {
                 return Err(AdmitError::Policy(AdmitRefusal::Unknown));
@@ -1096,14 +1125,14 @@ impl Inner {
         let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
 
         // Idempotent re-reply if this KeyPackage was already added by us (checked before and after caught_up).
-        let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
                 .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
                 .map_err(AdmitError::Transient);
         }
         self.caught_up(&gid).await.map_err(AdmitError::Transient)?;
-        let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
                 .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
@@ -1123,7 +1152,7 @@ impl Inner {
         }
 
         {
-            let st = self.lock();
+            let st = self.read_state();
             let g = st.group(&gid).map_err(|_| AdmitError::Policy(AdmitRefusal::InviterLeft))?;
             admits(g, st.me(), &joiner, &rule).map_err(AdmitError::Policy)?;
         }
@@ -1168,7 +1197,7 @@ impl Inner {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err(AdmitError::Transient(anyhow::anyhow!("an Add has effect"))),
             Err(error) => {
-                let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+                let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
                 if let Some(epoch) = existing {
                     self.re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
                         .map_err(AdmitError::Transient)
@@ -1239,5 +1268,127 @@ mod tests {
 
         let wrapped = anyhow::Error::new(AdmitRefusal::Unknown).context("extra context must not change classification");
         assert!(matches!(classify_admit_commit_error(wrapped), AdmitError::Policy(AdmitRefusal::Unknown)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reenqueue_and_resume_unify_admission_disposition_and_preserve_posted() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let gid_a = alice.create(net.settings()).unwrap();
+        let gid_b = alice.create(net.settings()).unwrap();
+
+        // Advance `gid_a` through epochs 0 -> 1 -> 2 -> 3 so epochs 0, 1, 2 are strictly past.
+        for b in [11u8, 12, 13] {
+            let dev = Bytes(SigningKey::from_bytes(&[b; 32]).verifying_key().to_bytes().to_vec());
+            alice.change_settings(&gid_a.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+        }
+        assert_eq!(alice.epoch(&gid_a.0).unwrap(), 3);
+
+        // Stop background tasks so state assertions are deterministic.
+        alice.inner.carrier.shutdown();
+        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        let (invite_sk, _invite_pk) = sf::x25519_keypair();
+        let (_joiner_sk, joiner_eph_pk) = sf::x25519_keypair();
+        let make_pending = |epoch: u64, committed: bool, expires: u64| PendingAdmission {
+            epoch,
+            key_package_ref: [epoch as u8; 32],
+            joiner_eph_pk,
+            invite_sk: *invite_sk,
+            join_resp_tag: [0x22; 32],
+            join_resp_write_sk: [0x33; 32],
+            carrier_urls: vec![url.clone()],
+            committed,
+            created_at: 1,
+            expires,
+        };
+
+        let future = corrected().saturating_add(600_000);
+        {
+            let mut st = alice.inner.lock();
+            // Group A, epoch 0: expired uncommitted row + stale retry entry -> must be dropped.
+            put(&st.provider, &admitting_key(&gid_a.0, 0), &make_pending(0, false, 1)).unwrap();
+            st.admitting_retry.entry((gid_a.0.clone(), 0)).or_default().rearm();
+
+            // Group A, epoch 1: committed unexpired row missing `commit_key` -> must be dropped.
+            put(&st.provider, &admitting_key(&gid_a.0, 1), &make_pending(1, true, future)).unwrap();
+            st.admitting_retry.entry((gid_a.0.clone(), 1)).or_default().rearm();
+
+            // Group A, epoch 2: valid committed unexpired row with `commit_key` -> must be re-enqueued.
+            put(&st.provider, &admitting_key(&gid_a.0, 2), &make_pending(2, true, future)).unwrap();
+            let admitted = Admitted {
+                commit: Bytes(b"commit".to_vec()),
+                welcome: Bytes(b"welcome".to_vec()),
+                cut: Vec::new(),
+                sig: Bytes(vec![0; 64]),
+            };
+            put(&st.provider, &commit_key(&gid_a.0, 2), &admitted).unwrap();
+
+            // Group B, epoch 0: live `posted()` commit -> row MUST survive even though `expires == 1` (F23).
+            let State { provider, session, groups, .. } = &mut *st;
+            groups
+                .get_mut(&gid_b.0)
+                .unwrap()
+                .mls
+                .commit(provider, session, Change::default())
+                .unwrap();
+            assert!(st.group(&gid_b.0).unwrap().mls.posted().is_some());
+            put(&st.provider, &admitting_key(&gid_b.0, 0), &make_pending(0, false, 1)).unwrap();
+
+            st.scrub = false;
+            st.carrier_out.clear();
+            st.reenqueue_admission_outbox_for_url(&url).unwrap();
+
+            assert!(st.provider.get(&admitting_key(&gid_a.0, 0)).unwrap().is_none(), "expired row must be dropped");
+            assert!(!st.admitting_retry.contains_key(&(gid_a.0.clone(), 0)));
+            assert!(
+                st.provider.get(&admitting_key(&gid_a.0, 1)).unwrap().is_none(),
+                "committed row missing commit_key must be dropped"
+            );
+            assert!(!st.admitting_retry.contains_key(&(gid_a.0.clone(), 1)));
+            assert!(
+                st.provider.get(&admitting_key(&gid_a.0, 2)).unwrap().is_some(),
+                "valid committed row must remain until upload succeeds"
+            );
+            assert!(
+                st.admitting_retry.get(&(gid_a.0.clone(), 2)).is_some_and(|r| r.is_in_flight()),
+                "valid committed row must be re-enqueued"
+            );
+            assert_eq!(st.carrier_out.len(), 1);
+            assert!(
+                st.provider.get(&admitting_key(&gid_b.0, 0)).unwrap().is_some(),
+                "F23: live posted() admission row must never be dropped"
+            );
+            assert!(st.scrub, "dropping expired/broken rows must mark scrub = true");
+
+            // Also verify `resume_committed_admissions` drops stale retry entries on unexpired uncommitted rows.
+            put(&st.provider, &admitting_key(&gid_a.0, 3), &make_pending(3, false, future)).unwrap();
+            st.admitting_retry.entry((gid_a.0.clone(), 3)).or_default().rearm();
+            st.resume_committed_admissions().unwrap();
+            assert!(
+                st.provider.get(&admitting_key(&gid_a.0, 3)).unwrap().is_some(),
+                "unexpired uncommitted row must remain on disk"
+            );
+            assert!(
+                !st.admitting_retry.contains_key(&(gid_a.0.clone(), 3)),
+                "resume_committed_admissions must drop stale retry entry for uncommitted row"
+            );
+            assert!(
+                st.provider.get(&admitting_key(&gid_b.0, 0)).unwrap().is_some(),
+                "F23: resume_committed_admissions must preserve live posted() row"
+            );
+        }
+
+        alice.shutdown().await.unwrap();
     }
 }

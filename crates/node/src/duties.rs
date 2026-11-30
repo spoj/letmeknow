@@ -15,7 +15,7 @@ use lmk_proto::held::Cut;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-use crate::admission::{PendingAdmission, admitting_prefix};
+use crate::admission::{AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key};
 use crate::carrier::{CarrierOp, invite_sk_key};
 use crate::held::delivered_key;
 use crate::logs::LAPSE_WAIT;
@@ -111,15 +111,14 @@ impl State {
             (g.mls.epoch(), g.mls.posted().is_some())
         };
         let adm_prefix = admitting_prefix(gid);
-        for (key, val) in self.provider.list_prefix(&adm_prefix)? {
+        for (raw_key, val) in self.provider.list_prefix(&adm_prefix)? {
             if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
+                && let Some((row_gid, row_epoch)) = parse_admitting_key(&raw_key)
                 && now_corrected >= pending.expires
                 && !has_posted
                 && cur_epoch > pending.epoch
             {
-                self.provider.delete(&key)?;
-                self.admitting_retry.remove(&(gid.to_vec(), pending.epoch));
-                self.scrub = true;
+                self.drop_admission(&AdmittingKey { gid: row_gid, epoch: row_epoch })?;
             }
         }
 
@@ -242,7 +241,7 @@ impl Inner {
         self.spawn(async move {
             loop {
                 if let Err(error) = inner.pass(&gid).await
-                    && inner.lock().groups.contains_key(&gid)
+                    && inner.read_state().groups.contains_key(&gid)
                 {
                     inner.time(&gid, now() + RETRY);
                     inner.warn(Some(&gid), format!("{error:#}"));
@@ -258,7 +257,7 @@ impl Inner {
 
     async fn pass(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
         let (log, at) = {
-            let st = self.lock();
+            let st = self.read_state();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
             let log = &st.logs[&g.rec.log.0];
             (g.rec.log.0.clone(), log.lapsed.map_or(log.stale_at(), |(since, _)| since + LAPSE_WAIT))
@@ -272,7 +271,7 @@ impl Inner {
                 return Ok(());
             }
             let stale = {
-                let st = self.lock();
+                let st = self.read_state();
                 st.groups.get(gid).map(|g| st.logs[&g.rec.log.0].stale_at())
             };
             if let Some(at) = stale {

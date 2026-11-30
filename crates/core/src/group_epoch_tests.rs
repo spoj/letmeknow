@@ -371,14 +371,14 @@ fn welcome_must_use_the_intended_package_and_checkpoint_failure_restores_it() {
     let admission = commit.admission.clone().unwrap();
     let b = &w.m[1];
     let before = b.provider.rows();
-    b.provider.savepoint().unwrap();
+    let sp = b.provider.begin_savepoint().unwrap();
     let error = Group::join(&b.provider, &entry, &admission, &intended_ref, &group_of(&entry), DOMAIN, &key()).err().unwrap();
     assert!(error.to_string().contains("another KeyPackage"), "{error}");
-    b.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     assert_eq!(b.provider.rows(), before);
 
     // Control: OpenMLS really consumes the other operation's package before into_group.
-    b.provider.savepoint().unwrap();
+    let sp = b.provider.begin_savepoint().unwrap();
     bind(&b.provider, &admission.cut).unwrap();
     let bound = b.provider.rows();
     let MlsMessageBodyIn::Welcome(parsed) = parse::<MlsMessageIn>(&admission.welcome).unwrap().extract() else { panic!() };
@@ -386,15 +386,15 @@ fn welcome_must_use_the_intended_package_and_checkpoint_failure_restores_it() {
     assert_eq!(builder.processed_welcome().own_key_package().unwrap().hash_ref(b.provider.crypto()).unwrap().as_slice(), other_ref);
     assert_ne!(b.provider.rows(), bound);
     drop(builder);
-    b.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     assert_eq!(b.provider.rows(), before);
 
-    b.provider.savepoint().unwrap();
+    let sp = b.provider.begin_savepoint().unwrap();
     let joined = Group::join(&b.provider, &entry, &admission, &other_ref, &group_of(&entry), DOMAIN, &key()).unwrap();
     assert_eq!(joined.members().len(), 2);
     assert_ne!(b.provider.rows(), before);
     drop(joined);
-    b.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     assert_eq!(b.provider.rows(), before, "a bad node checkpoint restores the successfully consumed package and group writes");
     assert!(Group::join(&b.provider, &entry, &admission, &other_ref, &group_of(&entry), DOMAIN, &key()).is_ok());
 }
@@ -504,7 +504,7 @@ fn last_resort_packages_do_not_bypass_exact_welcome_matching() {
     let before = b.provider.rows();
     assert!(Group::join(&b.provider, &entry, &admission, &intended_ref, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
     assert_eq!(b.provider.rows(), before);
-    b.provider.savepoint().unwrap();
+    let sp = b.provider.begin_savepoint().unwrap();
     bind(&b.provider, &admission.cut).unwrap();
     let bound = b.provider.rows();
     let MlsMessageBodyIn::Welcome(parsed) = parse::<MlsMessageIn>(&admission.welcome).unwrap().extract() else { panic!() };
@@ -512,7 +512,7 @@ fn last_resort_packages_do_not_bypass_exact_welcome_matching() {
     assert!(builder.processed_welcome().own_key_package().unwrap().last_resort());
     assert_eq!(b.provider.rows(), bound, "last resort leaves the saved package present, so consumption is not an identity test");
     drop(builder);
-    b.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     assert!(Group::join(&b.provider, &entry, &admission, &reference, &group_of(&entry), DOMAIN, &key()).is_ok());
 }
 
@@ -605,9 +605,9 @@ fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
     let admission = commit.admission.clone().unwrap();
     let id = a.g().id().to_vec();
     b.provider.begin().unwrap();
-    b.provider.savepoint().unwrap();
+    let sp = b.provider.begin_savepoint().unwrap();
     assert!(Group::join(&b.provider, &entry, &admission, &refs[0].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
-    b.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     b.provider.commit().unwrap();
     drop(b);
     let provider = SqliteProvider::open(&path).unwrap();
@@ -618,10 +618,10 @@ fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
     assert!(MlsGroup::load(provider.storage(), &GroupId::from_slice(&id)).unwrap().is_none());
     assert!(provider.get(&state_key(&id)).unwrap().is_none());
     provider.begin().unwrap();
-    provider.savepoint().unwrap();
+    let sp = provider.begin_savepoint().unwrap();
     let joined = Group::join(&provider, &entry, &admission, &refs[1].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).unwrap();
     drop(joined);
-    provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     provider.commit().unwrap();
     drop(provider);
     let provider = SqliteProvider::open(&path).unwrap();

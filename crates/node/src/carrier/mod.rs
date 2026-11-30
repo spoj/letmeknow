@@ -21,6 +21,7 @@ use std::time::Duration;
 use anyhow::Result;
 use lmk_carrier::{CarrierError, EgressPolicy, EnvelopeCarrier, HttpMailboxCarrier};
 use lmk_proto::peer::Seqs;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -159,6 +160,13 @@ pub(crate) fn epoch_seed(gid: &[u8]) -> u64 {
     let n = gid.len().min(8);
     bytes[..n].copy_from_slice(&gid[..n]);
     u64::from_be_bytes(bytes)
+}
+
+/// Deterministic 64-bit jitter seed hashed from the full canonical carrier URL so distinct `https://` URLs
+/// do not collide on their shared 8-byte scheme prefix.
+pub(crate) fn url_seed(url: &str) -> u64 {
+    let digest = Sha256::digest(url.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().unwrap())
 }
 
 // ── CarrierManager ──────────────────────────────────────────────────────────────────────────────────────────

@@ -134,7 +134,7 @@ impl Inner {
     ) {
         self.spawn(self.clone().drive(work));
         self.spawn(self.clone().send_out(outbox));
-        let st = self.lock();
+        let st = self.read_state();
         for (gid, g) in &st.groups {
             let work = if g.mls.active() { Work::Duties(gid.clone()) } else { Work::Gone(gid.clone()) };
             self.work.send(work).ok();
@@ -163,7 +163,7 @@ impl Inner {
     /// re-enqueues any durable unheld uploads, committed admissions, pending EpochMoved hints, and pending joins.
     async fn resume(self: Arc<Self>) {
         self.refresh_directories().await;
-        let gids: Vec<Vec<u8>> = self.lock().groups.keys().cloned().collect();
+        let gids: Vec<Vec<u8>> = self.read_state().groups.keys().cloned().collect();
         for gid in &gids {
             if let Err(error) = self.advance(&mut self.lock(), gid) {
                 tracing::debug!("applying the stored log of {}: {error:#}", hex(gid));

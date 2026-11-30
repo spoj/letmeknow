@@ -750,7 +750,7 @@ impl Inner {
                 return Ok(Some((ciphertext, h.epoch)));
             }
             Some(_) => {
-                self.warn(Some(gid), format!("{} sent two held messages as its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq));
+                st.warn(Some(gid), format!("{} sent two held messages as its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq));
                 return Ok(None);
             }
             None => {}
@@ -759,7 +759,7 @@ impl Inner {
             && let Some(prev) = st.id_at(gid, &h.author.0, h.joined, h.seq - 1)?
             && Some(&prev) != h.prev.as_ref().map(|(id, _)| id)
         {
-            self.warn(Some(gid), format!("{} sent a held message whose prev is not its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq - 1));
+            st.warn(Some(gid), format!("{} sent a held message whose prev is not its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq - 1));
             return Ok(None);
         }
         let (sweep_gen, mark_dirty, already_delivered) = {

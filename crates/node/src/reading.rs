@@ -15,10 +15,11 @@ use lmk_proto::peer::{Admitted, Seqs};
 use lmk_proto::ranges::Ranges;
 use lmk_proto::sf::SF_TTL_SECS;
 
-use crate::admission::admitting_key;
+use crate::admission::{AdmittingKey, admitting_key};
+use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{CarrierOp, EvictTarget};
 use crate::held::Author;
-use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put};
+use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, reload_or_abort, resolve_savepoint};
 
 /// Extra margin beyond the dropbox's 7-day TTL before skipping `EvictPull` on stale offline runs (8 days total).
 const EVICT_TTL_SKIP_MS: u64 = (SF_TTL_SECS + 86_400) * 1000;
@@ -241,7 +242,7 @@ impl Inner {
             Verdict::Skipped { .. } => {}
             Verdict::Copied => {
                 let text = "a copy of this session's state committed in the group, so this session stops using it: join it again from a new session";
-                self.warn(Some(gid), text.into());
+                st.warn(Some(gid), text.into());
                 self.work.send(Work::Gone(gid.to_vec())).ok();
                 return Ok(false);
             }
@@ -390,35 +391,39 @@ impl Inner {
 
         // Wrap `mls.apply` + `ensure_epoch_keys` (and pruning `< e-1`) inside a SQLite savepoint so `Step::drop`
         // can NEVER commit a half-applied epoch if key derivation or storage fails.
-        st.provider.savepoint()?;
-        let applied_res = (|| -> Result<(Vec<u8>, core::Applied)> {
+        let sp = st.provider.begin_savepoint()?;
+        let applied_res = (|| -> Result<(Vec<u8>, core::Applied, bool)> {
             let (inner, applied) = {
                 let g = st.groups.get_mut(gid).unwrap();
                 let inner = g.mls.open_entry(&st.provider, entry)?;
                 let applied = g.mls.apply(&st.provider, entry)?;
                 (inner, applied)
             };
-            if !applied.gone {
-                st.ensure_epoch_keys(gid)?;
-            }
-            Ok((inner, applied))
+            let scrubbed = if !applied.gone {
+                ensure_epoch_keys_in(&st.provider, &mut st.groups, &st.dir_carriers, gid)?.1
+            } else {
+                false
+            };
+            Ok((inner, applied, scrubbed))
         })();
-        let (inner, mut applied) = match applied_res {
-            Ok(pair) => {
-                st.provider.release()?;
-                pair
-            }
+        let (inner, mut applied, scrubbed) = match resolve_savepoint(sp, "applying a commit", applied_res) {
+            Ok(tuple) => tuple,
             Err(err) => {
-                let _ = st.provider.rollback_to();
-                if let Ok(reloaded) = core::Group::load(&st.provider, gid) {
-                    if let Some(g) = st.groups.get_mut(gid) {
-                        g.mls = reloaded;
-                    }
-                    let _ = st.load_epoch_keys(gid);
-                }
+                reload_or_abort(
+                    "reloading group state after apply rollback",
+                    (|| -> Result<()> {
+                        let reloaded = core::Group::load(&st.provider, gid)?;
+                        st.group_mut(gid)?.mls = reloaded;
+                        st.load_epoch_keys(gid)?;
+                        Ok(())
+                    })(),
+                );
                 return Err(err);
             }
         };
+        if scrubbed {
+            st.scrub = true;
+        }
 
         let current = st.group(gid)?.mls.epoch();
         // Destructive cleanup deferred until AFTER savepoint release: drop out-of-window unopened rows of evicted
@@ -478,8 +483,7 @@ impl Inner {
         } else {
             let adm_key = admitting_key(gid, ending);
             if st.provider.get(&adm_key)?.is_some() {
-                st.provider.delete(&adm_key)?;
-                st.scrub = true;
+                st.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch: ending })?;
             }
         }
 

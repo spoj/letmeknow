@@ -154,8 +154,7 @@ impl CarrierManager {
             return false;
         }
         let Some((epoch, ec)) = ({
-            let mut st = inner.lock();
-            st.quiet = true;
+            let st = inner.read_state();
             st.groups
                 .get(gid)
                 .filter(|g| g.mls.active())

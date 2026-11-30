@@ -34,29 +34,29 @@ impl Node {
 
     /// This session's key: its MLS signature key.
     pub fn key(&self) -> Bytes {
-        Bytes(self.inner.lock().session.key().to_vec())
+        Bytes(self.inner.read_state().session.key().to_vec())
     }
 
     pub fn groups(&self) -> Vec<Bytes> {
-        self.inner.lock().groups.keys().map(|gid| Bytes(gid.clone())).collect()
+        self.inner.read_state().groups.keys().map(|gid| Bytes(gid.clone())).collect()
     }
 
     pub fn settings(&self, gid: &[u8]) -> Result<Settings> {
-        Ok(self.inner.lock().group(gid)?.mls.settings())
+        Ok(self.inner.read_state().group(gid)?.mls.settings())
     }
 
     pub fn epoch(&self, gid: &[u8]) -> Result<u64> {
-        Ok(self.inner.lock().group(gid)?.mls.epoch())
+        Ok(self.inner.read_state().group(gid)?.mls.epoch())
     }
 
     pub fn members(&self, gid: &[u8]) -> Result<Vec<Member>> {
-        self.inner.lock().members(gid)
+        self.inner.read_state().members(gid)
     }
 
     /// Each member, with when it was last passively seen (`max(at)` across verified `Summary`, opened `HeldInline`,
     /// `Intro`, and applied `Commit` `by`): none for this session, and for a member not yet observed.
     pub fn presence(&self, gid: &[u8]) -> Result<Vec<(Member, Option<Seen>)>> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let me = st.me();
         let g = st.group(gid)?;
         let members = st.members(gid)?;
@@ -75,13 +75,14 @@ impl Node {
 
     /// A new group with this session its only member.
     pub fn create(&self, settings: Settings) -> Result<Bytes> {
-        let uses_directory = matches!(settings.carrier, Some(lmk_proto::group::Carrier::Directory) | None);
-        let gid = {
+        let (gid, uses_directory) = {
             let mut st = self.inner.lock();
             let st = &mut *st;
             let mls = Group::create(&st.provider, &st.session, &settings)?;
             let now = now();
-            st.add_group(mls, Rec { updated: now, created: now, ..Rec::default() })?
+            let gid = st.add_group(mls, Rec { updated: now, created: now, ..Rec::default() })?;
+            let uses_directory = matches!(st.effective_carrier(&gid), Some(lmk_proto::group::Carrier::Directory) | None);
+            (gid, uses_directory)
         };
         if uses_directory {
             let inner = self.inner.clone();
@@ -94,7 +95,7 @@ impl Node {
 
     /// Whether the member with key `key` is an admin of the group: by its key, or by the device that certified it.
     pub fn admin(&self, gid: &[u8], key: &[u8]) -> Result<bool> {
-        Ok(self.inner.lock().group(gid)?.mls.admin(key))
+        Ok(self.inner.read_state().group(gid)?.mls.admin(key))
     }
 
     /// Changes the group's admins, admitted devices, or carrier as `edit` does, in one commit, as an admin. Returns
@@ -110,7 +111,7 @@ impl Node {
     }
 
     fn ensure_admin(&self, gid: &[u8]) -> Result<()> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         ensure!(st.group(gid)?.mls.admin(st.me()), NOT_ADMIN);
         Ok(())
     }
@@ -119,7 +120,7 @@ impl Node {
     /// once others' removed them all.
     pub async fn remove(&self, gid: &[u8], keys: &[Bytes]) -> Result<bool> {
         self.ensure_admin(gid)?;
-        let members = self.inner.lock().group(gid)?.mls.members();
+        let members = self.inner.read_state().group(gid)?.mls.members();
         ensure!(keys.iter().all(|key| members.iter().any(|m| m.key == key.0)), "not a member");
         let remove = |_: &State, g: &G| {
             let remove: Vec<u32> = g.mls.members().into_iter().filter(|m| keys.iter().any(|key| key.0 == m.key)).map(|m| m.index).collect();
@@ -141,11 +142,11 @@ impl Node {
 
     /// Whether this session asked to leave the group, which it is in until a member removes it.
     pub fn leaving(&self, gid: &[u8]) -> bool {
-        self.inner.lock().groups.get(gid).is_some_and(|g| g.rec.leaving)
+        self.inner.read_state().groups.get(gid).is_some_and(|g| g.rec.leaving)
     }
 
     pub fn left(&self, gid: &[u8], key: &[u8]) -> Result<bool> {
-        Ok(self.inner.lock().group(gid)?.left(key).is_some())
+        Ok(self.inner.read_state().group(gid)?.left(key).is_some())
     }
 
     /// Sets what this session says of itself to the group, signed, and uploads it to the group's current carrier tag.
@@ -155,7 +156,7 @@ impl Node {
 
     /// Each member's intro of the group, by session key.
     pub fn intros(&self, gid: &[u8]) -> Result<BTreeMap<Bytes, String>> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         Ok(st.group(gid)?.intros().filter_map(|(intro, _)| Some((intro.member, intro.text?))).collect())
     }
 
@@ -248,12 +249,12 @@ impl Node {
 
     /// A held message of the group this session delivered.
     pub fn message(&self, gid: &[u8], id: &[u8]) -> Result<Option<Message>> {
-        self.inner.lock().message(gid, id)
+        self.inner.read_state().message(gid, id)
     }
 
     /// The group's held messages this session delivered and holds, in delivery order.
     pub fn messages(&self, gid: &[u8]) -> Result<Vec<Message>> {
-        self.inner.lock().messages(gid)
+        self.inner.read_state().messages(gid)
     }
 
     /// Replaces a held message's payload, as when its text is forgotten; it is still kept as ciphertext.
@@ -279,7 +280,7 @@ impl Node {
 
     /// The reference of a group's current log, its epoch's, at its membership service.
     pub fn log(&self, gid: &[u8]) -> Result<Bytes> {
-        Ok(self.inner.lock().group(gid)?.rec.log.clone())
+        Ok(self.inner.read_state().group(gid)?.rec.log.clone())
     }
 
     /// Reads a group's logs from their service through the current one's end, applying what they hold.
