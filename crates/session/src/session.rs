@@ -17,12 +17,13 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
+use crate::lock::SessionLock;
 use crate::policy::wakes;
 use crate::{message_id, short};
 
@@ -96,7 +97,7 @@ pub struct Session {
     /// The invite secrets it is joining by.
     joining: Rc<RefCell<HashSet<Vec<u8>>>>,
     /// The session's lock, held while this process runs it. Its time, moved each hour, tells that the session ran.
-    held: Arc<std::fs::File>,
+    held: Arc<SessionLock>,
     /// The localhost command-channel accept task, aborted on shutdown.
     channel: Option<Channel>,
     /// When the session next forgets the messages it took in more than H ago.
@@ -124,8 +125,40 @@ fn b64(bytes: &[u8]) -> String {
     serde_json::to_value(Bytes(bytes.to_vec())).expect("JSON").as_str().expect("a string").to_owned()
 }
 
+/// Snapshot of per-group retention cutoffs and an optional removed group for one [`Session::prune`]
+/// pass, shared by log rewriting and held-backlog pruning.
+struct RetentionPolicy {
+    cutoffs: std::collections::HashMap<String, String>,
+    default_cutoff: String,
+    gone: Option<String>,
+}
+
+impl RetentionPolicy {
+    fn snapshot(node: &Node, gone: Option<&Bytes>, now: u64) -> Result<Self> {
+        let cutoff = |days: u64| short::iso(now.saturating_sub(days * 24 * 3600 * 1000));
+        let mut cutoffs = std::collections::HashMap::new();
+        for gid in node.groups() {
+            cutoffs.insert(b64(&gid.0), cutoff(node.settings(&gid.0)?.carry as u64));
+        }
+        Ok(Self {
+            cutoffs,
+            default_cutoff: cutoff(KEEP),
+            gone: gone.map(|gid| b64(&gid.0)),
+        })
+    }
+
+    fn keeps(&self, line: &str) -> Result<bool> {
+        let item: Value = serde_json::from_str(line)?;
+        let group = item["group"].as_str();
+        if group.is_some() && group == self.gone.as_deref() && item["type"] != "removed" {
+            return Ok(false);
+        }
+        Ok(item["at"].as_str().unwrap_or_default() >= group.and_then(|group| self.cutoffs.get(group)).unwrap_or(&self.default_cutoff).as_str())
+    }
+}
+
 impl Session {
-    pub async fn open(config: Config, db: Connection, node: Node, held: Arc<std::fs::File>, membership: Service) -> Result<Self> {
+    pub async fn open(config: Config, db: Connection, node: Node, held: Arc<SessionLock>, membership: Service) -> Result<Self> {
         let held_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM held", [], |row| row.get(0))?;
         let (closed, _) = watch::channel(false);
         let mut session = Self {
@@ -146,7 +179,7 @@ impl Session {
             running: JoinSet::new(),
         };
         session.forget_old()?;
-        session.held.set_modified(SystemTime::now())?;
+        session.held.heartbeat()?;
         match std::fs::read(session.config.dir.join("groups.json")) {
             Ok(groups) => session.groups = serde_json::from_slice(&groups)?,
             Err(_) => session.write_groups(),
@@ -237,7 +270,7 @@ impl Session {
 
     pub fn tick(&mut self) {
         self.forget_at = Instant::now() + FORGET;
-        if let Err(error) = self.held.set_modified(SystemTime::now()) {
+        if let Err(error) = self.held.heartbeat() {
             self.warn(format!("marking that this session runs: {error}"));
         }
         if let Err(error) = self.forget_old() {
@@ -354,97 +387,90 @@ impl Session {
     /// Rewrites the log without the lines of `gone` but its `removed`, and those older than their group's H, or than `KEEP` days where the
     /// session is in no such group; the lines held for a reader go as theirs in the log go.
     pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
-        const HELD_PRUNE_BATCH: i64 = 500;
-        let now = lmk_proto::clock::now();
-        let cutoff = |days: u64| short::iso(now.saturating_sub(days * 24 * 3600 * 1000));
-        let mut cutoffs = std::collections::HashMap::new();
-        for gid in self.node.groups() {
-            cutoffs.insert(b64(&gid.0), cutoff(self.node.settings(&gid.0)?.carry as u64));
-        }
-        let (gone, other) = (gone.map(|gid| b64(&gid.0)), cutoff(KEEP));
-        let keeps = |line: &str| -> Result<bool> {
-            let item: Value = serde_json::from_str(line)?;
-            let group = item["group"].as_str();
-            if group.is_some() && group == gone.as_deref() && item["type"] != "removed" {
-                return Ok(false);
-            }
-            Ok(item["at"].as_str().unwrap_or_default() >= group.and_then(|group| cutoffs.get(group)).unwrap_or(&other).as_str())
-        };
+        let policy = RetentionPolicy::snapshot(&self.node, gone, lmk_proto::clock::now())?;
+        self.rewrite_log(&policy)?;
+        self.prune_held_batched(&policy)?;
+        self.node.scrub()
+    }
+
+    fn rewrite_log(&self, policy: &RetentionPolicy) -> Result<()> {
         let path = self.log_path();
-        match std::fs::File::open(&path) {
-            Ok(src) => {
-                let tmp = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let stream_res = (|| -> Result<()> {
-                    let dst = opts.open(&tmp)?;
-                    let mut reader = BufReader::new(src);
-                    let mut writer = BufWriter::new(dst);
-                    let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        let n = reader.read_until(b'\n', &mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        // A last line cut short, as when the disk filled while it was written, goes.
-                        if !buf.ends_with(b"\n") {
-                            break;
-                        }
-                        buf.pop();
-                        if buf.ends_with(b"\r") {
-                            buf.pop();
-                        }
-                        let line = std::str::from_utf8(&buf)?;
-                        if keeps(line)? {
-                            writer.write_all(line.as_bytes())?;
-                            writer.write_all(b"\n")?;
-                        }
-                    }
-                    writer.flush()?;
-                    let dst = writer.into_inner().map_err(|err| err.into_error())?;
-                    dst.sync_all()?;
-                    Ok(())
-                })();
-                if let Err(err) = stream_res {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp, &path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(err.into());
-                }
-                sync_parent_dir(&path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let src = match std::fs::File::open(&path) {
+            Ok(src) => src,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
-        }
+        };
+        let tmp = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut cursor = i64::MIN;
-            let mut select = self.db.prepare("SELECT seq, line FROM held WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
-            let mut delete = self.db.prepare("DELETE FROM held WHERE seq = ?1")?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let stream_res = (|| -> Result<()> {
+            let dst = opts.open(&tmp)?;
+            let mut reader = BufReader::new(src);
+            let mut writer = BufWriter::new(dst);
+            let mut buf = Vec::new();
             loop {
-                let batch: Vec<(i64, String)> = select
-                    .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let count = batch.len();
-                for (seq, line) in batch {
-                    cursor = seq;
-                    if !keeps(&line)? {
-                        delete.execute([seq])?;
-                    }
-                }
-                if count < HELD_PRUNE_BATCH as usize {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
                     break;
                 }
+                // A last line cut short, as when the disk filled while it was written, goes.
+                if !buf.ends_with(b"\n") {
+                    break;
+                }
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+                let line = std::str::from_utf8(&buf)?;
+                if policy.keeps(line)? {
+                    writer.write_all(line.as_bytes())?;
+                    writer.write_all(b"\n")?;
+                }
+            }
+            writer.flush()?;
+            let dst = writer.into_inner().map_err(|err| err.into_error())?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = stream_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        sync_parent_dir(&path);
+        Ok(())
+    }
+
+    fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<()> {
+        const HELD_PRUNE_BATCH: i64 = 500;
+        let mut cursor = i64::MIN;
+        let mut select = self.db.prepare("SELECT seq, line FROM held WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
+        let mut delete = self.db.prepare("DELETE FROM held WHERE seq = ?1")?;
+        loop {
+            let batch: Vec<(i64, String)> = select
+                .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let count = batch.len();
+            for (seq, line) in batch {
+                cursor = seq;
+                if !policy.keeps(&line)? {
+                    delete.execute([seq])?;
+                }
+            }
+            if count < HELD_PRUNE_BATCH as usize {
+                break;
             }
         }
-        self.node.scrub()
+        Ok(())
     }
 
     /// Takes a reader attaching, or a request: what may wait on the network goes on in `running`, and is answered once done.
@@ -1246,5 +1272,33 @@ mod tests {
         assert_eq!(shown(&describe(&me, &member(1))), "you");
         assert_eq!(shown(&describe(&me, &member(2))), fp(&[2]));
         assert_eq!(describe_key(&me, &[], &Bytes(vec![3])), json!({ "fp": fp(&[3]) }), "a former member");
+    }
+
+    #[test]
+    fn retention_policy_filters_gone_and_aged_lines() {
+        let mut cutoffs = std::collections::HashMap::new();
+        cutoffs.insert("active".to_owned(), "2026-06-10T00:00:00Z".to_owned());
+        let policy = RetentionPolicy {
+            cutoffs,
+            default_cutoff: "2026-06-05T00:00:00Z".to_owned(),
+            gone: Some("gone".to_owned()),
+        };
+
+        // Active group: kept at or after its own cutoff, dropped before.
+        assert!(policy.keeps(r#"{"type":"message","group":"active","at":"2026-06-10T00:00:00Z"}"#).unwrap());
+        assert!(!policy.keeps(r#"{"type":"message","group":"active","at":"2026-06-09T23:59:59Z"}"#).unwrap());
+
+        // Unknown / no group uses default_cutoff.
+        assert!(policy.keeps(r#"{"type":"warning","at":"2026-06-05T00:00:00Z"}"#).unwrap());
+        assert!(!policy.keeps(r#"{"type":"warning","at":"2026-06-04T23:59:59Z"}"#).unwrap());
+        assert!(policy.keeps(r#"{"type":"message","group":"other","at":"2026-06-05T00:00:00Z"}"#).unwrap());
+
+        // Gone group: non-removed lines dropped regardless of age; removed lines still checked against cutoff.
+        assert!(!policy.keeps(r#"{"type":"message","group":"gone","at":"2026-06-20T00:00:00Z"}"#).unwrap());
+        assert!(policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-05T00:00:00Z"}"#).unwrap());
+        assert!(!policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-04T23:59:59Z"}"#).unwrap());
+
+        // Malformed complete line errors instead of silently dropping.
+        assert!(policy.keeps("{not valid json").is_err());
     }
 }
