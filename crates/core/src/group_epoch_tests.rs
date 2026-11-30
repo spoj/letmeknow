@@ -261,10 +261,9 @@ fn staged_oversize_and_malformed_builds_restore_everything() {
     a.cancel();
     let group = a.group.as_mut().unwrap();
     group.mls.set_aad(b"transient AAD before a failed build".to_vec());
-    group.state.aad = Aad { invite: Some(invite()), ..Aad::default() };
     group.save(&a.provider).unwrap();
     let before = a.provider.rows();
-    let before_state = serde_json::to_vec(&group.state).unwrap();
+    let before_state = serde_json::to_vec(&StateRecord::from(&group.state)).unwrap();
     let before_aad = group.mls.aad().to_vec();
     let before_epoch = (group.epoch(), group.epoch_authenticator().to_vec(), group.capability(&a.provider).unwrap());
     let cut = group.cut().to_vec();
@@ -278,12 +277,12 @@ fn staged_oversize_and_malformed_builds_restore_everything() {
             assert!(error.to_string().contains("1 MiB envelope limit"), "{error}");
         }
         assert_eq!(a.provider.rows(), before);
-        assert_eq!(serde_json::to_vec(&group.state).unwrap(), before_state);
+        assert_eq!(serde_json::to_vec(&StateRecord::from(&group.state)).unwrap(), before_state);
         assert_eq!(group.mls.aad(), before_aad);
         assert!(group.mls.pending_commit().is_none());
         assert_eq!((group.epoch(), group.epoch_authenticator().to_vec(), group.capability(&a.provider).unwrap()), before_epoch);
         let loaded = Group::load(&a.provider, group.id()).unwrap();
-        assert_eq!(serde_json::to_vec(&loaded.state).unwrap(), before_state);
+        assert_eq!(serde_json::to_vec(&StateRecord::from(&loaded.state)).unwrap(), before_state);
     }
     let failure: Result<()> = group.guarded(&a.provider, Result::is_ok, |g| {
         let cut = g.cut().to_vec();
@@ -293,7 +292,7 @@ fn staged_oversize_and_malformed_builds_restore_everything() {
     });
     assert!(failure.is_err());
     assert_eq!(a.provider.rows(), before);
-    assert_eq!(serde_json::to_vec(&group.state).unwrap(), before_state);
+    assert_eq!(serde_json::to_vec(&StateRecord::from(&group.state)).unwrap(), before_state);
     assert_eq!(group.mls.aad(), before_aad);
     assert!(group.posted().is_none());
     assert!(group.mls.pending_commit().is_none());
@@ -324,14 +323,14 @@ fn accepted_package_refs_survive_pending_serde_and_reenveloping() {
     let commit = w.m[0].commit(Change { cut, add: packages.to_vec(), invite: Some(invite()), ..Change::default() });
     let admission = commit.admission.clone().unwrap();
     let a = &w.m[0];
-    assert_eq!(a.group.as_ref().unwrap().state.posted.as_ref().unwrap().add_refs, refs);
+    assert_eq!(a.group.as_ref().unwrap().state.scratch.pending.as_ref().unwrap().posted.add_refs, refs);
     let b = &w.m[1];
     let inner = b.group.as_ref().unwrap().open_entry(&b.provider, &commit.entry).unwrap();
     let rewrapped = b.group.as_ref().unwrap().seal_entry(&b.provider, &inner).unwrap();
     assert_ne!(rewrapped, commit.entry);
     w.m[0] = w.m[0].copy();
     assert_eq!(w.m[0].g().posted().unwrap(), commit.entry);
-    assert_eq!(w.m[0].g().state.posted.as_ref().unwrap().add_refs, refs);
+    assert_eq!(w.m[0].g().state.scratch.pending.as_ref().unwrap().posted.add_refs, refs);
     let a = &mut w.m[0];
     let epoch = a.g().epoch();
     let records = a.provider.rows();
@@ -636,4 +635,67 @@ fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
     assert_eq!(joined.members().len(), 2);
     drop((provider, joined));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn state_record_json_preserves_v027_schema() {
+    // 1. Legacy v0.27.x JSON with `posted: null` and stale non-default `aad` deserializes cleanly,
+    // drops the orphaned AAD in memory, and re-serializes with the required top-level `aad` field.
+    let legacy = serde_json::json!({
+        "posted": null,
+        "aad": { "invite": invite(), "moved": [] },
+        "added": [],
+        "cut": [],
+        "ended": []
+    });
+    let record: StateRecord = serde_json::from_value(legacy).unwrap();
+    let state: State = record.into();
+    assert!(state.scratch.pending.is_none());
+    assert!(state.scratch.cancelled.is_empty());
+
+    let encoded = serde_json::to_value(StateRecord::from(&state)).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::json!({
+            "posted": null,
+            "aad": { "moved": [] },
+            "added": [],
+            "cut": [],
+            "ended": []
+        })
+    );
+    assert!(encoded.get("cancelled").is_none());
+
+    // 2. Pending + cancelled commits preserve exact field layout on disk and round-trip.
+    let pending = PendingOwn {
+        posted: Posted { inner: Bytes(vec![1, 2]), wire: Bytes(vec![3, 4]), add_refs: vec![[7; 32]], admission: None },
+        aad: Aad { invite: Some(invite()), left: vec![Bytes(vec![9])], moved: vec![] },
+    };
+    let cancelled = Cancelled {
+        own: PendingOwn {
+            posted: Posted { inner: Bytes(vec![5]), wire: Bytes(vec![6]), add_refs: vec![], admission: None },
+            aad: Aad::default(),
+        },
+        staged: Bytes(vec![8, 8]),
+    };
+    let full = State {
+        scratch: EpochScratch { pending: Some(pending), cancelled: vec![cancelled] },
+        added: vec![],
+        cut: vec![],
+        ended: vec![],
+    };
+    let json = serde_json::to_vec(&StateRecord::from(&full)).unwrap();
+    let text = String::from_utf8(json.clone()).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let obj = value.as_object().unwrap();
+    assert_eq!(obj.keys().map(String::as_str).collect::<Vec<_>>(), vec!["aad", "added", "cancelled", "cut", "ended", "posted"]);
+    let cancelled_obj = value["cancelled"][0].as_object().unwrap();
+    assert_eq!(cancelled_obj.keys().map(String::as_str).collect::<Vec<_>>(), vec!["aad", "posted", "staged"]);
+    // Verify serialized wire field order matches v0.27.x `State` (`posted`, `aad`, `cancelled`, `added`, `cut`, `ended`).
+    let order = ["\"posted\":", "\"aad\":", "\"cancelled\":", "\"added\":", "\"cut\":", "\"ended\":"];
+    let positions: Vec<_> = order.iter().map(|key| text.find(key).unwrap()).collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "unexpected JSON field order: {text}");
+
+    let roundtrip: State = serde_json::from_slice::<StateRecord>(&json).unwrap().into();
+    assert_eq!(serde_json::to_vec(&StateRecord::from(&roundtrip)).unwrap(), json);
 }

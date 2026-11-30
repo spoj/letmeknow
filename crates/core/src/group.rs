@@ -41,6 +41,9 @@ const INVITE_USE_DOMAIN: &[u8] = b"letmeknow invite use v1\0";
 /// The id of the external PSK by which an Add binds the cut it ends (`bind`).
 const CUT_PSK: &[u8] = b"letmeknow cut v1";
 const MAX_INNER: usize = (1 << 20) - 45;
+/// Number of prior epochs for which OpenMLS retains application-message keys.
+/// Both MLS configs use this constant; `State.ended` and `Group::open`'s cut-vs-ended selection rely on it being `1`.
+const PAST_EPOCHS: usize = 1;
 
 fn service_key(settings: &Settings) -> Result<[u8; 32]> {
     let Service::Serve { key, .. } = &settings.membership else { bail!("unsupported membership service authority") };
@@ -75,12 +78,12 @@ fn settings_of(extensions: &Extensions<GroupContext>) -> Result<Settings> {
     Ok(serde_json::from_slice(&extensions.unknown(SETTINGS_EXTENSION).context("no settings")?.0)?)
 }
 
-/// Application-message keys of the current and the prior epoch only; exporters are current-epoch only.
+/// Application-message keys of the current and the prior epoch (`PAST_EPOCHS`) only; exporters are current-epoch only.
 fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
-        .max_past_epochs(1)
+        .max_past_epochs(PAST_EPOCHS)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(1000, 100_000))
         .build()
 }
@@ -397,27 +400,128 @@ struct Posted {
     admission: Option<Admission>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Cancelled {
+/// An own commit in the current epoch together with its authenticated data.
+#[derive(Clone)]
+struct PendingOwn {
     posted: Posted,
     aad: Aad,
+}
+
+#[derive(Clone)]
+struct Cancelled {
+    own: PendingOwn,
     /// CBOR-serialized OpenMLS `StagedCommit` retaining update-path secrets for merging if later appended.
     staged: Bytes,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct State {
-    posted: Option<Posted>,
-    /// Its authenticated data.
-    aad: Aad,
+/// Identifies which of this session's own commits in the current epoch matches an opened log entry.
+enum Own {
+    Posted,
+    Cancelled(usize),
+}
+
+/// Per-epoch in-memory scratch state, cleared whenever the epoch advances.
+#[derive(Clone, Default)]
+struct EpochScratch {
+    pending: Option<PendingOwn>,
     /// Commits cancelled in the current epoch, cleared once the epoch advances.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cancelled: Vec<Cancelled>,
+}
+
+impl EpochScratch {
+    fn find_own(&self, inner: &[u8]) -> Option<Own> {
+        if self.pending.as_ref().is_some_and(|own| own.posted.inner.0 == inner) {
+            return Some(Own::Posted);
+        }
+        self.cancelled.iter().position(|c| c.own.posted.inner.0 == inner).map(Own::Cancelled)
+    }
+
+    fn push_cancelled(&mut self, cancelled: Cancelled) {
+        if self.cancelled.len() >= MAX_CANCELLED {
+            self.cancelled.remove(0);
+        }
+        self.cancelled.push(cancelled);
+    }
+
+    fn end_epoch(&mut self) {
+        self.pending = None;
+        self.cancelled.clear();
+    }
+}
+
+#[derive(Clone, Default)]
+struct State {
+    scratch: EpochScratch,
     added: Vec<Added>,
     /// The cut state: per current member, by key, how far its held messages are kept, as the commits applied say.
     cut: Vec<Cut>,
     /// The cut of the commit that ended the previous epoch: its members, the removed ones at their final cuts.
+    /// OpenMLS retains at most `PAST_EPOCHS` (1) prior epoch, so `open` only ever needs this single prior cut.
     ended: Vec<Cut>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CancelledRecord {
+    posted: Posted,
+    aad: Aad,
+    staged: Bytes,
+}
+
+/// Persisted JSON representation of [`State`], preserving the exact v0.27.x schema
+/// (including the required top-level `aad` field) for forward and backward compatibility.
+#[derive(Serialize, Deserialize)]
+struct StateRecord {
+    posted: Option<Posted>,
+    aad: Aad,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cancelled: Vec<CancelledRecord>,
+    added: Vec<Added>,
+    cut: Vec<Cut>,
+    ended: Vec<Cut>,
+}
+
+impl From<&State> for StateRecord {
+    fn from(state: &State) -> Self {
+        let (posted, aad) = match &state.scratch.pending {
+            Some(own) => (Some(own.posted.clone()), own.aad.clone()),
+            None => (None, Aad::default()),
+        };
+        let cancelled = state
+            .scratch
+            .cancelled
+            .iter()
+            .map(|c| CancelledRecord {
+                posted: c.own.posted.clone(),
+                aad: c.own.aad.clone(),
+                staged: c.staged.clone(),
+            })
+            .collect();
+        StateRecord {
+            posted,
+            aad,
+            cancelled,
+            added: state.added.clone(),
+            cut: state.cut.clone(),
+            ended: state.ended.clone(),
+        }
+    }
+}
+
+impl From<StateRecord> for State {
+    fn from(record: StateRecord) -> Self {
+        let pending = record.posted.map(|posted| PendingOwn { posted, aad: record.aad });
+        let cancelled = record
+            .cancelled
+            .into_iter()
+            .map(|c| Cancelled { own: PendingOwn { posted: c.posted, aad: c.aad }, staged: c.staged })
+            .collect();
+        State {
+            scratch: EpochScratch { pending, cancelled },
+            added: record.added,
+            cut: record.cut,
+            ended: record.ended,
+        }
+    }
 }
 
 pub struct Group {
@@ -492,7 +596,7 @@ impl Group {
             .with_leaf_node_extensions(leaf_extensions(&session.leaf)?)?
             .use_ratchet_tree_extension(true)
             .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
-            .max_past_epochs(1)
+            .max_past_epochs(PAST_EPOCHS)
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(1000, 100_000))
             .lifetime(creator_lifetime())
             .build();
@@ -605,12 +709,12 @@ impl Group {
 
     pub fn load(provider: &SqliteProvider, id: &[u8]) -> Result<Self> {
         let mls = MlsGroup::load(provider.storage(), &GroupId::from_slice(id))?.context("no such group")?;
-        let state = serde_json::from_slice(&provider.get(&state_key(id))?.context("no state for the group")?)?;
-        Ok(Group { mls, state })
+        let record: StateRecord = serde_json::from_slice(&provider.get(&state_key(id))?.context("no state for the group")?)?;
+        Ok(Group { mls, state: record.into() })
     }
 
     fn save(&self, provider: &SqliteProvider) -> Result<()> {
-        provider.put(&state_key(self.id()), &serde_json::to_vec(&self.state)?)
+        provider.put(&state_key(self.id()), &serde_json::to_vec(&StateRecord::from(&self.state))?)
     }
 
     /// Deletes the group's state, once this session has left it. openmls keeps the key pairs of the epoch a removing
@@ -668,7 +772,7 @@ impl Group {
 
     /// The entry of the pending commit, to post again until the log shows it or another commit wins.
     pub fn posted(&self) -> Option<&[u8]> {
-        self.state.posted.as_ref().map(|posted| posted.wire.0.as_slice())
+        self.state.scratch.pending.as_ref().map(|own| own.posted.wire.0.as_slice())
     }
 
     pub fn epoch_authenticator(&self) -> &[u8] {
@@ -791,7 +895,7 @@ impl Group {
 
     /// Builds a commit and keeps it pending, with its whole entry saved: post that next, then read the log.
     pub fn commit(&mut self, provider: &SqliteProvider, session: &Session, change: Change) -> Result<Commit> {
-        ensure!(self.state.posted.is_none(), "a commit is already pending");
+        ensure!(self.state.scratch.pending.is_none(), "a commit is already pending");
         self.guarded(provider, Result::is_ok, |g| {
             // One staged but never saved, so never posted.
             g.mls.clear_pending_commit(provider.storage())?;
@@ -838,8 +942,10 @@ impl Group {
             let add_refs = g.mls.pending_commit().unwrap().add_proposals()
                 .map(|add| Ok(add.add_proposal().key_package().hash_ref(provider.crypto())?.as_slice().try_into()?))
                 .collect::<Result<_>>()?;
-            g.state.posted = Some(Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs, admission: admission.clone() });
-            g.state.aad = aad;
+            g.state.scratch.pending = Some(PendingOwn {
+                posted: Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs, admission: admission.clone() },
+                aad,
+            });
             g.save(provider)?;
             Ok(Commit { entry: wire, admission })
         })
@@ -850,14 +956,9 @@ impl Group {
     /// `Verdict::Copied`.
     pub fn cancel(&mut self, provider: &SqliteProvider) -> Result<()> {
         self.guarded(provider, Result::is_ok, |g| {
-            if let (Some(posted), Some(staged)) = (g.state.posted.take(), g.mls.pending_commit()) {
+            if let (Some(own), Some(staged)) = (g.state.scratch.pending.take(), g.mls.pending_commit()) {
                 let staged = Bytes(Cbor::to_vec(staged)?);
-                if g.state.cancelled.len() >= MAX_CANCELLED {
-                    g.state.cancelled.remove(0);
-                }
-                g.state.cancelled.push(Cancelled { posted, aad: std::mem::take(&mut g.state.aad), staged });
-            } else {
-                g.state.posted = None;
+                g.state.scratch.push_cancelled(Cancelled { own, staged });
             }
             g.mls.clear_pending_commit(provider.storage())?;
             g.save(provider)
@@ -875,34 +976,39 @@ impl Group {
             Ok(entry) => entry,
             Err(error) => return Ok(skipped(error)),
         };
-        if self.state.posted.as_ref().is_some_and(|posted| posted.inner.0 == entry) {
-            let staged = self.mls.pending_commit().expect("a posted commit is pending");
-            if let Err(error) = rules(&self.mls, staged, self.mls.own_leaf_index(), &self.state.aad, &self.state.cut) {
-                self.guarded(provider, Result::is_ok, |g| {
-                    g.state.posted = None;
-                    g.mls.clear_pending_commit(provider.storage())?;
-                    g.save(provider)
-                })?;
-                return Ok(Verdict::Skipped { reason: error.to_string() });
+        match self.state.scratch.find_own(&entry) {
+            Some(Own::Posted) => {
+                let staged = self.mls.pending_commit().expect("a posted commit is pending");
+                let aad = &self.state.scratch.pending.as_ref().expect("a posted commit is pending").aad;
+                if let Err(error) = rules(&self.mls, staged, self.mls.own_leaf_index(), aad, &self.state.cut) {
+                    self.guarded(provider, Result::is_ok, |g| {
+                        g.state.scratch.pending = None;
+                        g.mls.clear_pending_commit(provider.storage())?;
+                        g.save(provider)
+                    })?;
+                    return Ok(Verdict::Skipped { reason: error.to_string() });
+                }
+                let carrier_changed = settings_of(staged.group_context().extensions())
+                    .ok()
+                    .is_some_and(|next| next.carrier != self.settings().carrier);
+                return Ok(Verdict::Commit { removes: false, carrier_changed });
             }
-            let carrier_changed = settings_of(staged.group_context().extensions())
-                .ok()
-                .is_some_and(|next| next.carrier != self.settings().carrier);
-            return Ok(Verdict::Commit { removes: false, carrier_changed });
-        }
-        if let Some(index) = self.state.cancelled.iter().position(|c| c.posted.inner.0 == entry) {
-            let staged: StagedCommit = Cbor::from_slice(&self.state.cancelled[index].staged.0)?;
-            if let Err(error) = rules(&self.mls, &staged, self.mls.own_leaf_index(), &self.state.cancelled[index].aad, &self.state.cut) {
-                self.guarded(provider, Result::is_ok, |g| {
-                    g.state.cancelled.remove(index);
-                    g.save(provider)
-                })?;
-                return Ok(Verdict::Skipped { reason: error.to_string() });
+            Some(Own::Cancelled(index)) => {
+                let staged: StagedCommit = Cbor::from_slice(&self.state.scratch.cancelled[index].staged.0)?;
+                let aad = &self.state.scratch.cancelled[index].own.aad;
+                if let Err(error) = rules(&self.mls, &staged, self.mls.own_leaf_index(), aad, &self.state.cut) {
+                    self.guarded(provider, Result::is_ok, |g| {
+                        g.state.scratch.cancelled.remove(index);
+                        g.save(provider)
+                    })?;
+                    return Ok(Verdict::Skipped { reason: error.to_string() });
+                }
+                let carrier_changed = settings_of(staged.group_context().extensions())
+                    .ok()
+                    .is_some_and(|next| next.carrier != self.settings().carrier);
+                return Ok(Verdict::Commit { removes: false, carrier_changed });
             }
-            let carrier_changed = settings_of(staged.group_context().extensions())
-                .ok()
-                .is_some_and(|next| next.carrier != self.settings().carrier);
-            return Ok(Verdict::Commit { removes: false, carrier_changed });
+            None => {}
         }
         match Entry::parse(&entry) {
             Err(error) => Ok(skipped(error)),
@@ -925,38 +1031,37 @@ impl Group {
     /// Applies a commit `judge` found valid.
     pub fn apply(&mut self, provider: &SqliteProvider, entry: &[u8]) -> Result<Applied> {
         let entry = self.open_entry(provider, entry)?;
-        self.guarded(provider, Result::is_ok, |g| {
-            if g.state.posted.as_ref().is_some_and(|posted| posted.inner.0 == entry) {
+        self.guarded(provider, Result::is_ok, |g| match g.state.scratch.find_own(&entry) {
+            Some(Own::Posted) => {
                 let by = g.mls.own_leaf_index();
                 let staged = g.mls.pending_commit().expect("a posted commit is pending");
-                let aad = g.state.aad.clone();
-                let add_refs = g.state.posted.as_ref().unwrap().add_refs.clone();
-                let mut applied = observe(provider, &g.mls, &mut g.state, staged, by, aad, Some(&add_refs))?;
-                applied.admission = g.state.posted.take().and_then(|posted| posted.admission);
-                g.state.cancelled.clear();
+                let PendingOwn { posted, aad } = g.state.scratch.pending.take().expect("a posted commit is pending");
+                let mut applied = observe(provider, &g.mls, &mut g.state, staged, by, aad, Some(&posted.add_refs))?;
+                applied.admission = posted.admission;
+                g.state.scratch.end_epoch();
                 g.mls.merge_pending_commit(provider)?;
-                return g.merged(provider, applied);
+                g.merged(provider, applied)
             }
-            if let Some(index) = g.state.cancelled.iter().position(|c| c.posted.inner.0 == entry) {
-                let cancelled = g.state.cancelled.remove(index);
+            Some(Own::Cancelled(index)) => {
+                let cancelled = g.state.scratch.cancelled.remove(index);
                 let staged: StagedCommit = Cbor::from_slice(&cancelled.staged.0)?;
                 let by = g.mls.own_leaf_index();
-                let mut applied = observe(provider, &g.mls, &mut g.state, &staged, by, cancelled.aad, Some(&cancelled.posted.add_refs))?;
-                applied.admission = cancelled.posted.admission;
-                g.state.posted = None;
-                g.state.cancelled.clear();
+                let mut applied = observe(provider, &g.mls, &mut g.state, &staged, by, cancelled.own.aad, Some(&cancelled.own.posted.add_refs))?;
+                applied.admission = cancelled.own.posted.admission;
+                g.state.scratch.end_epoch();
                 g.mls.clear_pending_commit(provider.storage())?;
                 g.mls.merge_staged_commit(provider, staged)?;
-                return g.merged(provider, applied);
+                g.merged(provider, applied)
             }
-            let Entry { commit, sig } = Entry::parse(&entry)?;
-            let Staged::Commit(staged, by, aad) = g.stage(provider, &commit, &sig)?? else { bail!("not a commit to apply") };
-            let applied = observe(provider, &g.mls, &mut g.state, &staged, by, aad, None)?;
-            g.state.posted = None;
-            g.state.cancelled.clear();
-            g.mls.clear_pending_commit(provider.storage())?;
-            g.mls.merge_staged_commit(provider, *staged)?;
-            g.merged(provider, applied)
+            None => {
+                let Entry { commit, sig } = Entry::parse(&entry)?;
+                let Staged::Commit(staged, by, aad) = g.stage(provider, &commit, &sig)?? else { bail!("not a commit to apply") };
+                let applied = observe(provider, &g.mls, &mut g.state, &staged, by, aad, None)?;
+                g.state.scratch.end_epoch();
+                g.mls.clear_pending_commit(provider.storage())?;
+                g.mls.merge_staged_commit(provider, *staged)?;
+                g.merged(provider, applied)
+            }
         })
     }
 
@@ -1044,6 +1149,7 @@ impl Group {
         ensure!(header.group.0 == self.id(), "a held message of another group");
         let opened = Cut { key: header.author.clone(), joined: header.joined, seq: header.seq, id: Bytes(id.to_vec()), epoch: header.epoch, ..claimed.clone() };
         ensure!(header.author.0 == sender && opened == claimed, "a held message its sender did not author, or claimed otherwise");
+        // Both MLS configs set `max_past_epochs(PAST_EPOCHS)` with `PAST_EPOCHS == 1`, so any non-current epoch is the prior one.
         let cuts = if epoch == self.epoch() { &self.state.cut } else { &self.state.ended };
         let membership = cuts.iter().find(|r| r.key == header.author).context("a held message of no membership")?;
         ensure!(membership.joined == header.joined, "a held message of another membership of its author");

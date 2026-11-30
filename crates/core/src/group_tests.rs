@@ -227,8 +227,10 @@ fn unruled(m: &mut Member, aad: Aad, propose: impl for<'a> FnOnce(CommitBuilder<
         .unwrap();
     let entry = entry_of(&m.session.signer, bundle.into_messages().0.to_bytes().unwrap());
     let wire = group.seal_entry(&m.provider, &entry).unwrap();
-    group.state.posted = Some(Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs: vec![], admission: None });
-    group.state.aad = aad;
+    group.state.scratch.pending = Some(PendingOwn {
+        posted: Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs: vec![], admission: None },
+        aad,
+    });
     wire
 }
 
@@ -701,7 +703,10 @@ fn rules_bind_everyone() {
     let (commit, _, _) = group.mls.commit_to_pending_proposals(&c.provider, &c.session.signer).unwrap();
     let entry = entry_of(&c.session.signer, commit.to_bytes().unwrap());
     let wire = group.seal_entry(&c.provider, &entry).unwrap();
-    group.state.posted = Some(Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs: vec![], admission: None });
+    group.state.scratch.pending = Some(PendingOwn {
+        posted: Posted { inner: Bytes(entry), wire: Bytes(wire.clone()), add_refs: vec![], admission: None },
+        aad: Aad::default(),
+    });
     w.post_inner(entry_of(&w.m[1].session.signer, proposal));
     w.post(wire);
     let read = w.read(&[0, 1, 2]);
@@ -803,7 +808,7 @@ fn state_survives_a_restart() {
     let session = Session::load(&provider).unwrap();
     let group = Group::load(&provider, &id).unwrap();
     assert_eq!(group.posted().unwrap(), pending.entry);
-    assert_eq!(group.state.posted.as_ref().unwrap().add_refs, vec![c_ref]);
+    assert_eq!(group.state.scratch.pending.as_ref().unwrap().posted.add_refs, vec![c_ref]);
     let mut b = Member { provider, session, group: Some(group), pos: 1, sent: Vec::new() };
     assert!(applied(&b.read(&log)[0]).own);
     a.read(&log);
@@ -2030,7 +2035,7 @@ fn f22_cancel_and_judge_invalid_posted_are_atomic_on_save_failure() {
     assert!(reloaded.mls.pending_commit().is_some());
 
     // 2. Group::judge() invalid-posted cleanup fails atomically on `lmk` save error.
-    a.g().state.aad = Aad { invite: Some(invite()), ..Aad::default() }; // makes `rules()` reject the update commit
+    a.g().state.scratch.pending.as_mut().unwrap().aad = Aad { invite: Some(invite()), ..Aad::default() }; // makes `rules()` reject the update commit
     a.group.as_ref().unwrap().save(&a.provider).unwrap();
     other.execute_batch("CREATE TRIGGER fail_lmk BEFORE INSERT ON lmk BEGIN SELECT RAISE(ABORT, 'simulated lmk failure'); END;").unwrap();
     assert!(a.group.as_mut().unwrap().judge(&a.provider, &pending.entry).is_err());
@@ -2074,7 +2079,7 @@ fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
     assert!(matches!(applied(&read[1][0]), Applied { own: false, updated: true, .. }));
     assert_eq!(w.m[0].g().epoch(), epoch0 + 1);
     assert!(w.m[0].g().posted().is_none());
-    assert!(w.m[0].g().state.cancelled.is_empty(), "cancelled commits are cleared once epoch advances");
+    assert!(w.m[0].g().state.scratch.cancelled.is_empty(), "cancelled commits are cleared once epoch advances");
     w.agree(&[0, 1]);
 
     // Both A and B can seal and open messages in the new epoch (proving A kept C1's update-path secrets).
