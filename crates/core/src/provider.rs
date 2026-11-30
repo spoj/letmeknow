@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use openmls_rust_crypto::RustCrypto;
 use openmls_sqlite_storage::{Codec, Connection, SqliteStorageProvider};
 use openmls_traits::OpenMlsProvider;
@@ -145,20 +145,28 @@ impl SqliteProvider {
 
     /// A point within the step to roll back to; savepoints nest.
     pub fn savepoint(&self) -> Result<()> {
-        self.savepoints.set(self.savepoints.get() + 1);
-        Ok(self.db.execute_batch(&format!("SAVEPOINT s{}", self.savepoints.get()))?)
+        let next = self.savepoints.get().checked_add(1).context("savepoint nesting overflow")?;
+        self.db.execute_batch(&format!("SAVEPOINT s{next}"))?;
+        self.savepoints.set(next);
+        Ok(())
     }
 
     /// Undoes every write since the innermost savepoint, and drops it.
     pub fn rollback_to(&self) -> Result<()> {
-        let n = self.savepoints.replace(self.savepoints.get() - 1);
-        Ok(self.db.execute_batch(&format!("ROLLBACK TO s{n}; RELEASE s{n}"))?)
+        let n = self.savepoints.get();
+        let next = n.checked_sub(1).context("no active savepoint to roll back")?;
+        self.db.execute_batch(&format!("ROLLBACK TO s{n}; RELEASE s{n}"))?;
+        self.savepoints.set(next);
+        Ok(())
     }
 
     /// Drops the innermost savepoint, keeping what was written since.
     pub fn release(&self) -> Result<()> {
-        let n = self.savepoints.replace(self.savepoints.get() - 1);
-        Ok(self.db.execute_batch(&format!("RELEASE s{n}"))?)
+        let n = self.savepoints.get();
+        let next = n.checked_sub(1).context("no active savepoint to release")?;
+        self.db.execute_batch(&format!("RELEASE s{n}"))?;
+        self.savepoints.set(next);
+        Ok(())
     }
 
     /// Leaves in its files no copy of what was deleted or overwritten, outside a step: `secure_delete` zeroes deleted
@@ -176,6 +184,7 @@ impl SqliteProvider {
         let memory = Rc::new(Connection::open_in_memory()?);
         self.storage = SqliteStorageProvider::new(Db(memory.clone()));
         self.db = memory;
+        self.savepoints.set(0);
         Ok(())
     }
 
@@ -324,5 +333,45 @@ mod tests {
         assert_eq!(provider.list_prefix(b"").unwrap().len(), 2);
         assert_eq!(provider.delete_prefix(b"").unwrap(), 2);
         assert!(provider.list_prefix(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn savepoint_counter_is_checked_and_updated_after_sql() {
+        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+
+        // Depth-0 rollback/release return Err without panicking or wrapping.
+        assert!(provider.rollback_to().is_err());
+        assert_eq!(provider.savepoints.get(), 0);
+        assert!(provider.release().is_err());
+        assert_eq!(provider.savepoints.get(), 0);
+
+        // Overflow at u32::MAX returns Err without panicking or mutating counter.
+        provider.savepoints.set(u32::MAX);
+        assert!(provider.savepoint().is_err());
+        assert_eq!(provider.savepoints.get(), u32::MAX);
+        provider.savepoints.set(0);
+
+        // Normal nested savepoints work and roll back cleanly.
+        provider.savepoint().unwrap();
+        assert_eq!(provider.savepoints.get(), 1);
+        provider.put(b"outer", b"1").unwrap();
+        provider.savepoint().unwrap();
+        assert_eq!(provider.savepoints.get(), 2);
+        provider.put(b"inner", b"2").unwrap();
+        provider.rollback_to().unwrap();
+        assert_eq!(provider.savepoints.get(), 1);
+        assert_eq!(provider.get(b"outer").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(provider.get(b"inner").unwrap(), None);
+        provider.release().unwrap();
+        assert_eq!(provider.savepoints.get(), 0);
+
+        // If SQLite fails on RELEASE or ROLLBACK TO, the counter is NOT mutated.
+        provider.savepoint().unwrap();
+        assert_eq!(provider.savepoints.get(), 1);
+        provider.db.execute_batch("RELEASE s1").unwrap();
+        assert!(provider.release().is_err());
+        assert_eq!(provider.savepoints.get(), 1);
+        assert!(provider.rollback_to().is_err());
+        assert_eq!(provider.savepoints.get(), 1);
     }
 }

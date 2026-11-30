@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::VerifyingKey;
 
-use crate::{carrier, directory};
+use crate::{carrier, directory, sf};
 
 /// The digits of a run's length in a link that URL Defense v3 rewrote.
 const RUNS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -84,11 +85,16 @@ impl Invite {
         let secret = URL_SAFE_NO_PAD.decode(fields.next().context("no secret")?)?.try_into().ok().context("a secret is 16 bytes")?;
         let domain = String::from_utf8(URL_SAFE_NO_PAD.decode(fields.next().context("no domain")?)?)?;
         directory::check_domain(&domain)?;
-        let key = URL_SAFE_NO_PAD.decode(fields.next().context("no service key")?)?.try_into().ok().context("a service key is 32 bytes")?;
+        let key: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no service key")?)?.try_into().ok().context("a service key is 32 bytes")?;
+        let key_vk = VerifyingKey::from_bytes(&key).context("invalid service key")?;
+        ensure!(!key_vk.is_weak(), "weak service key");
         let group = URL_SAFE_NO_PAD.decode(fields.next().context("no group")?)?.try_into().ok().context("a group is 16 bytes")?;
-        let by = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter")?)?.try_into().ok().context("an inviter's key is 32 bytes")?;
+        let by: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter")?)?.try_into().ok().context("an inviter's key is 32 bytes")?;
+        let by_vk = VerifyingKey::from_bytes(&by).context("invalid inviter key")?;
+        ensure!(!by_vk.is_weak(), "weak inviter key");
         let joined = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter's epoch")?)?.try_into().ok().context("an inviter's epoch is 8 bytes")?;
-        let invite_pk = URL_SAFE_NO_PAD.decode(fields.next().context("no invite public key")?)?.try_into().ok().context("an invite public key is 32 bytes")?;
+        let invite_pk: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no invite public key")?)?.try_into().ok().context("an invite public key is 32 bytes")?;
+        ensure!(sf::is_valid_x25519_public(&invite_pk), "low-order X25519 invite public key");
 
         let mut carriers = Vec::new();
         let mut seen = BTreeSet::new();
@@ -120,18 +126,25 @@ mod tests {
         }
     }
 
+    fn sample_invite(domain: &str) -> Invite {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let by = ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes();
+        let invite_pk = sf::x25519_public(&[9; 32]);
+        Invite {
+            secret: [2; 16],
+            domain: domain.into(),
+            key,
+            group: [4; 16],
+            by,
+            joined: 6,
+            invite_pk,
+            carriers: vec![],
+        }
+    }
+
     #[test]
     fn invite_round_trip() {
-        let directory_invite = Invite {
-            secret: [2; 16],
-            domain: "relay.example:8443".into(),
-            key: [8; 32],
-            group: [4; 16],
-            by: [5; 32],
-            joined: 6,
-            invite_pk: [9; 32],
-            carriers: vec![],
-        };
+        let directory_invite = sample_invite("relay.example:8443");
         let link = directory_invite.link();
         assert_eq!(link.split('#').nth(1).unwrap().split('.').count(), 8, "directory invite has 0 trailing carrier fields");
         assert_eq!(Invite::parse(&link).unwrap(), directory_invite);
@@ -165,14 +178,8 @@ mod tests {
     #[test]
     fn invite_unwraps_url_defense_v3() {
         let invite = Invite {
-            secret: [2; 16],
-            domain: "relay.example".into(),
-            key: [8; 32],
-            group: [4; 16],
-            by: [5; 32],
-            joined: 6,
-            invite_pk: [9; 32],
             carriers: vec!["https://sf.example".into()],
+            ..sample_invite("relay.example")
         };
         let link = invite.link();
         for (rewritten, replaced) in [(link.replace('#', "*"), "#"), (link.replace("#16", "**B"), "#16"), (link.replace("i#", "**A"), "i#")] {
@@ -186,19 +193,43 @@ mod tests {
 
     #[test]
     fn invite_refuses_a_domain_that_is_not_canonical() {
-        let link = |domain: &str| Invite {
-            secret: [2; 16],
-            domain: domain.into(),
-            key: [8; 32],
-            group: [4; 16],
-            by: [5; 32],
-            joined: 6,
-            invite_pk: [9; 32],
-            carriers: vec![],
-        }.link();
+        let link = |domain: &str| sample_invite(domain).link();
         assert!(Invite::parse(&link("relay.example")).is_ok());
         for domain in ["Relay.example", "relay.example:443", "relay.example.", "u@relay.example", "127.0.0.1:8443", "relay.example/x"] {
             assert!(Invite::parse(&link(domain)).is_err(), "{domain}");
+        }
+    }
+
+    #[test]
+    fn invite_rejects_low_order_x25519_and_weak_or_invalid_ed25519_keys() {
+        let base = sample_invite("relay.example");
+        assert!(Invite::parse(&base.link()).is_ok());
+
+        // Low-order X25519 invite_pk points (RFC 7748: 0, 1, order-8 point).
+        let mut low_order_1 = [0u8; 32];
+        low_order_1[0] = 1;
+        let low_order_8: [u8; 32] = hex::decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        for bad_pk in [[0u8; 32], low_order_1, low_order_8] {
+            let link = Invite { invite_pk: bad_pk, ..base.clone() }.link();
+            let err = Invite::parse(&link).unwrap_err().to_string();
+            assert!(err.contains("low-order"), "expected low-order error, got: {err}");
+        }
+
+        // Weak (small-order) and non-decompressing Ed25519 keys for both `key` and `by`.
+        let identity = low_order_1; // compressed identity point (order 1)
+        let order_4 = [0u8; 32]; // small-order Ed25519 point (order 4)
+        let non_point = (0u8..=255)
+            .map(|b| [b; 32])
+            .find(|cand| VerifyingKey::from_bytes(cand).is_err())
+            .expect("find non-decompressing 32-byte value");
+        for bad_ed in [identity, order_4, non_point] {
+            let bad_service = Invite { key: bad_ed, ..base.clone() }.link();
+            assert!(Invite::parse(&bad_service).is_err(), "expected invalid/weak service key rejection");
+            let bad_inviter = Invite { by: bad_ed, ..base.clone() }.link();
+            assert!(Invite::parse(&bad_inviter).is_err(), "expected invalid/weak inviter key rejection");
         }
     }
 }

@@ -256,6 +256,11 @@ pub fn x25519_public(sk: &[u8; 32]) -> [u8; 32] {
     PublicKey::from(&secret).to_bytes()
 }
 
+/// Whether `pk` is a contributory (non-low-order) X25519 public key.
+pub fn is_valid_x25519_public(pk: &[u8; 32]) -> bool {
+    StaticSecret::from([1u8; 32]).diffie_hellman(&PublicKey::from(*pk)).was_contributory()
+}
+
 // ── EnvelopeV1 (group epoch boxes) ──────────────────────────────────────────────────────────────────────────
 
 fn aad_v1(tag: &[u8; 32], bucket: usize) -> Vec<u8> {

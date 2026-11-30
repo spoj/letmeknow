@@ -17,13 +17,14 @@ use lmk_proto::sf::CARRIER_LABEL;
 use openmls::prelude::*;
 use openmls::schedule::{ExternalPsk, PreSharedKeyId, Psk};
 use openmls_basic_credential::SignatureKeyPair;
+use openmls_sqlite_storage::Codec as _;
 use openmls_traits::signatures::Signer;
 use openmls_traits::storage::StorageProvider as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::provider::SqliteProvider;
+use crate::provider::{Cbor, SqliteProvider};
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 /// The largest message ciphertext taken, and sent.
@@ -383,6 +384,10 @@ pub struct Added {
     pub at: u64,
 }
 
+/// Maximum number of cancelled commits retained per epoch so an untrusted membership service cannot return `Refused`
+/// and then append the refused commit to trigger `Verdict::Copied`.
+const MAX_CANCELLED: usize = 64;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Posted {
     inner: Bytes,
@@ -392,11 +397,22 @@ struct Posted {
     admission: Option<Admission>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Cancelled {
+    posted: Posted,
+    aad: Aad,
+    /// CBOR-serialized OpenMLS `StagedCommit` retaining update-path secrets for merging if later appended.
+    staged: Bytes,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
     posted: Option<Posted>,
     /// Its authenticated data.
     aad: Aad,
+    /// Commits cancelled in the current epoch, cleared once the epoch advances.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cancelled: Vec<Cancelled>,
     added: Vec<Added>,
     /// The cut state: per current member, by key, how far its held messages are kept, as the commits applied say.
     cut: Vec<Cut>,
@@ -452,6 +468,14 @@ impl Group {
         check_carry(settings.carry)?;
         service_key(settings)?;
         check_group_carrier(settings)?;
+        ensure!(
+            settings.admitted.iter().all(|key| is_key(&key.0)),
+            "settings hold an admitted key that is neither Ed25519 nor compressed P-256"
+        );
+        ensure!(
+            session.leaf.device.as_ref().is_none_or(|device| device.verify(session.key())),
+            "a creator leaf whose device did not certify its session"
+        );
         let admins = if let Some(sub) = &settings.subgroup {
             check_subgroup(sub)?;
             ensure!(sub.members.iter().any(|key| key.0 == session.key()), "a subgroup whose creator is not among its members");
@@ -503,6 +527,11 @@ impl Group {
             let builder = StagedWelcome::build_from_welcome(provider, &join_config(), welcome)?;
             let package = builder.processed_welcome().own_key_package().context("Welcome did not use a saved KeyPackage")?;
             ensure!(package.hash_ref(provider.crypto())?.as_slice() == expected_package, "Welcome used another KeyPackage");
+            let psks = builder.processed_welcome().psks();
+            ensure!(
+                psks.len() == 1 && matches!(psks[0].psk(), Psk::External(ext) if ext.psk_id() == CUT_PSK),
+                "Welcome does not bind the cut PSK"
+            );
             let staged = builder.skip_lifetime_validation().build()?;
             let committer = staged.welcome_sender()?.signature_key().as_slice().to_vec();
             let settings = settings_of(staged.group_context().extensions())?;
@@ -514,6 +543,7 @@ impl Group {
             check_carry(settings.carry)?;
             service_key(&settings)?;
             check_group_carrier(&settings)?;
+            ensure!(!settings.admins.is_empty(), "a group whose settings name no admin");
             ensure!(settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)), "a group whose settings hold a key that is neither Ed25519 nor compressed P-256");
             if let Some(sub) = &settings.subgroup {
                 check_subgroup(sub)?;
@@ -535,7 +565,18 @@ impl Group {
                 proven(mls.public_group().leaf(m.index).context("a member without a leaf")?)?;
             }
             let epoch = mls.epoch().as_u64();
-            ensure!(message.group_id() == mls.group_id() && message.epoch().as_u64() + 1 == epoch, "a commit entry of another group or epoch");
+            ensure!(
+                ended.windows(2).all(|pair| pair[0].key < pair[1].key),
+                "a cut that does not name each member once, in order"
+            );
+            for c in ended {
+                ensure!(c.joined <= epoch, "a cut entry whose join epoch is past the group's");
+                ensure!(well_formed(gid, c), "a cut entry that is not well-formed");
+            }
+            ensure!(
+                message.group_id() == mls.group_id() && message.epoch().as_u64().checked_add(1) == Some(epoch),
+                "a commit entry of another group or epoch"
+            );
             ensure!(
                 provider.crypto().verify_signature(SignatureScheme::ED25519, &signed(&commit), &committer, &sig).is_ok(),
                 "a commit entry its Welcome's sender did not sign"
@@ -804,11 +845,23 @@ impl Group {
         })
     }
 
-    /// Explicitly abandons a pending commit. A refusal does not prove an earlier attempt was never accepted.
+    /// Explicitly abandons a pending commit while retaining its staged state for the rest of the current epoch so an
+    /// untrusted membership service that returns `Refused` and then appends it anyway cannot frame this session as
+    /// `Verdict::Copied`.
     pub fn cancel(&mut self, provider: &SqliteProvider) -> Result<()> {
-        self.mls.clear_pending_commit(provider.storage())?;
-        self.state.posted = None;
-        self.save(provider)
+        self.guarded(provider, Result::is_ok, |g| {
+            if let (Some(posted), Some(staged)) = (g.state.posted.take(), g.mls.pending_commit()) {
+                let staged = Bytes(Cbor::to_vec(staged)?);
+                if g.state.cancelled.len() >= MAX_CANCELLED {
+                    g.state.cancelled.remove(0);
+                }
+                g.state.cancelled.push(Cancelled { posted, aad: std::mem::take(&mut g.state.aad), staged });
+            } else {
+                g.state.posted = None;
+            }
+            g.mls.clear_pending_commit(provider.storage())?;
+            g.save(provider)
+        })
     }
 
     /// Judges the next log entry in the current epoch: the first valid commit for it, whose signature verifies under its
@@ -825,9 +878,25 @@ impl Group {
         if self.state.posted.as_ref().is_some_and(|posted| posted.inner.0 == entry) {
             let staged = self.mls.pending_commit().expect("a posted commit is pending");
             if let Err(error) = rules(&self.mls, staged, self.mls.own_leaf_index(), &self.state.aad, &self.state.cut) {
-                self.state.posted = None;
-                self.mls.clear_pending_commit(provider.storage())?;
-                self.save(provider)?;
+                self.guarded(provider, Result::is_ok, |g| {
+                    g.state.posted = None;
+                    g.mls.clear_pending_commit(provider.storage())?;
+                    g.save(provider)
+                })?;
+                return Ok(Verdict::Skipped { reason: error.to_string() });
+            }
+            let carrier_changed = settings_of(staged.group_context().extensions())
+                .ok()
+                .is_some_and(|next| next.carrier != self.settings().carrier);
+            return Ok(Verdict::Commit { removes: false, carrier_changed });
+        }
+        if let Some(index) = self.state.cancelled.iter().position(|c| c.posted.inner.0 == entry) {
+            let staged: StagedCommit = Cbor::from_slice(&self.state.cancelled[index].staged.0)?;
+            if let Err(error) = rules(&self.mls, &staged, self.mls.own_leaf_index(), &self.state.cancelled[index].aad, &self.state.cut) {
+                self.guarded(provider, Result::is_ok, |g| {
+                    g.state.cancelled.remove(index);
+                    g.save(provider)
+                })?;
                 return Ok(Verdict::Skipped { reason: error.to_string() });
             }
             let carrier_changed = settings_of(staged.group_context().extensions())
@@ -861,15 +930,30 @@ impl Group {
                 let by = g.mls.own_leaf_index();
                 let staged = g.mls.pending_commit().expect("a posted commit is pending");
                 let aad = g.state.aad.clone();
-                let mut applied = observe(provider, &g.mls, &mut g.state, staged, by, aad, true)?;
+                let add_refs = g.state.posted.as_ref().unwrap().add_refs.clone();
+                let mut applied = observe(provider, &g.mls, &mut g.state, staged, by, aad, Some(&add_refs))?;
                 applied.admission = g.state.posted.take().and_then(|posted| posted.admission);
+                g.state.cancelled.clear();
                 g.mls.merge_pending_commit(provider)?;
+                return g.merged(provider, applied);
+            }
+            if let Some(index) = g.state.cancelled.iter().position(|c| c.posted.inner.0 == entry) {
+                let cancelled = g.state.cancelled.remove(index);
+                let staged: StagedCommit = Cbor::from_slice(&cancelled.staged.0)?;
+                let by = g.mls.own_leaf_index();
+                let mut applied = observe(provider, &g.mls, &mut g.state, &staged, by, cancelled.aad, Some(&cancelled.posted.add_refs))?;
+                applied.admission = cancelled.posted.admission;
+                g.state.posted = None;
+                g.state.cancelled.clear();
+                g.mls.clear_pending_commit(provider.storage())?;
+                g.mls.merge_staged_commit(provider, staged)?;
                 return g.merged(provider, applied);
             }
             let Entry { commit, sig } = Entry::parse(&entry)?;
             let Staged::Commit(staged, by, aad) = g.stage(provider, &commit, &sig)?? else { bail!("not a commit to apply") };
-            let applied = observe(provider, &g.mls, &mut g.state, &staged, by, aad, false)?;
+            let applied = observe(provider, &g.mls, &mut g.state, &staged, by, aad, None)?;
             g.state.posted = None;
+            g.state.cancelled.clear();
             g.mls.clear_pending_commit(provider.storage())?;
             g.mls.merge_staged_commit(provider, *staged)?;
             g.merged(provider, applied)
@@ -983,8 +1067,9 @@ fn observe(
     staged: &StagedCommit,
     by: LeafNodeIndex,
     aad: Aad,
-    own: bool,
+    own_add_refs: Option<&[[u8; 32]]>,
 ) -> Result<Applied> {
+    let own = own_add_refs.is_some();
     let removed: Vec<Member> =
         staged.remove_proposals().filter_map(|remove| Member::of(group, remove.remove_proposal().removed())).collect();
     let added: Vec<Member> = staged
@@ -999,8 +1084,8 @@ fn observe(
     if let Some(invite) = &aad.invite {
         let invite = invite.hash(group.group_id().as_slice());
         let records = staged.add_proposals().enumerate().map(|(index, add)| {
-            let key_package_ref = if own {
-                state.posted.as_ref().unwrap().add_refs[index]
+            let key_package_ref = if let Some(add_refs) = own_add_refs {
+                add_refs[index]
             } else {
                 add.add_proposal().key_package().hash_ref(provider.crypto())?.as_slice().try_into()?
             };
@@ -1103,7 +1188,13 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
                 ensure!(!new.admins.is_empty(), "a settings change that leaves the group no admin");
                 ensure!(new.admins.iter().chain(&new.admitted).all(|key| is_key(&key.0)), "a settings change with a key that is neither Ed25519 nor compressed P-256");
             }
-            Proposal::PreSharedKey(_) => {}
+            Proposal::PreSharedKey(psk) => {
+                let psk_id: PreSharedKeyId = parse(&tls_codec::Serialize::tls_serialize_detached(psk.as_ref())?)?;
+                ensure!(
+                    matches!(psk_id.psk(), Psk::External(ext) if ext.psk_id() == CUT_PSK),
+                    "unexpected PSK proposal"
+                );
+            }
             other => bail!("a {:?} proposal", other.proposal_type()),
         }
     }
@@ -1122,8 +1213,7 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
         ensure!(names_its_key(leaf.credential(), &member.signature_key), "a credential that names another key");
         proven(leaf)?;
     }
-    // The one PSK an Add's joiner can join by is `bind`'s: members hold no other external PSK, and a Welcome takes no
-    // resumption PSK of the kind a commit may propose.
+    // Every PSK proposal above was checked to be `External(CUT_PSK)`; an Add carries exactly one and other commits none.
     ensure!(staged.psk_proposals().count() == usize::from(staged.add_proposals().next().is_some()), "an Add that does not bind the cut it ends, or a PSK with no Add");
     Ok(())
 }

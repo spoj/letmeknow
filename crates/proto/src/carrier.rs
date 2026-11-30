@@ -16,7 +16,7 @@ pub const MAX_CARRIER_URLS: usize = 4;
 pub const MAX_CARRIER_URL_LEN: usize = 256;
 
 /// Reserved / internal suffixes rejected unconditionally at Layer 1 consensus syntax validation.
-const BLOCKED_SUFFIXES: &[&str] = &[
+pub(crate) const BLOCKED_SUFFIXES: &[&str] = &[
     "local",
     "internal",
     "arpa",

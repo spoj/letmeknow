@@ -58,8 +58,11 @@ pub fn relay_url(domain: &str) -> String {
 }
 
 /// Checks a service's domain as it is written: `host` or `host:port`, lowercase LDH labels, no trailing dot, no IP
-/// literal, and no port 443 (the default) or other non-canonical port.
+/// literal, no port 443 (the default) or other non-canonical port, `<= MAX_CARRIER_URL_LEN - 8` bytes, fully-qualified
+/// (or exact `localhost`), and not using a reserved/internal suffix (including `*.localhost`).
 pub fn check_domain(domain: &str) -> Result<()> {
+    let max_domain_len = crate::carrier::MAX_CARRIER_URL_LEN - "https://".len();
+    ensure!(domain.len() <= max_domain_len, "domain exceeds {max_domain_len} bytes");
     let (host, port) = domain.split_once(':').map_or((domain, None), |(host, port)| (host, Some(port)));
     let label = |label: &&str| {
         !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
@@ -69,6 +72,19 @@ pub fn check_domain(domain: &str) -> Result<()> {
     let domain_host = matches!(Host::parse(host), Ok(Host::Domain(_)));
     let port_ok = port.is_none_or(|port| port.parse::<u16>().is_ok_and(|n| n.to_string() == port && n != 0 && n != 443));
     ensure!(host.len() <= 253 && labels.iter().all(label) && domain_host && port_ok, "a domain is a canonical host or host:port, not {domain}");
+    ensure!(
+        host == "localhost" || host.contains('.'),
+        "domain host must be a fully-qualified domain or localhost, not {domain}"
+    );
+    let last_label = labels.last().copied().unwrap_or_default();
+    ensure!(
+        !(host != "localhost" && last_label == "localhost"),
+        "domain host uses reserved suffix '.localhost'"
+    );
+    ensure!(
+        !crate::carrier::BLOCKED_SUFFIXES.contains(&last_label),
+        "domain host uses reserved suffix '.{last_label}'"
+    );
     Ok(())
 }
 
@@ -141,10 +157,27 @@ mod tests {
             "Relay.example", "relay.example.", "a..b", "-a.example", "a-.example", "a_b.example", "127.0.0.1", "127.0.0.1:8443",
             "[::1]:8443", "u@h.example", "h.example/x", "h.example?x", "h.example#x", "h.example:8443/x", "h .example",
             "h.example:8443:1", "0x7f000001", "0x7f000001:8443", "a.0x7f", "a.0x", "1.2.3",
+            // Single-label non-localhost hosts and reserved/internal suffixes (aligned with carrier URL syntax).
+            "metadata", "vault:8443", "local", "sub.localhost", "sub.localhost:8443",
+            "box.local", "meta.internal", "1.0.0.127.in-addr.arpa", "host.home.arpa",
+            "host.localdomain", "nas.lan", "git.corp", "wiki.intranet", "abc123.onion",
+            "relay.test", "relay.invalid", "box.home", "relay.alt",
         ] {
             assert!(check_domain(domain).is_err(), "{domain}");
         }
         assert!(check_domain(&format!("{}.example", "a".repeat(64))).is_err(), "a label is at most 63 bytes");
+
+        // Domain length bound: MAX_CARRIER_URL_LEN - 8 (248 bytes) so `https://<domain>` <= 256 bytes.
+        let max_ok = format!("{}.{}.{}.{}.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(61));
+        assert_eq!(max_ok.len(), crate::carrier::MAX_CARRIER_URL_LEN - 8);
+        assert!(check_domain(&max_ok).is_ok());
+        assert!(crate::carrier::check_carrier_url_syntax(&carrier_url(&max_ok)).is_ok());
+        let too_long = format!("{}.{}.{}.{}.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(62));
+        assert_eq!(too_long.len(), crate::carrier::MAX_CARRIER_URL_LEN - 7);
+        assert!(check_domain(&too_long).is_err());
+        let too_long_with_port = format!("{}.{}.{}.{}.com:8443", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(57));
+        assert_eq!(too_long_with_port.len(), crate::carrier::MAX_CARRIER_URL_LEN - 7);
+        assert!(check_domain(&too_long_with_port).is_err());
     }
 
     #[test]

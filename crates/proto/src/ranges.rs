@@ -24,7 +24,9 @@ impl Ranges {
     }
 
     pub fn len(&self) -> u64 {
-        self.0.iter().map(|&(first, last)| last - first + 1).sum()
+        self.0
+            .iter()
+            .fold(0u64, |acc, &(first, last)| acc.saturating_add(last.saturating_sub(first)).saturating_add(1))
     }
 
     pub fn contains(&self, position: u64) -> bool {
@@ -165,5 +167,9 @@ mod tests {
         assert_eq!(max.difference(&Ranges::range(u64::MAX, u64::MAX)).ranges(), &[(u64::MAX - 1, u64::MAX - 1)]);
         assert!(max.difference(&max).is_empty());
         assert_eq!(Ranges::range(0, 5).difference(&Ranges::range(2, 3)).ranges(), &[(0, 1), (4, 5)]);
+
+        let full: Ranges = serde_json::from_str(&format!("[[0,{}]]", u64::MAX)).unwrap();
+        assert_eq!(full.len(), u64::MAX);
+        assert_eq!(Ranges::range(0, u64::MAX).len(), u64::MAX);
     }
 }
