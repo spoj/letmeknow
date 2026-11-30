@@ -1331,18 +1331,20 @@ fn an_intro_shows_in_every_members_list() {
     local(async {
         let world = world("intro").await;
         let (alice, bob, group) = pair(&world).await;
-        let intro = |members: &Value, fp: &str| members["members"].as_array().unwrap().iter().find(|m| m["fp"] == fp).unwrap()["intro"].clone();
+        let intro = |members: &Value, fp: &str| {
+            members["members"].as_array().unwrap().iter().find(|m| m["fp"] == fp).map(|m| m["intro"].clone())
+        };
         assert!(alice.cmd(&["intro", &"x".repeat(281)]).await.unwrap_err().to_string().contains("at most 280 bytes"));
         assert_eq!(alice.cmd(&["intro", "budget agent, LF laptop"]).await.unwrap()["intro"], "budget agent, LF laptop");
-        let seen = until(|| async { bob.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp) == "budget agent, LF laptop").await;
-        assert_eq!(intro(&seen, &alice.fp), "budget agent, LF laptop");
+        let seen = until(|| async { bob.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp) == Some(json!("budget agent, LF laptop"))).await;
+        assert_eq!(intro(&seen, &alice.fp), Some(json!("budget agent, LF laptop")));
         let carol = world.start("carol").await;
         carol.cmd(&["join", alice.cmd(&["invite", &format!("--group={group}")]).await.unwrap()["link"].as_str().unwrap()]).await.unwrap();
-        let joined = until(|| async { carol.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp) == "budget agent, LF laptop").await;
-        assert_eq!(intro(&joined, &alice.fp), "budget agent, LF laptop", "a joiner sees it in the group it joins");
+        let joined = until(|| async { carol.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp) == Some(json!("budget agent, LF laptop"))).await;
+        assert_eq!(intro(&joined, &alice.fp), Some(json!("budget agent, LF laptop")), "a joiner sees it in the group it joins");
         alice.cmd(&["intro"]).await.unwrap();
-        let seen = until(|| async { bob.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp).is_null()).await;
-        assert!(intro(&seen, &alice.fp).is_null(), "{seen}");
+        let seen = until(|| async { bob.cmd(&["members"]).await.unwrap() }, |members| intro(members, &alice.fp) == Some(Value::Null)).await;
+        assert_eq!(intro(&seen, &alice.fp), Some(Value::Null), "{seen}");
     });
 }
 
