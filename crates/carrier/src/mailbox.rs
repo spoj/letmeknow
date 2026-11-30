@@ -785,6 +785,14 @@ mod tests {
         assert_eq!(err, CarrierError::Rejected(403, "forbidden".into()));
         assert!(!err.is_breaker_trip());
 
+        // 404 / 405 / 410 -> Rejected (endpoint dead; DOES trip breaker per F13)
+        for code in [404u16, 405, 410] {
+            *status_to_return.lock().unwrap() = (code, None, b"gone".to_vec());
+            let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+            assert_eq!(err, CarrierError::Rejected(code, "gone".into()));
+            assert!(err.is_breaker_trip(), "expected HTTP {code} to trip breaker");
+        }
+
         // 302 redirect is NOT followed (redirect::Policy::none()) and yields Protocol error.
         *status_to_return.lock().unwrap() = (302, None, b"".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
@@ -1091,6 +1099,174 @@ mod tests {
             carrier.pull(&tag, &Cursor::empty(), 10).await.unwrap_err(),
             CarrierError::RateLimited { retry_after: Some(Duration::from_secs(30)) }
         );
+
+        server.abort();
+    }
+
+    /// Streaming response body with unknown `SizeHint` (no `Content-Length` header), forcing Hyper to
+    /// use chunked transfer encoding on HTTP/1.1 or unsized DATA frames on HTTP/2 so `read_bounded`
+    /// exercises its streaming chunk loop (lines 367-374) rather than the `Content-Length` fast path.
+    struct ChunkedBody {
+        remaining: usize,
+        chunk_size: usize,
+        fill: u8,
+    }
+
+    impl hyper::body::Body for ChunkedBody {
+        type Data = HyperBytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if self.remaining == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            let n = self.remaining.min(self.chunk_size);
+            self.remaining -= n;
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(HyperBytes::from(vec![
+                self.fill;
+                n
+            ])))))
+        }
+    }
+
+    #[tokio::test]
+    async fn http_mailbox_rejects_chunked_oversized_put_pull_watch_and_caps_error_snippet() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mode = Arc::new(Mutex::new("put"));
+        let mode_srv = mode.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let mode_conn = mode_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let mode_req = mode_conn.clone();
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let current = *mode_req.lock().unwrap();
+                            let resp = match current {
+                                "put" => Response::builder()
+                                    .status(200)
+                                    .body(ChunkedBody {
+                                        remaining: PUT_RESP_MAX_BYTES + 1,
+                                        chunk_size: 16 << 10,
+                                        fill: b'p',
+                                    })
+                                    .unwrap(),
+                                "pull" => Response::builder()
+                                    .status(200)
+                                    .body(ChunkedBody {
+                                        remaining: sf::SF_PULL_MAX_BYTES + 1,
+                                        chunk_size: 256 << 10,
+                                        fill: b'd',
+                                    })
+                                    .unwrap(),
+                                "watch" => Response::builder()
+                                    .status(200)
+                                    .body(ChunkedBody {
+                                        remaining: WATCH_RESP_MAX_BYTES + 1,
+                                        chunk_size: 32 << 10,
+                                        fill: b'w',
+                                    })
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(400)
+                                    .body(ChunkedBody {
+                                        remaining: ERR_BODY_MAX_BYTES * 8,
+                                        chunk_size: 512,
+                                        fill: b'e',
+                                    })
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = AutoBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let base_url = format!("https://localhost:{port}");
+        let tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
+        let transport = HttpTransport::new(tls, EgressPolicy::AllowLoopback, None).unwrap();
+        let carrier = HttpMailboxCarrier::from_transport(&transport, &base_url).unwrap();
+
+        let keys = sf::CarrierKeys::from_ikm(&[0x55; 32]);
+        let wire = vec![0u8; sf::SF_BUCKETS[0]];
+
+        // Chunked oversized PUT response hits streaming cap (not Content-Length fast-path).
+        *mode.lock().unwrap() = "put";
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        match err {
+            CarrierError::Protocol(msg) => {
+                assert!(msg.contains("response body exceeded limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Protocol error for chunked oversized put, got {other:?}"),
+        }
+
+        // Chunked oversized PULL response hits streaming cap.
+        *mode.lock().unwrap() = "pull";
+        let err = carrier.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        match err {
+            CarrierError::Protocol(msg) => {
+                assert!(msg.contains("response body exceeded limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Protocol error for chunked oversized pull, got {other:?}"),
+        }
+
+        // Chunked oversized WATCH response hits streaming cap.
+        *mode.lock().unwrap() = "watch";
+        let err = carrier
+            .watch(&[(keys.tag, Cursor::empty())], Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        match err {
+            CarrierError::Protocol(msg) => {
+                assert!(msg.contains("response body exceeded limit"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Protocol error for chunked oversized watch, got {other:?}"),
+        }
+
+        // Chunked oversized error response is bounded to ERR_BODY_MAX_BYTES (1024).
+        *mode.lock().unwrap() = "err";
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire).await.unwrap_err();
+        match err {
+            CarrierError::Rejected(400, detail) => {
+                assert_eq!(detail.len(), ERR_BODY_MAX_BYTES);
+                assert!(detail.bytes().all(|b| b == b'e'));
+            }
+            other => panic!("expected Rejected(400, ..) with bounded snippet, got {other:?}"),
+        }
 
         server.abort();
     }

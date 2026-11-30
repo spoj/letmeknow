@@ -11,10 +11,11 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::session::Inbound;
 
@@ -28,7 +29,7 @@ pub struct Cli {
     /// Where sessions keep their state [default: the user's local data directory]
     #[arg(long, env = "LETMEKNOW_HOME", global = true)]
     pub home: Option<PathBuf>,
-    /// Proxy URL for outbound HTTPS (socks5h://, socks4a://, http://, https://; fails closed on invalid or DNS-leaking schemes)
+    /// Proxy URL for outbound HTTPS (socks5h://, http://, https://; fails closed on invalid or DNS-leaking schemes)
     #[arg(long, env = "LETMEKNOW_PROXY", value_name = "URL", global = true)]
     pub proxy: Option<String>,
     #[command(subcommand)]
@@ -154,6 +155,12 @@ pub struct Serve {
     /// MiB each source may PUT to the carrier per day
     #[arg(long, value_name = "MiB", default_value_t = CarrierPolicy::default().put_bytes_per_day >> 20)]
     pub sf_put_mib_per_day: u64,
+    /// Maximum concurrent TLS connections across all clients
+    #[arg(long, default_value_t = lmk_serve::MAX_CONNECTIONS_DEFAULT)]
+    pub max_connections: usize,
+    /// Maximum concurrent TLS connections per client IP or subnet
+    #[arg(long, default_value_t = lmk_serve::MAX_CONNECTIONS_PER_IP_DEFAULT)]
+    pub max_connections_per_ip: usize,
     /// A certificate (PEM) to use instead of Let's Encrypt, with --key
     #[arg(long, requires = "key")]
     pub cert: Option<PathBuf>,
@@ -198,6 +205,7 @@ impl Serve {
         policy.bytes_at_once_in_all = self.sf_mib_at_once_in_all.saturating_mul(1 << 20);
         policy.watches_total = self.sf_watches_total;
         policy.put_bytes_per_day = self.sf_put_mib_per_day.saturating_mul(1 << 20);
+        policy.sources = self.sources;
         policy
     }
 }
@@ -392,6 +400,10 @@ pub(crate) const MAX_CALL: u64 = (16 << 20) + (64 << 10);
 const AGAIN: Duration = Duration::from_secs(1);
 /// How long accepting waits after it failed, as while the process is out of file descriptors.
 const ACCEPT: Duration = Duration::from_millis(100);
+/// Maximum concurrent localhost IPC connections handled by a session's command channel.
+pub(crate) const MAX_CHANNEL_CONNECTIONS: usize = 32;
+/// Maximum time a localhost IPC client has to send its request/attach line before disconnect.
+pub(crate) const CHANNEL_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parses a command line.
 pub fn parse<T: Into<OsString> + Clone>(args: impl IntoIterator<Item = T>) -> Result<Cli, clap::Error> {
@@ -430,8 +442,11 @@ pub fn home_dir(home: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 pub fn session_dir(home: &Path, session: &str) -> Result<PathBuf> {
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        bail!("session names may contain only letters, digits, '.', '_' and '-'");
+    if session.is_empty()
+        || session.starts_with('.')
+        || !session.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    {
+        bail!("session names may contain only letters, digits, '.', '_' and '-', and may not start with '.'");
     }
     Ok(home.join("sessions").join(session))
 }
@@ -444,7 +459,7 @@ pub fn session_named(home: &Path, name: String) -> Result<String> {
         .flatten()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|dir| dir.starts_with(&name))
+        .filter(|dir| !dir.starts_with('.') && dir.starts_with(&name))
         .collect();
     match found.len() {
         0 => bail!("no session of this machine has a fingerprint that begins {name}; `letmeknow listen` with no --session starts a new one"),
@@ -459,11 +474,15 @@ pub fn session_named(home: &Path, name: String) -> Result<String> {
 pub async fn running(home: &Path) -> Vec<String> {
     let mut running = Vec::new();
     for entry in std::fs::read_dir(home.join("sessions")).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         if entry.path().join("endpoint").exists()
             && let Ok(held) = std::fs::File::open(entry.path().join("session.lock"))
             && matches!(held.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
         {
-            running.push(entry.file_name().to_string_lossy().into_owned());
+            running.push(name);
         }
     }
     running.sort();
@@ -490,30 +509,67 @@ pub async fn connect(endpoint: &Path) -> Result<(TcpStream, String)> {
     Ok((TcpStream::connect(("127.0.0.1", endpoint.port)).await?, endpoint.token))
 }
 
+/// Handle to a running command-channel accept task; aborts on [`Channel::abort`] or drop.
+pub struct Channel(tokio::task::JoinHandle<()>);
+
+impl Channel {
+    /// Stops accepting new command-channel connections.
+    pub fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Opens a command channel, written to `endpoint_path`: requests that come with its token go to `inbound`. The caller
 /// holds the session lock.
-pub async fn open_channel(endpoint_path: &Path, inbound: mpsc::UnboundedSender<Inbound>) -> Result<()> {
+pub async fn open_channel(endpoint_path: &Path, inbound: mpsc::UnboundedSender<Inbound>) -> Result<Channel> {
+    open_channel_with_limits(endpoint_path, inbound, MAX_CHANNEL_CONNECTIONS, CHANNEL_READ_TIMEOUT).await
+}
+
+pub(crate) async fn open_channel_with_limits(
+    endpoint_path: &Path,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    max_connections: usize,
+    read_timeout: Duration,
+) -> Result<Channel> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let token = hex::encode(rand::random::<[u8; 32]>());
     let endpoint = Endpoint { port: listener.local_addr()?.port(), token: token.clone() };
     private_file(endpoint_path, &serde_json::to_vec(&endpoint)?)?;
-    tokio::spawn(async move {
+    let sem = Arc::new(Semaphore::new(max_connections.max(1)));
+    let handle = tokio::spawn(async move {
         loop {
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
             let Ok((stream, _)) = listener.accept().await else {
+                drop(permit);
                 tokio::time::sleep(ACCEPT).await;
                 continue;
             };
-            tokio::spawn(answer(stream, token.clone(), inbound.clone()));
+            tokio::spawn(answer(stream, token.clone(), inbound.clone(), read_timeout, permit));
         }
     });
-    Ok(())
+    Ok(Channel(handle))
 }
 
-async fn answer(stream: TcpStream, token: String, inbound: mpsc::UnboundedSender<Inbound>) {
+async fn answer(
+    stream: TcpStream,
+    token: String,
+    inbound: mpsc::UnboundedSender<Inbound>,
+    read_timeout: Duration,
+    _permit: OwnedSemaphorePermit,
+) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read).take(MAX_CALL + 1);
     let mut line = String::new();
-    if read.read_line(&mut line).await.is_err() || line.len() as u64 > MAX_CALL {
+    let read_result = tokio::time::timeout(read_timeout, read.read_line(&mut line)).await;
+    if !matches!(read_result, Ok(Ok(n)) if n > 0) || line.len() as u64 > MAX_CALL {
         return;
     }
     let response = match serde_json::from_str::<Call>(&line) {
@@ -775,6 +831,8 @@ mod tests {
 
         let def = parse_serve(&[]).unwrap();
         assert!(def.membership && def.carrier);
+        assert_eq!(def.max_connections, lmk_serve::MAX_CONNECTIONS_DEFAULT);
+        assert_eq!(def.max_connections_per_ip, lmk_serve::MAX_CONNECTIONS_PER_IP_DEFAULT);
         let cp = def.carrier_policy();
         assert_eq!(cp.disk, 16_384 << 20);
         assert_eq!(cp.ttl, std::time::Duration::from_secs(168 * 3600));
@@ -783,6 +841,7 @@ mod tests {
         assert_eq!(cp.bytes_at_once_in_all, 512 << 20);
         assert_eq!(cp.watches_total, 16_384);
         assert_eq!(cp.put_bytes_per_day, 2_048 << 20);
+        assert_eq!(cp.sources, def.sources);
 
         let carrier_only = parse_serve(&["--membership=false", "--carrier=true"]).unwrap();
         assert!(!carrier_only.membership && carrier_only.carrier);
@@ -802,6 +861,9 @@ mod tests {
 
         let custom = parse_serve(&[
             "--carrier-state", "/var/lib/lmk-sf",
+            "--sources", "32768",
+            "--max-connections", "1024",
+            "--max-connections-per-ip", "16",
             "--sf-disk", "4096",
             "--sf-min-free", "512",
             "--sf-ttl-hours", "24",
@@ -815,6 +877,10 @@ mod tests {
         .unwrap();
         let cp = custom.carrier_policy();
         assert_eq!(cp.state.as_deref(), Some(std::path::Path::new("/var/lib/lmk-sf")));
+        assert_eq!(cp.sources, 32_768);
+        assert_eq!(custom.policy().sources, 32_768);
+        assert_eq!(custom.max_connections, 1_024);
+        assert_eq!(custom.max_connections_per_ip, 16);
         assert_eq!(cp.disk, 4_096 << 20);
         assert_eq!(cp.min_free, Some(512 << 20));
         assert_eq!(cp.ttl, std::time::Duration::from_secs(24 * 3600));
@@ -846,5 +912,105 @@ mod tests {
         assert!(parse(["letmeknow", "invite", "--group", "g", "--carrier", "https://sf.example.com"]).is_err());
         assert!(parse(["letmeknow", "subgroup", "ab"]).is_err());
         assert!(parse(["letmeknow", "dm", "--to", "ab", "hi"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn dot_prefixed_session_names_are_rejected_and_internal_dirs_skipped() {
+        use super::{running, session_dir};
+
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        for name in ["ab12000000000000", ".gone-ab12000000000000", ".new-deadbeef"] {
+            std::fs::create_dir_all(sessions.join(name)).unwrap();
+        }
+
+        // session_dir rejects empty and dot-prefixed names (including "." and "..").
+        for bad in ["", ".", "..", ".gone-ab12", ".new-1234", ".hidden", "../x"] {
+            assert!(session_dir(home.path(), bad).is_err(), "expected rejection for {bad:?}");
+            assert!(session_named(home.path(), bad.into()).is_err(), "expected session_named rejection for {bad:?}");
+        }
+        // Valid names (including internal dots) still work.
+        assert!(session_dir(home.path(), "a.b_c-1").is_ok());
+        assert_eq!(session_named(home.path(), "ab12".into()).unwrap(), "ab12000000000000");
+
+        // running() skips dot-prefixed internal directories even if they hold an endpoint + locked session.lock.
+        let mut locks = Vec::new();
+        for name in ["ab12000000000000", ".gone-ab12000000000000", ".new-deadbeef"] {
+            let dir = sessions.join(name);
+            std::fs::write(dir.join("endpoint"), "{}").unwrap();
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("session.lock")).unwrap();
+            lock.try_lock().unwrap();
+            locks.push(lock);
+        }
+        assert_eq!(running(home.path()).await, vec!["ab12000000000000"]);
+        drop(locks);
+    }
+
+    #[tokio::test]
+    async fn command_channel_enforces_read_timeout_and_connection_semaphore_and_aborts() {
+        use super::{
+            CHANNEL_READ_TIMEOUT, MAX_CHANNEL_CONNECTIONS, connect, exchange,
+            open_channel_with_limits,
+        };
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(MAX_CHANNEL_CONNECTIONS, 32);
+        assert_eq!(CHANNEL_READ_TIMEOUT, std::time::Duration::from_secs(5));
+
+        let home = tempfile::tempdir().unwrap();
+        let held = std::fs::File::create(home.path().join("session.lock")).unwrap();
+        held.try_lock().unwrap();
+        let endpoint = home.path().join("endpoint");
+        let (inbound, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+        // 1. Stalled unauthenticated client is dropped after read_timeout.
+        let channel = open_channel_with_limits(
+            &endpoint,
+            inbound.clone(),
+            2,
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .unwrap();
+        let (mut stalled, _token) = connect(&endpoint).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stalled.read(&mut buf))
+            .await
+            .expect("stalled connection should time out promptly")
+            .unwrap();
+        assert_eq!(n, 0, "stalled client should receive EOF on read timeout");
+        drop(stalled);
+
+        // 2. Semaphore caps concurrent handlers; 3rd request waits until a slot frees up.
+        let (c1, _) = connect(&endpoint).await.unwrap();
+        let (mut c2, _) = connect(&endpoint).await.unwrap();
+        // Give the accept loop a moment to accept both stalled clients and exhaust the 2 permits.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let c3 = connect(&endpoint).await.unwrap();
+        let call_task = tokio::spawn(exchange(c3, Request::Groups { group: None }));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(requests.try_recv().is_err(), "3rd connection must wait while semaphore permits are full");
+        // Releasing c1 frees a permit so c3 is accepted and dispatched immediately.
+        drop(c1);
+        let req = tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
+            .await
+            .expect("3rd request should be dispatched after permit release")
+            .unwrap();
+        let crate::session::Inbound::Request(Request::Groups { .. }, reply) = req else {
+            panic!("expected groups request");
+        };
+        reply.send(serde_json::json!({})).unwrap();
+        assert_eq!(call_task.await.unwrap().unwrap(), serde_json::json!({}));
+        let _ = c2.read(&mut buf).await;
+
+        // 3. Aborting the channel closes the listener so new connections are refused.
+        let ep: super::Endpoint = serde_json::from_slice(&std::fs::read(&endpoint).unwrap()).unwrap();
+        channel.abort();
+        tokio::task::yield_now().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::net::TcpStream::connect(("127.0.0.1", ep.port)).await.is_ok() {
+            assert!(std::time::Instant::now() < deadline, "aborted channel port should stop listening");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }

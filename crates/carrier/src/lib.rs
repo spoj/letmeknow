@@ -111,9 +111,10 @@ impl CarrierError {
     /// Whether this error should count toward tripping a per-URL circuit breaker.
     ///
     /// - `Transport`, `Timeout`, `Overloaded`, `StorageFull` (507), `Protocol`, `Rejected(3xx)`,
-    ///   and `Rejected(>=500)` trip the breaker (a broken or redirecting endpoint must fail over).
+    ///   endpoint-dead statuses `Rejected(404 | 405 | 410)`, and `Rejected(>=500)` trip the
+    ///   breaker so a broken, retired, disabled, or redirecting endpoint fails over.
     /// - `RateLimited` (429) honors `Retry-After` and does NOT trip the breaker.
-    /// - `Rejected(4xx)` (e.g. `400`, `403`, `404`, `413`) does NOT trip the breaker.
+    /// - Other `Rejected(4xx)` (e.g. `400`, `403`, `413`) do NOT trip the breaker.
     pub fn is_breaker_trip(&self) -> bool {
         match self {
             Self::Transport(_)
@@ -121,7 +122,9 @@ impl CarrierError {
             | Self::Overloaded
             | Self::StorageFull
             | Self::Protocol(_) => true,
-            Self::Rejected(status, _) => *status >= 500 || (300..=399).contains(status),
+            Self::Rejected(status, _) => {
+                *status >= 500 || (300..=399).contains(status) || matches!(status, 404 | 405 | 410)
+            }
             Self::RateLimited { .. } => false,
         }
     }
@@ -197,6 +200,9 @@ mod tests {
         assert!(CarrierError::StorageFull.is_breaker_trip());
         assert!(CarrierError::Protocol("bad frame".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(302, "redirect".into()).is_breaker_trip());
+        assert!(CarrierError::Rejected(404, "not found".into()).is_breaker_trip());
+        assert!(CarrierError::Rejected(405, "method not allowed".into()).is_breaker_trip());
+        assert!(CarrierError::Rejected(410, "gone".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(502, "bad gateway".into()).is_breaker_trip());
 
         let rl = CarrierError::RateLimited { retry_after: Some(Duration::from_secs(7)) };
@@ -204,7 +210,6 @@ mod tests {
         assert_eq!(rl.retry_after(), Some(Duration::from_secs(7)));
         assert!(!CarrierError::Rejected(400, "bad request".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(403, "forbidden".into()).is_breaker_trip());
-        assert!(!CarrierError::Rejected(404, "not found".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(413, "too large".into()).is_breaker_trip());
     }
 }
