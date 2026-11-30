@@ -137,7 +137,7 @@ async fn a_refusal_acts_only_when_the_service_signed_it() {
     let signed = membership.key.sign(&refusal_message(Refusal::Rate, &request)).to_bytes();
     let client = |reply: Vec<u8>| ServeClient::for_service(answering(reply), &membership.wire("membership.example"), false).unwrap();
     let error = client(refused(signed)).append(&log(1), &[b"x".to_vec()]).await.unwrap_err();
-    assert!(error.downcast_ref::<Refused>().is_some_and(|refused| refused.0 == "rate"), "{error}");
+    assert!(error.downcast_ref::<Refused>().is_some_and(|refused| refused.0 == Refusal::Rate), "{error}");
     let error = client(refused([9; 64])).append(&log(1), &[b"x".to_vec()]).await.unwrap_err();
     assert!(error.is::<WrongDirectory>(), "a refusal another key signed is no refusal: {error}");
 }

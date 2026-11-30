@@ -214,7 +214,7 @@ pub fn expiry_message(log_ref: &[u8; 32]) -> Vec<u8> {
     [b"letmeknow expired v1\0".as_slice(), log_ref].concat()
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal { Policy, Size, Rate, Busy, Quota }
 
@@ -227,6 +227,11 @@ impl Refusal {
 
     pub fn from_code(code: &str) -> Option<Self> {
         [Self::Policy, Self::Size, Self::Rate, Self::Busy, Self::Quota].into_iter().find(|r| r.code() == code)
+    }
+
+    /// Whether this refusal is transient (capacity/rate/busy) rather than permanent (`Policy`/`Size`).
+    pub fn is_transient(self) -> bool {
+        matches!(self, Self::Busy | Self::Rate | Self::Quota)
     }
 }
 

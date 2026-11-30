@@ -743,7 +743,7 @@ mod tests {
             for device in [8, 9] {
                 let admitted = Bytes(SigningKey::from_bytes(&[device; 32]).verifying_key().to_bytes().to_vec());
                 let error = alice.change_settings(&gid.0, |settings| settings.admitted.push(admitted.clone())).await.unwrap_err();
-                assert!(matches!(error.downcast_ref::<Refused>(), Some(Refused(code)) if code == refusal.code()), "{error:#}");
+                assert!(matches!(error.downcast_ref::<Refused>(), Some(Refused(code)) if *code == refusal), "{error:#}");
                 let st = alice.inner.lock();
                 let group = &st.group(&gid.0).unwrap().mls;
                 assert!(group.posted().is_none(), "a permanent refusal cancels the pending commit");
@@ -814,7 +814,7 @@ mod tests {
         // First post refused transiently: never landed before, so cancelled.
         faults.lock().unwrap().push_back(Fault::Refuse(Refusal::Busy));
         let err = alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(code)) if code == "busy"), "{err:#}");
+        assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(Refusal::Busy))), "{err:#}");
         assert!(alice.inner.lock().group(&gid.0).unwrap().mls.posted().is_none());
 
         // Lost reply followed by transient refusal: stays pending because earlier attempt may have landed.
@@ -822,7 +822,7 @@ mod tests {
         faults.lock().unwrap().push_back(Fault::Refuse(Refusal::Busy));
         // Second call sees posted commit from first attempt, retries append, hits Busy -> keeps pending!
         let err = alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(code)) if code == "busy"), "{err:#}");
+        assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(Refusal::Busy))), "{err:#}");
         assert!(alice.inner.lock().group(&gid.0).unwrap().mls.posted().is_some());
         // Next retry succeeds cleanly.
         assert!(alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap());

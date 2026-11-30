@@ -145,7 +145,7 @@ impl Service {
     }
 
     async fn work<T: Send + 'static>(&self, f: impl FnOnce(&Inner) -> Result<T> + Send + 'static) -> Result<T> {
-        let permit = timeout(DB_WAIT, self.0.work.clone().acquire_owned()).await.map_err(|_| Refused("busy".into()))??;
+        let permit = timeout(DB_WAIT, self.0.work.clone().acquire_owned()).await.map_err(|_| Refused(Refusal::Busy))??;
         let inner = self.0.clone();
         tokio::task::spawn_blocking(move || { let _permit = permit; f(&inner) }).await?
     }
@@ -202,14 +202,14 @@ impl Service {
         let bytes: u64 = entries.iter().map(|e| e.0.len() as u64).sum();
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.appends.take(at, sources, 1) && budgets.append_bytes.take(at, sources, bytes), Refused("rate".into()));
+            ensure!(budgets.appends.take(at, sources, 1) && budgets.append_bytes.take(at, sources, bytes), Refused(Refusal::Rate));
         }
         let sources = sources.to_vec();
         // A log that starts is charged in the work, which goes on once its request is gone, and before its append, so that
         // no append holds the budgets.
         self.work(move |inner| {
             if !inner.store.records(&log)? {
-                ensure!(inner.budgets.lock().unwrap().new_logs.take(at, &sources, 1), Refused("rate".into()));
+                ensure!(inner.budgets.lock().unwrap().new_logs.take(at, &sources, 1), Refused(Refusal::Rate));
             }
             inner.store.append(&log, &entries)
         }).await
@@ -220,7 +220,7 @@ impl Service {
         let log = self.0.store.log(&capability);
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused("rate".into()));
+            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused(Refusal::Rate));
         }
         self.work(move |inner| inner.store.read(&log, after)).await
     }
@@ -230,7 +230,7 @@ impl Service {
         let logs: Vec<(Log, u64)> = logs.iter().map(|Known(capability, length)| (self.0.store.log(capability), *length)).collect();
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused("rate".into()));
+            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused(Refusal::Rate));
         }
         let (heads, gone) = self.work(move |inner| inner.store.moved(&logs)).await?;
         let expired = gone.iter().map(|log_ref| Expiry { log_ref: *log_ref, sig: self.expiry(log_ref) }).collect();
@@ -248,8 +248,7 @@ impl Service {
                 if let Some(Expired(log_ref)) = error.downcast_ref::<Expired>() {
                     Answer::Expired { sig: self.expiry(log_ref) }
                 } else {
-                    let Some(Refused(code)) = error.downcast_ref::<Refused>() else { return Err(error) };
-                    let Some(refusal) = Refusal::from_code(code) else { return Err(error) };
+                    let Some(&Refused(refusal)) = error.downcast_ref::<Refused>() else { return Err(error) };
                     let sig = self.0.store.key().sign(&refusal_message(refusal, body));
                     Answer::Refused { refusal, sig: Bytes(sig.to_bytes().to_vec()) }
                 }
@@ -260,7 +259,7 @@ impl Service {
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
-    serde_json::from_slice(body).map_err(|_| Refused("policy".into()).into())
+    serde_json::from_slice(body).map_err(|_| Refused(Refusal::Policy).into())
 }
 
 #[cfg(test)]
@@ -398,7 +397,7 @@ mod tests {
         drop(held);
         let (first, second) = tokio::join!(first, second);
         first.unwrap();
-        assert_eq!(second.unwrap_err().downcast::<Refused>().unwrap().0, "rate");
+        assert_eq!(second.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
         assert!(!service.0.store.records(&service.0.store.log(&[2; 32])).unwrap());
     }
 
@@ -423,7 +422,7 @@ mod tests {
             blocker.await.unwrap();
             drop(service.0.work.acquire().await.unwrap());
             assert!(service.0.store.records(&service.0.store.log(&[1; 32])).unwrap());
-            assert_eq!(service.append(&sources, 0, &body(2)).await.unwrap_err().downcast::<Refused>().unwrap().0, "rate");
+            assert_eq!(service.append(&sources, 0, &body(2)).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
         });
     }
 
@@ -440,7 +439,7 @@ mod tests {
             inside.await.unwrap();
             releases.push(release);
         }
-        assert_eq!(service.work(|_| Ok(())).await.unwrap_err().downcast::<Refused>().unwrap().0, "busy");
+        assert_eq!(service.work(|_| Ok(())).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Busy);
         for job in &jobs { job.abort(); }
         for job in jobs { assert!(job.await.unwrap_err().is_cancelled()); }
         assert_eq!(service.0.work.available_permits(), 0);

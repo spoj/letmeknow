@@ -116,7 +116,7 @@ fn classify_admit_commit_error(error: anyhow::Error) -> AdmitError {
         return AdmitError::Refused(format!("{error:#}"));
     }
     if let Some(refused) = error.downcast_ref::<lmk_membership::Refused>() {
-        return if matches!(refused.0.as_str(), "busy" | "rate" | "quota") {
+        return if refused.0.is_transient() {
             AdmitError::Transient(error)
         } else {
             AdmitError::Refused(format!("{error:#}"))

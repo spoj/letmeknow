@@ -681,7 +681,7 @@ async fn f23_refused_commit_appended_later_merges_and_admits_without_copied_warn
     let extra = Bytes(SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
     lie_on_alice_append.lock().unwrap().push_back(Refusal::Policy);
     let err = alice.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap_err();
-    assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(code)) if code == "policy"), "{err:#}");
+    assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(lmk_proto::membership::Refusal::Policy))), "{err:#}");
 
     // Catching up must merge the cancelled commit cleanly without `Verdict::Copied` or warnings!
     alice.caught_up(&gid.0).await.unwrap();

@@ -8,9 +8,9 @@ pub mod store;
 
 pub use chain::{Contradiction, Forged, Frontier, InvalidProof, WrongLog};
 
-#[derive(Debug, thiserror::Error)]
-#[error("the membership service refused: {0}")]
-pub struct Refused(pub String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the membership service refused: {}", .0.code())]
+pub struct Refused(pub lmk_proto::membership::Refusal);
 
 /// A log the service let go, by its reference: its entries are gone, and it cannot start again.
 #[derive(Debug, thiserror::Error)]

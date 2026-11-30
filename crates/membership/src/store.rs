@@ -5,7 +5,7 @@ use std::{fs::{self, OpenOptions}, io::Write, path::{Path, PathBuf}, sync::Mutex
 use anyhow::{Context, Result, anyhow, ensure};
 use chacha20poly1305::{XChaCha20Poly1305, aead::{Aead, KeyInit}};
 use ed25519_dalek::SigningKey;
-use lmk_proto::{Bytes, clock::now, head::{self, Head}, membership::{self, Appended, Page}};
+use lmk_proto::{Bytes, clock::now, head::{self, Head}, membership::{self, Appended, Page, Refusal}};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::{Expired, Refused};
@@ -170,12 +170,12 @@ impl Store {
     /// Appends entries to a log. A log's first entry records it, with that time as its `at`; until then the store holds
     /// nothing of it.
     pub fn append(&self, log: &Log, entries: &[Bytes]) -> Result<Appended> {
-        ensure!(membership::valid_append(entries), Refused("size".into()));
+        ensure!(membership::valid_append(entries), Refused(Refusal::Size));
         let bytes = entries.iter().map(|e| e.0.len() as u64).sum::<u64>();
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (length, mut hash) = self.state(&tx, log)?;
-        ensure!(used(&tx, &self.wal)? + bytes <= self.disk, Refused("quota".into()));
+        ensure!(used(&tx, &self.wal)? + bytes <= self.disk, Refused(Refusal::Quota));
         let end = length + entries.len() as u64;
         for (index, entry) in entries.iter().enumerate() {
             hash = head::next(&hash, &entry.0);
@@ -194,7 +194,7 @@ impl Store {
     pub fn read(&self, log: &Log, after: u64) -> Result<Page> {
         let db = self.db.lock().unwrap();
         let (length, mut hash) = self.state(&db, log)?;
-        ensure!(after <= length, Refused("policy".into()));
+        ensure!(after <= length, Refused(Refusal::Policy));
         let mut query = db.prepare_cached(READ_RECORDS)?;
         let mut rows = query.query(params![log.reference, after, membership::PAGE_ROWS as u64])?;
         let mut entries = Vec::new();
@@ -541,7 +541,7 @@ mod tests {
         store.append(&d, &[Bytes(vec![1])]).unwrap();
         let before = used(&store.db.lock().unwrap(), &store.wal).unwrap();
         store.disk = before + 99;
-        assert_eq!(store.append(&d, &[Bytes(vec![2; 100])]).unwrap_err().downcast::<Refused>().unwrap().0, "quota");
+        assert_eq!(store.append(&d, &[Bytes(vec![2; 100])]).unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Quota);
         assert_eq!(store.read(&d, 0).unwrap().head.length, 1);
         store.disk = before + 100;
         store.append(&d, &[Bytes(vec![2; 100])]).unwrap();

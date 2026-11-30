@@ -549,7 +549,7 @@ impl Inner {
                     if let Some(contradiction) = error.downcast_ref::<Contradiction>() {
                         self.contradicted(&mut self.lock(), id, contradiction, "this session");
                     }
-                    if matches!(error.downcast_ref::<Refused>(), Some(Refused(code)) if code == "policy")
+                    if matches!(error.downcast_ref::<Refused>(), Some(Refused(lmk_proto::membership::Refusal::Policy)))
                         && self.lock().log(id).is_ok_and(Log::stale)
                     {
                         let expired = Expired(id.try_into()?);

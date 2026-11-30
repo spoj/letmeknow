@@ -160,7 +160,7 @@ impl ServeClient {
             Answer::Refused { refusal, sig } => {
                 let signed = Signature::from_slice(&sig.0).is_ok_and(|sig| self.inner.key.verify_strict(&refusal_message(refusal, &body), &sig).is_ok());
                 ensure!(signed, WrongDirectory(self.inner.domain.clone()));
-                Err(Refused(refusal.code().into()).into())
+                Err(Refused(refusal).into())
             }
             Answer::Expired { sig } => {
                 let Some(log_ref) = log_ref else { bail!("an invalid membership reply") };
@@ -174,7 +174,7 @@ impl ServeClient {
     pub async fn append(&self, capability: &[u8; 32], entries: &[Vec<u8>]) -> Result<Appended> {
         ensure!((1..=membership::APPEND_ROWS).contains(&entries.len())
             && entries.iter().all(|e| !e.is_empty() && e.len() <= membership::MAX_ENTRY)
-            && entries.iter().map(Vec::len).sum::<usize>() <= membership::APPEND_BYTES, Refused("size".into()));
+            && entries.iter().map(Vec::len).sum::<usize>() <= membership::APPEND_BYTES, Refused(lmk_proto::membership::Refusal::Size));
         let sent = clock::now();
         let body = json(&Append { capability: *capability, entries: entries.iter().cloned().map(Bytes).collect() })?;
         let appended: Appended = self.request("/membership/6/append", body, Some(head::reference(self.inner.key.as_bytes(), capability))).await?;

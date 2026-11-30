@@ -80,7 +80,7 @@ impl Inner {
             match self.clients.client(&service)?.append(&capability, std::slice::from_ref(&entry)).await {
                 Ok(_) => {}
                 // A refusal that may pass keeps an entry posted before, as an earlier attempt may have landed.
-                Err(error) if prior && error.downcast_ref::<Refused>().is_some_and(|refused| matches!(refused.0.as_str(), "busy" | "rate" | "quota")) => return Err(error),
+                Err(error) if prior && error.downcast_ref::<Refused>().is_some_and(|refused| refused.0.is_transient()) => return Err(error),
                 Err(error) if error.is::<Refused>() => {
                     let mut st = self.lock();
                     let st = &mut *st;
