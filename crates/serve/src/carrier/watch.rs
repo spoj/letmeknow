@@ -6,7 +6,7 @@
 //!    the RO connection.
 //! 3. If any tag already has `head_seq > after` or `timeout_ms == 0`, caller returns immediately.
 //! 4. Otherwise caller awaits [`WatchHub::wait_any`], holding zero DB connections.
-//!    `MailboxStore::put` calls [`WatchHub::notify`] post-commit.
+//!    `CarrierService` calls [`WatchHub::notify`] post-commit inside its blocking store task.
 //! 5. Dropping [`WatchGuard`] decrements the tag's waiter refcount and prunes empty entries.
 
 use std::{
@@ -100,24 +100,23 @@ impl WatchHub {
         }
     }
 
-    /// Waits until at least one guard observes `head > after` or `deadline` expires.
+    /// Waits until at least one `(guard, after)` pair observes `head > after` or `deadline`
+    /// expires.
     ///
     /// Returns all `(tag, head)` pairs currently above their corresponding `after` threshold
     /// (empty on timeout).
     pub async fn wait_any(
-        guards: &mut [WatchGuard],
-        afters: &[u64],
+        watches: &mut [(WatchGuard, u64)],
         deadline: Instant,
     ) -> Vec<([u8; 32], u64)> {
-        debug_assert_eq!(guards.len(), afters.len());
-        if guards.is_empty() {
+        if watches.is_empty() {
             return Vec::new();
         }
         loop {
             let mut ready = Vec::new();
-            for (guard, &after) in guards.iter_mut().zip(afters.iter()) {
+            for (guard, after) in watches.iter_mut() {
                 let head = *guard.rx.borrow_and_update();
-                if head > after {
+                if head > *after {
                     ready.push((guard.tag, head));
                 }
             }
@@ -129,7 +128,10 @@ impl WatchHub {
             }
 
             let wait = async {
-                let mut futs: Vec<_> = guards.iter_mut().map(|g| Box::pin(g.rx.changed())).collect();
+                let mut futs: Vec<_> = watches
+                    .iter_mut()
+                    .map(|(g, _)| Box::pin(g.rx.changed()))
+                    .collect();
                 poll_fn(|cx| {
                     for fut in &mut futs {
                         if let Poll::Ready(res) = fut.as_mut().poll(cx) {
@@ -207,16 +209,12 @@ mod tests {
         assert_eq!(hub.active_tags(), 0);
 
         // Subscribe BEFORE notify (simulating commit between subscribe and wait_any).
-        let mut guards = vec![hub.subscribe(tag_a), hub.subscribe(tag_b)];
+        let mut watches = vec![(hub.subscribe(tag_a), 0), (hub.subscribe(tag_b), 4)];
         assert_eq!(hub.active_tags(), 2);
         hub.notify(&tag_b, 5);
 
-        let ready = WatchHub::wait_any(
-            &mut guards,
-            &[0, 4],
-            Instant::now() + Duration::from_secs(5),
-        )
-        .await;
+        let ready =
+            WatchHub::wait_any(&mut watches, Instant::now() + Duration::from_secs(5)).await;
         assert_eq!(ready, vec![(tag_b, 5)]);
 
         // Live wake while awaiting.
@@ -225,24 +223,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             hub2.notify(&tag_a, 7);
         });
-        let ready = WatchHub::wait_any(
-            &mut guards,
-            &[0, 5],
-            Instant::now() + Duration::from_secs(5),
-        )
-        .await;
+        watches[1].1 = 5;
+        let ready =
+            WatchHub::wait_any(&mut watches, Instant::now() + Duration::from_secs(5)).await;
         assert_eq!(ready, vec![(tag_a, 7)]);
 
         // Timeout returns empty.
-        let ready = WatchHub::wait_any(
-            &mut guards,
-            &[7, 5],
-            Instant::now() + Duration::from_millis(30),
-        )
-        .await;
+        watches[0].1 = 7;
+        let ready =
+            WatchHub::wait_any(&mut watches, Instant::now() + Duration::from_millis(30)).await;
         assert!(ready.is_empty());
 
-        drop(guards);
+        drop(watches);
         assert_eq!(hub.active_tags(), 0);
     }
 
