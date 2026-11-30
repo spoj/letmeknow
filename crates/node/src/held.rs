@@ -317,8 +317,8 @@ impl State {
         Ok(())
     }
 
-    /// Buffers an unopened ciphertext in SQLite subject to per-author isolated caps (`500` items / `4 MiB`).
-    /// Drops excess items cleanly so `durable_cursor` always advances.
+    /// Buffers an unopened ciphertext in SQLite subject to per-author isolated caps (`500` items / `32 MiB`).
+    /// Returns `Ok(false)` when per-author caps are full (so in-window callers apply backpressure).
     pub(crate) fn put_unopened(
         &mut self,
         gid: &[u8],
@@ -453,9 +453,11 @@ impl State {
 #[path = "held_tests.rs"]
 mod tests;
 
-#[derive(Debug)]
+type OpenedHeld = Option<(Vec<u8>, u64)>;
+
+#[derive(Debug, PartialEq, Eq)]
 enum TakeResult {
-    Opened(#[allow(dead_code)] Option<(Vec<u8>, u64)>),
+    Done,
     /// Valid in-window message could neither be opened (receive bucket exhausted) nor buffered (`put_unopened` full);
     /// caller must NOT advance `durable_cursor` past this item.
     Backpressure,
@@ -464,7 +466,7 @@ enum TakeResult {
 impl Inner {
     /// Takes held ciphertexts pulled from an S&F dropbox: opens what is in order, buffers out-of-window blobs in SQLite
     /// under per-author caps, and delivers what is ready.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn take(&self, st: &mut State, gid: &[u8], ciphertexts: Vec<Vec<u8>>) -> Result<()> {
         for ciphertext in ciphertexts {
             let _ = self.take_one_checked(st, gid, ciphertext)?;
@@ -477,45 +479,43 @@ impl Inner {
     /// Takes a single held ciphertext pulled from a carrier page; returns `Ok(true)` iff local receive-bucket
     /// backpressure prevented buffering a valid in-window message (so `durable_cursor` must not advance past it).
     pub(crate) fn take_from_carrier(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<bool> {
-        let backpressure = matches!(self.take_one_checked(st, gid, ciphertext)?, TakeResult::Backpressure);
+        let (status, _opened) = self.take_one_checked(st, gid, ciphertext)?;
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
-        Ok(backpressure)
+        Ok(status == TakeResult::Backpressure)
     }
 
     #[cfg(test)]
     fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
-        match self.take_one_checked(st, gid, ciphertext)? {
-            TakeResult::Opened(v) => Ok(v),
-            TakeResult::Backpressure => Ok(None),
-        }
+        let (status, opened) = self.take_one_checked(st, gid, ciphertext)?;
+        Ok(if status == TakeResult::Done { opened } else { None })
     }
 
     /// Takes one ciphertext with O(1) pre-crypto filtering, per-`(author, joined, epoch)` quotas, post-send joiner
     /// entitlement guard, and Rule 2 wipe re-ack detection. Invalid payloads drop immediately with 0 ms cooldown.
-    fn take_one_checked(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<TakeResult> {
+    fn take_one_checked(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<(TakeResult, OpenedHeld)> {
         let now = st.tick();
         let me = st.me().to_vec();
         if ciphertext.len() > MAX_MESSAGE {
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         }
         let hash: [u8; 32] = Sha256::digest(&ciphertext).into();
         let already_seen = st.group(gid)?.seen.contains(&hash);
         // O(1) pre-crypto framing & AAD inspection BEFORE SHA-256 / Ed25519 signature verification.
         let Ok((unverified_ref, sealed_epoch)) = core::claim_unverified(&ciphertext) else {
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         };
         let (current, is_kept, reack_candidate, flood_capped) = {
             let g = st.group(gid)?;
             let current = g.mls.epoch();
             if sealed_epoch > current || sealed_epoch + 1 < current {
-                return Ok(TakeResult::Opened(None));
+                return Ok((TakeResult::Done, None));
             }
             let Some(author) = g.author(&unverified_ref.key.0, unverified_ref.joined) else {
-                return Ok(TakeResult::Opened(None));
+                return Ok((TakeResult::Done, None));
             };
             if unverified_ref.seq <= author.baseline || (author.ended && unverified_ref.seq > author.cut) {
-                return Ok(TakeResult::Opened(None));
+                return Ok((TakeResult::Done, None));
             }
             let newer = author.sealed.get(&unverified_ref.seq).is_some_and(|s| sealed_epoch > *s)
                 || (!author.ended
@@ -532,11 +532,11 @@ impl Inner {
                 if reack && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
                     (current, false, true, false)
                 } else {
-                    return Ok(TakeResult::Opened(None));
+                    return Ok((TakeResult::Done, None));
                 }
             } else if !(newer || wanted) {
                 if !reack {
-                    return Ok(TakeResult::Opened(None));
+                    return Ok((TakeResult::Done, None));
                 }
                 (current, false, true, false)
             } else {
@@ -553,13 +553,13 @@ impl Inner {
             }
         };
         if flood_capped {
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         }
 
         // Verify author Ed25519 SEALING signature (0 ms cooldown on invalid sig; NEVER charges per-author quota on
         // unverified AAD so forged blobs cannot burn an honest member's quota).
         let Ok(claim) = core::claim(gid, &ciphertext) else {
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         };
 
         if reack_candidate {
@@ -568,13 +568,13 @@ impl Inner {
             if now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
                 st.mark_summary_reack(gid, now)?;
             }
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         }
 
         // Post-send joiner entitlement guard (verified signature): never display pre-join resealings.
         if claim.epoch < st.group(gid)?.rec.since {
             st.group_mut(gid)?.before(&claim.key.0, claim.joined, claim.seq);
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         }
 
         let (lowest, waiting, newer) = {
@@ -607,15 +607,15 @@ impl Inner {
         if !taken {
             if st.put_unopened(gid, claim.key, claim.joined, claim.seq, claim.sealed, ciphertext)? {
                 remember(&mut st.group_mut(gid)?.seen, hash);
-                return Ok(TakeResult::Opened(None));
+                return Ok((TakeResult::Done, None));
             }
             if in_window {
-                return Ok(TakeResult::Backpressure);
+                return Ok((TakeResult::Backpressure, None));
             }
-            return Ok(TakeResult::Opened(None));
+            return Ok((TakeResult::Done, None));
         }
         remember(&mut st.group_mut(gid)?.seen, hash);
-        Ok(TakeResult::Opened(self.open_one(st, gid, ciphertext)?))
+        Ok((TakeResult::Done, self.open_one(st, gid, ciphertext)?))
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts that are now in order within the window, each once its

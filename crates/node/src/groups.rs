@@ -271,3 +271,57 @@ impl Inner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Node, test_support::TestNet};
+    use lmk_core::provider::SqliteProvider;
+    use serde_json::json;
+
+    /// F48: if SQLite fails mid-`forget()` (even on the very last write after prefix deletes and `mls.delete`),
+    /// the savepoint rolls back every mutation, preserves in-memory group state, and keeps restart reload intact.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn f48_forget_rolls_back_savepoint_and_preserves_group_on_sqlite_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node.db");
+        let net = TestNet::new();
+        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let gid = node.create(net.settings()).unwrap();
+        let msg_id = node.send(&gid.0, &json!({ "type": "message", "content": "persist-across-rollback" }), None).await.unwrap();
+
+        // Inject a trigger on `lmk` (the `SqliteProvider` KV table) that aborts the final `put(b"node/groups", ...)`
+        // write inside `forget()` after all prefix deletes and `mls.delete()` have already executed.
+        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_node_groups_write
+                 BEFORE INSERT ON lmk
+                 WHEN NEW.key = X'6e6f64652f67726f757073'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected forget failure');
+                 END;",
+            )
+            .unwrap();
+
+        {
+            let mut st = node.inner.lock();
+            let err = node.inner.forget(&mut st, &gid.0).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("injected forget failure"),
+                "expected injected SQLite failure, got: {err:#}"
+            );
+            assert!(st.groups.contains_key(&gid.0), "in-memory group must be restored on savepoint rollback");
+            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "message record must survive rollback");
+        }
+
+        trigger_conn.execute_batch("DROP TRIGGER fail_node_groups_write;").unwrap();
+        drop(trigger_conn);
+        node.shutdown().await.unwrap();
+
+        // Reopen from disk to prove zero partial deletes were committed.
+        let (reopened, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        assert!(reopened.groups().contains(&gid), "group must reload cleanly after rollback");
+        assert!(reopened.message(&gid.0, &msg_id.0).unwrap().is_some(), "message must reload cleanly after rollback");
+        reopened.shutdown().await.unwrap();
+    }
+}

@@ -707,7 +707,7 @@ impl State {
     /// Ingests a `SF_KIND_SUMMARY` payload with pre-deser caps, monotonic pre-verify fast-reject, Ed25519 signature
     /// check, post-verify `20/min` per-sender rate limit, and single-slot SQLite overwrite.
     /// Rule 3: NEVER sets `g.summary_dirty`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn ingest_summary(&mut self, gid: &[u8], pulled_epoch: u64, signed: Signed) -> Result<bool> {
         if signed.body.0.len() > MAX_SUMMARY_BODY || signed.sig.0.len() != 64 {
             return Ok(false);
@@ -794,7 +794,7 @@ impl State {
     }
 
     /// Ingests an `SF_KIND_INTRO` payload, verifying size, membership, version, per-member rate limit, and signature.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn ingest_intro(&mut self, gid: &[u8], signed: Signed) -> Result<bool> {
         if signed.body.0.len() + signed.sig.0.len() > SIGNED_INTRO || signed.sig.0.len() != 64 {
             return Ok(false);

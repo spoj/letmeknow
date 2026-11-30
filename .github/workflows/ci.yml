@@ -50,3 +50,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: python -u test/e2e_socks5.py
         timeout-minutes: 15
+      - if: runner.os == 'Linux'
+        run: python -u test/e2e_ssrf.py
+        timeout-minutes: 15
