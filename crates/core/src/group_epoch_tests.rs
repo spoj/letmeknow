@@ -550,6 +550,7 @@ fn unsupported_welcome_authority_rolls_back_consumption() {
     let kp = key_package_in(&a.provider, &package).unwrap();
     let bundle = group.mls.commit_builder().propose_adds([kp])
         .propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap()
+        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(&a.provider, &cut).unwrap()))))
         .load_psks(a.provider.storage()).unwrap().build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true).unwrap()
         .stage_commit(&a.provider).unwrap();
     let (commit, welcome, _) = bundle.into_messages();

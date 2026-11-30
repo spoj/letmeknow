@@ -752,6 +752,7 @@ fn another_protocol_is_refused_at_join() {
         .propose_group_context_extensions(context_extensions(&future).unwrap())
         .unwrap()
         .propose_adds([kp])
+        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(&a.provider, &cut).unwrap()))))
         .load_psks(a.provider.storage())
         .unwrap()
         .build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true)
@@ -1157,7 +1158,8 @@ fn a_credential_that_names_another_key_is_refused() {
         .commit_builder()
         .force_self_update(true)
         .leaf_node_parameters(LeafNodeParameters::builder().with_credential_with_key(forged).build())
-        .propose_adds(vec![key_package_in(&m.provider, &package).unwrap()]);
+        .propose_adds(vec![key_package_in(&m.provider, &package).unwrap()])
+        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(&m.provider, &cut).unwrap()))));
     let bundle = bundle.load_psks(m.provider.storage()).unwrap().build(m.provider.rand(), m.provider.crypto(), &m.session.signer, |_| true).unwrap();
     let (commit, welcome, _) = bundle.stage_commit(&m.provider).unwrap().into_messages();
     let entry = entry_of(&m.session.signer, commit.to_bytes().unwrap());
@@ -1225,10 +1227,28 @@ fn a_joiner_refuses_a_group_with_an_unproven_leaf_or_invalid_settings() {
     let b_key = w.m[1].session.key().to_vec();
     let a = &mut w.m[0];
     let bad = Leaf { device: Some(Device::sign(&device(0), &b_key)) };
-    a.session.set_leaf(&a.provider, bad).unwrap();
-    a.group = Some(Group::create(&a.provider, &a.session, &settings()).unwrap());
+    a.session.set_leaf(&a.provider, bad.clone()).unwrap();
+    // Group::create itself refuses an uncertified creator leaf (F46).
+    assert!(Group::create(&a.provider, &a.session, &settings()).is_err());
+    // Even if a malicious creator builds the group past Group::create, the joiner still refuses it.
+    let s = Settings { admins: vec![Bytes(a.session.key().to_vec())], ..settings() };
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .capabilities(capabilities())
+        .with_group_context_extensions(context_extensions(&s).unwrap())
+        .with_leaf_node_extensions(leaf_extensions(&bad).unwrap())
+        .unwrap()
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(1)
+        .lifetime(creator_lifetime())
+        .build();
+    let id = GroupId::from_slice(&crate::random::<16>());
+    let mls = MlsGroup::new_with_group_id(&a.provider, &a.session.signer, &config, id, a.session.with_key()).unwrap();
+    let cut = vec![Cut { key: Bytes(a.session.key().to_vec()), ..Cut::default() }];
+    a.group = Some(Group { state: State { cut: cut.clone(), ..State::default() }, mls });
+    a.group.as_ref().unwrap().save(&a.provider).unwrap();
     let package = w.key_package(1);
-    let cut = w.m[0].cut();
     let commit = w.m[0].commit(Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
     let (inner, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
     assert!(join_error(&w.m[1], &inner, &admission, &package).contains("device did not certify"));
@@ -1606,9 +1626,27 @@ fn admins_and_admitted_devices_are_keys_in_one_form() {
 
     let mut w = World::new(&["A", "B"]);
     let a = &mut w.m[0];
-    a.group = Some(Group::create(&a.provider, &a.session, &Settings { admitted: vec![uncompressed], ..settings() }).unwrap());
+    // Group::create itself refuses an invalid key in `settings.admitted` (F46).
+    assert!(Group::create(&a.provider, &a.session, &Settings { admitted: vec![uncompressed.clone()], ..settings() }).is_err());
+    // Even if a malicious creator bypasses Group::create, the joiner still refuses invalid keys in settings.
+    let s = Settings { admins: vec![Bytes(a.session.key().to_vec())], admitted: vec![uncompressed], ..settings() };
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .capabilities(capabilities())
+        .with_group_context_extensions(context_extensions(&s).unwrap())
+        .with_leaf_node_extensions(leaf_extensions(&a.session.leaf).unwrap())
+        .unwrap()
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(1)
+        .lifetime(creator_lifetime())
+        .build();
+    let id = GroupId::from_slice(&crate::random::<16>());
+    let mls = MlsGroup::new_with_group_id(&a.provider, &a.session.signer, &config, id, a.session.with_key()).unwrap();
+    let cut = vec![Cut { key: Bytes(a.session.key().to_vec()), ..Cut::default() }];
+    a.group = Some(Group { state: State { cut: cut.clone(), ..State::default() }, mls });
+    a.group.as_ref().unwrap().save(&a.provider).unwrap();
     let package = w.key_package(1);
-    let cut = w.m[0].cut();
     let commit = w.m[0].commit(Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
     let (inner, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
     assert!(join_error(&w.m[1], &inner, &admission, &package).contains("neither Ed25519 nor compressed P-256"));
@@ -1754,4 +1792,402 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     assert_eq!(read[0][0].0, Verdict::Commit { removes: false, carrier_changed: false });
     assert_eq!(read[1][0].0, Verdict::Commit { removes: false, carrier_changed: false });
     w.agree(&[0, 1]);
+}
+
+/// F19: `rules()` rejects `Add + ResumptionPsk(Application)` and foreign external PSKs for both creator and joiners.
+#[test]
+fn f19_resumption_psk_and_foreign_psk_rejected_for_creator_and_joiner() {
+    use openmls::schedule::psk::{ResumptionPsk, ResumptionPskUsage};
+
+    let mut w = World::new(&["A", "B", "C"]);
+    // Found at epoch 0 -> epoch 1 so creator A holds epoch 0's resumption PSK while joiner B has none.
+    w.found(0, &[1]);
+    assert_eq!(w.m[0].g().epoch(), 1);
+    assert_eq!(w.m[1].g().epoch(), 1);
+
+    // 1. Creator A builds `Add(C) + ResumptionPsk(Application, epoch 0)` past `Group::commit`.
+    let kp_c = w.key_package(2);
+    let aad = Aad { invite: Some(invite()), ..Aad::default() };
+    let gid = GroupId::from_slice(w.m[0].g().id());
+    let res_psk = PreSharedKeyId::new(
+        CIPHERSUITE,
+        w.m[0].provider.rand(),
+        Psk::Resumption(ResumptionPsk::new(
+            ResumptionPskUsage::Application,
+            gid,
+            GroupEpoch::from(0),
+        )),
+    )
+    .unwrap();
+    let kp_in = key_package_in(&w.m[0].provider, &kp_c).unwrap();
+    let wire = unruled(&mut w.m[0], aad.clone(), |b| {
+        b.propose_adds([kp_in])
+            .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(res_psk))))
+    });
+    // Creator's `rules()` directly rejects the staged ResumptionPsk commit.
+    let a = w.m[0].g();
+    let err = rules(&a.mls, a.mls.pending_commit().unwrap(), a.mls.own_leaf_index(), &aad, &a.state.cut)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unexpected PSK proposal"), "{err}");
+
+    // Both creator A and joiner B skip the forged commit (no creator-vs-joiner fork).
+    w.post(wire);
+    let read = w.read(&[0, 1]);
+    assert!(
+        matches!(&read[0][0].0, Verdict::Skipped { reason } if reason.contains("unexpected PSK proposal")),
+        "creator should skip via rules(): {:?}",
+        read[0][0].0
+    );
+    assert!(
+        matches!(&read[1][0].0, Verdict::Skipped { .. }),
+        "joiner should also skip: {:?}",
+        read[1][0].0
+    );
+    w.agree(&[0, 1]);
+
+    // 2. Even if both creator A and joiner B hold a foreign External PSK in storage, `rules()` rejects it on BOTH.
+    let foreign_psk = PreSharedKeyId::new(
+        CIPHERSUITE,
+        w.m[0].provider.rand(),
+        Psk::External(ExternalPsk::new(b"not cut psk".to_vec())),
+    )
+    .unwrap();
+    foreign_psk.store(&w.m[0].provider, &[0x42; 32]).unwrap();
+    foreign_psk.store(&w.m[1].provider, &[0x42; 32]).unwrap();
+    let kp_c2 = w.key_package(2);
+    let kp_in2 = key_package_in(&w.m[0].provider, &kp_c2).unwrap();
+    let wire2 = unruled(&mut w.m[0], aad, |b| {
+        b.propose_adds([kp_in2])
+            .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(foreign_psk))))
+    });
+    w.post(wire2);
+    let read2 = w.read(&[0, 1]);
+    assert!(
+        matches!(&read2[0][0].0, Verdict::Skipped { reason } if reason.contains("unexpected PSK proposal")),
+        "creator should reject foreign external PSK: {:?}",
+        read2[0][0].0
+    );
+    assert!(
+        matches!(&read2[1][0].0, Verdict::Skipped { reason } if reason.contains("unexpected PSK proposal")),
+        "joiner should reject foreign external PSK via rules(): {:?}",
+        read2[1][0].0
+    );
+    w.agree(&[0, 1]);
+}
+
+/// F20: `Group::join()` rejects 0-PSK Welcomes and forged/unsorted/future-joined `Cut` entries in `admission.cut`.
+#[test]
+fn f20_join_rejects_zero_psk_welcome_and_forged_cuts() {
+    // 1. 0-PSK Welcome carrying an unsigned forged Cut is rejected and rolls back KeyPackage consumption.
+    let mut w = World::new(&["A", "B"]);
+    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings()).unwrap());
+    let package = w.key_package(1);
+    let kp = key_package_in(&w.m[0].provider, &package).unwrap();
+    let a_key = Bytes(w.m[0].session.key().to_vec());
+    let forged_cut = vec![Cut {
+        key: a_key.clone(),
+        joined: 0,
+        seq: 999_999,
+        id: Bytes(vec![1; 32]),
+        epoch: 0,
+        sealed: 0,
+        digest: Bytes(vec![2; 32]),
+        sig: Bytes(vec![0; 64]),
+    }];
+    let a = &mut w.m[0];
+    let g = a.group.as_mut().unwrap();
+    g.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), ..Aad::default() }).unwrap());
+    let bundle = g
+        .mls
+        .commit_builder()
+        .consume_proposal_store(false)
+        .propose_adds([kp])
+        .load_psks(a.provider.storage())
+        .unwrap()
+        .build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true)
+        .unwrap()
+        .stage_commit(&a.provider)
+        .unwrap();
+    let (commit, welcome, _) = bundle.into_messages();
+    let entry = entry_of(&a.session.signer, commit.to_bytes().unwrap());
+    let welcome = welcome.unwrap().to_bytes().unwrap();
+    let sig = a.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&forged_cut).unwrap(), &welcome)).unwrap();
+    let admission = Admission { welcome, cut: forged_cut.clone(), sig };
+    let before = w.m[1].provider.rows();
+    let err = join_error(&w.m[1], &entry, &admission, &package);
+    assert!(err.contains("Welcome does not bind the cut PSK"), "{err}");
+    assert_eq!(w.m[1].provider.rows(), before, "failed join must roll back KeyPackage consumption");
+
+    // Helper: build a 1-PSK (`CUT_PSK`) Welcome bound to an arbitrary `ended` cut vector.
+    let build_with_cut = |ended: Vec<Cut>| -> (Member, Vec<u8>, Admission, Vec<u8>) {
+        let mut w = World::new(&["A", "B"]);
+        w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings()).unwrap());
+        let package = w.key_package(1);
+        let kp = key_package_in(&w.m[0].provider, &package).unwrap();
+        let a = &mut w.m[0];
+        let g = a.group.as_mut().unwrap();
+        g.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), ..Aad::default() }).unwrap());
+        let psk = bind(&a.provider, &ended).unwrap();
+        let bundle = g
+            .mls
+            .commit_builder()
+            .consume_proposal_store(false)
+            .propose_adds([kp])
+            .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(psk))))
+            .load_psks(a.provider.storage())
+            .unwrap()
+            .build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true)
+            .unwrap()
+            .stage_commit(&a.provider)
+            .unwrap();
+        let (commit, welcome, _) = bundle.into_messages();
+        let entry = entry_of(&a.session.signer, commit.to_bytes().unwrap());
+        let welcome = welcome.unwrap().to_bytes().unwrap();
+        let sig = a.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&ended).unwrap(), &welcome)).unwrap();
+        let admission = Admission { welcome, cut: ended, sig };
+        (w.m.pop().unwrap(), entry, admission, package)
+    };
+
+    // 2. 1-PSK Welcome bound to unsigned non-zero-seq Cut is rejected.
+    let (b, entry, admission, package) = build_with_cut(forged_cut);
+    let err = join_error(&b, &entry, &admission, &package);
+    assert!(err.contains("not well-formed"), "{err}");
+
+    // 3. 1-PSK Welcome bound to duplicate / unsorted Cut keys is rejected.
+    let c0 = Cut { key: Bytes(vec![2; 32]), joined: 0, ..Cut::default() };
+    let c1 = Cut { key: Bytes(vec![1; 32]), joined: 0, ..Cut::default() };
+    for bad_order in [vec![c0.clone(), c1], vec![c0.clone(), c0]] {
+        let (b, entry, admission, package) = build_with_cut(bad_order);
+        let err = join_error(&b, &entry, &admission, &package);
+        assert!(err.contains("does not name each member once, in order"), "{err}");
+    }
+
+    // 4. 1-PSK Welcome bound to a Cut entry with `joined > epoch` is rejected.
+    let future_joined = vec![Cut { key: a_key.clone(), joined: 2, ..Cut::default() }];
+    let (b, entry, admission, package) = build_with_cut(future_joined);
+    let err = join_error(&b, &entry, &admission, &package);
+    assert!(err.contains("past the group's"), "{err}");
+
+    // 5. 1-PSK Welcome bound to a non-canonical seq-0 Cut (trailing sig) is rejected.
+    let bad_zero = vec![Cut { key: a_key, joined: 0, seq: 0, sig: Bytes(vec![9; 64]), ..Cut::default() }];
+    let (b, entry, admission, package) = build_with_cut(bad_zero);
+    let err = join_error(&b, &entry, &admission, &package);
+    assert!(err.contains("not well-formed"), "{err}");
+}
+
+/// F21: `Group::join()` rejects a commit with `epoch = u64::MAX` cleanly without integer overflow/panic.
+#[test]
+fn f21_join_rejects_u64_max_commit_epoch_without_overflow() {
+    let mut w = World::new(&["A", "B"]);
+    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings()).unwrap());
+    let package = w.key_package(1);
+    let cut = w.m[0].cut();
+    let commit = w.m[0].commit(Change { cut, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
+    let inner = w.m[0].open_inner(&commit.entry);
+    let admission = commit.admission.unwrap();
+
+    // Patch the TLS PrivateMessage epoch field (after 2B version + 2B wire_format + 1B gid_len + 16B gid = offset 21..29).
+    let Entry { mut commit, sig } = Entry::parse(&inner).unwrap();
+    assert_eq!(&commit[21..29], &0u64.to_be_bytes());
+    commit[21..29].copy_from_slice(&u64::MAX.to_be_bytes());
+    let MlsMessageBodyIn::PrivateMessage(parsed) = parse::<MlsMessageIn>(&commit).unwrap().extract() else { panic!() };
+    assert_eq!(parsed.epoch().as_u64(), u64::MAX);
+    let patched_entry = Entry { commit, sig }.encode();
+
+    let before = w.m[1].provider.rows();
+    let err = join_error(&w.m[1], &patched_entry, &admission, &package);
+    assert!(err.contains("another group or epoch"), "{err}");
+    assert_eq!(w.m[1].provider.rows(), before, "failed join must roll back KeyPackage consumption");
+}
+
+/// F22: `Group::cancel()` and invalid-posted cleanup in `Group::judge()` roll back atomically on `lmk` save failure.
+#[test]
+fn f22_cancel_and_judge_invalid_posted_are_atomic_on_save_failure() {
+    let dir = std::env::temp_dir().join(format!("lmk-f22-atomic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.db");
+
+    let mut a = Member::new(SqliteProvider::open(&path).unwrap(), "A");
+    a.group = Some(Group::create(&a.provider, &a.session, &settings()).unwrap());
+    let id = a.g().id().to_vec();
+    let cut = a.cut();
+    let pending = a.commit(Change { cut, ..Change::default() });
+    assert!(a.g().posted().is_some() && a.g().mls.pending_commit().is_some());
+
+    // Fail writes to our `lmk` table AFTER OpenMLS writes `clear_pending_commit()` to `openmls_group_data`.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("CREATE TRIGGER fail_lmk BEFORE INSERT ON lmk BEGIN SELECT RAISE(ABORT, 'simulated lmk failure'); END;").unwrap();
+
+    // 1. Group::cancel() fails atomically: neither memory nor SQLite loses `pending_commit`.
+    assert!(a.group.as_mut().unwrap().cancel(&a.provider).is_err());
+    other.execute_batch("DROP TRIGGER fail_lmk;").unwrap();
+    assert!(a.g().posted().is_some());
+    assert!(a.g().mls.pending_commit().is_some());
+    let reloaded = Group::load(&a.provider, &id).unwrap();
+    assert!(reloaded.posted().is_some());
+    assert!(reloaded.mls.pending_commit().is_some());
+
+    // 2. Group::judge() invalid-posted cleanup fails atomically on `lmk` save error.
+    a.g().state.aad = Aad { invite: Some(invite()), ..Aad::default() }; // makes `rules()` reject the update commit
+    a.group.as_ref().unwrap().save(&a.provider).unwrap();
+    other.execute_batch("CREATE TRIGGER fail_lmk BEFORE INSERT ON lmk BEGIN SELECT RAISE(ABORT, 'simulated lmk failure'); END;").unwrap();
+    assert!(a.group.as_mut().unwrap().judge(&a.provider, &pending.entry).is_err());
+    other.execute_batch("DROP TRIGGER fail_lmk;").unwrap();
+    assert!(a.g().posted().is_some());
+    assert!(a.g().mls.pending_commit().is_some());
+    let reloaded = Group::load(&a.provider, &id).unwrap();
+    assert!(reloaded.posted().is_some());
+    assert!(reloaded.mls.pending_commit().is_some());
+
+    drop((other, a));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F23: A commit cancelled after a membership service returns `Refused` and then appended anyway merges cleanly
+/// (retaining update-path secrets and Add admission) instead of triggering `Verdict::Copied`, while genuine copied
+/// state still returns `Verdict::Copied`.
+#[test]
+fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
+    // 1. Update commit (with update path) cancelled, followed by a second commit + reload, then C1 appended anyway.
+    let mut w = World::new(&["A", "B", "C"]);
+    w.found(0, &[1]);
+    let epoch0 = w.m[0].g().epoch();
+
+    let cut = w.m[0].cut();
+    let c1 = w.m[0].commit(Change { cut: cut.clone(), ..Change::default() });
+    w.m[0].cancel();
+    assert!(w.m[0].g().posted().is_none());
+    assert!(w.m[0].g().mls.pending_commit().is_none());
+
+    // A stages a second commit C2 in the same epoch and reloads from SQLite.
+    let _c2 = w.m[0].commit(Change { cut, ..Change::default() });
+    let id = w.m[0].g().id().to_vec();
+    w.m[0].group = Some(Group::load(&w.m[0].provider, &id).unwrap());
+
+    // Untrusted membership service appends the supposedly refused C1 anyway.
+    w.post(c1.entry);
+    let read = w.read(&[0, 1]);
+    assert_eq!(read[0][0].0, Verdict::Commit { removes: false, carrier_changed: false });
+    assert!(matches!(applied(&read[0][0]), Applied { own: true, updated: true, .. }));
+    assert!(matches!(applied(&read[1][0]), Applied { own: false, updated: true, .. }));
+    assert_eq!(w.m[0].g().epoch(), epoch0 + 1);
+    assert!(w.m[0].g().posted().is_none());
+    assert!(w.m[0].g().state.cancelled.is_empty(), "cancelled commits are cleared once epoch advances");
+    w.agree(&[0, 1]);
+
+    // Both A and B can seal and open messages in the new epoch (proving A kept C1's update-path secrets).
+    let from_a = w.m[0].send("after refused update");
+    let from_b = w.m[1].send("reply from b");
+    assert_eq!(text(&w.m[1].open(&from_a).unwrap()), "after refused update");
+    assert_eq!(text(&w.m[0].open(&from_b).unwrap()), "reply from b");
+
+    // 2. Cancelled Add commit appended later merges cleanly AND returns its Admission so the joiner can join.
+    let kp_c = w.key_package(2);
+    let cut = w.m[0].cut();
+    let add_c = w.m[0].commit(Change { cut, add: vec![kp_c.clone()], invite: Some(invite()), ..Change::default() });
+    let inner = w.m[0].open_inner(&add_c.entry);
+    w.m[0].cancel();
+    let pos = w.post(add_c.entry);
+    let read = w.read(&[0, 1]);
+    assert_eq!(read[0][0].0, Verdict::Commit { removes: false, carrier_changed: false });
+    let app = applied(&read[0][0]);
+    assert!(app.own);
+    let admission = app.admission.clone().expect("cancelled Add retains Admission");
+    w.m[2].join(&inner, &admission, pos, &kp_c);
+    w.agree(&[0, 1, 2]);
+
+    // 3. Genuine copied/stolen state STILL returns `Verdict::Copied`, even if A has its own cancelled commit.
+    let mut stolen = w.m[0].copy();
+    let cut = w.m[0].cut();
+    let _own_cancelled = w.m[0].commit(Change { cut, ..Change::default() });
+    w.m[0].cancel();
+    let cut = stolen.cut();
+    let from_stolen = stolen.commit(Change { cut, ..Change::default() });
+    w.post(from_stolen.entry);
+    let a = &mut w.m[0];
+    let verdict = a.group.as_mut().unwrap().judge(&a.provider, w.log.last().unwrap()).unwrap();
+    assert_eq!(verdict, Verdict::Copied);
+}
+
+/// F46: `Group::create()` validates `settings.admitted` and `session.leaf.device`, and `Group::join()` requires non-empty `settings.admins`.
+#[test]
+fn f46_create_validates_admitted_and_device_and_join_requires_admins() {
+    let mut w = World::new(&["A", "B"]);
+
+    // 1. Group::create rejects invalid keys in `settings.admitted`.
+    for bad_key in [Bytes(vec![1; 10]), Bytes(vec![4; 65]), Bytes(vec![0; 33])] {
+        let err = Group::create(
+            &w.m[0].provider,
+            &w.m[0].session,
+            &Settings { admitted: vec![bad_key], ..settings() },
+        )
+        .err()
+        .expect("invalid admitted key rejected")
+        .to_string();
+        assert!(err.contains("neither Ed25519 nor compressed P-256"), "{err}");
+    }
+
+    // 2. Group::create rejects invalid or uncertified `session.leaf.device`.
+    let other_key = w.m[1].session.key().to_vec();
+    for bad_device in [
+        Device::sign(&device(0), &other_key), // certifies another session
+        Device { algorithm: "ed25519".into(), key: key_of(&device(0)), sig: Bytes(vec![0; 64]) }, // bad sig
+        Device { algorithm: "rsa".into(), key: Bytes(vec![1; 32]), sig: Bytes(vec![2; 64]) }, // unknown alg
+    ] {
+        let a = &mut w.m[0];
+        a.session.set_leaf(&a.provider, Leaf { device: Some(bad_device) }).unwrap();
+        let err = Group::create(&a.provider, &a.session, &settings())
+            .err()
+            .expect("invalid creator device rejected")
+            .to_string();
+        assert!(err.contains("device did not certify"), "{err}");
+    }
+
+    // 3. Group::join rejects a Welcome whose `settings.admins` is empty.
+    w.m[0].on(Some(&device(0)));
+    let a = &mut w.m[0];
+    let adminless = Settings { admins: vec![], ..settings() };
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .capabilities(capabilities())
+        .with_group_context_extensions(context_extensions(&adminless).unwrap())
+        .with_leaf_node_extensions(leaf_extensions(&a.session.leaf).unwrap())
+        .unwrap()
+        .use_ratchet_tree_extension(true)
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(1)
+        .lifetime(creator_lifetime())
+        .build();
+    let id = GroupId::from_slice(&crate::random::<16>());
+    let mls = MlsGroup::new_with_group_id(&a.provider, &a.session.signer, &config, id, a.session.with_key()).unwrap();
+    let cut = vec![Cut { key: Bytes(a.session.key().to_vec()), ..Cut::default() }];
+    a.group = Some(Group { state: State { cut: cut.clone(), ..State::default() }, mls });
+    a.group.as_ref().unwrap().save(&a.provider).unwrap();
+    let package = w.key_package(1);
+    let kp = key_package_in(&w.m[0].provider, &package).unwrap();
+    let a = &mut w.m[0];
+    let g = a.group.as_mut().unwrap();
+    g.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), ..Aad::default() }).unwrap());
+    let psk = bind(&a.provider, &cut).unwrap();
+    let bundle = g
+        .mls
+        .commit_builder()
+        .consume_proposal_store(false)
+        .propose_adds([kp])
+        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(psk))))
+        .load_psks(a.provider.storage())
+        .unwrap()
+        .build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true)
+        .unwrap()
+        .stage_commit(&a.provider)
+        .unwrap();
+    let (commit, welcome, _) = bundle.into_messages();
+    let entry = entry_of(&a.session.signer, commit.to_bytes().unwrap());
+    let welcome = welcome.unwrap().to_bytes().unwrap();
+    let sig = a.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&cut).unwrap(), &welcome)).unwrap();
+    let admission = Admission { welcome, cut, sig };
+    let err = join_error(&w.m[1], &entry, &admission, &package);
+    assert!(err.contains("no admin"), "{err}");
 }
