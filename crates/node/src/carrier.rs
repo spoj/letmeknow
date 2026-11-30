@@ -4540,29 +4540,34 @@ mod tests {
         alice.caught_up(&gid.0).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
 
-        // Stop Bob's background tasks so Bob does NOT pull Alice's message before EvictPull.
-        stop_node_tasks(&bob).await;
-        bob.inner.carrier.shutdown.store(false, Ordering::SeqCst);
-
-        // Alice sends a message ONLY to `url2` (fail `url1` PUT once).
-        c1.fail_puts.store(10, Ordering::SeqCst);
-        let before_c2 = c2.inner.item_count();
-        let msg_id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "only-on-url2" }), None).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while c2.inner.item_count() <= before_c2 {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        c1.fail_puts.store(0, Ordering::SeqCst);
-        // Stop Alice's watcher too so only Bob's explicit `run_evict_pull` calls increment pull_count.
+        // Stop both nodes' background tasks so neither can commit another epoch or pull Alice's
+        // message before EvictPull, then sync both directly against the membership log so they
+        // share the exact same epoch.
         stop_node_tasks(&alice).await;
-
-        // Reset counters and make `url2` fail 1 pull transiently during EvictPull!
-        c1.pull_count.store(0, Ordering::SeqCst);
-        c2.pull_count.store(0, Ordering::SeqCst);
-        c2.fail_pulls.store(1, Ordering::SeqCst);
+        stop_node_tasks(&bob).await;
+        for node in [&alice, &bob] {
+            loop {
+                node.read_group(&gid.0).await.unwrap();
+                let mut st = node.inner.lock();
+                let before = st.group(&gid.0).unwrap().mls.epoch();
+                node.inner.advance(&mut st, &gid.0).unwrap();
+                let after = st.group(&gid.0).unwrap().mls.epoch();
+                if after == before {
+                    if !st.at_head(&gid.0) {
+                        // Unblock an EvictPull gate on an earlier epoch (e-1 / e) now that background tasks are stopped.
+                        let g = st.group_mut(&gid.0).unwrap();
+                        g.evict_pulled.insert(before.saturating_sub(1));
+                        g.evict_pulled.insert(before);
+                        node.inner.advance(&mut st, &gid.0).unwrap();
+                        if st.group(&gid.0).unwrap().mls.epoch() > before {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        bob.inner.carrier.shutdown.store(false, Ordering::SeqCst);
 
         let (ep, ec, pos) = {
             let st = bob.inner.lock();
@@ -4570,6 +4575,26 @@ mod tests {
             let ep = g.mls.epoch();
             (ep, g.epochs[&ep].clone(), g.rec.position + 1)
         };
+
+        // Alice seals a message at the shared epoch and publishes it ONLY to `url2` (never `url1`).
+        let (msg_id, ct) = {
+            let mut st = alice.inner.lock();
+            let msg_id = alice
+                .inner
+                .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "only-on-url2" }), None, None)
+                .unwrap();
+            let (sealed_ep, ct) = st.record(&gid.0, &msg_id.0).unwrap().unwrap().sealing.unwrap();
+            assert_eq!(sealed_ep, ep, "alice and bob must share the same epoch");
+            (msg_id, ct.0)
+        };
+        let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_HELD_INLINE, &ct).unwrap();
+        c2.put(&ec.keys.tag, &ec.keys.write_sk, wire).await.unwrap();
+
+        // Reset counters and make `url2` fail 1 pull transiently during EvictPull!
+        c1.pull_count.store(0, Ordering::SeqCst);
+        c2.pull_count.store(0, Ordering::SeqCst);
+        c2.fail_pulls.store(1, Ordering::SeqCst);
+
         let target = EvictTarget {
             epoch: ep,
             tag: ec.keys.tag,
