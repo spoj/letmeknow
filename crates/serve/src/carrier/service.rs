@@ -667,8 +667,9 @@ impl CarrierService {
         deadline_tx: watch::Sender<Option<Instant>>,
     ) -> http::Result<Response<BoxBody>> {
         // Opus #6: Reserve ONLY 4 KiB while reading the JSON request body (5 s timeout), then
-        // reserve exact encoded response bytes after the RO query completes.
-        let Some(req_admission) = self.0.in_flight.admit(peer, SF_MAX_PULL_REQ_BYTES as u64) else {
+        // resize atomically to exact encoded response bytes after the RO query completes.
+        let Some(mut req_admission) = self.0.in_flight.admit(peer, SF_MAX_PULL_REQ_BYTES as u64)
+        else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
 
@@ -728,11 +729,11 @@ impl CarrierService {
             .pull_bytes
             .charge(at, &sources, encoded.len() as u64);
 
-        // Release the 4 KiB request admission and acquire exact encoded response admission.
-        drop(req_admission);
-        let Some(resp_admission) = self.0.in_flight.admit(peer, encoded.len() as u64) else {
+        // Atomically resize the 4 KiB request admission to exact encoded response bytes without
+        // releasing the in-flight request slot.
+        if req_admission.try_resize(encoded.len() as u64).is_err() {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
-        };
+        }
 
         self.base_response(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -740,7 +741,7 @@ impl CarrierService {
                 Bytes::from(encoded),
                 self.0.policy.pull_resp_timeout,
                 self.0.policy.pull_chunk_stall,
-                Some(resp_admission),
+                Some(req_admission),
                 deadline_tx,
             ))
     }
@@ -1287,5 +1288,263 @@ mod tests {
         let hold3 = PutHold::pre_check(&budgets2, 1_000, &sources, 4096).expect("fits");
         hold3.fail(1_001);
         assert!(PutHold::pre_check(&budgets2, 1_002, &sources, 4096).is_err());
+    }
+
+    async fn start_pull_request(
+        service: CarrierService,
+        peer: IpAddr,
+        body: Vec<u8>,
+        duplex_buf: usize,
+    ) -> (
+        JoinHandle<Response<Incoming>>,
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ) {
+        use http_body_util::Full;
+        use hyper_util::rt::TokioIo;
+
+        let (client_io, server_io) = tokio::io::duplex(duplex_buf);
+        let server_task = tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let service = service.clone();
+                async move {
+                    let (deadline_tx, _deadline_rx) = watch::channel(None);
+                    service.handle(peer, req, deadline_tx).await
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let client_conn = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/sf/1/pull")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let resp_task = tokio::spawn(async move { sender.send_request(req).await.unwrap() });
+        (resp_task, client_conn, server_task)
+    }
+
+    fn seed_1mib_blob(service: &CarrierService, ikm: [u8; 32]) -> ([u8; 32], Vec<u8>) {
+        use lmk_proto::sf::{CarrierKeys, SF_KIND_HELD_INLINE, seal_v1};
+
+        let keys = CarrierKeys::from_ikm(&ikm);
+        let wire = seal_v1(
+            &keys.tag,
+            &keys.outer_aead_key,
+            &keys.nonce_key,
+            SF_KIND_HELD_INLINE,
+            &vec![0x5au8; 512 << 10],
+        )
+        .unwrap();
+        assert_eq!(wire.len(), SF_BUCKETS[4]); // 1 MiB bucket
+        let sha256: [u8; 32] = Sha256::digest(&wire).into();
+        service
+            .store()
+            .put(&keys.tag, &sha256, &wire, now(), || true)
+            .unwrap();
+        (keys.tag, wire)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_pull_try_resize_holds_last_request_slot_under_contention() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use lmk_proto::sf::{PullRequest, decode_pull_response};
+
+        let policy = CarrierPolicy {
+            ram_only: true,
+            requests_at_once: 2,
+            bytes_at_once: 2 << 20,
+            bytes_at_once_in_all: 4 << 20,
+            ..CarrierPolicy::ram_only_default()
+        };
+        let service = CarrierService::open(PathBuf::from("unused"), policy).unwrap();
+        let (tag, expected_wire) = seed_1mib_blob(&service, [0xd4; 32]);
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
+
+        // Occupy 1 of 2 `requests_at_once` slots so the pull holds the last remaining slot.
+        let held = service.0.in_flight.admit(peer, 0).unwrap();
+        let read_permits = service
+            .0
+            .read_work
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+
+        let pull_body = serde_json::to_vec(&PullRequest {
+            tag: hex::encode(tag),
+            after: 0,
+            limit: 16,
+        })
+        .unwrap();
+        let (resp_task, client_conn, server_task) =
+            start_pull_request(service.clone(), peer, pull_body, 16 << 10).await;
+
+        // Wait until `handle_pull` has claimed the 2nd (last) request slot.
+        while service.in_flight_requests() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // Hammer `in_flight.admit(peer, 0)` concurrently while `handle_pull` reads SQLite and
+        // resizes from 4 KiB to > 1 MiB. Because `try_resize` never drops the slot, no contender
+        // can steal it.
+        let stop = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let steals = Arc::new(AtomicUsize::new(0));
+        let contender = tokio::spawn({
+            let gate = service.0.in_flight.clone();
+            let stop = stop.clone();
+            let attempts = attempts.clone();
+            let steals = steals.clone();
+            async move {
+                let mut stolen = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    if let Some(adm) = gate.admit(peer, 0) {
+                        steals.fetch_add(1, Ordering::SeqCst);
+                        stolen.push(adm);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                drop(stolen);
+            }
+        });
+
+        while attempts.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(read_permits);
+
+        let resp = resp_task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Response body (1 MiB) exceeds the 16 KiB duplex pipe, so StreamBody still holds the
+        // resized Admission while headers have already arrived.
+        assert_eq!(service.in_flight_requests(), 2);
+        assert!(
+            service.in_flight_bytes() > (1 << 20),
+            "expected resized response admission > 1 MiB, got {}",
+            service.in_flight_bytes()
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        contender.await.unwrap();
+        assert_eq!(
+            steals.load(Ordering::SeqCst),
+            0,
+            "contender must never steal the held request slot across try_resize"
+        );
+        assert!(attempts.load(Ordering::Relaxed) > 0);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let (next_seq, has_more, items) = decode_pull_response(&body).unwrap();
+        assert_eq!((next_seq, has_more, items.len()), (1, false, 1));
+        assert_eq!(items[0].1, expected_wire);
+
+        client_conn.await.unwrap();
+        server_task.await.unwrap();
+        assert_eq!(service.in_flight_requests(), 1);
+        assert_eq!(service.in_flight_bytes(), 0);
+
+        drop(held);
+        assert_eq!(service.in_flight_requests(), 0);
+        assert_eq!(service.in_flight_bytes(), 0);
+        assert_eq!(service.0.in_flight.tracked_sources(), 0);
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handle_pull_try_resize_returns_503_without_leaking_when_headroom_shrinks() {
+        use lmk_proto::sf::PullRequest;
+
+        let policy = CarrierPolicy {
+            ram_only: true,
+            requests_at_once: 3,
+            bytes_at_once: 2 << 20,
+            bytes_at_once_in_all: 4 << 20,
+            pulls_per_minute: 10,
+            ..CarrierPolicy::ram_only_default()
+        };
+        let service = CarrierService::open(PathBuf::from("unused"), policy).unwrap();
+        let (tag, _wire) = seed_1mib_blob(&service, [0xd5; 32]);
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
+        let peer_sources = lmk_membership::quota::sources(peer);
+
+        // Pause `handle_pull` at `read_work` AFTER `available_bytes` sees full 2 MiB headroom.
+        let read_permits = service
+            .0
+            .read_work
+            .clone()
+            .acquire_many_owned(4)
+            .await
+            .unwrap();
+
+        let pull_body = serde_json::to_vec(&PullRequest {
+            tag: hex::encode(tag),
+            after: 0,
+            limit: 16,
+        })
+        .unwrap();
+        let (resp_task, client_conn, server_task) =
+            start_pull_request(service.clone(), peer, pull_body, 16 << 10).await;
+
+        // On the single-threaded runtime, `check_and_charge_pull_req` -> `available_bytes` ->
+        // `read_work.acquire_owned().await` executes without yielding, so once `pulls` quota is
+        // charged, `handle_pull` has already computed 2 MiB headroom and is waiting on `read_work`.
+        loop {
+            let charged = !service
+                .0
+                .budgets
+                .lock()
+                .unwrap()
+                .pulls
+                .fits(now(), &peer_sources, 10);
+            if charged {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(service.in_flight_requests(), 1);
+        assert_eq!(service.in_flight_bytes(), SF_MAX_PULL_REQ_BYTES as u64);
+
+        // Concurrently consume 1.5 MiB of the peer's 2 MiB byte budget before releasing `read_work`
+        // so `req_admission.try_resize(> 1 MiB)` deterministically fails.
+        let hog_bytes: u64 = (1 << 20) + (512 << 10);
+        let hog = service.0.in_flight.admit(peer, hog_bytes).unwrap();
+        drop(read_permits);
+
+        let resp = resp_task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let _ = resp.into_body().collect().await.unwrap();
+        client_conn.await.unwrap();
+        server_task.await.unwrap();
+
+        // Only `hog` remains — failed `try_resize` leaked zero request slots and zero bytes.
+        assert_eq!(service.in_flight_requests(), 1);
+        assert_eq!(service.in_flight_bytes(), hog_bytes);
+
+        drop(hog);
+        assert_eq!(service.in_flight_requests(), 0);
+        assert_eq!(service.in_flight_bytes(), 0);
+        assert_eq!(service.0.in_flight.tracked_sources(), 0);
+        service.shutdown().await;
     }
 }
