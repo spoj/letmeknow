@@ -57,7 +57,7 @@ impl EgressPolicy {
     }
 }
 
-/// Validated, DNS-leak-safe proxy configuration (`socks5h://`, `socks4a://`, `http://`, or `https://`).
+/// Validated, DNS-leak-safe proxy configuration (`socks5h://`, `http://`, or `https://`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
     url: String,
@@ -71,7 +71,7 @@ impl ProxyConfig {
         &self.url
     }
 
-    /// The lowercase proxy URL scheme (`socks5h`, `socks4a`, `http`, or `https`).
+    /// The lowercase proxy URL scheme (`socks5h`, `http`, or `https`).
     pub fn scheme(&self) -> &str {
         &self.scheme
     }
@@ -98,7 +98,8 @@ fn redact_proxy_url(parsed: &Url) -> String {
 ///
 /// - `None` or an empty/whitespace-only string returns `Ok(None)`.
 /// - Rejects `socks4://` and `socks5://` because they perform local DNS resolution before contacting the proxy.
-/// - Accepts ONLY `socks5h://`, `socks4a://`, `http://`, and `https://`.
+/// - Rejects `socks4a://` because `reqwest`/`hyper-util` omits the SOCKS4a `USERID` field, breaking Tor `IsolateSOCKSAuth`.
+/// - Accepts ONLY `socks5h://`, `http://`, and `https://`.
 pub fn parse_proxy_url(cli_or_env: Option<&str>) -> Result<Option<ProxyConfig>> {
     let Some(raw) = cli_or_env else {
         return Ok(None);
@@ -112,10 +113,13 @@ pub fn parse_proxy_url(cli_or_env: Option<&str>) -> Result<Option<ProxyConfig>> 
     let scheme = parsed.scheme().to_ascii_lowercase();
     match scheme.as_str() {
         "socks5" => bail!("proxy scheme 'socks5://' leaks DNS locally; use 'socks5h://' instead"),
-        "socks4" => bail!("proxy scheme 'socks4://' leaks DNS locally; use 'socks4a://' instead"),
-        "socks5h" | "socks4a" | "http" | "https" => {}
+        "socks4" => bail!("proxy scheme 'socks4://' leaks DNS locally; use 'socks5h://' instead"),
+        "socks4a" => bail!(
+            "proxy scheme 'socks4a://' does not transmit SOCKS4a USERID authentication (breaking Tor IsolateSOCKSAuth); use 'socks5h://' instead"
+        ),
+        "socks5h" | "http" | "https" => {}
         other => bail!(
-            "unsupported proxy scheme '{other}://'; expected socks5h://, socks4a://, http://, or https://"
+            "unsupported proxy scheme '{other}://'; expected socks5h://, http://, or https://"
         ),
     }
     ensure!(
@@ -531,7 +535,6 @@ mod tests {
 
         for ok in [
             "socks5h://127.0.0.1:9050",
-            "socks4a://127.0.0.1:9050",
             "http://127.0.0.1:8118",
             "https://proxy.example.com:8443",
             "http://user:s3cr3t@10.0.0.2:3128",
@@ -542,11 +545,14 @@ mod tests {
             assert!(!dbg.contains("s3cr3t"), "Debug must redact proxy password: {dbg}");
         }
 
-        // Local-DNS-leaking SOCKS schemes MUST fail closed.
+        // Local-DNS-leaking and non-isolating SOCKS schemes MUST fail closed pointing to socks5h://.
         let err5 = parse_proxy_url(Some("socks5://127.0.0.1:9050")).unwrap_err().to_string();
         assert!(err5.contains("socks5h://"), "unexpected error: {err5}");
         let err4 = parse_proxy_url(Some("socks4://127.0.0.1:9050")).unwrap_err().to_string();
-        assert!(err4.contains("socks4a://"), "unexpected error: {err4}");
+        assert!(err4.contains("socks5h://"), "unexpected error: {err4}");
+        let err4a = parse_proxy_url(Some("socks4a://127.0.0.1:9050")).unwrap_err().to_string();
+        assert!(err4a.contains("socks5h://"), "unexpected error: {err4a}");
+        assert!(err4a.contains("IsolateSOCKSAuth"), "unexpected error: {err4a}");
 
         // Invalid / unsupported schemes, empty-host URLs, and url::Url-vs-http::Uri mismatches MUST fail closed.
         for bad in [
@@ -578,8 +584,9 @@ mod tests {
         let lookup = |k: &str| env.get(k).cloned();
 
         // CLI wins over everything.
-        let cfg = resolve_proxy_with(Some("socks4a://127.0.0.1:1080"), lookup).unwrap().unwrap();
-        assert_eq!(cfg.as_str(), "socks4a://127.0.0.1:1080");
+        let cfg = resolve_proxy_with(Some("socks5h://127.0.0.1:1080"), lookup).unwrap().unwrap();
+        assert_eq!(cfg.as_str(), "socks5h://127.0.0.1:1080");
+        assert!(resolve_proxy_with(Some("socks4a://127.0.0.1:1080"), lookup).is_err());
 
         // HTTPS_PROXY beats ALL_PROXY and HTTP_PROXY.
         let cfg = resolve_proxy_with(None, lookup).unwrap().unwrap();
@@ -812,5 +819,86 @@ mod tests {
         let client = build_http_client(tls, EgressPolicy::AllowLoopback, None).unwrap();
         let err = client.get("http://localhost:12345/").send().await.unwrap_err();
         assert!(err.is_builder(), "expected https_only scheme rejection, got: {err}");
+    }
+
+    #[tokio::test]
+    async fn socks5h_transport_transmits_distinct_rfc1929_credentials_and_domain_on_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+        let obs_srv = observed.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // RFC 1928 method negotiation: [VER=5, NMETHODS, METHODS...]
+                let mut hdr = [0u8; 2];
+                stream.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(hdr[0], 0x05, "expected SOCKS5 version");
+                let mut methods = vec![0u8; hdr[1] as usize];
+                stream.read_exact(&mut methods).await.unwrap();
+                assert!(
+                    methods.contains(&0x02),
+                    "expected RFC 1929 username/password method 0x02, got {methods:?}"
+                );
+                // Select RFC 1929 username/password auth.
+                stream.write_all(&[0x05, 0x02]).await.unwrap();
+
+                // RFC 1929 subnegotiation: [VER=1, ULEN, UNAME, PLEN, PASSWD]
+                let mut auth_hdr = [0u8; 2];
+                stream.read_exact(&mut auth_hdr).await.unwrap();
+                assert_eq!(auth_hdr[0], 0x01, "expected RFC 1929 subnegotiation v1");
+                let mut uname = vec![0u8; auth_hdr[1] as usize];
+                stream.read_exact(&mut uname).await.unwrap();
+                let plen = stream.read_u8().await.unwrap() as usize;
+                let mut passwd = vec![0u8; plen];
+                stream.read_exact(&mut passwd).await.unwrap();
+                // Auth succeeded.
+                stream.write_all(&[0x01, 0x00]).await.unwrap();
+
+                // RFC 1928 CONNECT request: [VER=5, CMD=1, RSV=0, ATYP=3, LEN, DOMAIN, PORT(2)]
+                let mut req_hdr = [0u8; 4];
+                stream.read_exact(&mut req_hdr).await.unwrap();
+                assert_eq!(req_hdr[0], 0x05);
+                assert_eq!(req_hdr[1], 0x01, "expected CONNECT");
+                assert_eq!(req_hdr[3], 0x03, "socks5h must send ATYP=0x03 (domain name)");
+                let dlen = stream.read_u8().await.unwrap() as usize;
+                let mut domain = vec![0u8; dlen];
+                stream.read_exact(&mut domain).await.unwrap();
+                let mut port_bytes = [0u8; 2];
+                stream.read_exact(&mut port_bytes).await.unwrap();
+
+                obs_srv.lock().unwrap().push((
+                    String::from_utf8(uname).unwrap(),
+                    String::from_utf8(passwd).unwrap(),
+                    String::from_utf8(domain).unwrap(),
+                ));
+                // Reply connection refused so client finishes immediately without TLS.
+                let _ = stream.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            }
+        });
+
+        let tls = build_tls_config(None).unwrap();
+        let p1_cfg = parse_proxy_url(Some(&format!("socks5h://lmk-p1-0123456789abcdef:x@127.0.0.1:{port}")))
+            .unwrap()
+            .unwrap();
+        let p2_cfg = parse_proxy_url(Some(&format!("socks5h://lmk-p2-fedcba9876543210:x@127.0.0.1:{port}")))
+            .unwrap()
+            .unwrap();
+        let t1 = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&p1_cfg)).unwrap();
+        let t2 = HttpTransport::new(tls, EgressPolicy::PublicOnly, Some(&p2_cfg)).unwrap();
+
+        let _ = t1.client().get("https://p1.example.com/").timeout(Duration::from_secs(3)).send().await;
+        let _ = t2.client().get("https://p2.example.com/").timeout(Duration::from_secs(3)).send().await;
+
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        let seen = observed.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], ("lmk-p1-0123456789abcdef".into(), "x".into(), "p1.example.com".into()));
+        assert_eq!(seen[1], ("lmk-p2-fedcba9876543210".into(), "x".into(), "p2.example.com".into()));
+        assert_ne!(seen[0].0, seen[1].0);
     }
 }

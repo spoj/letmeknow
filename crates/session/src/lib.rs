@@ -54,7 +54,7 @@ pub fn shown(member: &Value) -> String {
     member["fp"].as_str().unwrap_or_default().into()
 }
 
-pub async fn serve(serve: cli::Serve) -> Result<()> {
+pub(crate) fn build_serve_config(serve: cli::Serve) -> Result<(lmk_serve::ServeConfig, bool)> {
     ensure!(serve.membership || serve.carrier, "at least one of --membership or --carrier must be enabled");
     let membership = serve.membership.then(|| serve.policy());
     let carrier = serve.carrier.then(|| serve.carrier_policy());
@@ -64,12 +64,19 @@ pub async fn serve(serve: cli::Serve) -> Result<()> {
     config.membership = membership;
     config.carrier = carrier;
     config.advertise_carriers = serve.advertise_carrier;
+    config.max_connections = serve.max_connections;
+    config.max_connections_per_ip = serve.max_connections_per_ip;
     if let (Some(chain), Some(key)) = (serve.cert, serve.key) {
         config.certificate = lmk_serve::Certificate::Files { chain, key };
     }
     // Validate advertised carrier URLs before initializing or printing membership info.
     config.advertised_carriers()?;
-    if serve.initialize {
+    Ok((config, serve.initialize))
+}
+
+pub async fn serve(serve: cli::Serve) -> Result<()> {
+    let (config, initialize) = build_serve_config(serve)?;
+    if initialize {
         let service = config.initialize()?;
         if let Service::Serve { key, domain, .. } = service {
             println!("membership: {domain}\nkey: {}", hex::encode(&key.0));
@@ -89,8 +96,8 @@ pub async fn serve(serve: cli::Serve) -> Result<()> {
 /// and Plane 2 blind Store-and-Forward carrier factory.
 ///
 /// Built from two independent [`HttpTransport`] instances so Plane 1 and Plane 2 never share
-/// connection pools and, when routed through a credential-less `socks5h://` or `socks4a://` proxy,
-/// present distinct random SOCKS usernames so Tor's `IsolateSOCKSAuth` routes them over separate
+/// connection pools and, when routed through a credential-less `socks5h://` proxy, present
+/// distinct random RFC 1929 SOCKS5 usernames so Tor's `IsolateSOCKSAuth` routes them over separate
 /// circuits.
 #[derive(Clone)]
 pub struct Network {
@@ -141,17 +148,16 @@ pub fn roots() -> Result<Arc<rustls::RootCertStore>> {
 
 /// Derives separate Plane 1 and Plane 2 proxy configs from `proxy`.
 ///
-/// When `proxy` is a credential-less `socks5h://` or `socks4a://` URL, injects two distinct random
-/// usernames (`lmk-p1-<hex>` and `lmk-p2-<hex>`) — plus a non-empty dummy password for `socks5h://`
-/// per RFC 1929 §2 — so Tor's default `IsolateSOCKSAuth` isolates Plane 1 (membership) and Plane 2
-/// (carrier) onto independent circuits.
+/// When `proxy` is a credential-less `socks5h://` URL, injects two distinct random usernames
+/// (`lmk-p1-<hex>` and `lmk-p2-<hex>`) — plus a non-empty dummy password per RFC 1929 §2 — so
+/// Tor's default `IsolateSOCKSAuth` isolates Plane 1 (membership) and Plane 2 (carrier) onto
+/// independent circuits.
 pub(crate) fn plane_proxies(proxy: Option<&ProxyConfig>) -> Result<(Option<ProxyConfig>, Option<ProxyConfig>)> {
     let Some(proxy) = proxy else {
         return Ok((None, None));
     };
     let parsed = url::Url::parse(proxy.as_str()).context("parsing validated proxy URL")?;
-    let is_socks = matches!(proxy.scheme(), "socks5h" | "socks4a");
-    if !is_socks || !parsed.username().is_empty() || parsed.password().is_some() {
+    if proxy.scheme() != "socks5h" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Ok((Some(proxy.clone()), Some(proxy.clone())));
     }
     let with_user = |plane: &str| -> Result<ProxyConfig> {
@@ -160,10 +166,8 @@ pub(crate) fn plane_proxies(proxy: Option<&ProxyConfig>) -> Result<(Option<Proxy
         let user = format!("lmk-{plane}-{}", hex::encode(nonce));
         copy.set_username(&user)
             .map_err(|_| anyhow!("failed to set SOCKS isolation username on proxy URL"))?;
-        if proxy.scheme() == "socks5h" {
-            copy.set_password(Some("x"))
-                .map_err(|_| anyhow!("failed to set SOCKS5 isolation password on proxy URL"))?;
-        }
+        copy.set_password(Some("x"))
+            .map_err(|_| anyhow!("failed to set SOCKS5 isolation password on proxy URL"))?;
         parse_proxy_url(Some(copy.as_str()))?.context("isolated proxy URL is empty")
     };
     Ok((Some(with_user("p1")?), Some(with_user("p2")?)))
@@ -209,6 +213,7 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
     Arc::new(move |domain: String| -> BoxFuture<Result<Directory>> {
         let (dir, fetch, failed) = (dir.clone(), fetch.clone(), failed.clone());
         Box::pin(async move {
+            check_domain(&domain)?;
             let file = dir.join(format!("{}.json", domain.replace(':', "_")));
             if age(&file).is_some_and(|age| age < FRESH) && let Some(directory) = stored(&file) {
                 return Ok(directory);
@@ -232,8 +237,9 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
             };
             match fetched {
                 Ok(directory) => {
-                    std::fs::create_dir_all(&dir)?;
-                    std::fs::write(&file, serde_json::to_vec(&directory)?)?;
+                    cli::private_dir(&dir)?;
+                    let bytes = serde_json::to_vec(&directory)?;
+                    cli::private_file(&file, &bytes)?;
                     Ok(directory)
                 }
                 Err(error) => match stored(&file) {
@@ -291,14 +297,20 @@ pub async fn listen(
     let directory = own_directory(home, &network, &config.membership).await?;
     let membership = Service::Serve { key: Bytes(directory.key.to_vec()), domain: config.membership.clone(), rest: Default::default() };
     // One process runs a session, even when two start at once.
-    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(config.dir.join("session.lock"))?;
+    let held = Arc::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(config.dir.join("session.lock"))?,
+    );
     match held.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => bail!("this session is already running"),
         Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     let (inbound, queue) = tokio::sync::mpsc::unbounded_channel();
-    cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
+    let channel = cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
     let db = store::open(&config.dir.join("session.db"))?;
     let provider = SqliteProvider::open(&config.dir.join("session.db"))?;
     let node_config = lmk_node::Config {
@@ -310,13 +322,33 @@ pub async fn listen(
     };
     let (node, events) = Node::start(provider, node_config).await?;
     let dir = config.dir.clone();
-    let mut session = session::Session::open(config, db, node, held, membership).await?;
+    let mut session = session::Session::open(config, db, node, Arc::clone(&held), membership).await?;
+    session.set_channel(channel);
     session.start(delete_stopped(home.to_owned(), dir.clone()));
     session::run(session, queue, events, print, shutdown).await?;
-    // A session that stops in no group leaves nothing behind.
-    if lmk_node::groups(&SqliteProvider::open(&dir.join("session.db"))?)?.is_empty() {
-        std::fs::remove_dir_all(&dir)?;
+    // A session that stops in no group leaves nothing behind; keep `session.lock` held across the
+    // empty-group check and directory removal.
+    remove_empty_session(&dir, held)
+}
+
+pub(crate) fn remove_empty_session(dir: &Path, held: Arc<std::fs::File>) -> Result<()> {
+    let db_path = dir.join("session.db");
+    let empty = match SqliteProvider::open(&db_path) {
+        Ok(provider) => lmk_node::groups(&provider)?.is_empty(),
+        Err(_) if !dir.exists() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if empty {
+        #[cfg(windows)]
+        drop(held);
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
+    #[cfg(not(windows))]
+    drop(held);
     Ok(())
 }
 

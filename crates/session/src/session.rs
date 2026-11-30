@@ -15,12 +15,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cli::{Action, Request, private_file};
+use crate::cli::{Action, Channel, Request, private_file};
 use crate::policy::wakes;
 use crate::{message_id, short};
 
@@ -61,7 +62,9 @@ pub struct Session {
     /// The invite secrets it is joining by.
     joining: Rc<RefCell<HashSet<Vec<u8>>>>,
     /// The session's lock, held while this process runs it. Its time, moved each hour, tells that the session ran.
-    held: std::fs::File,
+    held: Arc<std::fs::File>,
+    /// The localhost command-channel accept task, aborted on shutdown.
+    channel: Option<Channel>,
     /// When the session next forgets the messages it took in more than H ago.
     forget_at: Instant,
     /// The groups as last written to `groups.json`.
@@ -86,7 +89,7 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 impl Session {
-    pub async fn open(config: Config, db: Connection, node: Node, held: std::fs::File, membership: Service) -> Result<Self> {
+    pub async fn open(config: Config, db: Connection, node: Node, held: Arc<std::fs::File>, membership: Service) -> Result<Self> {
         let held_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM held", [], |row| row.get(0))?;
         let mut session = Self {
             db,
@@ -96,6 +99,7 @@ impl Session {
             membership,
             joining: Rc::default(),
             held,
+            channel: None,
             forget_at: Instant::now() + FORGET,
             config,
             out: Vec::new(),
@@ -300,15 +304,7 @@ impl Session {
 
     /// Rewrites the log without the lines of `gone` but its `removed`, and those older than their group's H, or than `KEEP` days where the
     /// session is in no such group; the lines held for a reader go as theirs in the log go.
-    fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
-        let path = self.log_path();
-        let log = match std::fs::read(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            log => log?,
-        };
-        // A last line cut short, as when the disk filled while it was written, goes.
-        let whole = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-        let log = std::str::from_utf8(&log[..whole])?;
+    pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
         let now = lmk_proto::clock::now();
         let cutoff = |days: u64| short::iso(now.saturating_sub(days * 24 * 3600 * 1000));
         let mut cutoffs = std::collections::HashMap::new();
@@ -324,14 +320,24 @@ impl Session {
             }
             Ok(item["at"].as_str().unwrap_or_default() >= group.and_then(|group| cutoffs.get(group)).unwrap_or(&other).as_str())
         };
-        let mut kept = String::new();
-        for line in log.lines() {
-            if keeps(line)? {
-                kept.push_str(line);
-                kept.push('\n');
+        let path = self.log_path();
+        match std::fs::read(&path) {
+            Ok(log) => {
+                // A last line cut short, as when the disk filled while it was written, goes.
+                let whole = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+                let log = std::str::from_utf8(&log[..whole])?;
+                let mut kept = String::new();
+                for line in log.lines() {
+                    if keeps(line)? {
+                        kept.push_str(line);
+                        kept.push('\n');
+                    }
+                }
+                private_file(&path, kept.as_bytes())?;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        private_file(&path, kept.as_bytes())?;
         let held: Vec<(i64, String)> =
             self.db.prepare("SELECT seq, line FROM held")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (seq, line) in held {
@@ -839,7 +845,15 @@ impl Session {
         self.out.push((json!({ "type": "warning", "text": text }), true));
     }
 
+    /// Registers the command-channel accept task so [`Session::shutdown`] aborts it.
+    pub fn set_channel(&mut self, channel: Channel) {
+        self.channel = Some(channel);
+    }
+
     pub async fn shutdown(&self) {
+        if let Some(channel) = &self.channel {
+            channel.abort();
+        }
         let _ = std::fs::remove_file(self.config.dir.join("endpoint"));
         let _ = self.node.shutdown().await;
     }

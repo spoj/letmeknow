@@ -98,7 +98,7 @@ impl World {
             device: crate::device(&config.device).unwrap(),
         };
         let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
-        let held = std::fs::OpenOptions::new().write(true).open(config.dir.join("session.lock")).unwrap();
+        let held = Arc::new(std::fs::OpenOptions::new().write(true).open(config.dir.join("session.lock")).unwrap());
         let membership = lmk_proto::group::Service::Serve { key: lmk_proto::Bytes(hex::decode(&self.key).unwrap()), domain: self.domain.clone(), rest: Default::default() };
         (crate::session::Session::open(config, db, node, held, membership).await.unwrap(), events)
     }
@@ -656,7 +656,7 @@ fn the_command_channel_drops_an_oversized_call_without_a_newline() {
         held.try_lock().unwrap();
         let endpoint = home.path().join("endpoint");
         let (inbound, mut requests) = mpsc::unbounded_channel();
-        crate::cli::open_channel(&endpoint, inbound).await.unwrap();
+        let _channel = crate::cli::open_channel(&endpoint, inbound).await.unwrap();
         let (mut stream, token) = crate::cli::connect(&endpoint).await.unwrap();
         let mut call = serde_json::to_vec(&json!({ "token": token, "request": { "cmd": "groups" } })).unwrap();
         call.resize(crate::cli::MAX_CALL as usize + 1, b' ');
@@ -695,7 +695,7 @@ fn the_command_channel_takes_a_twelve_mib_attachment_and_no_larger_call() {
         held.try_lock().unwrap();
         let endpoint = home.path().join("endpoint");
         let (inbound, mut requests) = mpsc::unbounded_channel();
-        crate::cli::open_channel(&endpoint, inbound).await.unwrap();
+        let _channel = crate::cli::open_channel(&endpoint, inbound).await.unwrap();
         let channel = crate::cli::connect(&endpoint).await.unwrap();
         let attach = B64.encode(vec![0; 12 << 20]);
         let request = Request::Send {
@@ -1156,7 +1156,7 @@ async fn stopped_sessions_a_week_behind_the_newest_other_are_deleted_but_each_gr
         (".gone-crashed", 0, 0, r#"["AAAA"]"#, "[]"),
     ];
     for (name, days, log_days, groups, in_db) in sessions {
-        let dir = session_dir(home.path(), name).unwrap();
+        let dir = home.path().join("sessions").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
         lmk_node::create(&db).unwrap();
@@ -1174,7 +1174,7 @@ async fn stopped_sessions_a_week_behind_the_newest_other_are_deleted_but_each_gr
     let starting = session_dir(home.path(), "starting").unwrap();
     assert_eq!(crate::delete_stopped(home.path().to_owned(), starting).await.unwrap(), Vec::<String>::new());
     for (name, kept) in [("starting", true), ("newest", true), ("behind", false), ("logged", true), ("last", true), ("running", true), ("empty", false), (".gone-crashed", false)] {
-        assert_eq!(session_dir(home.path(), name).unwrap().exists(), kept, "{name}");
+        assert_eq!(home.path().join("sessions").join(name).exists(), kept, "{name}");
     }
     assert_eq!(std::fs::read_dir(home.path().join("sessions")).unwrap().count(), 5, "nothing is left aside");
     assert!(crate::last_ran(&session_dir(home.path(), "logged").unwrap()).is_some_and(|ran| ran < ago(25)), "a session read under its lock did not run");
@@ -1901,8 +1901,8 @@ async fn delete_stopped_ignores_subgroups_when_checking_last() {
     assert!(newer.exists());
 }
 
-/// Fail-closed proxy handling: DNS-leaking `socks5://` / `socks4://` and unparseable proxy URLs
-/// error immediately instead of falling back to direct egress.
+/// Fail-closed proxy handling: DNS-leaking `socks5://` / `socks4://`, non-isolating `socks4a://`,
+/// and unparseable proxy URLs error immediately instead of falling back to direct egress.
 #[test]
 fn proxy_fails_closed_on_dns_leaking_or_unparseable_urls() {
     let home = tempfile::tempdir().unwrap();
@@ -1914,7 +1914,12 @@ fn proxy_fails_closed_on_dns_leaking_or_unparseable_urls() {
     let err_socks4 = crate::Network::from_env(home.path(), Some("socks4://127.0.0.1:9050"), EgressPolicy::PublicOnly)
         .err()
         .expect("socks4:// must fail closed");
-    assert!(format!("{err_socks4:#}").contains("socks4a://"), "{err_socks4:#}");
+    assert!(format!("{err_socks4:#}").contains("socks5h://"), "{err_socks4:#}");
+
+    let err_socks4a = crate::Network::from_env(home.path(), Some("socks4a://127.0.0.1:9050"), EgressPolicy::PublicOnly)
+        .err()
+        .expect("socks4a:// must fail closed");
+    assert!(format!("{err_socks4a:#}").contains("socks5h://"), "{err_socks4a:#}");
 
     let err_bad = crate::Network::from_env(home.path(), Some(":::not-a-proxy-url:::"), EgressPolicy::PublicOnly)
         .err()
@@ -1926,7 +1931,7 @@ fn proxy_fails_closed_on_dns_leaking_or_unparseable_urls() {
         .expect("socks5h:// builds cleanly");
 }
 
-/// Credential-less `socks5h://` and `socks4a://` proxies derive two distinct random SOCKS usernames
+/// Credential-less `socks5h://` proxies derive two distinct random RFC 1929 SOCKS5 usernames
 /// for Plane 1 (`lmk-p1-*`) vs Plane 2 (`lmk-p2-*`) so Tor's `IsolateSOCKSAuth` routes them on
 /// separate circuits; user-supplied credentials and HTTP(S) proxies are preserved verbatim.
 #[test]
@@ -1934,29 +1939,22 @@ fn tor_socks5h_generates_distinct_usernames_per_plane_and_preserves_explicit_cre
     let (none1, none2) = crate::plane_proxies(None).unwrap();
     assert!(none1.is_none() && none2.is_none());
 
-    for scheme in ["socks5h", "socks4a"] {
-        let base = parse_proxy_url(Some(&format!("{scheme}://127.0.0.1:9050"))).unwrap().unwrap();
-        let (p1, p2) = crate::plane_proxies(Some(&base)).unwrap();
-        let (p1, p2) = (p1.unwrap(), p2.unwrap());
-        let u1 = url::Url::parse(p1.as_str()).unwrap();
-        let u2 = url::Url::parse(p2.as_str()).unwrap();
-        assert!(u1.username().starts_with("lmk-p1-"), "unexpected p1 username: {}", u1.username());
-        assert!(u2.username().starts_with("lmk-p2-"), "unexpected p2 username: {}", u2.username());
-        assert_ne!(u1.username(), u2.username());
-        assert_eq!(u1.host_str(), Some("127.0.0.1"));
-        assert_eq!(u1.port(), Some(9050));
-        assert_eq!(u2.host_str(), Some("127.0.0.1"));
-        assert_eq!(u2.port(), Some(9050));
-        if scheme == "socks5h" {
-            assert_eq!(u1.password(), Some("x"), "RFC 1929 requires non-empty password");
-            assert_eq!(u2.password(), Some("x"), "RFC 1929 requires non-empty password");
-            let dbg = format!("{p1:?}");
-            assert!(!dbg.contains(":x@") && dbg.contains("redacted"), "Debug must redact isolated proxy credentials: {dbg}");
-        } else {
-            assert_eq!(u1.password(), None);
-            assert_eq!(u2.password(), None);
-        }
-    }
+    let base = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
+    let (p1, p2) = crate::plane_proxies(Some(&base)).unwrap();
+    let (p1, p2) = (p1.unwrap(), p2.unwrap());
+    let u1 = url::Url::parse(p1.as_str()).unwrap();
+    let u2 = url::Url::parse(p2.as_str()).unwrap();
+    assert!(u1.username().starts_with("lmk-p1-"), "unexpected p1 username: {}", u1.username());
+    assert!(u2.username().starts_with("lmk-p2-"), "unexpected p2 username: {}", u2.username());
+    assert_ne!(u1.username(), u2.username());
+    assert_eq!(u1.host_str(), Some("127.0.0.1"));
+    assert_eq!(u1.port(), Some(9050));
+    assert_eq!(u2.host_str(), Some("127.0.0.1"));
+    assert_eq!(u2.port(), Some(9050));
+    assert_eq!(u1.password(), Some("x"), "RFC 1929 requires non-empty password");
+    assert_eq!(u2.password(), Some("x"), "RFC 1929 requires non-empty password");
+    let dbg = format!("{p1:?}");
+    assert!(!dbg.contains(":x@") && dbg.contains("redacted"), "Debug must redact isolated proxy credentials: {dbg}");
 
     // Explicit credentials are preserved untouched.
     let explicit = parse_proxy_url(Some("socks5h://alice:secret@127.0.0.1:9050")).unwrap().unwrap();
@@ -2092,5 +2090,296 @@ async fn plane1_resolve_and_post_enforce_ssrf_egress_even_when_proxied() {
             "unexpected post error for {blocked}: {post_err:#}"
         );
     }
+}
+
+/// Wire-level verification (F02/F52) that `Network` routed through a credential-less `socks5h://`
+/// proxy actually transmits distinct RFC 1929 `lmk-p1-*` (Plane 1) and `lmk-p2-*` (Plane 2)
+/// credentials and `ATYP=0x03` hostnames on the wire.
+#[tokio::test]
+async fn network_socks5h_sends_distinct_rfc1929_credentials_per_plane_on_wire() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let obs_srv = observed.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x05);
+            let mut methods = vec![0u8; hdr[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&0x02), "expected RFC 1929 auth method 0x02: {methods:?}");
+            stream.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut auth_hdr = [0u8; 2];
+            stream.read_exact(&mut auth_hdr).await.unwrap();
+            assert_eq!(auth_hdr[0], 0x01);
+            let mut uname = vec![0u8; auth_hdr[1] as usize];
+            stream.read_exact(&mut uname).await.unwrap();
+            let plen = stream.read_u8().await.unwrap() as usize;
+            let mut passwd = vec![0u8; plen];
+            stream.read_exact(&mut passwd).await.unwrap();
+            stream.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut req_hdr = [0u8; 4];
+            stream.read_exact(&mut req_hdr).await.unwrap();
+            assert_eq!(req_hdr[0], 0x05);
+            assert_eq!(req_hdr[1], 0x01);
+            assert_eq!(req_hdr[3], 0x03, "socks5h must send domain name (ATYP=0x03)");
+            let dlen = stream.read_u8().await.unwrap() as usize;
+            let mut domain = vec![0u8; dlen];
+            stream.read_exact(&mut domain).await.unwrap();
+            let mut port_bytes = [0u8; 2];
+            stream.read_exact(&mut port_bytes).await.unwrap();
+
+            obs_srv.lock().unwrap().push((
+                String::from_utf8(uname).unwrap(),
+                String::from_utf8(passwd).unwrap(),
+                String::from_utf8(domain).unwrap(),
+            ));
+            let _ = stream.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let roots = lmk_carrier::root_store_from_pem(None).unwrap();
+    let proxy = parse_proxy_url(Some(&format!("socks5h://127.0.0.1:{port}"))).unwrap().unwrap();
+    let network = crate::Network::with_roots(home.path(), roots, EgressPolicy::PublicOnly, Some(&proxy)).unwrap();
+
+    // Plane 1 request
+    let _ = (network.resolve)("plane1.example.com".to_owned()).await;
+    // Plane 2 request
+    let carrier = (network.carriers)("https://plane2.example.com").unwrap();
+    let _ = carrier.pull(&[0x11; 32], &lmk_carrier::Cursor::empty(), 1).await;
+
+    tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+    let seen = observed.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].0.starts_with("lmk-p1-"), "unexpected Plane 1 username: {}", seen[0].0);
+    assert_eq!(seen[0].1, "x");
+    assert_eq!(seen[0].2, "plane1.example.com");
+    assert!(seen[1].0.starts_with("lmk-p2-"), "unexpected Plane 2 username: {}", seen[1].0);
+    assert_eq!(seen[1].1, "x");
+    assert_eq!(seen[1].2, "plane2.example.com");
+    assert_ne!(seen[0].0, seen[1].0);
+}
+
+/// F06 + F07 CLI: `build_serve_config` forwards `--sources` to both membership and carrier policies,
+/// and assigns `--max-connections` and `--max-connections-per-ip` onto `ServeConfig`.
+#[test]
+fn serve_config_forwards_sources_and_connection_caps() {
+    let cli = crate::cli::parse([
+        "letmeknow", "serve",
+        "--domain", "relay.example.com",
+        "--state", "/tmp/lmk-test-state",
+        "--sources", "32768",
+        "--max-connections", "1024",
+        "--max-connections-per-ip", "16",
+    ])
+    .unwrap();
+    let Command::Serve(serve) = cli.command else { panic!("not serve") };
+    let (config, initialize) = crate::build_serve_config(serve).unwrap();
+    assert!(!initialize);
+    assert_eq!(config.max_connections, 1_024);
+    assert_eq!(config.max_connections_per_ip, 16);
+    assert_eq!(config.membership.as_ref().unwrap().sources, 32_768);
+    assert_eq!(config.carrier.as_ref().unwrap().sources, 32_768);
+}
+
+/// F03: `listen()` keeps `session.lock` held continuously across the empty-group check and
+/// `remove_dir_all(&dir)`, and `remove_empty_session` ignores `ErrorKind::NotFound`.
+#[test]
+fn listen_keeps_session_lock_held_across_empty_session_removal() {
+    local(async {
+        let world = world("lock-held-exit").await;
+        let mut alice = world.start("alice").await;
+        let dir = session_dir(&alice.home, "alice").unwrap();
+        let probe = std::fs::OpenOptions::new().write(true).open(dir.join("session.lock")).unwrap();
+        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+
+        // Monitor in a background OS thread during shutdown: at no instant may `probe.try_lock()`
+        // succeed while `dir` still exists on disk.
+        let stop_monitor = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop_monitor.clone();
+        let dir_clone = dir.clone();
+        let monitor = std::thread::spawn(move || {
+            let mut saw_unlocked_while_existing = false;
+            while !stop_flag.load(Ordering::Relaxed) {
+                if probe.try_lock().is_ok() {
+                    let exists = dir_clone.exists();
+                    let _ = probe.unlock();
+                    if exists {
+                        saw_unlocked_while_existing = true;
+                        break;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            saw_unlocked_while_existing
+        });
+
+        alice.stop().await;
+        stop_monitor.store(true, Ordering::Relaxed);
+        let raced = monitor.join().unwrap();
+        assert!(!raced, "session.lock was released before remove_dir_all completed");
+        assert!(!dir.exists(), "empty session directory should be removed on clean exit");
+
+        // Ignoring ErrorKind::NotFound if the directory was already removed externally.
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("already-gone");
+        let lock_file = Arc::new(std::fs::File::create(tmp.path().join("dummy.lock")).unwrap());
+        lock_file.try_lock().unwrap();
+        crate::remove_empty_session(&missing, lock_file).unwrap();
+    });
+}
+
+/// F38: `Session::shutdown()` aborts the command-channel accept task so the port stops listening.
+#[test]
+fn session_shutdown_aborts_command_channel_accept_task() {
+    local(async {
+        let world = world("shutdown-channel").await;
+        let mut alice = world.start("alice").await;
+        let dir = session_dir(&alice.home, "alice").unwrap();
+        let endpoint = dir.join("endpoint");
+        let ep: Value = serde_json::from_slice(&std::fs::read(&endpoint).unwrap()).unwrap();
+        let port = ep["port"].as_u64().unwrap() as u16;
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+
+        alice.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            assert!(std::time::Instant::now() < deadline, "command channel port still listening after shutdown");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+}
+
+/// F40: `cached()` rejects invalid/traversal domains before touching disk or invoking `fetch`,
+/// creates the cache dir privately (`0700`), and writes cache files atomically (`0600`).
+#[tokio::test]
+async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("directories");
+    // Place a decoy JSON file outside `directories/` that a `../escape` lookup would otherwise hit.
+    let decoy = Directory { key: [0xee; 32], carriers: vec![] };
+    std::fs::write(root.path().join("escape.json"), serde_json::to_vec(&decoy).unwrap()).unwrap();
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let key_byte = Arc::new(AtomicU32::new(1));
+    let fetch: lmk_membership::client::Resolve = {
+        let (calls, key_byte) = (calls.clone(), key_byte.clone());
+        Arc::new(move |_domain: String| -> BoxFuture<anyhow::Result<Directory>> {
+            let (calls, key_byte) = (calls.clone(), key_byte.clone());
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let b = key_byte.load(Ordering::Relaxed) as u8;
+                Ok(Directory { key: [b; 32], carriers: vec![] })
+            })
+        })
+    };
+
+    let resolve = crate::cached(cache.clone(), fetch);
+    for bad in ["../escape", "a/b.example", "127.0.0.1", "Relay.Example"] {
+        assert!(resolve(bad.into()).await.is_err(), "expected rejection for {bad}");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "invalid domains must fail before fetch");
+    assert!(!cache.exists(), "invalid domains must not create cache directory");
+
+    let first = resolve("relay.example.com".into()).await.unwrap();
+    assert_eq!(first.key, [1; 32]);
+    let file = cache.join("relay.example.com.json");
+    assert!(file.exists());
+    // No temp files left behind by atomic private_file write.
+    let entries: Vec<String> = std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["relay.example.com.json"]);
+
+    #[cfg(unix)]
+    let first_ino = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777, 0o700);
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        meta.ino()
+    };
+
+    // Expire cache file and refetch: atomic rename replaces with a new file (new inode on Unix).
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    key_byte.store(2, Ordering::Relaxed);
+    let second = resolve("relay.example.com".into()).await.unwrap();
+    assert_eq!(second.key, [2; 32]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(std::fs::metadata(&file).unwrap().ino(), first_ino, "atomic rename should replace inode");
+    }
+}
+
+/// F41: `Session::prune()` skips only the `log.jsonl` rewrite when `log.jsonl` is missing
+/// (`ErrorKind::NotFound`), and still prunes SQLite `held` rows and runs `node.scrub()`.
+#[test]
+fn prune_cleans_held_and_scrubs_sqlite_when_log_is_missing() {
+    local(async {
+        let world = world("prune-no-log").await;
+        let (mut alice, _bob, _) = pair(&world).await;
+        alice.stop().await;
+
+        let detached = Config { detached: true, ..world.config("alice", "alice") };
+        let dir = detached.dir.clone();
+        let (session, _events) = world.open_session(detached).await;
+        let db = rusqlite::Connection::open(dir.join("session.db")).unwrap();
+
+        let gone_gid = lmk_proto::Bytes(vec![0xaa; 16]);
+        let gone_b64 = serde_json::to_value(&gone_gid).unwrap().as_str().unwrap().to_owned();
+        let now_iso = crate::short::iso(lmk_proto::clock::now());
+
+        let expired_secret = "expired-secret-no-log-918273";
+        let gone_secret = "gone-group-secret-no-log-645321";
+        let kept_secret = "kept-fresh-line-no-log-112233";
+
+        let expired_line = json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": expired_secret }).to_string();
+        let gone_msg_line = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": gone_secret }).to_string();
+        let gone_removed_line = json!({ "type": "removed", "group": gone_b64, "at": now_iso }).to_string();
+        let fresh_line = json!({ "type": "message", "at": now_iso, "content": kept_secret }).to_string();
+
+        db.execute("DELETE FROM held", []).unwrap();
+        for (seq, line) in [(1i64, &expired_line), (2, &gone_msg_line), (3, &gone_removed_line), (4, &fresh_line)] {
+            db.execute("INSERT INTO held (seq, line) VALUES (?, ?)", rusqlite::params![seq, line]).unwrap();
+        }
+
+        // Remove log.jsonl before pruning to trigger the NotFound branch.
+        let log_path = dir.join("log.jsonl");
+        let _ = std::fs::remove_file(&log_path);
+        assert!(!log_path.exists());
+
+        session.prune(Some(&gone_gid)).unwrap();
+
+        assert!(!log_path.exists(), "prune must not create log.jsonl when it was missing");
+        let remaining: Vec<String> = db
+            .prepare("SELECT line FROM held ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, vec![gone_removed_line, fresh_line]);
+        assert_eq!(holding(&dir, expired_secret), Vec::<PathBuf>::new(), "scrub must erase expired held text from SQLite");
+        assert_eq!(holding(&dir, gone_secret), Vec::<PathBuf>::new(), "scrub must erase gone-group held text from SQLite");
+
+        session.shutdown().await;
+    });
 }
 
