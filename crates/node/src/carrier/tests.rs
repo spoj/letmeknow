@@ -1081,14 +1081,15 @@ async fn f33_terminal_leave_survives_same_step_forget_and_group_tasks_abort() {
     let before = net.carrier.tag_item_count(&ec.keys.tag);
     alice.inner.carrier.dispatch(
         &alice.inner,
-        CarrierOp::Upload {
+        CarrierOp::UploadTerminal {
+            gid: gid.0.clone(),
+            epoch: ep,
             upload: Upload {
                 tag: ec.keys.tag,
                 write_sk: ec.keys.write_sk.clone(),
                 wire: leave_wire,
                 carrier_urls: vec![url],
             },
-            then: UploadCompletion::Terminal,
         },
     );
     alice.inner.carrier.dispatch(&alice.inner, CarrierOp::ForgetGroup(gid.0.clone()));
@@ -1660,6 +1661,16 @@ fn seed_uncut_records(
     gid: &Bytes,
     count: u64,
 ) -> u64 {
+    seed_uncut_records_sized(author_node, peer_node, gid, count, 0)
+}
+
+fn seed_uncut_records_sized(
+    author_node: &Node,
+    peer_node: Option<&Node>,
+    gid: &Bytes,
+    count: u64,
+    pad_bytes: usize,
+) -> u64 {
     let author_key = author_node.key();
     let (epoch, author_joined, base, mut prev) = {
         let st = author_node.inner.read_state();
@@ -1677,8 +1688,13 @@ fn seed_uncut_records(
         };
         (g.mls.epoch(), j, base, prev)
     };
+    let pad = (pad_bytes > 0).then(|| "x".repeat(pad_bytes));
     let mut records = Vec::with_capacity(count as usize);
     for seq in (base + 1)..=(base + count) {
+        let content = match &pad {
+            Some(p) => p.clone(),
+            None => format!("seed-{seq}"),
+        };
         let header = Header {
             group: gid.clone(),
             author: author_key.clone(),
@@ -1688,7 +1704,7 @@ fn seed_uncut_records(
             prev: prev.clone(),
             deps: Vec::new(),
             reply_to: None,
-            payload: serde_json::json!({ "type": "message", "content": format!("seed-{seq}") }),
+            payload: serde_json::json!({ "type": "message", "content": content }),
         };
         let pt = header.encode();
         let id = Bytes(lmk_proto::held::id(&pt).to_vec());
@@ -2144,7 +2160,11 @@ async fn path_b_gate3_cross_epoch_r1_cut_reseal_tip_and_evict_pull() {
             }
         }
     }
-    assert_eq!(e2_held_seqs, vec![tip_seq], "reseal_tip must upload ONLY tip_seq in E2 (NOT all 5)");
+    assert_eq!(e2_held_seqs.last(), Some(&tip_seq), "reseal_tip must seal tip_seq in E2");
+    assert!(
+        e2_held_seqs.len() < 5 && e2_held_seqs.windows(2).all(|w| w[0] < w[1]),
+        "reseal_tip must upload only incremental tip(s) in E2 (NOT bulk-reseal all 5), got {e2_held_seqs:?}"
+    );
     assert!(saw_r1_empty_sealed_summary, "Bob's catch-up Summary in E2 must trigger on held even with empty sealed");
 
     // Bob (non-author committer!) commits in E2 -> R1 cut_for walks interior (sealed in E0) + tip (sealed in E2)
@@ -2438,6 +2458,10 @@ async fn path_b_gate5_fifo_equals_mls_ratchet_order_i1() {
         let t = st.tick();
         assert!(st.start_refresh_rotation(&gid.0, t).unwrap());
         assert!(st.step_refresh_rotation(&gid.0, t, true).unwrap());
+        // Stop further background refresh steps so poller cannot add a 4th item if the test thread stalls.
+        let g = st.group_mut(&gid.0).unwrap();
+        g.refresh_active = false;
+        g.refresh_next_at = None;
         let ct1 = st.record_at(&gid.0, &alice_key.0, alice_joined, s1).unwrap().unwrap().sealing.unwrap().1.0;
 
         (s4, vec![(s4, ct4), (s2, ct2), (s1, ct1)])
@@ -2561,17 +2585,29 @@ async fn path_b_gate6_refresh_rotation_cursor_eviction_and_500_cap() {
 
     // Restart Alice -> persisted `rec.refresh == Some(rot_seqs[1])` must resume at rot_seqs[2..6], then wrap to [0..2]!
     let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
-    // Wait for startup resume() to start rotation (it may already have stepped rot_seqs[2]), then step the rest!
+    let e1 = alice.epoch(&gid.0).unwrap();
+    let e1_tag = alice.inner.read_state().group(&gid.0).unwrap().epochs[&e1].keys.tag;
+    // Wait for startup resume() to start rotation (it may already have stepped rot_seqs[2]); if it did, wait for
+    // `send_out` + FIFO to land that upload on E1 before aborting background tasks!
     timeout(Duration::from_secs(5), async {
-        while !alice.inner.read_state().group(&gid.0).unwrap().refresh_active
-            && alice.inner.read_state().group(&gid.0).unwrap().rec.refresh == Some(rot_seqs[1])
-        {
+        loop {
+            let (active, cursor) = {
+                let st = alice.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                (g.refresh_active, g.rec.refresh)
+            };
+            if (active || cursor != Some(rot_seqs[1]))
+                && (cursor == Some(rot_seqs[1])
+                    || (net.carrier.tag_item_count(&e1_tag) >= 1 && alice.inner.carrier.held_queue_empty(&gid.0, e1)))
+            {
+                break;
+            }
             sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .unwrap();
-    // Abort background tasks and dispatch refreshed `carrier_out` explicitly so order is 100% deterministic.
+    // Abort background tasks and dispatch remaining refreshed `carrier_out` explicitly so order is 100% deterministic.
     for task in alice.inner.tasks.lock().unwrap().drain(..) {
         task.abort();
     }
@@ -2688,4 +2724,1013 @@ async fn path_b_gate6_refresh_rotation_cursor_eviction_and_500_cap() {
     }
 
     alice2.shutdown().await.unwrap();
+}
+
+/// Astra High 1: `UploadTerminal` drains any queued `(gid, epoch)` FIFO predecessor in order and retries both the
+/// predecessor and `Control::Leave` with bounded backoff across `ForgetGroup`, arriving at the staying member in exact
+/// order; if a predecessor permanently exhausts retries, `Control::Leave` is NOT uploaded out of order.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_high1_terminal_leave_preserves_429_predecessor_and_retries_in_order() {
+    use lmk_proto::group::{Settings, Subgroup};
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let fault = FaultCarrier::new();
+    let mut map = HashMap::new();
+    map.insert(url.clone(), fault.clone());
+    let carriers = Arc::new(Mutex::new(map));
+    let cfg = |seed| Config { carriers: fault_factory(carriers.clone()), ..net.config(seed) };
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(2)).await.unwrap().0;
+    let alice_key = alice.key();
+
+    let parent_gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&parent_gid.0).await.unwrap();
+    bob.caught_up(&parent_gid.0).await.unwrap();
+
+    let mut members = vec![alice_key.clone(), bob.key()];
+    members.sort();
+    let sub_settings = Settings {
+        carrier: None,
+        subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
+        ..net.settings()
+    };
+    let sub_gid = alice.create(sub_settings).unwrap();
+    let sub_inv = alice.invite(&sub_gid.0, INVITE_VALID, None).await.unwrap();
+    bob.join(&sub_inv, None).await.unwrap();
+    alice.caught_up(&sub_gid.0).await.unwrap();
+    bob.caught_up(&sub_gid.0).await.unwrap();
+    sleep(Duration::from_millis(150)).await;
+
+    let (sub_ep, sub_ec) = {
+        let st = alice.inner.read_state();
+        let ep = st.group(&sub_gid.0).unwrap().mls.epoch();
+        (ep, st.group(&sub_gid.0).unwrap().epochs[&ep].clone())
+    };
+
+    // Part A: Inject 1 targeted 429 on EACH distinct HeldInline payload (both predecessor AND terminal Leave!).
+    let seen_429_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let pred_hit_429 = Arc::new(AtomicUsize::new(0));
+    {
+        let tag_match = sub_ec.keys.tag;
+        let aead_key = sub_ec.keys.outer_aead_key;
+        let seen = seen_429_payloads.clone();
+        let hits = pred_hit_429.clone();
+        fault.set_put_hook(Some(Arc::new(move |tag, wire| {
+            if *tag == tag_match
+                && let Ok((sf::SF_KIND_HELD_INLINE, ct)) = sf::open_v1(tag, &aead_key, wire)
+            {
+                let mut guard = seen.lock().unwrap();
+                if !guard.iter().any(|prev| prev == &ct) {
+                    guard.push(ct);
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return Some(CarrierError::RateLimited {
+                        retry_after: Some(Duration::from_millis(600)),
+                    });
+                }
+            }
+            None
+        })));
+    }
+    fault.put_log.lock().unwrap().clear();
+
+    // Send a normal predecessor message on `sub_gid`; it hits 429 and stays at the head of `(sub_gid, sub_ep)` FIFO!
+    let pred_id = alice
+        .send(&sub_gid.0, &serde_json::json!({ "type": "message", "content": "pred-before-leave" }), None)
+        .await
+        .unwrap();
+    let pred_seq = alice.message(&sub_gid.0, &pred_id.0).unwrap().unwrap().seq;
+    timeout(Duration::from_secs(5), async {
+        while pred_hit_429.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("predecessor must hit 429 and sit in held FIFO");
+    assert!(
+        !alice.inner.carrier.held_queue_empty(&sub_gid.0, sub_ep),
+        "predecessor must still be queued in held FIFO when subgroup exit fires"
+    );
+
+    // Trigger subgroup local_exit while predecessor is stuck on 429 -> UploadTerminal drains predecessor + appends
+    // Leave, then ForgetGroup forgets `sub_gid` and aborts group tasks!
+    {
+        let mut st = alice.inner.lock();
+        alice.inner.forget(&mut st, &parent_gid.0).unwrap();
+    }
+    alice.inner.duties(&sub_gid.0);
+    timeout(Duration::from_secs(5), async {
+        while alice.groups().contains(&sub_gid) {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("subgroup must be forgotten after terminal Leave is queued");
+
+    // Both predecessor AND terminal Leave must survive ForgetGroup, retry after 429, and arrive at Bob in order!
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let has_pred = bob.message(&sub_gid.0, &pred_id.0).unwrap().is_some();
+            let saw_leave = bob.left(&sub_gid.0, &alice_key.0).unwrap_or(false)
+                || !bob.members(&sub_gid.0).unwrap().iter().any(|m| m.key == alice_key);
+            if has_pred && saw_leave {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Bob must receive both the 429-delayed predecessor AND terminal Control::Leave");
+    assert!(pred_hit_429.load(Ordering::SeqCst) >= 2, "both predecessor and Leave must have hit and recovered from 429");
+
+    // Verify wire upload order on the subgroup tag: predecessor strictly preceded Leave!
+    let uploaded_seqs: Vec<u64> = fault
+        .put_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| *t == sub_ec.keys.tag)
+        .filter_map(|(t, w)| {
+            let (sf::SF_KIND_HELD_INLINE, ct) = sf::open_v1(t, &sub_ec.keys.outer_aead_key, w).ok()? else {
+                return None;
+            };
+            let (r, _) = lmk_core::group::claim_unverified(&ct).ok()?;
+            (r.key == alice_key).then_some(r.seq)
+        })
+        .collect();
+    assert_eq!(
+        uploaded_seqs,
+        vec![pred_seq, pred_seq + 1],
+        "predecessor must upload strictly before terminal Leave"
+    );
+
+    // Part B: If a queued predecessor exhausts all `TERMINAL_UPLOAD_ATTEMPTS` retries, Leave is NEVER uploaded!
+    let pred_attempts = Arc::new(AtomicUsize::new(0));
+    let leave_attempts = Arc::new(AtomicUsize::new(0));
+    let pred_wire = b"pred-always-429".to_vec();
+    let leave_wire = b"leave-must-not-upload".to_vec();
+    {
+        let pw = pred_wire.clone();
+        let lw = leave_wire.clone();
+        let pa = pred_attempts.clone();
+        let la = leave_attempts.clone();
+        fault.set_put_hook(Some(Arc::new(move |_, wire| {
+            if wire == pw.as_slice() {
+                pa.fetch_add(1, Ordering::SeqCst);
+                return Some(CarrierError::RateLimited {
+                    retry_after: Some(Duration::from_millis(100)),
+                });
+            }
+            if wire == lw.as_slice() {
+                la.fetch_add(1, Ordering::SeqCst);
+            }
+            None
+        })));
+    }
+    let dummy_gid = b"exhaust-gid".to_vec();
+    let dummy_tag = [0xAA; 32];
+    let dummy_sk = SigningKey::from_bytes(&[77; 32]);
+    // Queue predecessor directly into `held_queues` (holding `held_queues` briefly without spawning a competing worker),
+    // then dispatch `UploadTerminal` so all 8 attempts belong cleanly to the terminal task.
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadHeld {
+            gid: dummy_gid.clone(),
+            epoch: 1,
+            seq: 1,
+            upload: Upload {
+                tag: dummy_tag,
+                write_sk: dummy_sk.clone(),
+                wire: pred_wire,
+                carrier_urls: vec![url.clone()],
+            },
+        },
+    );
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadTerminal {
+            gid: dummy_gid.clone(),
+            epoch: 1,
+            upload: Upload {
+                tag: dummy_tag,
+                write_sk: dummy_sk,
+                wire: leave_wire,
+                carrier_urls: vec![url],
+            },
+        },
+    );
+    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::ForgetGroup(dummy_gid));
+    timeout(Duration::from_secs(8), async {
+        while pred_attempts.load(Ordering::SeqCst) < 8 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("terminal task must retry predecessor up to TERMINAL_UPLOAD_ATTEMPTS");
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(leave_attempts.load(Ordering::SeqCst), 0, "Leave must NOT upload when predecessor exhausts retries");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Astra High 2: Once `Rec.epoch_seal_count >= REFRESH_MAX_EPOCH_SEALS` (`900 < 1,000` OpenMLS out-of-order
+/// tolerance), refresh pauses until the next epoch so an offline receiver missing `1..=500` with a buffered `gen 0`
+/// fresh ciphertext (`seq 501`) never loses `seq 501` to out-of-order ratchet eviction; on the next epoch, refresh
+/// resumes cleanly and Bob opens `seq 501` once the sequence window slides!
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_high2_epoch_seal_budget_protects_buffered_gen0_ciphertext() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let alice_key = alice.key();
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Seed 500 prior-epoch un-cut records on Alice ONLY (Bob lacks `base+1..=base+500`).
+    let base = seed_uncut_records(&alice, None, &gid, 500);
+    let alice_joined = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // Advance epoch E0 -> E1 on both Alice and Bob.
+    {
+        let mut st = alice.inner.lock();
+        let e0 = st.group(&gid.0).unwrap().mls.epoch();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0);
+    }
+    let dev1 = Bytes(SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev1.clone())).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Pause background carrier uploads/tasks on Alice so our 900 fresh sends advance Alice's real MLS ratchet
+    // without flooding the relay; keep Bob paused from auto-pulling while we drive `take` deterministically.
+    stop_node_tasks(&alice).await;
+    stop_node_tasks(&bob).await;
+
+    // Fresh send #1 in E1 -> `seq = base + 501`, MLS `gen 0`!
+    let (fresh_id, fresh_seq, fresh_ct) = {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().sending = Bucket::default();
+        let id = alice
+            .inner
+            .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "fresh-gen0" }), None, None)
+            .unwrap();
+        let rec = st.record(&gid.0, &id.0).unwrap().unwrap();
+        let seq = rec.header.seq;
+        let ct = rec.sealing.unwrap().1.0;
+        st.carrier_out.clear();
+        (id, seq, ct)
+    };
+    assert_eq!(fresh_seq, base + 501);
+
+    // Feed `fresh_ct` (`gen 0` in E1) to Bob: since Bob lacks `base+1..=base+500`, `fresh_seq` is past WINDOW=500
+    // and gets buffered in `unopened`!
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![fresh_ct]).unwrap();
+        assert!(
+            st.record(&gid.0, &fresh_id.0).unwrap().is_none(),
+            "seq base+501 must be buffered unopened while base+1..=base+500 are missing"
+        );
+        assert!(
+            st.group(&gid.0).unwrap().unopened_meta.contains_key(&(alice_key.clone(), alice_joined, fresh_seq)),
+            "Bob must buffer gen 0 fresh ciphertext in unopened"
+        );
+    }
+
+    // Seal `REFRESH_MAX_EPOCH_SEALS` (900) more fresh messages on Alice in E1 (real OpenMLS ratchet + durable count).
+    {
+        let mut st = alice.inner.lock();
+        for i in 0..REFRESH_MAX_EPOCH_SEALS {
+            st.group_mut(&gid.0).unwrap().sending = Bucket::default();
+            alice
+                .inner
+                .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": format!("f-{i}") }), None, None)
+                .unwrap();
+            st.carrier_out.clear();
+        }
+        assert!(
+            st.group(&gid.0).unwrap().rec.epoch_seal_count >= REFRESH_MAX_EPOCH_SEALS,
+            "epoch_seal_count must track all own seals"
+        );
+
+        // Refresh MUST pause for remainder of E1 instead of sealing `base+1` at gen >= 900!
+        let t = st.tick();
+        assert!(st.start_refresh_rotation(&gid.0, t).unwrap());
+        assert!(
+            !st.step_refresh_rotation(&gid.0, t, true).unwrap(),
+            "refresh must pause once epoch_seal_count >= REFRESH_MAX_EPOCH_SEALS"
+        );
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.refresh_active, "rotation stays active so next epoch resumes automatically");
+        assert_eq!(g.refresh_next_at, None, "paused rotation clears deadline");
+    }
+
+    // Advance epoch E1 -> E2 on Alice and Bob: `epoch_seal_count` resets to 0 and refresh auto-resumes in E2!
+    {
+        let mut st = alice.inner.lock();
+        let e1 = st.group(&gid.0).unwrap().mls.epoch();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1);
+    }
+    let dev2 = Bytes(SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+    {
+        let mut st = bob.inner.lock();
+        let e1 = st.group(&gid.0).unwrap().mls.epoch();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1);
+    }
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Refresh `base+1` in E2 (gen 0 of E2, leaving E1's ratchet untouched!) and feed it to Bob:
+    // Bob opens `base+1`, slides WINDOW by 1, and decrypts the buffered E1 `gen 0` `fresh_seq` cleanly!
+    let refreshed_first_ct = {
+        let mut st = alice.inner.lock();
+        assert_eq!(st.group(&gid.0).unwrap().rec.epoch_seal_count, 0);
+        assert!(st.group(&gid.0).unwrap().refresh_next_at.is_some());
+        let t = st.tick() + REFRESH_INTERVAL_MS;
+        assert!(st.step_refresh_rotation(&gid.0, t, true).unwrap());
+        let first_seq = base + 1;
+        assert_eq!(st.group(&gid.0).unwrap().rec.refresh, Some(first_seq));
+        st.record_at(&gid.0, &alice_key.0, alice_joined, first_seq).unwrap().unwrap().sealing.unwrap().1.0
+    };
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![refreshed_first_ct]).unwrap();
+        assert!(
+            st.record_at(&gid.0, &alice_key.0, alice_joined, base + 1).unwrap().is_some(),
+            "Bob must open E2-refreshed base+1"
+        );
+        bob.inner.open_unopened(&mut st, &gid.0).unwrap();
+        assert!(
+            st.record(&gid.0, &fresh_id.0).unwrap().is_some(),
+            "buffered E1 gen 0 ciphertext for seq base+501 must open cleanly without OpenMLS eviction!"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Astra High 3: Durable `(refresh_epoch, refresh_count)` on `Rec` preserves the `REFRESH_MAX_PER_EPOCH = 500` cap
+/// across a same-epoch restart (0 additional refreshes until the epoch advances).
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_high3_durable_refresh_cap_survives_same_epoch_restart() {
+    let net = TestNet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let alice_db = dir.path().join("alice.db");
+
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    stop_node_tasks(&alice).await;
+    bob.shutdown().await.unwrap();
+
+    let base = seed_uncut_records(&alice, None, &gid, (REFRESH_MAX_PER_EPOCH + 5) as u64);
+    let e0 = alice.epoch(&gid.0).unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let mut t = st.tick();
+        assert!(st.start_refresh_rotation(&gid.0, t).unwrap());
+        let mut done = 0u32;
+        for _ in 0..(REFRESH_MAX_PER_EPOCH + 10) {
+            if st.step_refresh_rotation(&gid.0, t, true).unwrap() {
+                done += 1;
+                t += REFRESH_INTERVAL_MS;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(done, REFRESH_MAX_PER_EPOCH);
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.rec.refresh_epoch, e0);
+        assert_eq!(g.rec.refresh_count, REFRESH_MAX_PER_EPOCH);
+        assert_eq!(g.rec.refresh, Some(base + REFRESH_MAX_PER_EPOCH as u64));
+    }
+    alice.shutdown().await.unwrap();
+
+    // Restart Alice in the SAME epoch `e0`: durable cap MUST hold (0 extra refreshes in `e0`)!
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    sleep(Duration::from_millis(200)).await;
+    stop_node_tasks(&alice).await;
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.mls.epoch(), e0);
+        assert_eq!(g.rec.refresh_epoch, e0);
+        assert_eq!(g.rec.refresh_count, REFRESH_MAX_PER_EPOCH);
+        assert_eq!(g.rec.refresh, Some(base + REFRESH_MAX_PER_EPOCH as u64), "startup must not bypass 500/epoch cap");
+
+        let t = st.tick() + REFRESH_INTERVAL_MS;
+        assert!(st.start_refresh_rotation(&gid.0, t).unwrap());
+        assert!(!st.step_refresh_rotation(&gid.0, t, true).unwrap(), "same-epoch restart must emit 0 extra refreshes");
+        assert_eq!(st.group(&gid.0).unwrap().refresh_next_at, None);
+        assert_eq!(st.group(&gid.0).unwrap().rec.refresh_count, REFRESH_MAX_PER_EPOCH);
+    }
+
+    // Advance epoch `e0 -> e1` -> durable counters reset and the remaining 5 tail records (`base+501..=base+505`) run FIRST!
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0);
+    }
+    let dev = Bytes(SigningKey::from_bytes(&[93; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let mut tail = Vec::new();
+        let mut t = st.tick() + REFRESH_INTERVAL_MS;
+        for _ in 0..5 {
+            assert!(st.step_refresh_rotation(&gid.0, t, true).unwrap());
+            tail.push(st.group(&gid.0).unwrap().rec.refresh.unwrap());
+            t += REFRESH_INTERVAL_MS;
+        }
+        assert_eq!(tail, ((base + 501)..=(base + 505)).collect::<Vec<_>>());
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Astra High 4: Refresh pauses at `REFRESH_MAX_BYTES_PER_EPOCH = 16 MiB` (while still allowing a single large
+/// attachment when `refresh_bytes == 0`), leaving >= 48 MiB of the 64 MiB `MAX_AUTHOR_EPOCH_BYTES` receiver quota so
+/// subsequent fresh attachments deliver cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_high4_refresh_byte_budget_preserves_fresh_attachment_quota() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+    let alice_key = alice.key();
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+    carol.shutdown().await.unwrap(); // Offline Carol keeps Alice's prior-epoch attachments R1-unheld.
+
+    // Seed 3 x 10 MiB prior-epoch attachments held by Bob (from E0) so Bob charges refreshed E1 copies against
+    // `MAX_AUTHOR_EPOCH_BYTES = 64 MiB`.
+    let base = seed_uncut_records_sized(&alice, Some(&bob), &gid, 3, 10 << 20);
+    let alice_joined = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // Advance E0 -> E1 on Alice and Bob.
+    {
+        let mut st = alice.inner.lock();
+        let e0 = st.group(&gid.0).unwrap().mls.epoch();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0);
+    }
+    let dev1 = Bytes(SigningKey::from_bytes(&[94; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev1.clone())).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    stop_node_tasks(&alice).await;
+    stop_node_tasks(&bob).await;
+
+    // Part A: In E1, refresh seals ONLY 1 x 10 MiB (~10 MiB <= 16 MiB) and pauses BEFORE the 2nd 10 MiB (20 > 16 MiB)!
+    let refreshed_ct = {
+        let mut st = alice.inner.lock();
+        let mut t = st.tick();
+        assert!(st.start_refresh_rotation(&gid.0, t).unwrap());
+        assert!(st.step_refresh_rotation(&gid.0, t, true).unwrap(), "first 10 MiB attachment must refresh");
+        assert_eq!(st.group(&gid.0).unwrap().rec.refresh, Some(base + 1));
+        assert!(st.group(&gid.0).unwrap().rec.refresh_bytes >= (10 << 20));
+
+        t += REFRESH_INTERVAL_MS;
+        assert!(
+            !st.step_refresh_rotation(&gid.0, t, true).unwrap(),
+            "second 10 MiB attachment must pause at 16 MiB refresh byte budget"
+        );
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.refresh_active);
+        assert_eq!(g.refresh_next_at, None);
+        st.carrier_out.clear();
+        st.record_at(&gid.0, &alice_key.0, alice_joined, base + 1).unwrap().unwrap().sealing.unwrap().1.0
+    };
+
+    // Feed refreshed copy + a fresh 10 MiB attachment to Bob: Bob's E1 quota is ~20 MiB << 64 MiB, so fresh delivers!
+    let (fresh_id, fresh_ct) = {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().sending = Bucket::default();
+        let big = serde_json::json!({ "type": "message", "content": "a".repeat(10 << 20) });
+        let id = alice.inner.send(&mut st, &gid.0, &big, None, None).unwrap();
+        let ct = st.record(&gid.0, &id.0).unwrap().unwrap().sealing.unwrap().1.0;
+        st.carrier_out.clear();
+        (id, ct)
+    };
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![refreshed_ct, fresh_ct]).unwrap();
+        assert!(
+            st.record(&gid.0, &fresh_id.0).unwrap().is_some_and(|r| r.delivered.is_some()),
+            "fresh 10 MiB attachment must NOT be muted by refresh byte budget"
+        );
+    }
+
+    // Part B: Single 15 MiB record when `refresh_bytes == 0` must NOT starve, then next 2 MiB record pauses!
+    let base_big = seed_uncut_records_sized(&alice, None, &gid, 1, 15 << 20);
+    let _base_small = seed_uncut_records_sized(&alice, None, &gid, 1, 2 << 20);
+    {
+        let mut st = alice.inner.lock();
+        let e1 = st.group(&gid.0).unwrap().mls.epoch();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e1);
+    }
+    let dev2 = Bytes(SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let mut t = st.tick() + REFRESH_INTERVAL_MS;
+        assert!(st.start_refresh_rotation_from(&gid.0, t, Some(base_big + 1)).unwrap());
+        assert!(
+            st.step_refresh_rotation(&gid.0, t, true).unwrap(),
+            "single 15 MiB attachment must refresh when refresh_bytes == 0"
+        );
+        assert_eq!(st.group(&gid.0).unwrap().rec.refresh, Some(base_big + 1));
+        t += REFRESH_INTERVAL_MS;
+        assert!(
+            !st.step_refresh_rotation(&gid.0, t, true).unwrap(),
+            "following 2 MiB attachment must pause (15 + 2 > 16 MiB)"
+        );
+        assert_eq!(st.group(&gid.0).unwrap().refresh_next_at, None);
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Astra Medium 1–4:
+/// - Medium 1: Crash/restart or relay wipe after sealing tip locally before peer receives it -> `reseal_tip` freshly
+///   re-uploads the tip so peer can cut it, then skips once confirmed in current-epoch `Summary.sealed`.
+/// - Medium 2: `start_refresh_rotation` freezes `refresh_end_seq` (new sends cannot starve pre-cursor records) and
+///   preserves 2 s spacing when re-triggered while active.
+/// - Medium 3: `tip_dirty` clears after `reseal_tip` so steady-state polls don't re-walk the prefix.
+/// - Medium 4: Storage error inside `step_refresh_rotation` still advances `refresh_next_at` by `REFRESH_INTERVAL_MS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_medium1_to_4_tip_recovery_frozen_bound_tip_dirty_and_error_backoff() {
+    let net = TestNet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let alice_db = dir.path().join("alice.db");
+    let bob_db = dir.path().join("bob.db");
+
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    let alice_key = alice.key();
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Send 3 messages in E0; wait for Bob to hold all 3, capture Bob's signed E0 Summary, and shut down Bob BEFORE
+    // Alice commits E0 -> E1 (so E0 -> E1 does not cut them yet; E1 will need `reseal_tip` once Bob's E0 Summary lands!).
+    let mut tip_seq = 0;
+    for i in 1..=3 {
+        let id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m1-{i}") }), None).await.unwrap();
+        tip_seq = alice.message(&gid.0, &id.0).unwrap().unwrap().seq;
+    }
+    let e0 = alice.epoch(&gid.0).unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let bob_holds_tip = {
+                let st = bob.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                let aj = g.mls.joined(&alice_key.0).unwrap();
+                g.author(&alice_key.0, aj).is_some_and(|a| a.held.contains(tip_seq))
+            };
+            if bob_holds_tip {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let bob_key = bob.key();
+    let bob_e0_summary = {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        let aj = g.mls.joined(&alice_key.0).unwrap();
+        let bj = g.mls.joined(&bob_key.0).unwrap();
+        let s = Summary {
+            group: gid.clone(),
+            epoch: e0,
+            member: bob_key.clone(),
+            joined: bj,
+            version: 1,
+            time: now(),
+            held: vec![Seqs {
+                key: alice_key.clone(),
+                joined: aj,
+                seqs: g.author(&alice_key.0, aj).unwrap().held.clone(),
+            }],
+            sealed: vec![],
+        };
+        let body = serde_json::to_vec(&s).unwrap();
+        let sig = st.session.sign(&[SUMMARY, &body].concat());
+        Signed { body: Bytes(body), sig: Bytes(sig) }
+    };
+    bob.shutdown().await.unwrap();
+
+    // Advance E0 -> E1 on Alice (removing any E0 Bob Summary first so E0->E1 does not cut `1..=tip_seq` yet!).
+    stop_node_tasks(&alice).await;
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().summaries.clear();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(e0);
+    }
+    let dev1 = Bytes(SigningKey::from_bytes(&[96; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev1.clone())).await.unwrap();
+    let e1 = alice.epoch(&gid.0).unwrap();
+    {
+        let mut st = alice.inner.lock();
+        assert!(st.ingest_summary(&gid.0, e0, bob_e0_summary).unwrap());
+        assert!(st.group(&gid.0).unwrap().tip_dirty, "Medium 3: ingest_summary must set tip_dirty");
+        assert!(st.reseal_tip(&gid.0).unwrap(), "reseal_tip must seal tip_seq in E1 locally");
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.tip_dirty, "Medium 3: tip_dirty must be false after reseal_tip");
+        assert_eq!(g.tip_uploaded, Some((e1, tip_seq)));
+        // Drop `carrier_out` without uploading so relay never received the E1 tip sealing!
+        st.carrier_out.clear();
+        // Idempotent in same process while `tip_uploaded == Some((e1, tip_seq))`.
+        assert!(!st.reseal_tip(&gid.0).unwrap());
+    }
+    alice.shutdown().await.unwrap();
+
+    // Restart Alice: `tip_uploaded` is None, Bob's Summary is still from E0 (no E1 `sealed`), so startup/reseal_tip
+    // MUST freshly re-upload `tip_seq` in E1 (even though `record.sealing` is already `(e1, _)`!)!
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    let e1_tag = alice.inner.read_state().group(&gid.0).unwrap().epochs[&e1].keys.tag;
+    timeout(Duration::from_secs(5), async {
+        while net.carrier.tag_item_count(&e1_tag) == 0 || !alice.inner.carrier.held_queue_empty(&gid.0, e1) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Medium 1: restart must re-upload stranded E1 cut tip even though record.sealing is already E1");
+    assert_eq!(alice.inner.read_state().group(&gid.0).unwrap().tip_uploaded, Some((e1, tip_seq)));
+
+    // Medium 1 (relay wipe): `StoreEpochWipe` clears `tip_uploaded` and sets `tip_dirty = true`, triggering re-upload!
+    {
+        let mut st = alice.inner.lock();
+        let now_ms = st.tick();
+        let url = format!("https://{}", net.domain);
+        st.rearm_for_url(&gid.0, &url, crate::carrier::store_epoch::Rearm::StoreEpochWipe, now_ms);
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.tip_uploaded, None, "StoreEpochWipe must clear tip_uploaded");
+        assert!(g.tip_dirty, "StoreEpochWipe must set tip_dirty");
+        assert!(st.reseal_tip(&gid.0).unwrap(), "reseal_tip must re-upload tip after StoreEpochWipe");
+        assert!(!st.group(&gid.0).unwrap().tip_dirty);
+        assert_eq!(st.group(&gid.0).unwrap().tip_uploaded, Some((e1, tip_seq)));
+    }
+
+    // Wake Bob: Bob receives E1 tip, publishes E1 Summary with `tip_seq` in `sealed`, then restarts Alice -> NO re-upload!
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let sealed_confirmed = {
+                let st = alice.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                let aj = g.mls.joined(&alice_key.0).unwrap();
+                g.summaries.values().any(|cs| {
+                    cs.summary.epoch == e1
+                        && cs.summary.sealed.iter().any(|s| s.key == alice_key && s.joined == aj && s.seqs.contains(tip_seq))
+                })
+            };
+            if sealed_confirmed {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Bob must confirm tip_seq in E1 Summary.sealed");
+    bob.shutdown().await.unwrap();
+    alice.shutdown().await.unwrap();
+
+    // Restart Alice after Bob confirmed `tip_seq` in E1 `Summary.sealed`: `reseal_tip` MUST skip (no redundant PUT)!
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    stop_node_tasks(&alice).await;
+    {
+        let mut st = alice.inner.lock();
+        assert!(
+            !st.reseal_tip(&gid.0).unwrap(),
+            "reseal_tip must skip once all staying entitled members confirm tip_seq in current-epoch Summary.sealed"
+        );
+    }
+
+    // Medium 2: Frozen `refresh_end_seq` prevents new sends from starving pre-cursor records, AND re-triggering
+    // `start_refresh_rotation` while active preserves 2 s spacing!
+    let base_m2 = seed_uncut_records(&alice, None, &gid, 4);
+    let (s1, s2, s3, s4) = (base_m2 + 1, base_m2 + 2, base_m2 + 3, base_m2 + 4);
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().rec.refresh = Some(s2);
+        let t0 = st.tick();
+        assert!(st.start_refresh_rotation(&gid.0, t0).unwrap());
+        assert_eq!(st.group(&gid.0).unwrap().refresh_end_seq, s4);
+        assert!(st.step_refresh_rotation(&gid.0, t0, true).unwrap());
+        assert_eq!(st.group(&gid.0).unwrap().rec.refresh, Some(s3));
+        let spaced = Some(t0 + REFRESH_INTERVAL_MS);
+        assert_eq!(st.group(&gid.0).unwrap().refresh_next_at, spaced);
+
+        // Re-trigger while active must preserve `refresh_next_at` (2 s spacing) and `refresh_end_seq == s4`!
+        assert!(st.start_refresh_rotation(&gid.0, t0 + 100).unwrap());
+        assert_eq!(st.group(&gid.0).unwrap().refresh_next_at, spaced, "Medium 2: must preserve 2 s pacing on re-trigger");
+        assert_eq!(st.group(&gid.0).unwrap().refresh_end_seq, s4, "Medium 2: must preserve frozen refresh_end_seq");
+
+        // Send 2 brand-new unheld messages (s5, s6) while rotation is active -> rotation finishes s4, then WRAPS
+        // to s1 and s2 instead of chasing s5/s6 forever!
+        alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "new-5" }), None, None).unwrap();
+        alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "new-6" }), None, None).unwrap();
+
+        let mut order = Vec::new();
+        let mut t = t0 + REFRESH_INTERVAL_MS;
+        while st.group(&gid.0).unwrap().refresh_active {
+            if st.step_refresh_rotation(&gid.0, t, true).unwrap() {
+                order.push(st.group(&gid.0).unwrap().rec.refresh.unwrap());
+            }
+            t += REFRESH_INTERVAL_MS;
+        }
+        assert_eq!(order, vec![s4, s1, s2], "Medium 2: frozen end_seq must wrap to pre-cursor [s1, s2] despite new sends");
+    }
+
+    // Medium 4: Storage error inside `step_refresh_rotation` still advances `refresh_next_at` by `REFRESH_INTERVAL_MS`!
+    let trigger_conn = rusqlite::Connection::open(&alice_db).unwrap();
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_refresh_rec_write
+             BEFORE INSERT ON lmk
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected refresh storage error');
+             END;",
+        )
+        .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let t_err = st.tick() + 50_000;
+        assert!(st.start_refresh_rotation(&gid.0, t_err).unwrap());
+        assert!(st.step_refresh_rotation(&gid.0, t_err, true).is_err());
+        assert_eq!(
+            st.group(&gid.0).unwrap().refresh_next_at,
+            Some(t_err + REFRESH_INTERVAL_MS),
+            "Medium 4: storage error must advance refresh_next_at by 2 s instead of spinning at 10 ms"
+        );
+    }
+    trigger_conn.execute_batch("DROP TRIGGER fail_refresh_rec_write;").unwrap();
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Opus H1: When a 429 holds an epoch-`E0` fresh send in `(gid, E0)` FIFO across two commits (`E0 -> E2`), reaching
+/// head at `E2` detects `min_stale_held_seq(gid, E2)` and immediately arms refresh rotation at that stuck seq so
+/// at-head Bob receives it promptly once 429 clears (instead of waiting up to 12 h).
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_h1_stale_fifo_429_across_two_commits_recovers_promptly() {
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let fault = FaultCarrier::new();
+    let mut map = HashMap::new();
+    map.insert(url.clone(), fault.clone());
+    let carriers = Arc::new(Mutex::new(map));
+    let cfg = |seed| Config { carriers: fault_factory(carriers.clone()), ..net.config(seed) };
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    sleep(Duration::from_millis(150)).await;
+
+    let (e0, e0_ec) = {
+        let st = alice.inner.read_state();
+        let e0 = st.group(&gid.0).unwrap().mls.epoch();
+        (e0, st.group(&gid.0).unwrap().epochs[&e0].clone())
+    };
+    // Simulate a mature group whose reupload ladder is sitting at the 12 h rung!
+    {
+        let mut st = alice.inner.lock();
+        let now_ms = st.tick();
+        for _ in 0..4 {
+            st.group_mut(&gid.0).unwrap().reupload.advance_jittered(now_ms, &REUPLOAD_BACKOFF_MS, 7);
+        }
+        assert!(st.group(&gid.0).unwrap().reupload.next_at().unwrap() > now_ms + 3_600_000);
+    }
+
+    // Hold E0 HeldInline PUTs on 429 (`Retry-After: 2 s`) while 2 commits advance the group `E0 -> E2`!
+    let block_e0 = Arc::new(AtomicBool::new(true));
+    let e0_429_hits = Arc::new(AtomicUsize::new(0));
+    {
+        let tag_match = e0_ec.keys.tag;
+        let aead_key = e0_ec.keys.outer_aead_key;
+        let block = block_e0.clone();
+        let hits = e0_429_hits.clone();
+        fault.set_put_hook(Some(Arc::new(move |tag, wire| {
+            if *tag == tag_match
+                && block.load(Ordering::SeqCst)
+                && let Ok((sf::SF_KIND_HELD_INLINE, _)) = sf::open_v1(tag, &aead_key, wire)
+            {
+                hits.fetch_add(1, Ordering::SeqCst);
+                return Some(CarrierError::RateLimited {
+                    retry_after: Some(Duration::from_secs(2)),
+                });
+            }
+            None
+        })));
+    }
+
+    let stuck_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "stuck-on-429-in-e0" }), None)
+        .await
+        .unwrap();
+    let stuck_seq = alice.message(&gid.0, &stuck_id.0).unwrap().unwrap().seq;
+    timeout(Duration::from_secs(5), async {
+        while e0_429_hits.load(Ordering::SeqCst) < 1 {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("E0 fresh send must hit 429 and remain queued in E0 FIFO");
+
+    // Two commits advance the group `E0 -> E1 -> E2` while `stuck_seq` is still stuck in `(gid, E0)` FIFO!
+    for s in 1..=2u8 {
+        let dev = Bytes(SigningKey::from_bytes(&[100 + s; 32]).verifying_key().to_bytes().to_vec());
+        alice.change_settings(&gid.0, |st| st.admitted.push(dev.clone())).await.unwrap();
+    }
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e0 + 2);
+    bob.caught_up(&gid.0).await.unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), e0 + 2);
+
+    // Clear the 429 hook so once the 2 s `Retry-After` expires, E2's refresh upload lands cleanly!
+    block_e0.store(false, Ordering::SeqCst);
+    fault.set_put_hook(None);
+
+    // At-head Bob (at E2, where E0 is past `PAST_EPOCHS = 1`!) must receive `stuck_id` promptly via E2 refresh!
+    timeout(Duration::from_secs(10), async {
+        while bob.message(&gid.0, &stuck_id.0).unwrap().is_none() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Opus H1: stale-FIFO refresh trigger must deliver stuck E0 message in E2 promptly (not after 12 h)");
+    assert_eq!(
+        bob.message(&gid.0, &stuck_id.0).unwrap().unwrap().seq,
+        stuck_seq
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Opus M1: In a 2-URL group where URL A's breaker is `Open` and URL B returns permanent `400 Bad Request` on item 1,
+/// `put_multi_outcome` treats every *attempted* URL returning permanent 4xx as `PutOutcome::Permanent`, dropping item 1
+/// and uploading item 2 immediately without wedging the FIFO.
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_m1_multi_url_open_sibling_and_permanent_4xx_does_not_wedge_fifo() {
+    let net = TestNet::new();
+    let url_a = "https://a.example".to_string();
+    let url_b = "https://b.example".to_string();
+    let fault_a = FaultCarrier::new();
+    let fault_b = FaultCarrier::new();
+    let mut map = HashMap::new();
+    map.insert(url_a.clone(), fault_a.clone());
+    map.insert(url_b.clone(), fault_b.clone());
+    let carriers = Arc::new(Mutex::new(map));
+    let cfg = Config { carriers: fault_factory(carriers), ..net.config(1) };
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+
+    // Trip URL A's circuit breaker to `Open` so `put_multi_outcome` skips URL A and attempts ONLY URL B!
+    for _ in 0..CB_FAILURE_THRESHOLD {
+        alice.inner.carrier.record_error(&alice.inner, &url_a, &CarrierError::Transport("url A down".into()));
+    }
+    assert!(alice.inner.carrier.next_open_wait(&url_a, now()).is_some(), "URL A must be Open");
+
+    let keys = sf::CarrierKeys::from_ikm(&[105; 32]);
+    let bad_wire = sf::seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, 1, b"oversized-for-b-400").unwrap();
+    let good_wire = sf::seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, 1, b"good-item-2").unwrap();
+    let bad_clone = bad_wire.clone();
+    fault_b.set_put_hook(Some(Arc::new(move |_, wire| {
+        if wire == bad_clone.as_slice() {
+            return Some(CarrierError::Rejected(400, "tag_bytes exceeded".into()));
+        }
+        None
+    })));
+
+    let tag = keys.tag;
+    let sk = keys.write_sk.clone();
+    let urls = vec![url_a, url_b];
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadHeld {
+            gid: gid.0.clone(),
+            epoch: 0,
+            seq: 1,
+            upload: Upload { tag, write_sk: sk.clone(), wire: bad_wire, carrier_urls: urls.clone() },
+        },
+    );
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadHeld {
+            gid: gid.0.clone(),
+            epoch: 0,
+            seq: 2,
+            upload: Upload { tag, write_sk: sk, wire: good_wire.clone(), carrier_urls: urls },
+        },
+    );
+
+    timeout(Duration::from_secs(5), async {
+        while !alice.inner.carrier.held_queue_empty(&gid.0, 0) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Opus M1: permanent 400 on only attempted URL must drop item 1 and advance FIFO instead of wedging");
+    let uploaded: Vec<Vec<u8>> = fault_b.put_log.lock().unwrap().iter().map(|(_, w)| w.clone()).collect();
+    assert_eq!(uploaded, vec![good_wire], "item 2 must upload cleanly after item 1 is dropped");
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Opus M3: On startup with older unheld backlog from earlier epochs plus newly sent unheld records in the current
+/// epoch lost across restart, `startup_refresh_start_seq` aims rotation at the newest records FIRST before wrapping
+/// to the older backlog.
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_m3_startup_recovers_newest_unsent_messages_before_older_backlog() {
+    let net = TestNet::new();
+    let dir = tempfile::tempdir().unwrap();
+    let alice_db = dir.path().join("alice.db");
+
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    stop_node_tasks(&alice).await;
+    bob.shutdown().await.unwrap();
+
+    // Seed 6 old unheld records in E0 (`old_base+1..=old_base+6`), then advance 2 epochs `E0 -> E2`.
+    let old_base = seed_uncut_records(&alice, None, &gid, 6);
+    for s in 1..=2u8 {
+        {
+            let mut st = alice.inner.lock();
+            let ep = st.group(&gid.0).unwrap().mls.epoch();
+            st.group_mut(&gid.0).unwrap().evict.mark_drained(ep.saturating_sub(1));
+            st.group_mut(&gid.0).unwrap().evict.mark_drained(ep);
+        }
+        let dev = Bytes(SigningKey::from_bytes(&[110 + s; 32]).verifying_key().to_bytes().to_vec());
+        alice.change_settings(&gid.0, |st| st.admitted.push(dev.clone())).await.unwrap();
+    }
+
+    // Send 2 brand-new messages in E2 (`new1, new2`), dropping `carrier_out` to simulate losing them in FIFO on crash!
+    let (new1, new2) = {
+        let mut st = alice.inner.lock();
+        let id1 = alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "newest-1" }), None, None).unwrap();
+        let id2 = alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "newest-2" }), None, None).unwrap();
+        let s1 = st.record(&gid.0, &id1.0).unwrap().unwrap().header.seq;
+        let s2 = st.record(&gid.0, &id2.0).unwrap().unwrap().header.seq;
+        st.carrier_out.clear();
+        (s1, s2)
+    };
+    alice.shutdown().await.unwrap();
+
+    // Restart Alice in E2: startup priority must recover `new1, new2` FIRST, then wrap to `old_base+1..=old_base+6`!
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    stop_node_tasks(&alice).await;
+    {
+        let mut st = alice.inner.lock();
+        // Reset any startup step cursor just in case, or verify startup_refresh_start_seq directly!
+        st.group_mut(&gid.0).unwrap().rec.refresh = None;
+        st.group_mut(&gid.0).unwrap().refresh_active = false;
+        let start = st.startup_refresh_start_seq(&gid.0).unwrap();
+        assert_eq!(start, Some(new1), "Opus M3: startup must prioritize newest current-epoch unsent seq {new1}");
+
+        let mut t = st.tick();
+        assert!(st.start_refresh_rotation_from(&gid.0, t, start).unwrap());
+        let mut order = Vec::new();
+        while st.group(&gid.0).unwrap().refresh_active {
+            if st.step_refresh_rotation(&gid.0, t, true).unwrap() {
+                order.push(st.group(&gid.0).unwrap().rec.refresh.unwrap());
+            }
+            t += REFRESH_INTERVAL_MS;
+        }
+        let mut expected = vec![new1, new2];
+        expected.extend((old_base + 1)..=(old_base + 6));
+        assert_eq!(order, expected, "Opus M3: startup rotation must recover newest records first, then wrap to older backlog");
+    }
+
+    alice.shutdown().await.unwrap();
 }

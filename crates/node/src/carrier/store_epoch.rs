@@ -260,6 +260,8 @@ impl State {
                     let _ = self.start_refresh_rotation(gid, now_ms);
                 }
                 if let Ok(g) = self.group_mut(gid) {
+                    g.tip_uploaded = None;
+                    g.tip_dirty = true;
                     g.intro.rearm();
                     g.summary.rearm();
                 }
@@ -284,6 +286,8 @@ impl State {
                     return RearmOutcome::Rearmed;
                 }
                 if let Ok(g) = self.group_mut(gid) {
+                    g.tip_uploaded = None;
+                    g.tip_dirty = true;
                     g.summary.rearm();
                 }
                 let _ = self.maybe_mark_summary_dirty(gid, now_ms);

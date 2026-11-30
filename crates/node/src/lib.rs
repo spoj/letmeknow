@@ -278,6 +278,15 @@ struct Rec {
     /// Persisted cursor `seq` for paced background refresh rotation of own unheld messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refresh: Option<u64>,
+    /// Durable per-epoch own sealing and refresh budget counters (reset on epoch advance).
+    #[serde(default)]
+    refresh_epoch: u64,
+    #[serde(default)]
+    refresh_count: u32,
+    #[serde(default)]
+    refresh_bytes: u64,
+    #[serde(default)]
+    epoch_seal_count: u32,
     /// The epoch this session joined in.
     since: u64,
     /// When this session created or joined the group, in milliseconds.
@@ -289,6 +298,18 @@ struct Rec {
     /// Pending `EpochMoved` hint persisted in `reading.rs::apply()` when `applied.own`, cleared once uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_epoch_moved: Option<(u64, Head)>,
+}
+
+impl Rec {
+    /// Resets durable per-epoch own sealing and refresh counters whenever the group moves to a new epoch.
+    pub(crate) fn sync_epoch_budgets(&mut self, epoch: u64) {
+        if self.refresh_epoch != epoch {
+            self.refresh_epoch = epoch;
+            self.refresh_count = 0;
+            self.refresh_bytes = 0;
+            self.epoch_seal_count = 0;
+        }
+    }
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -349,13 +370,16 @@ pub(crate) struct G {
     pub(crate) epoch_moved: carrier::OutboxLane,
     /// Own unheld refresh ladder backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
     pub(crate) reupload: carrier::Backoff,
-    /// Paced background refresh rotation state (`<= 1 / 2 s`, `<= 500 / epoch`).
+    /// Paced background refresh rotation runtime state (`<= 1 / 2 s`; durable budgets live on `Rec`).
     pub(crate) refresh_active: bool,
     pub(crate) refresh_next_at: Option<u64>,
-    pub(crate) refresh_epoch: u64,
-    pub(crate) refresh_count: u32,
     pub(crate) refresh_next_seq: u64,
     pub(crate) refresh_stop_seq: Option<u64>,
+    pub(crate) refresh_end_seq: u64,
+    /// `(epoch, tip_seq)` last uploaded in this process by `reseal_tip_for` (cleared on restart/wipe/recovery).
+    pub(crate) tip_uploaded: Option<(u64, u64)>,
+    /// Whether `reseal_tip` should re-check for a new or un-uploaded R1-held cut tip.
+    pub(crate) tip_dirty: bool,
     /// Per-URL cooldown timestamps for `Open -> Closed` recovery refreshes (`>= 5m`) and wipe refreshes (`>= 30s`).
     pub(crate) last_recovery_reupload_at: HashMap<String, u64>,
     pub(crate) last_wipe_reupload_at: HashMap<String, u64>,
@@ -389,10 +413,11 @@ impl G {
             reupload: carrier::Backoff::default(),
             refresh_active: false,
             refresh_next_at: None,
-            refresh_epoch: 0,
-            refresh_count: 0,
             refresh_next_seq: 0,
             refresh_stop_seq: None,
+            refresh_end_seq: 0,
+            tip_uploaded: None,
+            tip_dirty: true,
             last_recovery_reupload_at: HashMap::new(),
             last_wipe_reupload_at: HashMap::new(),
             next_heads_check_at: 0,
@@ -442,10 +467,11 @@ impl G {
             reupload,
             refresh_active,
             refresh_next_at,
-            refresh_epoch,
-            refresh_count,
             refresh_next_seq,
             refresh_stop_seq,
+            refresh_end_seq,
+            tip_uploaded,
+            tip_dirty,
             last_recovery_reupload_at,
             last_wipe_reupload_at,
             next_heads_check_at,
@@ -473,10 +499,11 @@ impl G {
             reupload,
             refresh_active,
             refresh_next_at,
-            refresh_epoch,
-            refresh_count,
             refresh_next_seq,
             refresh_stop_seq,
+            refresh_end_seq,
+            tip_uploaded,
+            tip_dirty,
             last_recovery_reupload_at,
             last_wipe_reupload_at,
             next_heads_check_at,

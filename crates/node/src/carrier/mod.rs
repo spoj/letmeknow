@@ -96,9 +96,15 @@ pub(crate) const REUPLOAD_BACKOFF_MS: [u64; 4] = [
 pub(crate) const REFRESH_INTERVAL_MS: u64 = 2_000;
 /// Maximum paced background refresh sealings per author per epoch (keeps receiver buffering < 1,000 and within 2,000 quota).
 pub(crate) const REFRESH_MAX_PER_EPOCH: u32 = 500;
-/// Cooldown per `(gid, url)` for unheld re-upload sweep on `Open -> Closed` circuit recovery (`5 min`).
+/// Maximum paced background refresh plaintext bytes per author per epoch (`16 MiB`, leaving `>= 48 MiB` of
+/// `MAX_AUTHOR_EPOCH_BYTES = 64 MiB` for fresh attachments).
+pub(crate) const REFRESH_MAX_BYTES_PER_EPOCH: u64 = 16 << 20;
+/// Maximum total own MLS seals in an epoch before pausing refresh (`900 < 1,000` OpenMLS out-of-order tolerance),
+/// so a refresh sealing never evicts an offline receiver's buffered `gen 0` fresh ciphertext.
+pub(crate) const REFRESH_MAX_EPOCH_SEALS: u32 = 900;
+/// Cooldown per `(gid, url)` for paced refresh rotation trigger on `Open -> Closed` circuit recovery (`5 min`).
 pub(super) const RECOVERY_REUPLOAD_COOLDOWN_MS: u64 = 5 * 60 * 1000;
-/// Cooldown per `(gid, url)` for unheld re-upload sweep on `X-Lmk-Store-Epoch` change / cursor rollback (`30 s`).
+/// Cooldown per `(gid, url)` for paced refresh rotation trigger on `X-Lmk-Store-Epoch` change / cursor rollback (`30 s`).
 pub(super) const WIPE_REUPLOAD_COOLDOWN_MS: u64 = 30_000;
 /// Rate limit on `X-Lmk-Store-Epoch`-triggered cursor resets per URL (`10 min`).
 pub(super) const STORE_EPOCH_RESET_COOLDOWN_MS: u64 = 10 * 60 * 1000;

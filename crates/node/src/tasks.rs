@@ -160,7 +160,7 @@ impl Inner {
 
     /// Catches up as this session starts: resolves directories, applies stored logs, runs one unbatched `/heads` check
     /// per active group (so commits missed while offline or after a dropbox wipe are discovered immediately), and
-    /// re-enqueues any durable unheld uploads, committed admissions, pending EpochMoved hints, and pending joins.
+    /// resumes tip reseal, paced refresh rotation, committed admissions, pending EpochMoved hints, and pending joins.
     async fn resume(self: Arc<Self>) {
         self.refresh_directories().await;
         let gids: Vec<Vec<u8>> = self.read_state().groups.keys().cloned().collect();
@@ -190,7 +190,8 @@ impl Inner {
                     if let Err(error) = st.reseal_tip(gid) {
                         tracing::debug!("resuming tip reseal for {}: {error:#}", hex(gid));
                     }
-                    if let Err(error) = st.start_refresh_rotation(gid, now_ms) {
+                    let startup_start = st.startup_refresh_start_seq(gid).unwrap_or(None);
+                    if let Err(error) = st.start_refresh_rotation_from(gid, now_ms, startup_start) {
                         tracing::debug!("resuming refresh rotation for {}: {error:#}", hex(gid));
                     }
                     if let Err(error) = st.maybe_mark_summary_dirty(gid, now_ms) {

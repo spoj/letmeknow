@@ -656,6 +656,7 @@ impl State {
             }
         }
         g.summaries.insert(membership, CarrierSummary { summary, received_at: now });
+        g.tip_dirty = true;
         self.save(gid)?;
         Ok(true)
     }

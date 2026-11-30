@@ -224,6 +224,11 @@ impl Inner {
                 }
                 if did_advance && st.group(gid)?.mls.active() {
                     st.reseal_tip(gid)?;
+                    let epoch = st.group(gid)?.mls.epoch();
+                    if let Some(stale_seq) = self.carrier.min_stale_held_seq(gid, epoch) {
+                        let now_ms = st.tick();
+                        st.start_refresh_rotation_from(gid, now_ms, Some(stale_seq))?;
+                    }
                     st.enqueue_own_intro(gid)?;
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
@@ -454,7 +459,9 @@ impl Inner {
         // Rule 3: apply() NEVER sets g.summary_dirty.
         g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
-        if g.refresh_active && g.refresh_epoch != current && g.refresh_next_at.is_none() {
+        g.rec.sync_epoch_budgets(current);
+        g.tip_dirty = true;
+        if g.refresh_active && g.refresh_next_at.is_none() {
             g.refresh_next_at = Some(now);
         }
 

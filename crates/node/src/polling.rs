@@ -83,8 +83,8 @@ impl State {
 
 impl Inner {
     /// Background polling loop: sweeps expired joins/invite secrets, retries durable outbox items, signs debounced
-    /// `Summary`s, reseals un-cut own messages at head, runs unheld backoff re-uploads, re-checks waiting
-    /// `EvictPull`s, opens buffered unopened items, and runs sweep-gated `give_up()`.
+    /// `Summary`s, reseals the R1-held cut tip at head when dirty, runs paced background refresh rotation, re-checks
+    /// waiting `EvictPull`s, opens buffered unopened items, and runs sweep-gated `give_up()`.
     pub(crate) async fn polling(self: Arc<Self>) {
         loop {
             let poked = self.poke.notified();
@@ -148,8 +148,10 @@ impl Inner {
             st.enqueue_pending_epoch_moved(gid)?;
         }
 
-        // 2. Reseal only the R1-held cut tip at head (at most 1 PUT per epoch).
-        st.reseal_tip(gid)?;
+        // 2. Reseal only the R1-held cut tip at head when tip state changed.
+        if st.group(gid)?.tip_dirty {
+            st.reseal_tip(gid)?;
+        }
 
         // 3. Re-check waiting EvictPull (handles bounded 30s/60s offline wait expiration).
         if waiting {

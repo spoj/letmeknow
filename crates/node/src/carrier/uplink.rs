@@ -22,6 +22,7 @@ use crate::{Inner, now};
 
 const HELD_RETRY_MIN_MS: u64 = 250;
 const HELD_RETRY_MAX_MS: u64 = 60_000;
+const TERMINAL_UPLOAD_ATTEMPTS: u32 = 8;
 
 static NEXT_HELD_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,7 +33,7 @@ pub(super) enum PutOutcome {
     Ok,
     /// Transient failure, backoff/breaker skip, or shutdown: caller must keep the item and retry.
     Retry,
-    /// `urls` is empty or every URL in `urls` was attempted and returned a non-retryable 4xx: drop item.
+    /// `urls` is empty or every attempted URL returned a non-retryable 4xx: drop item.
     Permanent,
 }
 
@@ -311,6 +312,7 @@ impl IntroLane {
 }
 
 /// Shared carrier PUT payload carried by every upload operation.
+#[derive(Clone)]
 pub(crate) struct Upload {
     pub tag: [u8; 32],
     pub write_sk: SigningKey,
@@ -328,9 +330,6 @@ pub(crate) enum UploadScope {
 
 /// Post-PUT completion action and explicit task scope for [`CarrierOp::Upload`].
 pub(crate) enum UploadCompletion {
-    /// Standalone fire-and-forget upload outside `held_queues` and `group_tasks` (used for terminal `Control::Leave`
-    /// emitted in the same step as `ForgetGroup`).
-    Terminal,
     Summary {
         gid: Vec<u8>,
         epoch: u64,
@@ -357,7 +356,7 @@ pub(crate) enum UploadCompletion {
 impl UploadCompletion {
     fn scope(&self) -> UploadScope {
         match self {
-            UploadCompletion::Terminal | UploadCompletion::JoinRequest { .. } => UploadScope::Node,
+            UploadCompletion::JoinRequest { .. } => UploadScope::Node,
             UploadCompletion::Summary { gid, .. }
             | UploadCompletion::Intro { gid }
             | UploadCompletion::EpochMoved { gid, .. }
@@ -367,7 +366,7 @@ impl UploadCompletion {
 
     fn apply(self, inner: &Arc<Inner>, ok: bool) {
         match self {
-            UploadCompletion::Terminal | UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
+            UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
             UploadCompletion::Summary { gid, epoch, digest, held_digest, signed_at } => {
                 let mut st = inner.lock();
                 let now_ms = st.tick();
@@ -403,6 +402,13 @@ pub(crate) enum CarrierOp {
         gid: Vec<u8>,
         epoch: u64,
         seq: u64,
+        upload: Upload,
+    },
+    /// Node-scoped terminal `Control::Leave` upload: drains any queued `(gid, epoch)` FIFO predecessors in order and
+    /// retries each sequentially with bounded backoff so neither predecessors nor Leave are lost on `ForgetGroup`.
+    UploadTerminal {
+        gid: Vec<u8>,
+        epoch: u64,
         upload: Upload,
     },
     /// One-shot carrier upload with explicit abort scope and completion callback.
@@ -463,6 +469,9 @@ impl CarrierManager {
         match op {
             CarrierOp::UploadHeld { gid, epoch, seq, upload } => {
                 self.enqueue_held(inner, gid, epoch, HeldUpload { seq, upload });
+            }
+            CarrierOp::UploadTerminal { gid, epoch, upload } => {
+                self.spawn_terminal_upload(inner, gid, epoch, upload);
             }
             CarrierOp::Upload { upload, then } => {
                 self.spawn_upload(inner, upload, then);
@@ -546,11 +555,77 @@ impl CarrierManager {
         }
     }
 
+    /// Drains any queued `(gid, epoch)` FIFO predecessors in order and uploads them followed by `upload` (`Control::Leave`)
+    /// in a single node-scoped task that survives `ForgetGroup`, retrying each sequentially up to
+    /// [`TERMINAL_UPLOAD_ATTEMPTS`] times and stopping if a predecessor exhausts retries.
+    fn spawn_terminal_upload(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64, upload: Upload) {
+        let mut items: Vec<Upload> = {
+            let mut queues = self.held_queues.lock().unwrap();
+            if self.is_shutdown() {
+                return;
+            }
+            queues
+                .remove(&(gid, epoch))
+                .map(|entry| entry.queue.into_iter().map(|h| h.upload.clone()).collect())
+                .unwrap_or_default()
+        };
+        items.push(upload);
+        let mgr = self.clone();
+        let inner = inner.clone();
+        self.spawn_task(async move {
+            for (idx, item) in items.into_iter().enumerate() {
+                let mut attempt = 0u32;
+                let mut ok = false;
+                loop {
+                    if mgr.is_shutdown() {
+                        return;
+                    }
+                    match mgr
+                        .put_multi_outcome(&inner, &item.carrier_urls, &item.tag, &item.write_sk, &item.wire)
+                        .await
+                    {
+                        PutOutcome::Ok | PutOutcome::Permanent => {
+                            ok = true;
+                            break;
+                        }
+                        PutOutcome::Retry => {
+                            attempt = attempt.saturating_add(1);
+                            if attempt >= TERMINAL_UPLOAD_ATTEMPTS || mgr.is_shutdown() {
+                                break;
+                            }
+                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, epoch, idx as u64, attempt - 1);
+                            sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+        });
+    }
+
     /// Returns `true` iff the `(gid, epoch)` held FIFO has no pending or retrying items.
     /// Acquires only the `held_queues` leaf lock.
     pub(crate) fn held_queue_empty(&self, gid: &[u8], epoch: u64) -> bool {
         let queues = self.held_queues.lock().unwrap();
         queues.get(&(gid.to_vec(), epoch)).is_none_or(|e| e.queue.is_empty())
+    }
+
+    /// Returns the smallest `seq` still queued in `held_queues` for `gid` on an epoch `<= current_epoch - 2`
+    /// (past `PAST_EPOCHS = 1`, so at-head peers can no longer open its old-epoch ciphertext).
+    /// Acquires only the `held_queues` leaf lock.
+    pub(crate) fn min_stale_held_seq(&self, gid: &[u8], current_epoch: u64) -> Option<u64> {
+        if current_epoch < 2 {
+            return None;
+        }
+        let cutoff = current_epoch - 2;
+        let queues = self.held_queues.lock().unwrap();
+        queues
+            .iter()
+            .filter(|((g, ep), entry)| g.as_slice() == gid && *ep <= cutoff && !entry.queue.is_empty())
+            .flat_map(|(_, entry)| entry.queue.iter().map(|u| u.seq))
+            .min()
     }
 
     /// Serializes own `HeldInline` uploads strictly in FIFO order per `(gid, epoch)` (I1: FIFO order == MLS seal
@@ -711,7 +786,6 @@ impl CarrierManager {
         if targets.is_empty() {
             return PutOutcome::Retry;
         }
-        let all_attempted = targets.len() == urls.len();
         let mut set = JoinSet::new();
         for (url, attempt) in targets {
             let mgr = self.clone();
@@ -747,7 +821,7 @@ impl CarrierManager {
             });
         }
         let mut any_ok = false;
-        let mut all_permanent = all_attempted;
+        let mut all_permanent = true;
         while let Some(res) = set.join_next().await {
             match res {
                 Ok(PutOutcome::Ok) => any_ok = true,
