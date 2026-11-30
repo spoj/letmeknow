@@ -59,13 +59,8 @@ impl State {
             if pending || !g.unopened_meta.is_empty() || (g.rec.resealed < g.mls.epoch() && at_head) {
                 bump(now + 1_000);
             }
-            if g.waiting {
-                if let Some(since) = g.evict_wait_since
-                    && g.evict_wait_limit > 0
-                {
-                    bump(since.saturating_add(g.evict_wait_limit));
-                }
-                bump(now + 1_000);
+            if let Some(at) = g.evict.next_wakeup(now) {
+                bump(at);
             }
         }
         for r in self.admitting_retry.values() {
@@ -138,7 +133,7 @@ impl Inner {
             return Ok(());
         }
         let (waiting, has_unopened, retry_intro, retry_epoch_moved) = (
-            g.waiting,
+            g.evict.is_waiting(),
             !g.unopened_meta.is_empty(),
             g.intro_dirty && !g.intro_in_flight && g.intro_retry_at.is_none_or(|at| now_ms >= at),
             g.rec.pending_epoch_moved.is_some()

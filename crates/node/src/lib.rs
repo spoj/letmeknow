@@ -325,20 +325,8 @@ pub(crate) struct G {
     pub(crate) sending: held::Bucket,
     /// The hashes of ciphertexts taken lately.
     pub(crate) seen: VecDeque<[u8; 32]>,
-    /// Reading waits on an async `EvictPull` before applying a commit that deletes prior epoch keys.
-    pub(crate) waiting: bool,
-    /// Epochs whose dropbox has already been drained by `EvictPull` across all non-Open URLs.
-    pub(crate) evict_pulled: HashSet<u64>,
-    /// Per-epoch carrier URLs already drained by `EvictPull` (skipped on retry of remaining failed URLs).
-    pub(crate) evict_pulled_urls: HashMap<u64, HashSet<String>>,
-    /// Position for which an async `EvictPull` is currently in flight.
-    pub(crate) evict_in_flight: Option<u64>,
-    /// When waiting on an unreachable carrier during `EvictPull` began (for 30 s / 60 s bounded offline wait).
-    pub(crate) evict_wait_since: Option<u64>,
-    /// Shared offline wait start across a multi-epoch catch-up pass when all target carriers are already `Open`.
-    pub(crate) evict_catchup_wait_since: Option<u64>,
-    /// Active offline wait limit (ms) for the waiting `EvictPull`, used to arm the exact wakeup deadline.
-    pub(crate) evict_wait_limit: u64,
+    /// `EvictPull` gate, drained epochs/URLs, and shared offline catch-up wait bound.
+    pub(crate) evict: reading::Evict,
     /// Full-pull sweep generation across all non-Open servers (`>= 1` healthy).
     pub(crate) sweep_gen: u64,
     /// Timestamp when the most recent completed full pull sweep started.
@@ -389,13 +377,7 @@ impl G {
             buckets: BTreeMap::new(),
             sending: held::Bucket::default(),
             seen: VecDeque::new(),
-            waiting: false,
-            evict_pulled: HashSet::new(),
-            evict_pulled_urls: HashMap::new(),
-            evict_in_flight: None,
-            evict_wait_since: None,
-            evict_catchup_wait_since: None,
-            evict_wait_limit: 0,
+            evict: reading::Evict::default(),
             sweep_gen: 0,
             last_sweep_started_at: 0,
             active_healthy_servers: 1,

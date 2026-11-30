@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 use super::downlink::TagRole;
 use super::store_epoch::WatchCursors;
 use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, epoch_seed, jitter_pct};
+use crate::reading::EvictOutcome;
 use crate::{Inner, hex, now};
 
 #[derive(Clone)]
@@ -220,9 +221,8 @@ impl CarrierManager {
                 if self.armed {
                     if let Ok(mut st) = self.inner.state.lock()
                         && let Some(g) = st.groups.get_mut(&self.gid)
-                        && g.evict_in_flight == Some(self.position)
                     {
-                        g.evict_in_flight = None;
+                        g.evict.pull_done(self.position);
                     }
                     self.inner.poke.notify_one();
                 }
@@ -230,12 +230,7 @@ impl CarrierManager {
         }
         let mut guard = EvictGuard { inner: inner.clone(), gid: gid.clone(), position, armed: true };
 
-        struct TargetOutcome {
-            epoch: u64,
-            ok_urls: Vec<String>,
-            all_non_open_ok: bool,
-        }
-        let mut outcomes: Vec<TargetOutcome> = Vec::with_capacity(targets.len());
+        let mut outcomes: Vec<EvictOutcome> = Vec::with_capacity(targets.len());
         let mut any_server_ok = false;
         let mut cursors = WatchCursors::default();
         let now_ms = now();
@@ -261,7 +256,7 @@ impl CarrierManager {
             if !outcome.ok_urls.is_empty() {
                 any_server_ok = true;
             }
-            outcomes.push(TargetOutcome {
+            outcomes.push(EvictOutcome {
                 epoch: target.epoch,
                 ok_urls: outcome.ok_urls,
                 all_non_open_ok: outcome.all_non_open_ok,
@@ -277,32 +272,15 @@ impl CarrierManager {
             let mut st = inner.lock();
             guard.armed = false;
             let now_ms = st.tick();
-            let mut any_epoch_drained = false;
-            let timed_out;
-            if let Some(g) = st.groups.get_mut(&gid) {
-                if g.evict_in_flight == Some(position) {
-                    g.evict_in_flight = None;
-                }
-                if any_server_ok {
-                    g.evict_catchup_wait_since = None;
-                }
-                for outcome in outcomes {
-                    let set = g.evict_pulled_urls.entry(outcome.epoch).or_default();
-                    let had_some = !set.is_empty();
-                    let any_new = !outcome.ok_urls.is_empty();
-                    set.extend(outcome.ok_urls);
-                    if outcome.all_non_open_ok && (any_new || had_some) {
-                        g.evict_pulled.insert(outcome.epoch);
-                        any_epoch_drained = true;
-                    }
-                }
-                timed_out = g
-                    .evict_wait_since
-                    .is_some_and(|s| g.evict_wait_limit > 0 && now_ms.saturating_sub(s) >= g.evict_wait_limit);
+            let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
+                g.evict.pull_done(position);
+                let any_epoch_drained = g.evict.merge_outcomes(outcomes, any_server_ok);
+                let timed_out = g.evict.timed_out(now_ms);
+                (any_epoch_drained, timed_out)
             } else {
                 st.quiet = true;
                 return;
-            }
+            };
             if any_epoch_drained || timed_out {
                 if let Err(err) = inner.advance(&mut st, &gid) {
                     tracing::debug!("advance after EvictPull for {}: {err:#}", hex(&gid));

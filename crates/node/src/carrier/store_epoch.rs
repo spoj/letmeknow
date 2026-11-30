@@ -232,7 +232,7 @@ impl State {
         if why == Rearm::BreakerRecovered
             && let Ok(g) = self.group_mut(gid)
         {
-            g.evict_catchup_wait_since = None;
+            g.evict.clear_catchup();
         }
 
         if let Ok(g) = self.group_mut(gid)
@@ -280,7 +280,7 @@ impl State {
                     .get(gid)
                     .and_then(|g| g.epochs.get(&current))
                     .is_some_and(|ec| ec.carrier_urls.iter().any(|u| u == url));
-                if self.groups.get(gid).is_some_and(|g| g.waiting) {
+                if self.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
                     return RearmOutcome::AdvanceWaiting;
                 }
                 if !uses_current_url || !self.at_head(gid) {

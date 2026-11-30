@@ -124,7 +124,9 @@ async fn a_message_before_a_join_in_a_later_cut_is_neither_lacking_nor_lost() {
     }
     for node in [&alice, &bob, &carol] {
         let mut st = node.inner.lock();
-        st.group_mut(&gid.0).unwrap().evict_pulled.extend(0..=16);
+        for ep in 0..=16 {
+            st.group_mut(&gid.0).unwrap().evict.mark_drained(ep);
+        }
         drop(st);
         node.read_group(&gid.0).await.unwrap();
     }
@@ -140,16 +142,16 @@ async fn a_message_before_a_join_in_a_later_cut_is_neither_lacking_nor_lost() {
     {
         let mut st = alice.inner.lock();
         let cur = st.group(&gid.0).unwrap().mls.epoch();
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur.saturating_sub(1));
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur);
     }
     alice.inner.commit(&gid.0, |_, _| Ok(Some(core::Change::default()))).await.unwrap();
 
     {
         let mut st = carol.inner.lock();
         let cur = st.group(&gid.0).unwrap().mls.epoch();
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur.saturating_sub(1));
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur);
     }
     carol.read_group(&gid.0).await.unwrap();
     // Post-send joiner guard: even if Carol pulls Bob's pre-join resealed `first`, it advances baseline and is NOT delivered!

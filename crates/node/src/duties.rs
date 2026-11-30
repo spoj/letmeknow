@@ -281,7 +281,7 @@ impl Inner {
         let (commit_kind, next_at) = {
             let mut st = self.lock();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
-            if !g.mls.active() || !st.at_head(gid) || g.waiting {
+            if !g.mls.active() || !st.at_head(gid) || g.evict.is_waiting() {
                 return Ok(());
             }
             if g.rec.leaving && g.mls.members().len() == 1 {
@@ -382,7 +382,7 @@ impl Inner {
         self.commit(gid, due).await?;
         {
             let mut st = self.lock();
-            if st.groups.get(gid).is_some_and(|g| g.mls.active() && !g.waiting) && st.at_head(gid) {
+            if st.groups.get(gid).is_some_and(|g| g.mls.active() && !g.evict.is_waiting()) && st.at_head(gid) {
                 st.expire(gid)?;
             }
         }

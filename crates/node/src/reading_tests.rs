@@ -74,7 +74,7 @@ async fn a_commits_membership_events_come_in_the_step_that_applies_it() {
         let mut st = bob.inner.lock();
         // Mark prior epoch already evict-pulled so judge applies synchronously.
         let prior = st.group(&gid.0).unwrap().mls.epoch().saturating_sub(1);
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(prior);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(prior);
         let position = st.group(&gid.0).unwrap().rec.position;
         assert!(bob.inner.judge(&mut st, &gid.0, position + 1, &commit).unwrap());
         assert!(matches!(
@@ -89,8 +89,8 @@ async fn a_commits_membership_events_come_in_the_step_that_applies_it() {
     {
         let mut st = bob.inner.lock();
         let cur = st.group(&gid.0).unwrap().mls.epoch();
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur.saturating_sub(1));
-        st.group_mut(&gid.0).unwrap().evict_pulled.insert(cur);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur.saturating_sub(1));
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur);
         let position = st.group(&gid.0).unwrap().rec.position;
         assert!(!bob.inner.judge(&mut st, &gid.0, position + 1, &removal).unwrap());
         assert!(!st.groups.contains_key(&gid.0));
@@ -246,4 +246,41 @@ async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_when_carrier_o
     for node in [alice, bob] {
         node.shutdown().await.unwrap();
     }
+}
+
+
+#[test]
+fn evict_state_machine_preserves_since_catchup_and_late_outcomes() {
+    let mut evict = Evict::default();
+    assert!(!evict.is_waiting());
+    assert_eq!(evict.deadline(), None);
+    assert_eq!(evict.next_wakeup(1_000), None);
+
+    // First arm sets `since` and emits.
+    assert_eq!(evict.arm(1_000, 60_000, 5, false), ArmOutcome::Emit);
+    assert!(evict.is_waiting());
+    assert_eq!(evict.deadline(), Some(61_000));
+    assert_eq!(evict.next_wakeup(1_000), Some(2_000));
+
+    // Re-arming for the same position preserves `since` and does not re-emit, while updating limit.
+    assert_eq!(evict.arm(10_000, 30_000, 5, false), ArmOutcome::AlreadyInFlight);
+    assert_eq!(evict.deadline(), Some(31_000));
+
+    // Completing pull for position 5 clears in_flight while keeping waiting + deadline intact.
+    evict.pull_done(5);
+    assert!(evict.is_waiting());
+    assert_eq!(evict.arm(15_000, 30_000, 5, false), ArmOutcome::Emit);
+
+    // Late outcome for a different position still merges into drained_urls/drained.
+    assert!(evict.merge_outcomes(
+        vec![EvictOutcome { epoch: 2, ok_urls: vec!["https://a.example".into()], all_non_open_ok: true }],
+        false,
+    ));
+    assert!(evict.is_drained(2));
+
+    // All-open catch-up timeout persists across on_epoch_applied.
+    evict.on_epoch_applied(2);
+    assert!(!evict.is_waiting());
+    assert!(evict.is_drained(2));
+    assert_eq!(evict.arm(65_000, 60_000, 6, true), ArmOutcome::TimedOut);
 }

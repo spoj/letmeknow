@@ -806,8 +806,8 @@ async fn f16_evict_pull_requires_all_non_open_urls_and_skips_drained_urls_on_ret
                 if !st.at_head(&gid.0) {
                     // Unblock an EvictPull gate on an earlier epoch (e-1 / e) now that background tasks are stopped.
                     let g = st.group_mut(&gid.0).unwrap();
-                    g.evict_pulled.insert(before.saturating_sub(1));
-                    g.evict_pulled.insert(before);
+                    g.evict.mark_drained(before.saturating_sub(1));
+                    g.evict.mark_drained(before);
                     node.inner.advance(&mut st, &gid.0).unwrap();
                     if st.group(&gid.0).unwrap().mls.epoch() > before {
                         continue;
@@ -857,8 +857,8 @@ async fn f16_evict_pull_requires_all_non_open_urls_and_skips_drained_urls_on_ret
     {
         let st = bob.inner.lock();
         let g = st.group(&gid.0).unwrap();
-        assert!(!g.evict_pulled.contains(&ep), "epoch must NOT be marked drained while url2 failed");
-        assert!(g.evict_pulled_urls.get(&ep).is_some_and(|s| s.contains(&url1) && !s.contains(&url2)));
+        assert!(!g.evict.is_drained(ep), "epoch must NOT be marked drained while url2 failed");
+        assert!(g.evict.drained_urls_for(ep).is_some_and(|s| s.contains(&url1) && !s.contains(&url2)));
     }
     assert_eq!(c1.pull_count.load(Ordering::SeqCst), 1);
     assert_eq!(c2.pull_count.load(Ordering::SeqCst), 1);
@@ -874,7 +874,7 @@ async fn f16_evict_pull_requires_all_non_open_urls_and_skips_drained_urls_on_ret
     {
         let st = bob.inner.lock();
         let g = st.group(&gid.0).unwrap();
-        assert!(g.evict_pulled.contains(&ep), "epoch marked drained once all non-Open URLs succeeded");
+        assert!(g.evict.is_drained(ep), "epoch marked drained once all non-Open URLs succeeded");
         assert!(st.message(&gid.0, &msg_id.0).unwrap().is_some(), "message from url2 must be delivered");
     }
     assert_eq!(c1.pull_count.load(Ordering::SeqCst), 1, "url1 must not be re-pulled");

@@ -607,7 +607,7 @@ impl Inner {
                     && author.held.contains(claim.seq)
                     && claim.seq > author.cut
                     && !author.sealed.contains_key(&claim.seq));
-            (author.lowest(), g.waiting, newer)
+            (author.lowest(), g.evict.is_waiting(), newer)
         };
 
         let _ = current;
@@ -652,7 +652,7 @@ impl Inner {
             let now = st.tick();
             let next_claim = {
                 let g = st.group_mut(gid)?;
-                let waiting = g.waiting;
+                let waiting = g.evict.is_waiting();
                 let ready: Vec<_> = g
                     .unopened_meta
                     .iter()

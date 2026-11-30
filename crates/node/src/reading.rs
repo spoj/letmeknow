@@ -5,6 +5,8 @@
 //! evicting and zeroizing `e - 1`, publishes `EpochMoved` and `SfJoinResponse::Admitted` ONLY when `applied.own`, and
 //! suppresses background watch/reseal/summary/duties while `!st.at_head(gid)`.
 
+use std::collections::{HashMap, HashSet};
+
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
 use lmk_proto::Bytes;
@@ -24,6 +26,167 @@ const EVICT_TTL_SKIP_MS: u64 = (SF_TTL_SECS + 86_400) * 1000;
 pub(crate) const EVICT_WAIT_FAST_MS: u64 = 30_000;
 /// Bounded offline wait on normal commits (`60 s`).
 pub(crate) const EVICT_WAIT_NORMAL_MS: u64 = 60_000;
+
+/// Per-epoch outcome from one async `EvictPull` sweep.
+pub(crate) struct EvictOutcome {
+    pub(crate) epoch: u64,
+    pub(crate) ok_urls: Vec<String>,
+    pub(crate) all_non_open_ok: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmOutcome {
+    TimedOut,
+    Emit,
+    AlreadyInFlight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EvictGate {
+    #[default]
+    Idle,
+    Waiting {
+        since: u64,
+        limit: u64,
+        in_flight: Option<u64>,
+    },
+}
+
+/// Group-scoped `EvictPull` state machine: tracks whether commit application is waiting on an async dropbox drain,
+/// which epochs/URLs have already drained, and the shared offline catch-up wait bound.
+#[derive(Default)]
+pub(crate) struct Evict {
+    gate: EvictGate,
+    /// Shared offline wait start across a multi-epoch catch-up pass when all target carriers are already `Open`.
+    /// Deliberately kept outside [`EvictGate`] so it spans commits and is NOT cleared on `apply`.
+    catchup_since: Option<u64>,
+    /// Epochs whose dropbox has already been drained by `EvictPull` across all non-Open URLs.
+    drained: HashSet<u64>,
+    /// Per-epoch carrier URLs already drained by `EvictPull` (skipped on retry of remaining failed URLs).
+    drained_urls: HashMap<u64, HashSet<String>>,
+}
+
+impl Evict {
+    pub(crate) fn is_waiting(&self) -> bool {
+        matches!(self.gate, EvictGate::Waiting { .. })
+    }
+
+    pub(crate) fn clear_gate(&mut self) {
+        self.gate = EvictGate::Idle;
+    }
+
+    pub(crate) fn clear_catchup(&mut self) {
+        self.catchup_since = None;
+    }
+
+    pub(crate) fn is_drained(&self, epoch: u64) -> bool {
+        self.drained.contains(&epoch)
+    }
+
+    pub(crate) fn remaining_urls(&self, epoch: u64, all_urls: &[String]) -> Vec<String> {
+        let pulled = self.drained_urls.get(&epoch);
+        all_urls
+            .iter()
+            .filter(|u| !pulled.is_some_and(|set| set.contains(u.as_str())))
+            .cloned()
+            .collect()
+    }
+
+    /// Arms or refreshes the `EvictPull` wait gate for `position`. Preserves any existing wait `since` timestamp on
+    /// re-entry while updating `limit` to the active commit's bound.
+    pub(crate) fn arm(&mut self, now: u64, limit: u64, position: u64, all_targets_open: bool) -> ArmOutcome {
+        let (since, prev_in_flight) = match self.gate {
+            EvictGate::Idle => (now, None),
+            EvictGate::Waiting { since, in_flight, .. } => (since, in_flight),
+        };
+        let catchup_since = *self.catchup_since.get_or_insert(now);
+        let waited = if all_targets_open {
+            now.saturating_sub(catchup_since)
+        } else {
+            now.saturating_sub(since)
+        };
+        if waited >= limit {
+            self.gate = EvictGate::Idle;
+            return ArmOutcome::TimedOut;
+        }
+        if prev_in_flight == Some(position) {
+            self.gate = EvictGate::Waiting { since, limit, in_flight: prev_in_flight };
+            ArmOutcome::AlreadyInFlight
+        } else {
+            self.gate = EvictGate::Waiting { since, limit, in_flight: Some(position) };
+            ArmOutcome::Emit
+        }
+    }
+
+    /// Clears `in_flight` if it matches `position`, leaving the gate waiting for retry or completion.
+    pub(crate) fn pull_done(&mut self, position: u64) {
+        if let EvictGate::Waiting { in_flight, .. } = &mut self.gate
+            && *in_flight == Some(position)
+        {
+            *in_flight = None;
+        }
+    }
+
+    /// Merges per-epoch URL outcomes from a completed `EvictPull` (even if the gate position has moved) and clears
+    /// `catchup_since` if any server responded successfully. Returns `true` iff at least one epoch became drained.
+    pub(crate) fn merge_outcomes(&mut self, outcomes: Vec<EvictOutcome>, any_server_ok: bool) -> bool {
+        if any_server_ok {
+            self.catchup_since = None;
+        }
+        let mut any_epoch_drained = false;
+        for outcome in outcomes {
+            let set = self.drained_urls.entry(outcome.epoch).or_default();
+            let had_some = !set.is_empty();
+            let any_new = !outcome.ok_urls.is_empty();
+            set.extend(outcome.ok_urls);
+            if outcome.all_non_open_ok && (any_new || had_some) {
+                self.drained.insert(outcome.epoch);
+                any_epoch_drained = true;
+            }
+        }
+        any_epoch_drained
+    }
+
+    /// Resets the per-commit gate and retires drained history strictly older than `ending`.
+    /// Deliberately preserves `catchup_since` across commits (F36).
+    pub(crate) fn on_epoch_applied(&mut self, ending: u64) {
+        self.gate = EvictGate::Idle;
+        self.drained.retain(|&ep| ep >= ending);
+        self.drained_urls.retain(|&ep, _| ep >= ending);
+    }
+
+    pub(crate) fn deadline(&self) -> Option<u64> {
+        match self.gate {
+            EvictGate::Waiting { since, limit, .. } if limit > 0 => Some(since.saturating_add(limit)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn timed_out(&self, now_ms: u64) -> bool {
+        match self.gate {
+            EvictGate::Waiting { since, limit, .. } if limit > 0 => now_ms.saturating_sub(since) >= limit,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn next_wakeup(&self, now_ms: u64) -> Option<u64> {
+        if !self.is_waiting() {
+            return None;
+        }
+        let poll_tick = now_ms + 1_000;
+        Some(self.deadline().map_or(poll_tick, |d| d.min(poll_tick)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_drained(&mut self, epoch: u64) {
+        self.drained.insert(epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drained_urls_for(&self, epoch: u64) -> Option<&HashSet<String>> {
+        self.drained_urls.get(&epoch)
+    }
+}
 
 /// The answer to the Add that ended an epoch, which its committer keeps for H for a joiner whose answer was lost.
 pub(crate) fn commit_key(gid: &[u8], epoch: u64) -> Vec<u8> {
@@ -53,10 +216,10 @@ impl Inner {
             st.save(gid)?;
             if st.at_head(gid) {
                 if let Some(g) = st.groups.get_mut(gid)
-                    && !g.waiting
+                    && !g.evict.is_waiting()
                     && g.active_healthy_servers > 0
                 {
-                    g.evict_catchup_wait_since = None;
+                    g.evict.clear_catchup();
                 }
                 if did_advance && st.group(gid)?.mls.active() {
                     self.reseal(st, gid)?;
@@ -109,10 +272,7 @@ impl Inner {
         let now = st.tick();
         let epoch = st.group(gid)?.mls.epoch();
         if epoch == 0 && !removes {
-            let g = st.group_mut(gid)?;
-            g.waiting = false;
-            g.evict_wait_since = None;
-            g.evict_in_flight = None;
+            st.group_mut(gid)?.evict.clear_gate();
             return Ok(true);
         }
         let prior = epoch.saturating_sub(1);
@@ -135,19 +295,13 @@ impl Inner {
             if ep < epoch && stale_prior {
                 continue;
             }
-            if g.evict_pulled.contains(&ep) {
+            if g.evict.is_drained(ep) {
                 continue;
             }
             if let Some(ec) = g.epochs.get(&ep)
                 && !ec.carrier_urls.is_empty()
             {
-                let pulled = g.evict_pulled_urls.get(&ep);
-                let remaining_urls: Vec<String> = ec
-                    .carrier_urls
-                    .iter()
-                    .filter(|u| !pulled.is_some_and(|set| set.contains(u.as_str())))
-                    .cloned()
-                    .collect();
+                let remaining_urls = g.evict.remaining_urls(ep, &ec.carrier_urls);
                 if remaining_urls.is_empty() {
                     continue;
                 }
@@ -161,10 +315,7 @@ impl Inner {
         }
 
         if targets.is_empty() {
-            let g = st.group_mut(gid)?;
-            g.waiting = false;
-            g.evict_wait_since = None;
-            g.evict_in_flight = None;
+            st.group_mut(gid)?.evict.clear_gate();
             return Ok(true);
         }
 
@@ -177,35 +328,23 @@ impl Inner {
             .iter()
             .all(|t| t.carrier_urls.iter().all(|u| self.carrier.is_open(u)));
         let g = st.group_mut(gid)?;
-        let since = *g.evict_wait_since.get_or_insert(now);
-        let catchup_since = *g.evict_catchup_wait_since.get_or_insert(now);
-        g.evict_wait_limit = limit;
-        let waited = if all_targets_open {
-            now.saturating_sub(catchup_since)
-        } else {
-            now.saturating_sub(since)
-        };
-        if waited >= limit {
-            tracing::debug!(
-                "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}, all_open={all_targets_open}); proceeding"
-            );
-            g.waiting = false;
-            g.evict_wait_since = None;
-            g.evict_wait_limit = 0;
-            g.evict_in_flight = None;
-            return Ok(true);
+        match g.evict.arm(now, limit, position, all_targets_open) {
+            ArmOutcome::TimedOut => {
+                tracing::debug!(
+                    "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}, all_open={all_targets_open}); proceeding"
+                );
+                Ok(true)
+            }
+            ArmOutcome::Emit => {
+                st.carrier_out.push(CarrierOp::EvictPull {
+                    gid: gid.to_vec(),
+                    position,
+                    targets,
+                });
+                Ok(false)
+            }
+            ArmOutcome::AlreadyInFlight => Ok(false),
         }
-
-        g.waiting = true;
-        if g.evict_in_flight != Some(position) {
-            g.evict_in_flight = Some(position);
-            st.carrier_out.push(CarrierOp::EvictPull {
-                gid: gid.to_vec(),
-                position,
-                targets,
-            });
-        }
-        Ok(false)
     }
 
     /// Applies the commit at `position`, unless it waits on async `EvictPull`; false if it waits or removed this session.
@@ -309,12 +448,7 @@ impl Inner {
 
         let g = st.groups.get_mut(gid).unwrap();
         // Rule 3: apply() NEVER sets g.summary_dirty.
-        g.waiting = false;
-        g.evict_in_flight = None;
-        g.evict_wait_since = None;
-        g.evict_wait_limit = 0;
-        g.evict_pulled.retain(|&ep| ep >= ending);
-        g.evict_pulled_urls.retain(|&ep, _| ep >= ending);
+        g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
