@@ -15,7 +15,7 @@ use lmk_proto::held::Cut;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-use crate::admission::{PendingAdmission, admitting_prefix};
+use crate::admission::{AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key};
 use crate::carrier::{CarrierOp, invite_sk_key};
 use crate::held::delivered_key;
 use crate::logs::LAPSE_WAIT;
@@ -111,15 +111,14 @@ impl State {
             (g.mls.epoch(), g.mls.posted().is_some())
         };
         let adm_prefix = admitting_prefix(gid);
-        for (key, val) in self.provider.list_prefix(&adm_prefix)? {
+        for (raw_key, val) in self.provider.list_prefix(&adm_prefix)? {
             if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
+                && let Some((row_gid, row_epoch)) = parse_admitting_key(&raw_key)
                 && now_corrected >= pending.expires
                 && !has_posted
                 && cur_epoch > pending.epoch
             {
-                self.provider.delete(&key)?;
-                self.admitting_retry.remove(&(gid.to_vec(), pending.epoch));
-                self.scrub = true;
+                self.drop_admission(&AdmittingKey { gid: row_gid, epoch: row_epoch })?;
             }
         }
 

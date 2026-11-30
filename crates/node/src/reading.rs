@@ -15,7 +15,7 @@ use lmk_proto::peer::{Admitted, Seqs};
 use lmk_proto::ranges::Ranges;
 use lmk_proto::sf::SF_TTL_SECS;
 
-use crate::admission::admitting_key;
+use crate::admission::{AdmittingKey, admitting_key};
 use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{CarrierOp, EvictTarget};
 use crate::held::Author;
@@ -483,8 +483,7 @@ impl Inner {
         } else {
             let adm_key = admitting_key(gid, ending);
             if st.provider.get(&adm_key)?.is_some() {
-                st.provider.delete(&adm_key)?;
-                st.scrub = true;
+                st.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch: ending })?;
             }
         }
 
