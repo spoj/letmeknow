@@ -245,6 +245,18 @@ impl G {
     }
 }
 
+/// Returns the effective `Carrier` for `gid`, walking `settings.subgroup.parent` when `settings.carrier` is `None`.
+pub(crate) fn effective_carrier_in(groups: &BTreeMap<Vec<u8>, G>, gid: &[u8]) -> Option<Carrier> {
+    let settings = groups.get(gid)?.mls.settings();
+    match settings.carrier {
+        Some(c) => Some(c),
+        None => settings
+            .subgroup
+            .and_then(|sub| groups.get(&sub.parent.0))
+            .and_then(|parent| parent.mls.settings().carrier),
+    }
+}
+
 /// Resolves the live carrier URLs for `gid` from disjoint `(groups, dir_carriers)` borrows.
 pub(crate) fn resolve_group_carrier_urls_in(
     groups: &BTreeMap<Vec<u8>, G>,
@@ -254,35 +266,25 @@ pub(crate) fn resolve_group_carrier_urls_in(
     let Some(g) = groups.get(gid) else {
         return Vec::new();
     };
-    let settings = g.mls.settings();
-    match &settings.carrier {
-        Some(Carrier::Mailbox { urls, .. }) => urls.clone(),
-        Some(Carrier::Directory) => {
-            if let Service::Serve { domain, .. } = &settings.membership {
-                if let Some(urls) = dir_carriers.get(domain)
-                    && !urls.is_empty()
-                {
-                    return urls.clone();
-                }
-                vec![directory::carrier_url(domain)]
-            } else {
-                Vec::new()
-            }
-        }
-        None => {
-            // Subgroup inherits parent's live carrier if present, else membership domain default.
-            if let Some(sub) = &settings.subgroup
-                && groups.contains_key(&sub.parent.0)
+    match effective_carrier_in(groups, gid) {
+        Some(Carrier::Mailbox { urls, .. }) => urls,
+        Some(Carrier::Directory) | None => {
+            let settings = g.mls.settings();
+            let membership = if settings.carrier.is_none()
+                && let Some(sub) = &settings.subgroup
+                && let Some(parent) = groups.get(&sub.parent.0)
             {
-                return resolve_group_carrier_urls_in(groups, dir_carriers, &sub.parent.0);
-            }
-            if let Service::Serve { domain, .. } = &settings.membership {
-                if let Some(urls) = dir_carriers.get(domain)
+                parent.mls.settings().membership
+            } else {
+                settings.membership
+            };
+            if let Service::Serve { domain, .. } = membership {
+                if let Some(urls) = dir_carriers.get(&domain)
                     && !urls.is_empty()
                 {
                     return urls.clone();
                 }
-                vec![directory::carrier_url(domain)]
+                vec![directory::carrier_url(&domain)]
             } else {
                 Vec::new()
             }
@@ -341,6 +343,11 @@ impl State {
     /// Whether this session has applied the group's log to its head as last read.
     pub(crate) fn at_head(&self, gid: &[u8]) -> bool {
         self.groups.get(gid).is_some_and(|g| self.held_to(gid).is_ok_and(|held| g.rec.position >= held))
+    }
+
+    /// Returns the effective `Carrier` for `gid`, walking `settings.subgroup.parent` when `settings.carrier` is `None`.
+    pub(crate) fn effective_carrier(&self, gid: &[u8]) -> Option<Carrier> {
+        effective_carrier_in(&self.groups, gid)
     }
 
     /// Resolves the live carrier URLs for `gid` based on `Settings.carrier` and cached `Directory.carriers`.

@@ -80,18 +80,10 @@ impl Inner {
             if !g.mls.active() {
                 continue;
             }
-            let settings = g.mls.settings();
-            let effective_carrier = match settings.carrier {
-                Some(c) => Some(c),
-                None => settings
-                    .subgroup
-                    .and_then(|sub| st.groups.get(&sub.parent.0))
-                    .and_then(|parent| parent.mls.settings().carrier),
-            };
-            if !matches!(effective_carrier, Some(Carrier::Directory) | None) {
+            if !matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None) {
                 continue;
             }
-            let Service::Serve { domain, .. } = settings.membership else { continue };
+            let Service::Serve { domain, .. } = g.mls.settings().membership else { continue };
             if !updated_domains.contains(&domain) {
                 continue;
             }
@@ -151,13 +143,12 @@ impl Inner {
             let st = self.read_state();
             let mut seen = HashSet::new();
             let mut out = Vec::new();
-            for g in st.groups.values() {
+            for (gid, g) in &st.groups {
                 if !g.mls.active() {
                     continue;
                 }
-                let settings = g.mls.settings();
-                if matches!(settings.carrier, Some(Carrier::Directory) | None)
-                    && let Service::Serve { domain, key, .. } = settings.membership
+                if matches!(st.effective_carrier(gid), Some(Carrier::Directory) | None)
+                    && let Service::Serve { domain, key, .. } = g.mls.settings().membership
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
                     && seen.insert(domain.clone())
                 {
@@ -176,5 +167,90 @@ impl Inner {
             }
         }
         self.apply_resolved_directories(resolved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use lmk_core::provider::SqliteProvider;
+    use lmk_membership::client::Resolve;
+    use lmk_proto::Bytes;
+    use lmk_proto::directory::Directory;
+    use lmk_proto::group::{Carrier, Settings, Subgroup};
+
+    use crate::test_support::TestNet;
+    use crate::{Config, Node};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_directories_skips_subgroups_of_mailbox_parent() {
+        let net = TestNet::new();
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let calls = resolve_calls.clone();
+        let base_cfg = net.config(1);
+        let base_resolve = base_cfg.resolve.clone();
+        let resolve: Resolve = Arc::new(move |domain: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let inner = base_resolve.clone();
+            Box::pin(async move {
+                let dir: Directory = inner(domain).await?;
+                Ok(dir)
+            })
+        });
+        let config = Config { resolve, ..base_cfg };
+        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap();
+
+        // Stop background tasks so only explicit calls invoke `resolve`.
+        alice.inner.carrier.shutdown();
+        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        resolve_calls.store(0, Ordering::SeqCst);
+
+        let mailbox_url = format!("https://{}", net.domain);
+        let parent_settings = Settings {
+            carrier: Some(Carrier::Mailbox { urls: vec![mailbox_url.clone()], rest: Default::default() }),
+            ..net.settings()
+        };
+        let parent_gid = alice.create(parent_settings).unwrap();
+
+        let peer_key = Bytes(ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes().to_vec());
+        let mut members = vec![alice.key(), peer_key];
+        members.sort();
+        let sub_settings = Settings {
+            carrier: None,
+            subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
+            ..net.settings()
+        };
+        let sub_gid = alice.create(sub_settings).unwrap();
+
+        assert!(matches!(
+            alice.inner.read_state().effective_carrier(&sub_gid.0),
+            Some(Carrier::Mailbox { ref urls, .. }) if urls == std::slice::from_ref(&mailbox_url)
+        ));
+        assert_eq!(alice.inner.read_state().resolve_group_carrier_urls(&sub_gid.0), vec![mailbox_url]);
+
+        alice.inner.refresh_directories().await;
+        assert_eq!(
+            resolve_calls.load(Ordering::SeqCst),
+            0,
+            "refresh_directories must not poll /.well-known/letmeknow.json for subgroups of a Carrier::Mailbox parent"
+        );
+
+        // Sanity control: a Carrier::Directory group DOES trigger directory resolution.
+        let _dir_gid = alice.create(net.settings()).unwrap();
+        alice.inner.refresh_directories().await;
+        assert!(
+            resolve_calls.load(Ordering::SeqCst) >= 1,
+            "refresh_directories must still resolve Carrier::Directory groups"
+        );
+
+        alice.shutdown().await.unwrap();
     }
 }

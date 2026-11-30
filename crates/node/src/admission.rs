@@ -220,16 +220,8 @@ impl Node {
         let dir_target = {
             let st = self.inner.read_state();
             let g = st.group(gid)?;
-            let settings = g.mls.settings();
-            let effective_carrier = match settings.carrier {
-                Some(c) => Some(c),
-                None => settings
-                    .subgroup
-                    .and_then(|sub| st.groups.get(&sub.parent.0))
-                    .and_then(|parent| parent.mls.settings().carrier),
-            };
-            if matches!(effective_carrier, Some(Carrier::Directory) | None)
-                && let Service::Serve { domain, key, .. } = settings.membership
+            if matches!(st.effective_carrier(gid), Some(Carrier::Directory) | None)
+                && let Service::Serve { domain, key, .. } = g.mls.settings().membership
                 && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
             {
                 Some((domain, key_arr))
@@ -252,16 +244,7 @@ impl Node {
             let joined = g.mls.joined(&by.0).context("a member of its group")?;
             let hash = Invited::new(by.clone(), joined, &secret).hash(gid);
             let hash_arr: [u8; 32] = hash.0.as_slice().try_into().context("invite hash is 32 bytes")?;
-            let effective_carrier = match g.mls.settings().carrier {
-                Some(c) => Some(c),
-                None => g
-                    .mls
-                    .settings()
-                    .subgroup
-                    .and_then(|sub| st.groups.get(&sub.parent.0))
-                    .and_then(|parent| parent.mls.settings().carrier),
-            };
-            let link_carriers = match effective_carrier {
+            let link_carriers = match st.effective_carrier(gid) {
                 Some(Carrier::Mailbox { urls, .. }) => urls,
                 Some(Carrier::Directory) | None => Vec::new(),
                 Some(Carrier::Newer(_)) => bail!("unsupported carrier"),
