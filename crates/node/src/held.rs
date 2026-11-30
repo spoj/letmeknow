@@ -16,7 +16,7 @@ use lmk_proto::ranges::Ranges;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::carrier::{SUMMARY_REACK_COOLDOWN_MS, unopened_key, unopened_prefix};
+use crate::carrier::SUMMARY_REACK_COOLDOWN_MS;
 use crate::{Event, G, Inner, Lost, LostOf, Member, Message, Rule, State, Work, get, put};
 
 /// How far past a membership's lowest wanted seq ciphertexts are opened as they come: openmls opens none more than
@@ -186,6 +186,32 @@ pub(crate) fn delivered_key(gid: &[u8], index: u64) -> Vec<u8> {
     [b"node/delivered/".as_slice(), gid, b"/", &index.to_be_bytes()].concat()
 }
 
+pub(crate) fn unopened_prefix(gid: &[u8]) -> Vec<u8> {
+    [b"node/carrier/unopened/".as_slice(), gid, b"/"].concat()
+}
+
+pub(crate) fn unopened_key(gid: &[u8], author: &[u8], joined: u64, seq: u64) -> Vec<u8> {
+    [unopened_prefix(gid).as_slice(), author, b"/", &joined.to_be_bytes(), b"/", &seq.to_be_bytes()].concat()
+}
+
+pub(crate) fn parse_unopened_key(gid: &[u8], key: &[u8]) -> Option<(Bytes, u64, u64)> {
+    let prefix = unopened_prefix(gid);
+    let rest = key.strip_prefix(prefix.as_slice())?;
+    // Suffix format: `<author_key>/<joined_be(8)>/<seq_be(8)>` => trailing `/`(1) + 8 + `/`(1) + 8 = 18 bytes.
+    if rest.len() < 19 {
+        return None;
+    }
+    let sep1 = rest.len() - 18;
+    let sep2 = rest.len() - 9;
+    if rest[sep1] != b'/' || rest[sep2] != b'/' {
+        return None;
+    }
+    let author = Bytes(rest[..sep1].to_vec());
+    let joined = u64::from_be_bytes(rest[sep1 + 1..sep2].try_into().ok()?);
+    let seq = u64::from_be_bytes(rest[sep2 + 1..].try_into().ok()?);
+    Some((author, joined, seq))
+}
+
 /// A flood bucket: messages and bytes, refilled per second, `scale` times the sender's own.
 #[derive(Clone, Debug)]
 pub(crate) struct Bucket {
@@ -297,19 +323,7 @@ impl State {
         let g = self.group_mut(gid)?;
         g.unopened_meta.clear();
         for (key, value) in rows {
-            let Some(rest) = key.strip_prefix(prefix.as_slice()) else { continue };
-            // Suffix format: `<author_key>/<joined_be(8)>/<seq_be(8)>` => trailing `/`(1) + 8 + `/`(1) + 8 = 18 bytes.
-            if rest.len() < 19 {
-                continue;
-            }
-            let sep1 = rest.len() - 18;
-            let sep2 = rest.len() - 9;
-            if rest[sep1] != b'/' || rest[sep2] != b'/' {
-                continue;
-            }
-            let author = Bytes(rest[..sep1].to_vec());
-            let joined = u64::from_be_bytes(rest[sep1 + 1..sep2].try_into().unwrap());
-            let seq = u64::from_be_bytes(rest[sep2 + 1..].try_into().unwrap());
+            let Some((author, joined, seq)) = parse_unopened_key(gid, &key) else { continue };
             if let Ok(saved) = serde_json::from_slice::<SavedUnopened>(&value) {
                 g.unopened_meta.insert((author, joined, seq), (saved.epoch, saved.ciphertext.0.len()));
             }

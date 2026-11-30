@@ -623,3 +623,15 @@ async fn f37_control_validates_leave_signatures_and_caps_invites() {
         node.shutdown().await.unwrap();
     }
 }
+
+
+#[test]
+fn unopened_key_codec_round_trip() {
+    let gid = b"grp/with/slash";
+    let author = b"auth/key/bytes";
+    let key = unopened_key(gid, author, 12, 345);
+    assert_eq!(parse_unopened_key(gid, &key), Some((Bytes(author.to_vec()), 12, 345)));
+    assert_eq!(parse_unopened_key(gid, b"node/carrier/unopened/short"), None);
+    let empty_author = unopened_key(gid, b"", 12, 345);
+    assert_eq!(parse_unopened_key(gid, &empty_author), None);
+}

@@ -9,10 +9,12 @@
 mod admission;
 mod api;
 pub mod carrier;
+mod directory;
 mod duties;
 mod groups;
 mod held;
 mod logs;
+mod polling;
 mod reading;
 mod sending;
 mod tasks;
@@ -40,7 +42,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use carrier::{CarrierManager, CarrierOp, CarrierSummary, EpochCarrier, SavedInviteSk};
+use carrier::{
+    CarrierManager, CarrierOp, CarrierSummary, EpochCarrier, INTRO_VERIFY_PER_MIN, SUMMARY_VERIFY_PER_MIN,
+    SavedInviteSk, SlidingWindowLimiter,
+};
 use held::{Author, AuthorEpochQuota};
 
 pub use carrier::{CarrierFactory, Heard, http_carriers};
@@ -308,9 +313,9 @@ pub(crate) struct G {
     /// Persisted verified summaries from other current members: `(member_key, joined) -> CarrierSummary`.
     pub(crate) summaries: BTreeMap<(Bytes, u64), CarrierSummary>,
     /// Per-(member, joined) recent Summary verification timestamps (60 s sliding window, capped at 20/min).
-    pub(crate) summary_verify_times: HashMap<(Bytes, u64), VecDeque<u64>>,
+    pub(crate) summary_verify_times: SlidingWindowLimiter<(Bytes, u64)>,
     /// Per-(member, joined) recent Intro verification timestamps (60 s sliding window, capped at 20/min).
-    pub(crate) intro_verify_times: HashMap<(Bytes, u64), VecDeque<u64>>,
+    pub(crate) intro_verify_times: SlidingWindowLimiter<(Bytes, u64)>,
     /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (sealed_epoch, len)`.
     pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, usize)>,
     /// Per-(author, joined, epoch) non-`keep` flood & bad-sig quotas.
@@ -377,8 +382,8 @@ impl G {
             rec,
             epochs: BTreeMap::new(),
             summaries: BTreeMap::new(),
-            summary_verify_times: HashMap::new(),
-            intro_verify_times: HashMap::new(),
+            summary_verify_times: SlidingWindowLimiter::new(60_000, SUMMARY_VERIFY_PER_MIN),
+            intro_verify_times: SlidingWindowLimiter::new(60_000, INTRO_VERIFY_PER_MIN),
             unopened_meta: BTreeMap::new(),
             epoch_quotas: HashMap::new(),
             buckets: BTreeMap::new(),
@@ -518,8 +523,8 @@ type Contradicted = (Vec<u8>, [(u64, Vec<u8>); 2]);
 
 /// In-flight join request dedup key: `(gid, invite_hash, joiner_eph_pk)`.
 pub(crate) type AdmittingInflightKey = (Vec<u8>, [u8; 32], [u8; 32]);
-/// Per-`(gid, invite_hash)` sliding-window timestamp buckets.
-pub(crate) type InviteRateMap = HashMap<(Vec<u8>, [u8; 32]), VecDeque<u64>>;
+/// Per-`(gid, invite_hash)` sliding-window rate limiter.
+pub(crate) type InviteRateLimiter = SlidingWindowLimiter<(Vec<u8>, [u8; 32])>;
 
 pub(crate) struct Inner {
     pub(crate) state: Mutex<State>,
@@ -543,9 +548,9 @@ pub(crate) struct Inner {
     /// In-flight join request dedup set `(gid, invite_hash, joiner_eph_pk)` on admitter side.
     pub(crate) admitting_inflight: Mutex<HashSet<AdmittingInflightKey>>,
     /// Per-`(gid, invite_hash)` sliding-window timestamps for inbound join request throttling.
-    pub(crate) join_req_times: Mutex<InviteRateMap>,
+    pub(crate) join_req_times: Mutex<InviteRateLimiter>,
     /// Per-`(gid, invite_hash)` sliding-window timestamps for outbound `Answer::Refused` PUT throttling.
-    pub(crate) join_refusal_times: Mutex<InviteRateMap>,
+    pub(crate) join_refusal_times: Mutex<InviteRateLimiter>,
     /// Woken at the end of each step but the poll's own, for the poll.
     pub(crate) poke: tokio::sync::Notify,
     /// The groups whose duties run, each with whether another pass is due once it ends.

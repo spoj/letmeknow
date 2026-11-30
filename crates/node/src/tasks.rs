@@ -13,7 +13,8 @@ use lmk_proto::Bytes;
 use lmk_proto::group::{Device, Leaf};
 use tokio::sync::mpsc;
 
-use crate::carrier::{CarrierManager, CarrierOp};
+use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
+use crate::carrier::{CarrierManager, CarrierOp, SlidingWindowLimiter};
 use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
@@ -39,8 +40,8 @@ impl Node {
             join_notify: tokio::sync::Notify::new(),
             join_refusals: Mutex::default(),
             admitting_inflight: Mutex::default(),
-            join_req_times: Mutex::default(),
-            join_refusal_times: Mutex::default(),
+            join_req_times: Mutex::new(SlidingWindowLimiter::new(60_000, MAX_JOIN_REQUESTS_PER_MIN)),
+            join_refusal_times: Mutex::new(SlidingWindowLimiter::new(60_000, MAX_JOIN_REFUSALS_PER_MIN)),
             poke: tokio::sync::Notify::new(),
             passing: Mutex::default(),
             timers: Mutex::default(),

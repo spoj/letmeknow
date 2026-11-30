@@ -7,9 +7,8 @@ use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
 
 use crate::admission::admitting_prefix;
-use crate::carrier::{
-    CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix, unopened_prefix,
-};
+use crate::carrier::{CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix};
+use crate::held::unopened_prefix;
 use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key};
 
 const COMMIT_TRIES: u32 = 5;

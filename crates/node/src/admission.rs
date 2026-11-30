@@ -44,7 +44,7 @@ const INVITE_SK_REFUSAL_GRACE_MS: u64 = 60_000;
 /// Maximum inbound join requests handled per minute per `(gid, invite_hash)`.
 pub(crate) const MAX_JOIN_REQUESTS_PER_MIN: usize = 20;
 /// Maximum outbound `Answer::Refused` PUTs per minute per `(gid, invite_hash)`.
-const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
+pub(crate) const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
 /// Bounded in-process retry schedule when `admit_sf_join` hits a transient error (ms).
 const ADMIT_TRANSIENT_RETRY_MS: [u64; 3] = [2_000, 5_000, 10_000];
 
@@ -97,6 +97,21 @@ pub(crate) fn admitting_prefix(gid: &[u8]) -> Vec<u8> {
 
 pub(crate) fn admitting_key(gid: &[u8], epoch: u64) -> Vec<u8> {
     [admitting_prefix(gid).as_slice(), &epoch.to_be_bytes()].concat()
+}
+
+pub(crate) fn parse_admitting_key(key: &[u8]) -> Option<(Vec<u8>, u64)> {
+    // Key format: `node/admitting/<gid>/<epoch_be(8)>`
+    let rest = key.strip_prefix(b"node/admitting/")?;
+    if rest.len() < 10 {
+        return None;
+    }
+    let sep = rest.len() - 9;
+    if rest[sep] != b'/' {
+        return None;
+    }
+    let gid = rest[..sep].to_vec();
+    let epoch = u64::from_be_bytes(rest[sep + 1..].try_into().ok()?);
+    Some((gid, epoch))
 }
 
 /// Joiner-side durable state persisted at `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`.
@@ -439,16 +454,7 @@ impl State {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else {
                 continue;
             };
-            // Key format: `node/admitting/<gid>/<epoch_be(8)>`
-            let Some(rest) = key.strip_prefix(b"node/admitting/") else { continue };
-            if rest.len() < 10 {
-                continue;
-            }
-            let sep = rest.len() - 9;
-            if rest[sep] != b'/' {
-                continue;
-            }
-            let gid = rest[..sep].to_vec();
+            let Some((gid, _)) = parse_admitting_key(&key) else { continue };
             let still_in_flight = self
                 .groups
                 .get(&gid)
@@ -548,15 +554,7 @@ impl State {
             if !pending.committed || now_corrected >= pending.expires || !pending.carrier_urls.iter().any(|u| u == url) {
                 continue;
             }
-            let Some(rest) = key.strip_prefix(b"node/admitting/") else { continue };
-            if rest.len() < 10 {
-                continue;
-            }
-            let sep = rest.len() - 9;
-            if rest[sep] != b'/' {
-                continue;
-            }
-            let gid = rest[..sep].to_vec();
+            let Some((gid, _)) = parse_admitting_key(&key) else { continue };
             if self.admitting_retry.get(&(gid.clone(), pending.epoch)).is_some_and(|r| r.in_flight) {
                 continue;
             }
@@ -831,16 +829,9 @@ impl Inner {
     /// Reserves one per-minute inbound join-request slot for `(gid, invite_hash)`.
     /// Returns `None` if `MAX_JOIN_REQUESTS_PER_MIN` has already been reached in the last 60 s.
     pub(crate) fn try_reserve_join_request_slot(&self, gid: &[u8], invite_hash: [u8; 32]) -> Option<JoinRequestSlot> {
-        let now_ms = now();
-        let mut req_times = self.join_req_times.lock().unwrap();
-        let times = req_times.entry((gid.to_vec(), invite_hash)).or_default();
-        while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
-            times.pop_front();
-        }
-        if times.len() >= MAX_JOIN_REQUESTS_PER_MIN {
+        if !self.join_req_times.lock().unwrap().try_take((gid.to_vec(), invite_hash), now()) {
             return None;
         }
-        times.push_back(now_ms);
         Some(JoinRequestSlot(()))
     }
 
@@ -912,18 +903,9 @@ impl Inner {
                     self.warn(Some(&gid), format!("refused a join: {refused}"));
                 }
                 // Rate-limit outbound `Answer::Refused` PUTs per `(gid, invite_hash)`.
-                {
-                    let now_ms = now();
-                    let mut ref_times = self.join_refusal_times.lock().unwrap();
-                    let times = ref_times.entry((gid.clone(), invite_hash)).or_default();
-                    while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
-                        times.pop_front();
-                    }
-                    if times.len() >= MAX_JOIN_REFUSALS_PER_MIN {
-                        tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
-                        return;
-                    }
-                    times.push_back(now_ms);
+                if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
+                    tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
+                    return;
                 }
                 // Send inviter-authenticated Refused ONLY when no commit is still staged/in-flight for `gid`.
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
@@ -1125,5 +1107,20 @@ impl Inner {
             carrier_urls,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admitting_key_codec_round_trip() {
+        let gid = b"grp/with/slash";
+        let key = admitting_key(gid, 99);
+        assert_eq!(parse_admitting_key(&key), Some((gid.to_vec(), 99)));
+        assert_eq!(parse_admitting_key(b"node/admitting/short"), None);
+        let empty_gid = admitting_key(b"", 99);
+        assert_eq!(parse_admitting_key(&empty_gid), None);
     }
 }

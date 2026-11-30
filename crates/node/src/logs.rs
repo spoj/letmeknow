@@ -687,4 +687,123 @@ impl Inner {
         );
         self.warn(st.logs.get(log).map(|l| l.group.0.as_slice()), text);
     }
+
+    /// Shared unbatched `/heads` check matching `logs.rs::refresh`: enforces frontier & `seen_heads` contradiction
+    /// checks, lapses expired/stale logs, stamps `read_as_of` + `mark_verified` only on clean non-stale matches, and
+    /// calls `read_group` when the log has new entries.
+    pub(crate) async fn check_head_for_log(self: &Arc<Self>, gid: &[u8], service: &Service, cap: [u8; 32], log_id: &[u8]) {
+        let asked = Instant::now();
+        let Ok(client) = self.clients.client(service) else { return };
+        let answer = match client.heads(&[cap]).await {
+            Ok(mut answers) => answers.pop(),
+            Err(err) => {
+                self.report(&err);
+                return;
+            }
+        };
+        let Some(answer) = answer else { return };
+        let should_read = {
+            let mut st = self.lock();
+            if !st.groups.get(gid).is_some_and(|g| g.mls.active() && g.rec.log.0 == log_id) {
+                return;
+            }
+            let Ok(log) = st.log(log_id) else { return };
+            let (held, stale, lapsed) = (log.length(), log.stale(), log.lapsed.is_some());
+            match answer {
+                Err(_) => {
+                    let _ = self.lapse(&mut st, log_id);
+                    false
+                }
+                Ok(head) => {
+                    let hash_at = if head.length < held {
+                        st.hash_at(log_id, head.length).ok().flatten()
+                    } else {
+                        None
+                    };
+                    if let Err(error) = st.log(log_id).and_then(|l| l.frontier(log_id)?.check(&head, hash_at)) {
+                        if let Some(contradiction) = error.downcast_ref::<Contradiction>() {
+                            self.contradicted(&mut st, log_id, contradiction, "this session");
+                        }
+                        return;
+                    }
+                    if let Some((seen, _)) = st.log(log_id).ok().and_then(|l| l.seen_heads.get(&head.length))
+                        && seen.hash != head.hash
+                    {
+                        let contradiction = Contradiction { ours: seen.clone(), theirs: head };
+                        self.contradicted(&mut st, log_id, &contradiction, "this session");
+                        return;
+                    }
+                    if let Some(seen) = st
+                        .log(log_id)
+                        .ok()
+                        .and_then(|l| {
+                            l.seen_heads
+                                .range((Bound::Excluded(head.length), Bound::Unbounded))
+                                .find_map(|(_, (h, obs))| (asked >= *obs).then_some(h.clone()))
+                        })
+                    {
+                        let contradiction = Contradiction { ours: seen, theirs: head };
+                        self.contradicted(&mut st, log_id, &contradiction, "this session");
+                        return;
+                    }
+                    let has_longer = st
+                        .log(log_id)
+                        .ok()
+                        .is_some_and(|l| {
+                            l.seen_heads
+                                .range((Bound::Excluded(head.length), Bound::Unbounded))
+                                .next()
+                                .is_some()
+                        });
+                    if head.length > held {
+                        let observed = Instant::now();
+                        if let Some(log) = st.logs.get_mut(log_id) {
+                            log.seen_heads.entry(head.length).or_insert((head, observed));
+                            log.verified = None;
+                        }
+                        true
+                    } else if has_longer {
+                        true
+                    } else if head.length == held {
+                        if lapsed {
+                            false
+                        } else if stale {
+                            let _ = self.lapse(&mut st, log_id);
+                            false
+                        } else {
+                            let _ = st.read_as_of(log_id, head.time);
+                            st.mark_verified(log_id, asked);
+                            false
+                        }
+                    } else {
+                        if stale && !lapsed {
+                            let _ = self.lapse(&mut st, log_id);
+                        }
+                        false
+                    }
+                }
+            }
+        };
+        if should_read {
+            let _ = self.read_group(gid).await;
+        }
+    }
+
+    /// Performs a single unbatched `/heads` check for `gid`, triggering `read_group` if the log has new entries.
+    pub(crate) async fn check_group_head_once(self: &Arc<Self>, gid: &[u8]) {
+        let info = {
+            let mut st = self.lock();
+            st.quiet = true;
+            let Some(g) = st.groups.get(gid) else { return };
+            if !g.mls.active() {
+                return;
+            }
+            let log_id = g.rec.log.0.clone();
+            let service = g.mls.settings().membership;
+            let Ok(cap) = st.capability(&log_id) else { return };
+            (service, cap, log_id)
+        };
+        let (service, cap, log_id) = info;
+        self.check_head_for_log(gid, &service, cap, &log_id).await;
+    }
 }
