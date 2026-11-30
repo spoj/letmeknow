@@ -24,12 +24,44 @@ ssh "$host" 'set -eu
 '
 scp -q "$tmp/letmeknow" "$host:/usr/local/bin/letmeknow.new"
 sed "s|@DOMAIN@|$domain|" "$tmp/letmeknow.service" > "$tmp/service"
-scp -q "$tmp/service" "$host:/etc/systemd/system/letmeknow.service"
-ssh "$host" 'set -eu
-  systemctl daemon-reload
+scp -q "$tmp/service" "$host:/etc/systemd/system/letmeknow.service.new"
+
+rollback() {
+  echo "deploy verification failed; restoring previous binary and unit" >&2
+  ssh "$host" 'set -eu
+    if [ -f /usr/local/bin/letmeknow.prev ]; then
+      mv -f /usr/local/bin/letmeknow.prev /usr/local/bin/letmeknow
+    fi
+    if [ -f /etc/systemd/system/letmeknow.service.prev ]; then
+      mv -f /etc/systemd/system/letmeknow.service.prev /etc/systemd/system/letmeknow.service
+    fi
+    rm -f /usr/local/bin/letmeknow.new /etc/systemd/system/letmeknow.service.new
+    systemctl daemon-reload
+    systemctl restart letmeknow
+  ' || true
+}
+
+if ! ssh "$host" 'set -eu
   chmod 755 /usr/local/bin/letmeknow.new
-  mv /usr/local/bin/letmeknow.new /usr/local/bin/letmeknow
+  chmod 644 /etc/systemd/system/letmeknow.service.new
+  if [ -f /usr/local/bin/letmeknow ]; then
+    cp -p /usr/local/bin/letmeknow /usr/local/bin/letmeknow.prev
+  fi
+  if [ -f /etc/systemd/system/letmeknow.service ]; then
+    cp -p /etc/systemd/system/letmeknow.service /etc/systemd/system/letmeknow.service.prev
+  fi
+  mv -f /usr/local/bin/letmeknow.new /usr/local/bin/letmeknow
+  mv -f /etc/systemd/system/letmeknow.service.new /etc/systemd/system/letmeknow.service
+  systemctl daemon-reload
   systemctl enable letmeknow
   systemctl restart letmeknow
-'
-python3 deploy/check-backend.py "$tmp/backend.json" "$tag"
+  systemctl is-active --quiet letmeknow
+'; then
+  rollback
+  exit 1
+fi
+
+if ! python3 deploy/check-backend.py "$tmp/backend.json" "$tag"; then
+  rollback
+  exit 1
+fi

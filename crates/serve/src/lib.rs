@@ -24,6 +24,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lmk_membership::{
+    quota::{Source, sources},
     service::{Admission, Policy, Route, Service},
     store::Store,
 };
@@ -38,6 +39,7 @@ use socket2::{Domain, Socket, Type};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
+    task::{JoinHandle, JoinSet},
     time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
 use tokio_rustls_acme::{AcmeConfig, caches::DirCache};
@@ -55,6 +57,12 @@ const HEADERS: Duration = Duration::from_secs(150);
 const BODY: Duration = Duration::from_secs(15);
 /// Maximum time a Plane 1 membership response may take to drain per stream.
 const DRAIN: Duration = Duration::from_secs(30);
+/// Maximum time a non-streaming (`full_body`) response may take to drain.
+const SMALL_DRAIN: Duration = Duration::from_secs(15);
+/// Maximum time active connections are allowed to drain during graceful shutdown.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+/// Maximum concurrent TCP connections on the port 80 HTTP redirect listener.
+const HTTP_MAX_CONNECTIONS: usize = 256;
 /// Default HTTP/2 idle timeout with 0 active streams before graceful close.
 pub const H2_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Default global concurrent TLS connection limit.
@@ -79,6 +87,18 @@ pub(crate) fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})
         .boxed()
+}
+
+pub(crate) fn bounded_body(
+    bytes: impl Into<Bytes>,
+    deadline_tx: watch::Sender<Option<Instant>>,
+) -> BoxBody {
+    let data = bytes.into();
+    if data.is_empty() {
+        full_body(data)
+    } else {
+        StreamBody::boxed(data, SMALL_DRAIN, SMALL_DRAIN, None, deadline_tx)
+    }
 }
 
 #[derive(Debug)]
@@ -279,66 +299,68 @@ impl ServeConfig {
     }
 }
 
-/// Per-IP concurrent connection tracker with RAII drop guard and redacted `Debug` (zero PII).
-struct IpConnLimiter {
-    max_per_ip: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
+/// Subnet-aware concurrent connection tracker (IPv4 `/32`, IPv6 `/64`, and IPv6 `/48` at `16x`)
+/// with RAII drop guard and redacted `Debug` (zero PII).
+pub struct IpConnLimiter {
+    max_per_source: usize,
+    counts: Mutex<HashMap<Source, usize>>,
 }
 
 impl fmt::Debug for IpConnLimiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IpConnLimiter")
-            .field("max_per_ip", &self.max_per_ip)
-            .field("tracked_ips", &self.counts.lock().unwrap().len())
+            .field("max_per_source", &self.max_per_source)
+            .field("tracked_sources", &self.counts.lock().unwrap().len())
             .finish()
     }
 }
 
 impl IpConnLimiter {
-    fn new(max_per_ip: usize) -> Arc<Self> {
+    pub fn new(max_per_source: usize) -> Arc<Self> {
         Arc::new(Self {
-            max_per_ip: max_per_ip.max(1),
+            max_per_source: max_per_source.max(1),
             counts: Mutex::new(HashMap::new()),
         })
     }
 
-    fn canonical_ip(ip: IpAddr) -> IpAddr {
-        match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-        }
-    }
-
-    fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnGuard> {
-        let ip = Self::canonical_ip(raw_ip);
+    pub fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnGuard> {
+        let keys = sources(raw_ip);
         let mut counts = self.counts.lock().unwrap();
-        let entry = counts.entry(ip).or_insert(0);
-        if *entry >= self.max_per_ip {
-            if *entry == 0 {
-                counts.remove(&ip);
+        for &(source, scale) in &keys {
+            let limit = self.max_per_source.saturating_mul(scale as usize);
+            if counts.get(&source).copied().unwrap_or(0) >= limit {
+                return None;
             }
-            return None;
         }
-        *entry += 1;
+        for &(source, _) in &keys {
+            *counts.entry(source).or_insert(0) += 1;
+        }
         Some(IpConnGuard {
             limiter: self.clone(),
-            ip,
+            sources: keys,
         })
+    }
+
+    /// Number of currently tracked source keys (for tests/diagnostics; redacts all addresses).
+    pub fn tracked_sources(&self) -> usize {
+        self.counts.lock().unwrap().len()
     }
 }
 
-struct IpConnGuard {
+pub struct IpConnGuard {
     limiter: Arc<IpConnLimiter>,
-    ip: IpAddr,
+    sources: Vec<(Source, u64)>,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
         let mut counts = self.limiter.counts.lock().unwrap();
-        if let Some(count) = counts.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.ip);
+        for &(source, _) in &self.sources {
+            if let Some(count) = counts.get_mut(&source) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&source);
+                }
             }
         }
     }
@@ -361,8 +383,43 @@ fn with_alpn(mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
     Arc::new(config)
 }
 
-/// Runs the HTTPS (and optional HTTP redirect) server until the HTTPS listener fails.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs the HTTPS (and optional HTTP redirect) server until `SIGTERM` or `SIGINT`,
+/// then gracefully drains active connections and runs final SQLite WAL checkpoints.
 pub async fn serve(config: ServeConfig) -> Result<()> {
+    serve_with_shutdown(config, shutdown_signal()).await
+}
+
+/// Runs the HTTPS (and optional HTTP redirect) server until `shutdown` resolves, then drains
+/// active connections via `graceful_shutdown()` with a 5 s bound, aborts background maintainers,
+/// and runs a final SQLite WAL checkpoint on `membership.db` and `carrier.db`.
+pub async fn serve_with_shutdown(
+    config: ServeConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     ensure!(
         config.membership.is_some() || config.carrier.is_some(),
         "at least one of membership or carrier must be enabled"
@@ -386,6 +443,7 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         None => None,
     };
 
+    let mut acme_task: Option<JoinHandle<()>> = None;
     let tls = match &config.certificate {
         Certificate::Acme { contact } => {
             let mut state = AcmeConfig::new([&config.domain])
@@ -395,14 +453,14 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                 .state();
             let server_config = with_alpn(rustls_builder().with_cert_resolver(state.resolver()));
             let acceptor = state.acceptor();
-            tokio::spawn(async move {
+            acme_task = Some(tokio::spawn(async move {
                 while let Some(event) = state.next().await {
                     match event {
                         Ok(ok) => tracing::info!("acme: {ok:?}"),
                         Err(err) => tracing::warn!("acme: {err:?}"),
                     }
                 }
-            });
+            }));
             Tls::Acme(acceptor, server_config)
         }
         Certificate::Files { chain, key } => {
@@ -415,10 +473,20 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         }
     };
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
     let https = listen_all(config.https_port)?;
+    let mut http_task: Option<JoinHandle<()>> = None;
     if let Some(port) = config.http_port {
         let http = listen_all(port)?;
-        tokio::spawn(redirect(http, base_url));
+        let http_max = max_connections.min(HTTP_MAX_CONNECTIONS);
+        http_task = Some(tokio::spawn(redirect(
+            http,
+            base_url,
+            http_max,
+            max_connections_per_ip,
+            shutdown_rx.clone(),
+        )));
     }
 
     let (membership_service, directory_bytes, membership_key_hex) =
@@ -448,12 +516,23 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     let conn_sem = Arc::new(Semaphore::new(max_connections));
     let ip_limiter = IpConnLimiter::new(max_connections_per_ip);
 
+    let mut conn_tasks = JoinSet::new();
+    tokio::pin!(shutdown);
+
     loop {
-        let Ok((tcp, peer)) = https.accept().await else {
-            sleep(ACCEPT).await;
-            continue;
+        let (tcp, peer) = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => continue,
+            res = https.accept() => match res {
+                Ok(pair) => pair,
+                Err(_) => {
+                    sleep(ACCEPT).await;
+                    continue;
+                }
+            },
         };
-        // Enforce global and per-IP connection caps BEFORE TLS handshake.
+        // Enforce global and subnet-aware per-source connection caps BEFORE TLS handshake.
         let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
             drop(tcp);
             continue;
@@ -471,11 +550,12 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
             membership_service.clone(),
             carrier_service.clone(),
         );
-        tokio::spawn(async move {
+        let mut conn_shutdown = shutdown_rx.clone();
+        conn_tasks.spawn(async move {
             let _conn_permit = conn_permit;
             let _ip_guard = ip_guard;
 
-            let stream = timeout(HANDSHAKE, async move {
+            let handshake = timeout(HANDSHAKE, async move {
                 match &*tls {
                     Tls::Files(acceptor) => acceptor.accept(tcp).await.ok(),
                     Tls::Acme(acceptor, server_config) => match acceptor.accept(tcp).await {
@@ -483,10 +563,12 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                         _ => None,
                     },
                 }
-            })
-            .await
-            .ok()
-            .flatten();
+            });
+            let stream = tokio::select! {
+                biased;
+                _ = conn_shutdown.changed() => return,
+                res = handshake => res.ok().flatten(),
+            };
             let Some(stream) = stream else { return };
 
             let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
@@ -540,6 +622,10 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
 
             let connection = builder.serve_connection(TokioIo::new(stream), site);
             tokio::pin!(connection);
+            let mut shutting_down = *conn_shutdown.borrow_and_update();
+            if shutting_down {
+                connection.as_mut().graceful_shutdown();
+            }
             loop {
                 let h1_deadline = *h1_draining.borrow_and_update();
                 let h2_idle_deadline = *h2_idle_rx.borrow_and_update();
@@ -560,6 +646,10 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                 tokio::select! {
                     biased;
                     _ = &mut connection => return,
+                    Ok(()) = conn_shutdown.changed(), if !shutting_down => {
+                        shutting_down = true;
+                        connection.as_mut().graceful_shutdown();
+                    }
                     Ok(()) = h1_draining.changed() => {}
                     Ok(()) = h2_idle_rx.changed() => {}
                     _ = h1_expired => {
@@ -578,6 +668,37 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
             }
         });
     }
+
+    // Stop accepting new connections and initiate graceful drain across HTTPS and HTTP tasks.
+    drop(https);
+    let _ = shutdown_tx.send(true);
+
+    let _ = timeout(SHUTDOWN_DRAIN, async {
+        if let Some(task) = http_task.as_mut() {
+            let _ = task.await;
+        }
+        while conn_tasks.join_next().await.is_some() {}
+    })
+    .await;
+
+    if let Some(task) = http_task {
+        task.abort();
+    }
+    if let Some(task) = acme_task {
+        task.abort();
+    }
+    conn_tasks.abort_all();
+    while conn_tasks.join_next().await.is_some() {}
+
+    // Abort background maintainers and run final SQLite WAL checkpoints on both planes.
+    if let Some(membership) = membership_service {
+        membership.shutdown().await;
+    }
+    if let Some(carrier) = carrier_service {
+        carrier.shutdown().await;
+    }
+
+    Ok(())
 }
 
 struct ActiveH2StreamGuard {
@@ -647,7 +768,7 @@ where
                             _ = expired => return,
                             changed = rx.changed() => {
                                 if changed.is_err() {
-                                    let _ = (&mut fut).await;
+                                    let _ = timeout(SMALL_DRAIN, &mut fut).await;
                                     return;
                                 }
                             }
@@ -658,7 +779,7 @@ where
             None => {
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let _ = fut.await;
+                    let _ = timeout(SMALL_DRAIN, fut).await;
                 });
             }
         }
@@ -681,36 +802,73 @@ fn respond(status: StatusCode) -> http::response::Builder {
     Response::builder().status(status)
 }
 
-fn json(bytes: impl Into<Bytes>) -> http::Result<Response<BoxBody>> {
+fn json(
+    bytes: impl Into<Bytes>,
+    deadline_tx: watch::Sender<Option<Instant>>,
+) -> http::Result<Response<BoxBody>> {
     respond(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(full_body(bytes))
+        .body(bounded_body(bytes, deadline_tx))
 }
 
 /// Port 80: redirects all requests to HTTPS with `301 Moved Permanently`, one request per connection.
-async fn redirect(listener: TcpListener, base: String) {
+async fn redirect(
+    listener: TcpListener,
+    base: String,
+    max_connections: usize,
+    max_connections_per_ip: usize,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
+    let ip_limiter = IpConnLimiter::new(max_connections_per_ip);
+    let mut tasks = JoinSet::new();
     loop {
-        let Ok((tcp, _)) = listener.accept().await else {
-            sleep(ACCEPT).await;
+        let (tcp, peer) = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            res = listener.accept() => match res {
+                Ok(pair) => pair,
+                Err(_) => {
+                    sleep(ACCEPT).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
+            drop(conn_permit);
+            drop(tcp);
             continue;
         };
         let base = base.clone();
-        let service = service_fn(move |req: Request<Incoming>| {
-            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-            let res = respond(StatusCode::MOVED_PERMANENTLY)
-                .header(header::LOCATION, format!("{base}{path}"))
-                .body(full_body(""));
-            std::future::ready(res)
+        tasks.spawn(async move {
+            let _conn_permit = conn_permit;
+            let _ip_guard = ip_guard;
+            let service = service_fn(move |req: Request<Incoming>| {
+                let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                let res = respond(StatusCode::MOVED_PERMANENTLY)
+                    .header(header::LOCATION, format!("{base}{path}"))
+                    .body(full_body(""));
+                std::future::ready(res)
+            });
+            let _ = timeout(
+                HANDSHAKE,
+                hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HANDSHAKE)
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(tcp), service),
+            )
+            .await;
         });
-        tokio::spawn(
-            hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HANDSHAKE)
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(tcp), service),
-        );
     }
+    drop(listener);
+    while tasks.join_next().await.is_some() {}
 }
 
 struct Site {
@@ -735,7 +893,7 @@ async fn answer_membership(
         return respond(StatusCode::FORBIDDEN).body(full_body(""));
     }
     match (req.method(), route) {
-        (_, None) => respond(StatusCode::NOT_FOUND).body(full_body("not found")),
+        (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body("not found", deadline_tx)),
         (&Method::POST, Some(route)) => {
             let size = req
                 .body()
@@ -805,7 +963,7 @@ impl HyperService<Request<Incoming>> for Site {
             let Some(service) = self.membership.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
+                        .body(bounded_body("not found", deadline_tx))
                         .map_err(Into::into),
                 ));
             };
@@ -821,7 +979,7 @@ impl HyperService<Request<Incoming>> for Site {
             let Some(carrier) = self.carrier.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
+                        .body(bounded_body("not found", deadline_tx))
                         .map_err(Into::into),
                 ));
             };
@@ -850,19 +1008,21 @@ impl HyperService<Request<Incoming>> for Site {
                     .map_err(Into::into),
             )),
             "/.well-known/letmeknow.json" => match self.directory.clone() {
-                Some(dir) => Box::pin(std::future::ready(json(dir).map_err(Into::into))),
+                Some(dir) => Box::pin(std::future::ready(
+                    json(dir, deadline_tx).map_err(Into::into),
+                )),
                 None => Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
+                        .body(bounded_body("not found", deadline_tx))
                         .map_err(Into::into),
                 )),
             },
             "/health" => Box::pin(std::future::ready(
-                json(self.health.clone()).map_err(Into::into),
+                json(self.health.clone(), deadline_tx).map_err(Into::into),
             )),
             _ => Box::pin(std::future::ready(
                 respond(StatusCode::NOT_FOUND)
-                    .body(full_body("not found"))
+                    .body(bounded_body("not found", deadline_tx))
                     .map_err(Into::into),
             )),
         }

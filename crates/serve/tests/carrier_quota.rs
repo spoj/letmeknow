@@ -14,11 +14,16 @@ use lmk_proto::{
     membership::{Answer, Append, Appended, Page, Read},
     sf::{
         CarrierKeys, HEADER_PK, HEADER_SIG, HEADER_TAG, PullRequest, SF_BUCKETS,
-        SF_KIND_HELD_INLINE, WatchRequest, WatchTag, seal_v1, sign_put,
+        SF_KIND_HELD_INLINE, WatchRequest, WatchTag, decode_pull_response, seal_v1, sign_put,
     },
 };
-use lmk_serve::{CarrierPolicy, Certificate, ServeConfig, serve};
+use lmk_serve::{
+    CarrierPolicy, Certificate, IpConnLimiter, ServeConfig,
+    carrier::store::{MailboxStore, PullEncoded, StoreConfig},
+    serve,
+};
 use rustls::pki_types::{CertificateDer, ServerName};
+use sha2::Digest;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -266,7 +271,12 @@ async fn carrier_disk_exhaustion_never_impacts_membership_plane() {
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
 
-    let client = h2_reqwest(&cert);
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
     let base = format!("https://localhost:{https}");
     let keys = CarrierKeys::from_ikm(&[0x57; 32]);
 
@@ -703,6 +713,337 @@ async fn put_requires_content_length_and_connection_caps_and_h2_idle_timeout() {
         timeout(Duration::from_secs(3), conn_task).await.is_ok(),
         "idle H2 connection was not closed after h2_idle_timeout"
     );
+
+    server.abort();
+}
+
+/// F05 + F45(b): An H2 client advertising `SETTINGS_INITIAL_WINDOW_SIZE = 0` on `GET /health` or
+/// `GET /does-not-exist` (404) must have its stream timed out and reset, re-arming and firing
+/// `H2_IDLE_TIMEOUT` instead of pinning the connection indefinitely.
+#[tokio::test(flavor = "multi_thread")]
+async fn h2_zero_window_full_body_health_and_404_timeout_and_fire_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (mut config, cert) = configure_with(&state, CarrierPolicy::default());
+    config.h2_idle_timeout = Duration::from_millis(400);
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let probe = |path: &'static str, expected_status: u16| {
+        let cert = cert.clone();
+        async move {
+            let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
+                .await
+                .unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h2(&cert)));
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .adaptive_window(false)
+                .initial_stream_window_size(0)
+                .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(conn);
+
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header("host", "localhost")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let mut resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), expected_status, "{path}");
+
+            // Do not read the body until the server's 15s small-drain timeout fires RST_STREAM
+            // and H2_IDLE_TIMEOUT (400 ms) closes the connection.
+            let conn_res = timeout(Duration::from_secs(20), conn_task).await;
+            assert!(
+                conn_res.is_ok(),
+                "{path}: H2 connection pinned past small-drain + h2_idle_timeout"
+            );
+            let body_res = timeout(Duration::from_secs(2), resp.body_mut().collect())
+                .await
+                .expect("stream did not terminate after connection close");
+            assert!(
+                body_res.is_err(),
+                "{path}: zero-window stream should have failed with stream/connection reset"
+            );
+            drop(sender);
+        }
+    };
+
+    tokio::join!(probe("/health", 200), probe("/does-not-exist", 404));
+    server.abort();
+}
+
+/// F06 + F45(c): Two IPv6 `/128` addresses inside the same `/64` share a single per-source
+/// connection cap, distinct `/64`s in the same `/48` share `16x` the per-source cap, and
+/// IPv4-mapped IPv6 addresses share their IPv4 cap.
+#[test]
+fn ipv6_same_64_shares_connection_cap_and_48_scales_16x() {
+    let limiter = IpConnLimiter::new(2);
+
+    // Two distinct /128s in the same /64 share one cap of 2.
+    let g1 = limiter
+        .try_acquire("2001:db8:1:2::1".parse().unwrap())
+        .expect("1st /128 in /64");
+    let g2 = limiter
+        .try_acquire("2001:db8:1:2::2".parse().unwrap())
+        .expect("2nd /128 in same /64");
+    assert!(
+        limiter
+            .try_acquire("2001:db8:1:2::3".parse().unwrap())
+            .is_none(),
+        "3rd /128 in same /64 must be refused"
+    );
+
+    // Remaining 15 /64s in the same /48 can each hold 2 connections (32 total = 16x).
+    let mut wide = Vec::new();
+    for subnet in 3u16..18 {
+        for host in 1u16..=2 {
+            let ip: std::net::IpAddr = format!("2001:db8:1:{subnet:x}::{host}").parse().unwrap();
+            wide.push(limiter.try_acquire(ip).expect("within /48 16x cap"));
+        }
+    }
+    assert_eq!(2 + wide.len(), 32);
+    // 17th /64 in the same /48 hits the /48 cap (32).
+    assert!(
+        limiter
+            .try_acquire("2001:db8:1:ff::1".parse().unwrap())
+            .is_none(),
+        "33rd connection in same /48 must be refused"
+    );
+    // A different /48 is unaffected.
+    let other_48 = limiter
+        .try_acquire("2001:db8:2:0::1".parse().unwrap())
+        .expect("different /48 must succeed");
+
+    // IPv4-mapped IPv6 shares its IPv4 cap.
+    let v4_1 = limiter
+        .try_acquire("192.0.2.10".parse().unwrap())
+        .expect("v4 #1");
+    let v4_2 = limiter
+        .try_acquire("::ffff:192.0.2.10".parse().unwrap())
+        .expect("v4-mapped #2");
+    assert!(
+        limiter
+            .try_acquire("192.0.2.10".parse().unwrap())
+            .is_none(),
+        "3rd connection across v4 and v4-mapped must be refused"
+    );
+
+    drop((g1, g2, wide, other_48, v4_1, v4_2));
+    assert_eq!(limiter.tracked_sources(), 0);
+}
+
+/// F29 + F45(d): `/sf/1/pull` encodes in a single buffer, refuses with `503` BEFORE reading large
+/// SQLite blobs when `in_flight` headroom is insufficient, and never allows uncharged read
+/// amplification.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_503_refuses_without_uncharged_sqlite_read_amplification() {
+    // Part 1: Direct store check — `pull_encoded` returns `NoHeadroom` when `max_bytes` cannot fit
+    // the first blob, and returns wire-identical single-buffer encoding when headroom suffices.
+    let keys = CarrierKeys::from_ikm(&[0xd2; 32]);
+    let big_wire = seal_v1(
+        &keys.tag,
+        &keys.outer_aead_key,
+        &keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        &vec![0x33u8; (3 << 20) + 77],
+    )
+    .unwrap();
+    assert_eq!(big_wire.len(), SF_BUCKETS[5]); // 4 MiB
+    let big_sha: [u8; 32] = sha2::Sha256::digest(&big_wire).into();
+
+    let small_keys = CarrierKeys::from_ikm(&[0xd3; 32]);
+    let small_wire = seal_v1(
+        &small_keys.tag,
+        &small_keys.outer_aead_key,
+        &small_keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        b"small-blob",
+    )
+    .unwrap();
+    let small_sha: [u8; 32] = sha2::Sha256::digest(&small_wire).into();
+
+    {
+        let store = MailboxStore::open(None, StoreConfig { ram_only: true, ..Default::default() })
+            .unwrap();
+        let big_seq = store.put(&keys.tag, &big_sha, &big_wire, 1_000, || true).unwrap().seq;
+        let small_seq = store
+            .put(&small_keys.tag, &small_sha, &small_wire, 1_000, || true)
+            .unwrap()
+            .seq;
+
+        assert!(
+            matches!(
+                store.pull_encoded(&keys.tag, 0, 16, 2 << 20).unwrap(),
+                PullEncoded::NoHeadroom
+            ),
+            "4 MiB item must fail fast with NoHeadroom under 2 MiB budget"
+        );
+        let PullEncoded::Ready(encoded) = store.pull_encoded(&keys.tag, 0, 16, 5 << 20).unwrap()
+        else {
+            panic!("expected Ready under 5 MiB budget");
+        };
+        let (next_seq, has_more, items) = decode_pull_response(&encoded).unwrap();
+        assert_eq!((next_seq, has_more, items.len()), (big_seq, false, 1));
+        assert_eq!(items[0], (big_seq, big_wire.clone()));
+
+        let PullEncoded::Ready(small_enc) =
+            store.pull_encoded(&small_keys.tag, 0, 16, 2 << 20).unwrap()
+        else {
+            panic!("small item fits under 2 MiB budget");
+        };
+        let (s_next, s_more, s_items) = decode_pull_response(&small_enc).unwrap();
+        assert_eq!((s_next, s_more, s_items.len()), (small_seq, false, 1));
+    }
+
+    // Part 2: Live HTTPS server — hold ~4 MiB in flight out of a 6 MiB `bytes_at_once` cap (2 MiB
+    // headroom remaining). Repeated pulls for the 4 MiB tag return 503 immediately without
+    // consuming `pull_bytes` (because no blob was read), while a 4 KiB tag still pulls 200 OK;
+    // once the stall clears, `pull_bytes_per_minute` (9 MiB) caps total delivered bytes cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let carrier = CarrierPolicy {
+        bytes_at_once: 6 << 20,
+        pull_bytes_per_minute: 9 << 20,
+        pull_chunk_stall: Duration::from_secs(15),
+        pull_resp_timeout: Duration::from_secs(30),
+        ..CarrierPolicy::default()
+    };
+    let (config, cert) = configure_with(&state, carrier);
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
+    let base = format!("https://localhost:{https}");
+
+    for (k, w) in [(&keys, &big_wire), (&small_keys, &small_wire)] {
+        let sig = sign_put(&k.write_sk, &k.tag, w);
+        let resp = client
+            .post(format!("{base}/sf/1/put"))
+            .header(HEADER_TAG, hex::encode(k.tag))
+            .header(HEADER_PK, hex::encode(k.write_pk))
+            .header(HEADER_SIG, hex::encode(sig))
+            .body(w.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // Stall one 4 MiB pull over a small-window H2 connection to occupy 4 MiB of 6 MiB headroom.
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
+        .await
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h2(&cert)));
+    let tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .adaptive_window(false)
+        .initial_stream_window_size(64 << 10)
+        .initial_connection_window_size(2 << 20)
+        .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let big_pull_body = serde_json::to_vec(&PullRequest {
+        tag: hex::encode(keys.tag),
+        after: 0,
+        limit: 16,
+    })
+    .unwrap();
+    let stalled = sender
+        .send_request(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/sf/1/pull")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(big_pull_body.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stalled.status(), 200);
+
+    // While 4 MiB is held in flight (2 MiB headroom), 10 pulls for the 4 MiB tag fail fast with
+    // 503 (zero 4 MiB SQLite reads) while a 4 KiB pull still succeeds.
+    for _ in 0..10 {
+        let resp = client
+            .post(format!("{base}/sf/1/pull"))
+            .body(big_pull_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 503);
+    }
+    let small_resp = client
+        .post(format!("{base}/sf/1/pull"))
+        .body(
+            serde_json::to_vec(&PullRequest {
+                tag: hex::encode(small_keys.tag),
+                after: 0,
+                limit: 16,
+            })
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(small_resp.status(), 200);
+    let _ = small_resp.bytes().await.unwrap();
+
+    // Release the stalled 4 MiB stream; 2 more 4 MiB pulls exceed the 9 MiB/min `pull_bytes` cap
+    // (4 MiB already charged by the stalled stream + 4 MiB + 4 MiB > 9 MiB -> 429).
+    drop(stalled);
+    drop(sender);
+    conn_task.abort();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let ok_pull = client
+        .post(format!("{base}/sf/1/pull"))
+        .body(big_pull_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_pull.status(), 200);
+    let _ = ok_pull.bytes().await.unwrap();
+
+    // Third 4 MiB pull: 8 MiB + ~4 KiB already charged, fits(0) still true so it delivers 4 MiB
+    // (total ~12 MiB > 9 MiB), and the next pull is immediately throttled with 429.
+    let third_pull = client
+        .post(format!("{base}/sf/1/pull"))
+        .body(big_pull_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third_pull.status(), 200);
+    let _ = third_pull.bytes().await.unwrap();
+
+    let throttled = client
+        .post(format!("{base}/sf/1/pull"))
+        .body(big_pull_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
 
     server.abort();
 }

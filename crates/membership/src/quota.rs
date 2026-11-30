@@ -117,6 +117,11 @@ impl Quota {
         self.limit
     }
 
+    /// Maximum number of source entries tracked per window.
+    pub fn max_sources(&self) -> usize {
+        self.sources
+    }
+
     /// Whole seconds remaining until the current window rolls over (at least `1`).
     pub fn retry_after_secs(&self, at: u64) -> u64 {
         let rem_ms = self.period - (at % self.period);
@@ -133,28 +138,42 @@ impl Quota {
     /// Checks whether `keys` can spend `amount` at timestamp `at` (ms) without exceeding limits.
     pub fn fits(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) -> bool {
         self.roll(at);
-        let full = self.spent.len() >= self.sources;
-        keys.iter().filter(|(key, _)| self.tracks(key)).all(|(key, scale)| {
-            (!full || self.spent.contains_key(key))
-                && self
-                    .spent
-                    .get(key)
-                    .copied()
-                    .unwrap_or(0)
-                    .checked_add(amount)
-                    .is_some_and(|total| total <= self.limit.saturating_mul(*scale))
-        })
+        let mut needed = 0usize;
+        for (i, (key, scale)) in keys.iter().enumerate() {
+            if !self.tracks(key) {
+                continue;
+            }
+            let current = match self.spent.get(key) {
+                Some(&v) => v,
+                None => {
+                    if !keys[..i].iter().any(|(prev, _)| prev == key) {
+                        needed += 1;
+                    }
+                    0
+                }
+            };
+            if current
+                .checked_add(amount)
+                .is_none_or(|total| total > self.limit.saturating_mul(*scale))
+            {
+                return false;
+            }
+        }
+        self.spent.len().saturating_add(needed) <= self.sources
     }
 
     /// Charges `amount` to `keys` at timestamp `at` (ms), skipping untracked keys when at capacity.
     pub fn charge(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) {
         self.roll(at);
-        let full = self.spent.len() >= self.sources;
         for (key, _) in keys {
-            if !self.tracks(key) || (full && !self.spent.contains_key(key)) {
+            if !self.tracks(key) {
                 continue;
             }
-            if let Some(net) = key.net48().filter(|_| !self.spent.contains_key(key)) {
+            let present = self.spent.contains_key(key);
+            if !present && self.spent.len() >= self.sources {
+                continue;
+            }
+            if !present && let Some(net) = key.net48() {
                 *self.nets.entry(net).or_default() += 1;
             }
             let entry = self.spent.entry(*key).or_default();
@@ -329,6 +348,34 @@ impl InFlightGate {
             bytes,
             gate: self.0.clone(),
         })
+    }
+
+    /// Maximum additional bytes `from` could currently reserve if `releasing_bytes` of its
+    /// existing reservation are released first (e.g., swapping a small request admission for a
+    /// response admission). Returns `0` when global or per-source byte budgets are exhausted.
+    pub fn available_bytes(&self, from: IpAddr, releasing_bytes: u64) -> u64 {
+        let sources = sources(from);
+        let in_flight = self.0.in_flight.lock().unwrap();
+        let global_used = in_flight.bytes.saturating_sub(releasing_bytes);
+        let mut avail = self.0.bytes_at_once_in_all.saturating_sub(global_used);
+        for (source, scale) in &sources {
+            let held_bytes = in_flight
+                .sources
+                .get(source)
+                .map_or(0, |h| h.bytes)
+                .saturating_sub(releasing_bytes);
+            let byte_limit = match source {
+                Source::Net48(_) => self
+                    .0
+                    .bytes_at_once
+                    .saturating_mul(*scale)
+                    .min(self.0.bytes_at_once_in_all / 4)
+                    .max(self.0.bytes_at_once),
+                _ => self.0.bytes_at_once.saturating_mul(*scale),
+            };
+            avail = avail.min(byte_limit.saturating_sub(held_bytes));
+        }
+        avail
     }
 
     /// Current total bytes reserved in flight across all sources.
@@ -686,5 +733,41 @@ mod tests {
             burst_nets_cap,
             quota.nets.capacity()
         );
+    }
+
+    #[test]
+    fn ipv6_at_sources_minus_one_never_exceeds_capacity() {
+        // Fill spent to `sources - 1` (2 of 3) with IPv4 keys, then try a brand-new IPv6
+        // address whose [Net64, Net48] pair would require 2 new entries.
+        let mut quota = Quota::new(MINUTE, 10, 3);
+        quota.charge(0, &[(Source::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)], 1);
+        quota.charge(0, &[(Source::V4(Ipv4Addr::new(192, 0, 2, 2)), 1)], 1);
+        assert_eq!(quota.spent.len(), 2);
+
+        let v6_a = sources("2001:db8:1:1::1".parse().unwrap());
+        assert!(
+            !quota.fits(0, &v6_a, 1),
+            "fits must reject IPv6 pair requiring 2 new keys when only 1 slot remains"
+        );
+        assert!(!quota.take(0, &v6_a, 1));
+        assert_eq!(quota.spent.len(), 2);
+
+        // Even an unconditional charge must never push `spent.len()` past `sources`.
+        quota.charge(0, &v6_a, 1);
+        assert_eq!(quota.spent.len(), 3);
+
+        // Conversely, when the /48 is ALREADY tracked at `sources - 1`, a second /64 in that /48
+        // only needs 1 new entry and must succeed without exceeding `sources`.
+        let mut quota2 = Quota::new(MINUTE, 10, 3);
+        assert!(quota2.take(0, &v6_a, 1));
+        assert_eq!(quota2.spent.len(), 2);
+        let v6_b = sources("2001:db8:1:2::1".parse().unwrap());
+        assert!(quota2.fits(0, &v6_b, 1));
+        assert!(quota2.take(0, &v6_b, 1));
+        assert_eq!(quota2.spent.len(), 3);
+        let v6_c = sources("2001:db8:1:3::1".parse().unwrap());
+        assert!(!quota2.fits(0, &v6_c, 1));
+        quota2.charge(0, &v6_c, 1);
+        assert_eq!(quota2.spent.len(), 3);
     }
 }
