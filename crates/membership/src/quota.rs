@@ -263,6 +263,19 @@ struct GateInner {
     in_flight: Mutex<InFlight>,
 }
 
+impl GateInner {
+    fn byte_limit(&self, source: Source, scale: u64) -> u64 {
+        match source {
+            Source::Net48(_) => self
+                .bytes_at_once
+                .saturating_mul(scale)
+                .min(self.bytes_at_once_in_all / 4)
+                .max(self.bytes_at_once),
+            _ => self.bytes_at_once.saturating_mul(scale),
+        }
+    }
+}
+
 /// Bounds concurrent in-flight requests and bytes globally and per [`Source`].
 ///
 /// Cloneable handle backed by a single mutex; instantiate separate gates for
@@ -340,15 +353,7 @@ impl InFlightGate {
                     .max(base_req),
                 _ => base_req.saturating_mul(*scale),
             };
-            let byte_limit = match source {
-                Source::Net48(_) => self
-                    .0
-                    .bytes_at_once
-                    .saturating_mul(*scale)
-                    .min(self.0.bytes_at_once_in_all / 4)
-                    .max(self.0.bytes_at_once),
-                _ => self.0.bytes_at_once.saturating_mul(*scale),
-            };
+            let byte_limit = self.0.byte_limit(*source, *scale);
             held.requests >= req_limit
                 || held
                     .bytes
@@ -373,7 +378,7 @@ impl InFlightGate {
     }
 
     /// Maximum additional bytes `from` could currently reserve if `releasing_bytes` of its
-    /// existing reservation are released first (e.g., swapping a small request admission for a
+    /// existing reservation are released first (e.g., resizing a small request admission to a
     /// response admission). Returns `0` when global or per-source byte budgets are exhausted.
     pub fn available_bytes(&self, from: IpAddr, releasing_bytes: u64) -> u64 {
         let sources = sources(from);
@@ -386,15 +391,7 @@ impl InFlightGate {
                 .get(source)
                 .map_or(0, |h| h.bytes)
                 .saturating_sub(releasing_bytes);
-            let byte_limit = match source {
-                Source::Net48(_) => self
-                    .0
-                    .bytes_at_once
-                    .saturating_mul(*scale)
-                    .min(self.0.bytes_at_once_in_all / 4)
-                    .max(self.0.bytes_at_once),
-                _ => self.0.bytes_at_once.saturating_mul(*scale),
-            };
+            let byte_limit = self.0.byte_limit(*source, *scale);
             avail = avail.min(byte_limit.saturating_sub(held_bytes));
         }
         avail
@@ -459,6 +456,53 @@ impl Admission {
         for (source, _) in &self.sources {
             in_flight.sources.get_mut(source).unwrap().bytes -= freed;
         }
+    }
+
+    /// Atomically adjusts this admission's reserved bytes to `new_bytes` without releasing
+    /// its in-flight request slot.
+    ///
+    /// Shrinking (`new_bytes <= self.bytes`) always succeeds. Growing (`new_bytes > self.bytes`)
+    /// verifies global and per-source byte limits before mutating any counter; on failure, the
+    /// existing reservation and all in-flight counters remain unchanged.
+    pub fn try_resize(&mut self, new_bytes: u64) -> Result<(), AdmitError> {
+        let mut in_flight = self.gate.in_flight.lock().unwrap();
+        if new_bytes <= self.bytes {
+            let delta = self.bytes - new_bytes;
+            if delta > 0 {
+                in_flight.bytes -= delta;
+                for (source, _) in &self.sources {
+                    in_flight.sources.get_mut(source).unwrap().bytes -= delta;
+                }
+                self.bytes = new_bytes;
+            }
+            return Ok(());
+        }
+
+        let delta = new_bytes - self.bytes;
+        if in_flight
+            .bytes
+            .checked_add(delta)
+            .is_none_or(|total| total > self.gate.bytes_at_once_in_all)
+        {
+            return Err(AdmitError::GlobalLimit);
+        }
+        let source_full = |&(source, scale): &(Source, u64)| {
+            let held_bytes = in_flight.sources.get(&source).map_or(0, |h| h.bytes);
+            let byte_limit = self.gate.byte_limit(source, scale);
+            held_bytes
+                .checked_add(delta)
+                .is_none_or(|total| total > byte_limit)
+        };
+        if self.sources.iter().any(source_full) {
+            return Err(AdmitError::SourceLimit);
+        }
+
+        in_flight.bytes += delta;
+        for (source, _) in &self.sources {
+            in_flight.sources.get_mut(source).unwrap().bytes += delta;
+        }
+        self.bytes = new_bytes;
+        Ok(())
     }
 }
 
@@ -824,5 +868,146 @@ mod tests {
         assert!(quota2.take(0, &v6_c, 1));
         assert_eq!(quota2.spent.len(), 3);
         assert_eq!(quota2.overflow(), 1);
+    }
+
+    #[test]
+    fn admission_try_resize_grows_and_shrinks_without_releasing_request_slot() {
+        // Only 1 request slot globally and per source: try_resize must grow/shrink while holding it.
+        let gate = InFlightGate::with_requests_in_all(1, 1, 10_000, 20_000);
+
+        for addr in ["192.0.2.1", "2001:db8:1:2::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            let mut admission = gate.try_admit(ip, 1_000).unwrap();
+            assert_eq!(gate.in_flight_requests(), 1);
+            assert_eq!(gate.in_flight_bytes(), 1_000);
+            assert_eq!(
+                gate.try_admit(ip, 0).unwrap_err(),
+                AdmitError::GlobalLimit,
+                "sole request slot is held"
+            );
+
+            // Grow to per-source cap.
+            admission.try_resize(10_000).unwrap();
+            assert_eq!(admission.bytes(), 10_000);
+            assert_eq!(gate.in_flight_requests(), 1);
+            assert_eq!(gate.in_flight_bytes(), 10_000);
+            {
+                let state = gate.0.in_flight.lock().unwrap();
+                for (src, _) in admission.sources() {
+                    let held = state.sources[src];
+                    assert_eq!(held.requests, 1);
+                    assert_eq!(held.bytes, 10_000);
+                }
+            }
+
+            // Same-size no-op.
+            admission.try_resize(10_000).unwrap();
+            assert_eq!(admission.bytes(), 10_000);
+            assert_eq!(gate.in_flight_bytes(), 10_000);
+
+            // Shrink to smaller non-zero and then to zero.
+            admission.try_resize(250).unwrap();
+            assert_eq!(admission.bytes(), 250);
+            assert_eq!(gate.in_flight_requests(), 1);
+            assert_eq!(gate.in_flight_bytes(), 250);
+            {
+                let state = gate.0.in_flight.lock().unwrap();
+                for (src, _) in admission.sources() {
+                    let held = state.sources[src];
+                    assert_eq!(held.requests, 1);
+                    assert_eq!(held.bytes, 250);
+                }
+            }
+
+            admission.try_resize(0).unwrap();
+            assert_eq!(admission.bytes(), 0);
+            assert_eq!(gate.in_flight_requests(), 1);
+            assert_eq!(gate.in_flight_bytes(), 0);
+
+            // Drop restores exact zero across global + per-source counters.
+            drop(admission);
+            assert_eq!(gate.in_flight_requests(), 0);
+            assert_eq!(gate.in_flight_bytes(), 0);
+            assert_eq!(gate.tracked_sources(), 0);
+        }
+    }
+
+    #[test]
+    fn admission_try_resize_rejects_source_and_global_limits_atomically() {
+        // Per-source 10_000, global 15_000.
+        let gate = InFlightGate::new(4, 10_000, 15_000);
+        let ip1: IpAddr = "192.0.2.1".parse().unwrap();
+        let ip2: IpAddr = "192.0.2.2".parse().unwrap();
+
+        let mut a = gate.try_admit(ip1, 1_000).unwrap();
+        // Exceeds per-source cap (10_000) while still under global cap (15_000).
+        assert_eq!(a.try_resize(10_001).unwrap_err(), AdmitError::SourceLimit);
+        assert_eq!(a.bytes(), 1_000);
+        assert_eq!(gate.in_flight_requests(), 1);
+        assert_eq!(gate.in_flight_bytes(), 1_000);
+        assert_eq!(
+            gate.0.in_flight.lock().unwrap().sources[&Source::V4(Ipv4Addr::new(192, 0, 2, 1))].bytes,
+            1_000
+        );
+
+        // Overflowing delta rejected as GlobalLimit without mutating state.
+        assert_eq!(a.try_resize(u64::MAX).unwrap_err(), AdmitError::GlobalLimit);
+        assert_eq!(a.bytes(), 1_000);
+        assert_eq!(gate.in_flight_bytes(), 1_000);
+
+        // Second peer occupies 8_000 bytes (global used = 9_000, 6_000 global headroom left).
+        // Growing `a` from 1_000 to 8_000 (+7_000) fits `ip1`'s 10_000 cap but exceeds global 15_000.
+        let b = gate.try_admit(ip2, 8_000).unwrap();
+        assert_eq!(a.try_resize(8_000).unwrap_err(), AdmitError::GlobalLimit);
+        assert_eq!(a.bytes(), 1_000);
+        assert_eq!(gate.in_flight_requests(), 2);
+        assert_eq!(gate.in_flight_bytes(), 9_000);
+        assert_eq!(
+            gate.0.in_flight.lock().unwrap().sources[&Source::V4(Ipv4Addr::new(192, 0, 2, 1))].bytes,
+            1_000
+        );
+
+        // Growing to exact global ceiling (1_000 -> 7_000, global 15_000) succeeds.
+        a.try_resize(7_000).unwrap();
+        assert_eq!(a.bytes(), 7_000);
+        assert_eq!(gate.in_flight_bytes(), 15_000);
+
+        drop((a, b));
+        assert_eq!(gate.in_flight_requests(), 0);
+        assert_eq!(gate.in_flight_bytes(), 0);
+        assert_eq!(gate.tracked_sources(), 0);
+
+        // IPv6 /48 quarter-of-global cap atomicity: /64 fits (10_000), global fits (128_000),
+        // but /48 cap (128_000 / 4 = 32_000) rejects growth -> neither /64 nor /48 mutated.
+        let v6_gate = InFlightGate::new(8, 16_000, 128_000);
+        let h1 = v6_gate
+            .try_admit("2001:db8:cafe:1::1".parse().unwrap(), 16_000)
+            .unwrap();
+        let h2 = v6_gate
+            .try_admit("2001:db8:cafe:2::1".parse().unwrap(), 14_000)
+            .unwrap();
+        let mut h3 = v6_gate
+            .try_admit("2001:db8:cafe:3::1".parse().unwrap(), 1_000)
+            .unwrap();
+        // /48 currently holds 31_000 of 32_000; growing h3 from 1_000 to 3_000 (+2_000) fits /64
+        // (3_000 <= 16_000) and global (33_000 <= 128_000) but exceeds /48 (33_000 > 32_000).
+        assert_eq!(h3.try_resize(3_000).unwrap_err(), AdmitError::SourceLimit);
+        assert_eq!(h3.bytes(), 1_000);
+        assert_eq!(v6_gate.in_flight_bytes(), 31_000);
+        {
+            let state = v6_gate.0.in_flight.lock().unwrap();
+            assert_eq!(state.sources[&h3.sources()[0].0].bytes, 1_000);
+            assert_eq!(state.sources[&h3.sources()[1].0].bytes, 31_000);
+        }
+
+        // Exact /48 cap (+1_000 -> 2_000) succeeds.
+        h3.try_resize(2_000).unwrap();
+        assert_eq!(h3.bytes(), 2_000);
+        assert_eq!(v6_gate.in_flight_bytes(), 32_000);
+
+        drop((h1, h2, h3));
+        assert_eq!(v6_gate.in_flight_requests(), 0);
+        assert_eq!(v6_gate.in_flight_bytes(), 0);
+        assert_eq!(v6_gate.tracked_sources(), 0);
     }
 }
