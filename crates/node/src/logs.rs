@@ -16,7 +16,7 @@ use lmk_proto::Bytes;
 use lmk_proto::clock::corrected;
 use lmk_proto::group::Service;
 use lmk_proto::head::{self, Head};
-use lmk_proto::membership::STALE;
+use lmk_proto::membership::{Expiry, STALE};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout};
 
@@ -304,7 +304,111 @@ impl State {
     }
 }
 
+/// Outcome of evaluating a `/heads` answer against a log's frontier, `seen_heads`, and staleness/lapse state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeadVerdict {
+    /// `head.length == held`, clean and live: `read_as_of` and `mark_verified` have been updated.
+    VerifiedCurrent,
+    /// Service reported a longer head (now recorded in `seen_heads`) or `seen_heads` already holds a longer head.
+    CatchUp,
+    /// Service reported a shorter live head (`head.length < held && !stale && !lapsed`): caller-specific policy
+    /// (`refresh` triggers catch-up; `check_head_for_log` is a no-op).
+    ShorterLive,
+    /// Log is expired, already lapsed, or newly lapsed due to staleness.
+    LapsedOrExpired,
+}
+
 impl Inner {
+    /// Checks `head` against `log.seen_heads` for equal-length hash forks and strictly-longer monotonicity
+    /// violations (`asked >= obs`). Reports any contradiction and returns `Err(Contradiction)`, or `Ok(has_longer)`.
+    fn check_seen_heads(&self, st: &mut State, log_id: &[u8], asked: Instant, head: &Head) -> Result<bool> {
+        if let Some((seen, _)) = st.logs.get(log_id).and_then(|log| log.seen_heads.get(&head.length))
+            && seen.hash != head.hash
+        {
+            let contradiction = Contradiction { ours: seen.clone(), theirs: head.clone() };
+            self.contradicted(st, log_id, &contradiction, "this session");
+            return Err(contradiction.into());
+        }
+        let above = (Bound::Excluded(head.length), Bound::Unbounded);
+        if let Some(seen) = st
+            .logs
+            .get(log_id)
+            .and_then(|log| log.seen_heads.range(above).find_map(|(_, (h, obs))| (asked >= *obs).then_some(h.clone())))
+        {
+            let contradiction = Contradiction { ours: seen, theirs: head.clone() };
+            self.contradicted(st, log_id, &contradiction, "this session");
+            return Err(contradiction.into());
+        }
+        let has_longer = st.logs.get(log_id).is_some_and(|log| log.seen_heads.range(above).next().is_some());
+        Ok(has_longer)
+    }
+
+    /// Evaluates one `/heads` answer against `log_id`'s frontier, `seen_heads`, and staleness/lapse state.
+    fn evaluate_head_answer(
+        &self,
+        st: &mut State,
+        log_id: &[u8],
+        asked: Instant,
+        answer: std::result::Result<Head, Expiry>,
+        tolerate_hash_at_err: bool,
+    ) -> Result<HeadVerdict> {
+        let (held, stale, lapsed) = {
+            let log = st.log(log_id)?;
+            (log.length(), log.stale(), log.lapsed.is_some())
+        };
+        let head = match answer {
+            Ok(head) => head,
+            Err(_) => {
+                self.lapse(st, log_id)?;
+                return Ok(HeadVerdict::LapsedOrExpired);
+            }
+        };
+        let hash_at = if head.length < held {
+            if tolerate_hash_at_err {
+                st.hash_at(log_id, head.length).ok().flatten()
+            } else {
+                st.hash_at(log_id, head.length)?
+            }
+        } else {
+            None
+        };
+        if let Err(error) = st.log(log_id)?.frontier(log_id)?.check(&head, hash_at) {
+            if let Some(contradiction) = error.downcast_ref::<Contradiction>() {
+                self.contradicted(st, log_id, contradiction, "this session");
+            }
+            return Err(error);
+        }
+        let has_longer = self.check_seen_heads(st, log_id, asked, &head)?;
+        if head.length > held {
+            let observed = Instant::now();
+            if let Some(log) = st.logs.get_mut(log_id) {
+                log.seen_heads.entry(head.length).or_insert((head, observed));
+                log.verified = None;
+            }
+            Ok(HeadVerdict::CatchUp)
+        } else if has_longer {
+            Ok(HeadVerdict::CatchUp)
+        } else if head.length == held {
+            if lapsed {
+                Ok(HeadVerdict::LapsedOrExpired)
+            } else if stale {
+                self.lapse(st, log_id)?;
+                Ok(HeadVerdict::LapsedOrExpired)
+            } else {
+                st.read_as_of(log_id, head.time)?;
+                st.mark_verified(log_id, asked);
+                Ok(HeadVerdict::VerifiedCurrent)
+            }
+        } else if !stale && !lapsed {
+            Ok(HeadVerdict::ShorterLive)
+        } else {
+            if !lapsed {
+                self.lapse(st, log_id)?;
+            }
+            Ok(HeadVerdict::LapsedOrExpired)
+        }
+    }
+
     /// Checks the group's current log against its membership service according to `check` and returns the id of the
     /// log cleared for sending.
     pub(crate) async fn refresh(self: &Arc<Self>, gid: &[u8], check: Check) -> Result<Cleared> {
@@ -376,77 +480,16 @@ impl Inner {
                 if st.group(gid)?.rec.log.0 != id {
                     Outcome::Retry
                 } else {
-                    let stale = st.log(&id)?.stale();
-                    let lapsed = st.log(&id)?.lapsed.is_some();
-                    let held = st.log(&id)?.length();
-                    match answer {
-                        Ok(head) => {
-                            let hash_at = if head.length < held { st.hash_at(&id, head.length)? } else { None };
-                            if let Err(error) = st.log(&id)?.frontier(&id)?.check(&head, hash_at) {
-                                if let Some(contradiction) = error.downcast_ref::<Contradiction>() {
-                                    self.contradicted(&mut st, &id, contradiction, "this session");
-                                }
-                                return Err(error);
-                            }
-                            if let Some((seen, _)) = st.log(&id)?.seen_heads.get(&head.length)
-                                && seen.hash != head.hash
-                            {
-                                let contradiction = Contradiction { ours: seen.clone(), theirs: head };
-                                self.contradicted(&mut st, &id, &contradiction, "this session");
-                                return Err(contradiction.into());
-                            }
-                            if let Some(seen) = st
-                                .log(&id)?
-                                .seen_heads
-                                .range((Bound::Excluded(head.length), Bound::Unbounded))
-                                .find_map(|(_, (h, obs))| (asked >= *obs).then_some(h.clone()))
-                            {
-                                let contradiction = Contradiction { ours: seen, theirs: head };
-                                self.contradicted(&mut st, &id, &contradiction, "this session");
-                                return Err(contradiction.into());
-                            }
-                            let has_longer = st
-                                .log(&id)?
-                                .seen_heads
-                                .range((Bound::Excluded(head.length), Bound::Unbounded))
-                                .next()
-                                .is_some();
-                            if head.length > held {
-                                let observed = Instant::now();
-                                let log = st.logs.get_mut(&id).unwrap();
-                                log.seen_heads.entry(head.length).or_insert((head, observed));
-                                log.verified = None;
-                                Outcome::CatchUp
-                            } else if has_longer {
-                                Outcome::CatchUp
-                            } else if head.length == held {
-                                if lapsed {
-                                    return Err(SendError::LetGo.into());
-                                }
-                                if stale {
-                                    self.lapse(&mut st, &id)?;
-                                    return Err(SendError::LetGo.into());
-                                }
-                                st.read_as_of(&id, head.time)?;
-                                st.mark_verified(&id, asked);
-                                if st.at_head(gid) && !st.log(&id)?.behind_seen() {
-                                    Outcome::Cleared(Cleared { log: id, direct: true })
-                                } else {
-                                    Outcome::CatchUp
-                                }
-                            } else if !stale && !lapsed {
-                                Outcome::CatchUp
+                    match self.evaluate_head_answer(&mut st, &id, asked, answer, false)? {
+                        HeadVerdict::VerifiedCurrent => {
+                            if st.at_head(gid) && !st.log(&id)?.behind_seen() {
+                                Outcome::Cleared(Cleared { log: id, direct: true })
                             } else {
-                                if !lapsed {
-                                    self.lapse(&mut st, &id)?;
-                                }
-                                return Err(SendError::LetGo.into());
+                                Outcome::CatchUp
                             }
                         }
-                        Err(_) => {
-                            self.lapse(&mut st, &id)?;
-                            return Err(SendError::LetGo.into());
-                        }
+                        HeadVerdict::CatchUp | HeadVerdict::ShorterLive => Outcome::CatchUp,
+                        HeadVerdict::LapsedOrExpired => return Err(SendError::LetGo.into()),
                     }
                 }
             };
@@ -526,28 +569,8 @@ impl Inner {
                 self.lapse(&mut st, id)?;
                 return Err(expired.into());
             }
-            if !more
-                && let Some((seen, _)) = st.logs.get(id).and_then(|log| log.seen_heads.get(&page.head.length))
-                && seen.hash != page.head.hash
-            {
-                let contradiction = Contradiction { ours: seen.clone(), theirs: page.head };
-                self.contradicted(&mut st, id, &contradiction, "this session");
-                return Err(contradiction.into());
-            }
-            if !more {
-                let above = (Bound::Excluded(page.head.length), Bound::Unbounded);
-                if let Some(seen) = st
-                    .logs
-                    .get(id)
-                    .and_then(|log| log.seen_heads.range(above).find_map(|(_, (h, obs))| (asked >= *obs).then_some(h.clone())))
-                {
-                    let contradiction = Contradiction { ours: seen, theirs: page.head };
-                    self.contradicted(&mut st, id, &contradiction, "this session");
-                    return Err(contradiction.into());
-                }
-                if st.logs.get(id).is_some_and(|log| log.seen_heads.range(above).next().is_some()) {
-                    continue;
-                }
+            if !more && self.check_seen_heads(&mut st, id, asked, &page.head)? {
+                continue;
             }
             let (end, head_time, head_hash) = (page.head.length, page.head.time, page.head.hash);
             self.take_entries(&mut st, id, page.after, page.entries, page.head)?;
@@ -707,80 +730,10 @@ impl Inner {
             if !st.groups.get(gid).is_some_and(|g| g.mls.active() && g.rec.log.0 == log_id) {
                 return;
             }
-            let Ok(log) = st.log(log_id) else { return };
-            let (held, stale, lapsed) = (log.length(), log.stale(), log.lapsed.is_some());
-            match answer {
-                Err(_) => {
-                    let _ = self.lapse(&mut st, log_id);
+            match self.evaluate_head_answer(&mut st, log_id, asked, answer, true) {
+                Ok(HeadVerdict::CatchUp) => true,
+                Ok(HeadVerdict::VerifiedCurrent | HeadVerdict::ShorterLive | HeadVerdict::LapsedOrExpired) | Err(_) => {
                     false
-                }
-                Ok(head) => {
-                    let hash_at = if head.length < held {
-                        st.hash_at(log_id, head.length).ok().flatten()
-                    } else {
-                        None
-                    };
-                    if let Err(error) = st.log(log_id).and_then(|l| l.frontier(log_id)?.check(&head, hash_at)) {
-                        if let Some(contradiction) = error.downcast_ref::<Contradiction>() {
-                            self.contradicted(&mut st, log_id, contradiction, "this session");
-                        }
-                        return;
-                    }
-                    if let Some((seen, _)) = st.log(log_id).ok().and_then(|l| l.seen_heads.get(&head.length))
-                        && seen.hash != head.hash
-                    {
-                        let contradiction = Contradiction { ours: seen.clone(), theirs: head };
-                        self.contradicted(&mut st, log_id, &contradiction, "this session");
-                        return;
-                    }
-                    if let Some(seen) = st
-                        .log(log_id)
-                        .ok()
-                        .and_then(|l| {
-                            l.seen_heads
-                                .range((Bound::Excluded(head.length), Bound::Unbounded))
-                                .find_map(|(_, (h, obs))| (asked >= *obs).then_some(h.clone()))
-                        })
-                    {
-                        let contradiction = Contradiction { ours: seen, theirs: head };
-                        self.contradicted(&mut st, log_id, &contradiction, "this session");
-                        return;
-                    }
-                    let has_longer = st
-                        .log(log_id)
-                        .ok()
-                        .is_some_and(|l| {
-                            l.seen_heads
-                                .range((Bound::Excluded(head.length), Bound::Unbounded))
-                                .next()
-                                .is_some()
-                        });
-                    if head.length > held {
-                        let observed = Instant::now();
-                        if let Some(log) = st.logs.get_mut(log_id) {
-                            log.seen_heads.entry(head.length).or_insert((head, observed));
-                            log.verified = None;
-                        }
-                        true
-                    } else if has_longer {
-                        true
-                    } else if head.length == held {
-                        if lapsed {
-                            false
-                        } else if stale {
-                            let _ = self.lapse(&mut st, log_id);
-                            false
-                        } else {
-                            let _ = st.read_as_of(log_id, head.time);
-                            st.mark_verified(log_id, asked);
-                            false
-                        }
-                    } else {
-                        if stale && !lapsed {
-                            let _ = self.lapse(&mut st, log_id);
-                        }
-                        false
-                    }
                 }
             }
         };
