@@ -29,13 +29,26 @@ for required in [
     "--carrier=true",
     "--disk 2048",
     "--mib-at-once-in-all 64",
+    "--sources 32768",
+    "--max-connections 1024",
     "--sf-disk 2048",
     "--sf-min-free 1024",
     "--sf-mib-at-once 48",
     "--sf-mib-at-once-in-all 128",
     "--sf-watches-total 2048",
-    "Environment=RUST_LOG=info\n",
+    "UMask=0077\n",
+    "MemoryHigh=700M\n",
+    "MemoryMax=850M\n",
+    "CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n",
+    "Environment=RUST_LOG=off,letmeknow=info,lmk_serve=info,lmk_membership=info\n",
     "LimitNOFILE=65536",
+    "NoNewPrivileges=yes\n",
+    "PrivateTmp=yes\n",
+    "ProtectKernelTunables=yes\n",
+    "ProtectKernelModules=yes\n",
+    "ProtectControlGroups=yes\n",
+    "RestrictNamespaces=yes\n",
+    "LockPersonality=yes\n",
 ]:
     assert required in prod_service, f"missing {required!r} in deploy/letmeknow.service"
 for forbidden in ["--iroh-relay", "iroh_relay", "--qad-port", "--web"]:
@@ -62,14 +75,18 @@ elif name == "gh":
         dest.mkdir(parents=True, exist_ok=True)
         assert artifact == "archive-x86_64-unknown-linux-musl"
         shutil.copy(os.environ["MOCK_ARCHIVE"], dest / f"letmeknow-{os.environ['RELEASE_TAG']}-x86_64-unknown-linux-musl.tar.gz")
-elif name == "ssh" and "systemctl is-active" in sys.argv[-1]:
+elif name == "ssh" and "litestream" in sys.argv[-1]:
     prelude = 'systemctl() { [ "$MOCK_LITESTREAM" = "$1" ]; }; id() { return 0; }; test() { return 0; }; '
     sys.exit(subprocess.run(["sh", "-c", prelude + sys.argv[-1]]).returncode)
-elif name == "scp" and sys.argv[-1].endswith("letmeknow.service"):
+elif name == "ssh" and "letmeknow.service.new" in sys.argv[-1] and "systemctl enable letmeknow" in sys.argv[-1]:
+    if os.environ.get("MOCK_INSTALL_FAIL") == "1":
+        sys.exit(1)
+elif name == "scp" and sys.argv[-1].endswith("letmeknow.service.new"):
     unit = pathlib.Path(sys.argv[-2]).read_text()
     assert "--web" not in unit and "--iroh-relay" not in unit and "iroh_relay" not in unit
     assert "--domain relay.example.com" in unit
     assert "--membership=true" in unit and "--carrier=true" in unit and "--sf-mib-at-once 48" in unit
+    assert "--sources 32768" in unit and "--max-connections 1024" in unit
 elif name == "curl" and sys.argv[-1].endswith("/.well-known/letmeknow.json"):
     assert sys.argv[-1] == "https://relay.example.com/.well-known/letmeknow.json"
     print(os.environ["MOCK_DIRECTORY"])
@@ -126,6 +143,7 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         ("backend runs another version", {}, SHA, "disabled", True),
         ("carrier watch 404", {}, SHA, "disabled", True),
         ("carrier role disabled", {}, SHA, "disabled", True),
+        ("service failed to start", {}, SHA, "disabled", True),
         ("wrong installation domain", {}, SHA, "disabled", True),
     ]
     for index, (name, changes, tag_sha, litestream, accepted) in enumerate(cases):
@@ -146,12 +164,14 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
             "backend runs another version": "stale",
             "carrier watch 404": "watch_404",
             "carrier role disabled": "no_carrier_role",
+            "service failed to start": "install_fail",
         }.get(name, "ok")
         env = {**os.environ, "PATH": str(tmp) + os.pathsep + os.environ["PATH"],
                "MOCK_LOG": str(log), "MOCK_ARCHIVE": str(archive),
                "MOCK_METADATA": json.dumps(metadata), "MOCK_LITESTREAM": litestream, "MOCK_PROBE": probe,
                "MOCK_WATCH_CODE": "404" if probe == "watch_404" else "400",
                "MOCK_CARRIER_ROLE": "0" if probe == "no_carrier_role" else "1",
+               "MOCK_INSTALL_FAIL": "1" if probe == "install_fail" else "0",
                "MOCK_DIRECTORY": json.dumps(BACKEND["directory"]), "RELEASE_TAG": TAG}
         domain = "wrong.example.com" if name == "wrong installation domain" else "relay.example.com"
         command = ["sh", str(ROOT / "deploy/deploy.sh"), "mock-host", domain, REPO, "123", TAG, SHA]
@@ -163,10 +183,17 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         downloads = [call for call in calls if call[:3] == ["gh", "run", "download"]]
         uploads = [call for call in calls if call[0] == "scp"]
         probes = [call for call in calls if call[0] == "curl"]
+        ssh_calls = [call for call in calls if call[0] == "ssh"]
         assert len(downloads) == int(accepted), calls
         assert len(uploads) == (2 if preflight else 0), calls
-        expected_probes = 0 if not preflight else (3 if probe in ("ok", "watch_404") else 1)
+        expected_probes = 0 if (not preflight or probe == "install_fail") else (3 if probe in ("ok", "watch_404") else 1)
         assert len(probes) == expected_probes, (name, probes)
+        if preflight and not ok:
+            assert len(ssh_calls) == 3, (name, ssh_calls)
+            rollback_cmd = ssh_calls[-1][-1]
+            assert "mv -f /usr/local/bin/letmeknow.prev /usr/local/bin/letmeknow" in rollback_cmd, rollback_cmd
+            assert "mv -f /etc/systemd/system/letmeknow.service.prev /etc/systemd/system/letmeknow.service" in rollback_cmd, rollback_cmd
+            assert "systemctl restart letmeknow" in rollback_cmd, rollback_cmd
         if ok:
             assert SHA in result.stdout and TAG in result.stdout and '"workflow_id": 17' in result.stdout
             evidence = json.loads(result.stdout.splitlines()[-1])
@@ -177,15 +204,25 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
                 "carriers": BACKEND["directory"]["carriers"],
             }, evidence
             assert uploads[0][-1] == "mock-host:/usr/local/bin/letmeknow.new"
-            assert uploads[1][-1] == "mock-host:/etc/systemd/system/letmeknow.service"
-            install = [call for call in calls if call[0] == "ssh"][-1]
+            assert uploads[1][-1] == "mock-host:/etc/systemd/system/letmeknow.service.new"
+            assert len(ssh_calls) == 2, ssh_calls
+            install = ssh_calls[-1]
             assert [line.strip() for line in install[-1].splitlines()] == [
                 "set -eu",
-                "systemctl daemon-reload",
                 "chmod 755 /usr/local/bin/letmeknow.new",
-                "mv /usr/local/bin/letmeknow.new /usr/local/bin/letmeknow",
+                "chmod 644 /etc/systemd/system/letmeknow.service.new",
+                "if [ -f /usr/local/bin/letmeknow ]; then",
+                "cp -p /usr/local/bin/letmeknow /usr/local/bin/letmeknow.prev",
+                "fi",
+                "if [ -f /etc/systemd/system/letmeknow.service ]; then",
+                "cp -p /etc/systemd/system/letmeknow.service /etc/systemd/system/letmeknow.service.prev",
+                "fi",
+                "mv -f /usr/local/bin/letmeknow.new /usr/local/bin/letmeknow",
+                "mv -f /etc/systemd/system/letmeknow.service.new /etc/systemd/system/letmeknow.service",
+                "systemctl daemon-reload",
                 "systemctl enable letmeknow",
                 "systemctl restart letmeknow",
+                "systemctl is-active --quiet letmeknow",
             ], install
             assert calls.index(probes[0]) > max(i for i, call in enumerate(calls) if call[0] == "ssh")
         print(f"ok - {name}, deployment={ok}")

@@ -1,4 +1,4 @@
-//! Integration regression tests for v0.27.1 node findings (`F14`, `F16`, `F17`, `F25`, `F35`).
+//! Integration regression tests for v0.27.1 node findings (`F14`, `F16`, `F17`, `F23`, `F25`, `F35`).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use lmk_carrier::{BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
 use lmk_core::provider::SqliteProvider;
+use lmk_membership::Refused;
 use lmk_membership::client::{Post, Resolve};
 use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
@@ -19,6 +20,7 @@ use lmk_proto::clock::corrected;
 use lmk_proto::directory::Directory;
 use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, UPDATE};
 use lmk_proto::links::Invite;
+use lmk_proto::membership::{Answer as MembershipAnswer, Refusal, refusal_message};
 use lmk_testing::{TestBackend, http_client_trusting, post_trusting, resolve as testing_resolve};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -577,6 +579,127 @@ async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
     }
     assert!(!got_lost, "multi-carrier partial EvictPull must NOT emit false Event::Lost");
     let _ = Path::new(&bob_db);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// F23 (end-to-end node + core): An untrusted membership service that returns a signed `Refused`
+/// on `append` while STILL appending the commit to the epoch log MUST NOT trigger `Verdict::Copied`
+/// or a warning, MUST merge the cancelled commit cleanly on next log read, and for a refused-but-appended
+/// Add commit MUST retain `PendingAdmission` so `on_admission_applied` still publishes `SfJoinResponse::Admitted`!
+#[tokio::test(flavor = "multi_thread")]
+async fn f23_refused_commit_appended_later_merges_and_admits_without_copied_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::initialize(&dir.path().join("membership")).unwrap();
+    let service_sk = store.key().clone();
+    let public = service_sk.verifying_key().to_bytes();
+    let membership = Membership::new(store, unlimited());
+    let domain = "relay.f23.example".to_owned();
+    let carrier = MemoryCarrier::new();
+    let default_url = format!("https://{domain}");
+
+    // Queue of lying refusals on Alice's `/append`: actually appends to `membership`,
+    // then replies with a signed `Refused`!
+    let lie_on_alice_append = Arc::new(Mutex::new(std::collections::VecDeque::<Refusal>::new()));
+
+    let make_post = |is_alice: bool| -> Post {
+        let membership = membership.clone();
+        let service_sk = service_sk.clone();
+        let queue = lie_on_alice_append.clone();
+        Arc::new(move |_, route, body| {
+            let membership = membership.clone();
+            let service_sk = service_sk.clone();
+            let lie = if is_alice && route.ends_with("/append") {
+                queue.lock().unwrap().pop_front()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                let parsed = Route::parse(route).unwrap();
+                let admission = membership.admit(IpAddr::V4(Ipv4Addr::LOCALHOST), parsed, body.len()).unwrap();
+                let resp = membership.post(parsed, &admission, &body).await?;
+                if let Some(refusal) = lie {
+                    let sig = Bytes(service_sk.sign(&refusal_message(refusal, &body)).to_bytes().to_vec());
+                    return Ok(serde_json::to_vec(&MembershipAnswer::<()>::Refused { refusal, sig }).unwrap());
+                }
+                Ok(resp)
+            })
+        })
+    };
+
+    let make_cfg = |is_alice: bool, seed: u8| {
+        let dom = domain.clone();
+        let url = default_url.clone();
+        let c = carrier.clone();
+        let dir_entry = Directory { key: public, carriers: vec![url.clone()] };
+        Config {
+            home: domain.clone(),
+            post: make_post(is_alice),
+            resolve: Arc::new(move |d| {
+                let ok = d == dom;
+                let entry = dir_entry.clone();
+                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown") } })
+            }),
+            carriers: Arc::new(move |u: &str| {
+                if u == url {
+                    Ok(Arc::new(c.clone()) as Arc<dyn EnvelopeCarrier>)
+                } else {
+                    anyhow::bail!("unknown {u}")
+                }
+            }),
+            device: SigningKey::from_bytes(&[seed; 32]),
+        }
+    };
+
+    let (alice, mut alice_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(true, 1)).await.unwrap();
+    let (bob, mut bob_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(false, 1)).await.unwrap();
+
+    let service = Service::Serve { key: Bytes(public.to_vec()), domain: domain.clone(), rest: Default::default() };
+    let settings = Settings {
+        protocol: PROTOCOL,
+        carry: 7,
+        update: UPDATE,
+        membership: service,
+        carrier: Some(Carrier::Directory),
+        admins: vec![],
+        admitted: vec![],
+        subgroup: None,
+    };
+    let gid = alice.create(settings).unwrap();
+
+    // Part 1: Lying membership service returns `Refusal::Busy` on Alice's Add commit for Bob,
+    // while STILL appending that Add commit to the epoch log!
+    lie_on_alice_append.lock().unwrap().push_back(Refusal::Busy);
+    let link = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
+    assert_eq!(bob.join(&link, None).await.unwrap(), gid);
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Part 2: Lying membership service returns `Refusal::Policy` on Alice's settings/update commit,
+    // while STILL appending it to the epoch log!
+    let extra = Bytes(SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
+    lie_on_alice_append.lock().unwrap().push_back(Refusal::Policy);
+    let err = alice.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap_err();
+    assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(code)) if code == "policy"), "{err:#}");
+
+    // Catching up must merge the cancelled commit cleanly without `Verdict::Copied` or warnings!
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Exchange messages afterwards to prove both sides share the advanced epoch secrets cleanly.
+    alice.send(&gid.0, &json!({ "type": "message", "content": "after-refused-commits" }), None).await.unwrap();
+    wait_message(&mut bob_events, "after-refused-commits").await;
+    bob.send(&gid.0, &json!({ "type": "message", "content": "bob-ack-f23" }), None).await.unwrap();
+    wait_message(&mut alice_events, "bob-ack-f23").await;
+
+    // Drain any remaining events and assert zero warnings (especially no `copied` warning).
+    while let Ok(ev) = alice_events.try_recv() {
+        assert!(!matches!(ev, Event::Warning { .. }), "unexpected Alice warning: {ev:?}");
+    }
+    while let Ok(ev) = bob_events.try_recv() {
+        assert!(!matches!(ev, Event::Warning { .. }), "unexpected Bob warning: {ev:?}");
+    }
 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();

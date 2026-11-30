@@ -1526,8 +1526,7 @@ impl CarrierManager {
         }
         let now_ms = now();
         let mut transitioned_open = false;
-        let trips_breaker =
-            err.is_breaker_trip() || matches!(err, CarrierError::Rejected(404 | 405 | 410, _));
+        let trips_breaker = err.is_breaker_trip();
         {
             let mut servers = self.servers.lock().unwrap();
             let st = servers.entry(url.to_owned()).or_default();
@@ -4245,7 +4244,9 @@ mod tests {
 
         let bad_404 = FaultCarrier::new();
         bad_404.set_error(CarrierError::Rejected(404, "not found".into()));
+        bad_404.fail_puts.store(100, Ordering::SeqCst);
         bad_404.fail_pulls.store(100, Ordering::SeqCst);
+        bad_404.fail_watches.store(100, Ordering::SeqCst);
         let good = FaultCarrier::new();
 
         let mut map = HashMap::new();

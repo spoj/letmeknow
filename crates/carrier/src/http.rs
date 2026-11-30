@@ -183,8 +183,8 @@ where
 
 /// Layer 1 + Layer 2 egress check for a carrier base URL.
 ///
-/// Runs [`check_carrier_url_syntax`] and additionally blocks `localhost` / `*.localhost` unless
-/// `egress == EgressPolicy::AllowLoopback`.
+/// Runs [`check_carrier_url_syntax`] (which already rejects `*.localhost` and other reserved
+/// suffixes) and additionally blocks exact `localhost` unless `egress == EgressPolicy::AllowLoopback`.
 pub fn check_carrier_url_egress(raw: &str, egress: EgressPolicy) -> Result<String> {
     let canonical = check_carrier_url_syntax(raw)?;
     let authority = canonical
@@ -634,11 +634,8 @@ mod tests {
             check_carrier_url_egress("https://localhost:8443", EgressPolicy::AllowLoopback).unwrap(),
             "https://localhost:8443"
         );
-        assert_eq!(
-            check_carrier_url_egress("https://sub.localhost", EgressPolicy::AllowLoopback).unwrap(),
-            "https://sub.localhost"
-        );
-        // Layer 1 rejections still apply even under AllowLoopback.
+        // Layer 1 rejections still apply even under AllowLoopback (including `*.localhost` per F26).
+        assert!(check_carrier_url_egress("https://sub.localhost", EgressPolicy::AllowLoopback).is_err());
         assert!(check_carrier_url_egress("https://127.0.0.1:8443", EgressPolicy::AllowLoopback).is_err());
         assert!(check_carrier_url_egress("https://box.local", EgressPolicy::AllowLoopback).is_err());
     }

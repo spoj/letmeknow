@@ -4,7 +4,7 @@ Verifies:
   1. Every SOCKS5 CONNECT uses ATYP=0x03 (remote DNS, zero local DNS leaks).
   2. Credential-less `socks5h://` injects distinct random RFC 1929 usernames (`lmk-p1-*` and
      `lmk-p2-*`) so Tor's `IsolateSOCKSAuth` isolates Plane 1 and Plane 2 onto separate circuits.
-  3. Fail-closed CLI/env rejection of DNS-leaking (`socks5://`, `socks4://`) and invalid proxy URLs."""
+  3. Fail-closed CLI/env rejection of DNS-leaking (`socks5://`, `socks4://`), non-isolating (`socks4a://`), and invalid proxy URLs."""
 import io, json, os, queue, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -289,18 +289,24 @@ def serve():
 
 def test_fail_closed_proxy_rejections(socks_port):
     bad_cases = [
-        ("socks5:// DNS-leaking CLI flag", ["--proxy", f"socks5://127.0.0.1:{socks_port}", "listen"], {}),
-        ("socks4:// DNS-leaking CLI flag", ["--proxy", f"socks4://127.0.0.1:{socks_port}", "listen"], {}),
-        ("malformed --proxy URL", ["--proxy", "not-a-url", "listen"], {}),
-        ("socks5:// DNS-leaking HTTPS_PROXY env", ["listen"], {"HTTPS_PROXY": f"socks5://127.0.0.1:{socks_port}"}),
+        ("socks5:// DNS-leaking CLI flag", ["--proxy", f"socks5://127.0.0.1:{socks_port}", "listen"], {}, "socks5h://"),
+        ("socks4:// DNS-leaking CLI flag", ["--proxy", f"socks4://127.0.0.1:{socks_port}", "listen"], {}, "socks5h://"),
+        ("socks4a:// non-isolating CLI flag", ["--proxy", f"socks4a://127.0.0.1:{socks_port}", "listen"], {}, "socks5h://"),
+        ("malformed --proxy URL", ["--proxy", "not-a-url", "listen"], {}, None),
+        ("socks5:// DNS-leaking HTTPS_PROXY env", ["listen"], {"HTTPS_PROXY": f"socks5://127.0.0.1:{socks_port}"}, "socks5h://"),
+        ("socks4a:// non-isolating HTTPS_PROXY env", ["listen"], {"HTTPS_PROXY": f"socks4a://127.0.0.1:{socks_port}"}, "socks5h://"),
     ]
-    for idx, (label, extra_args, extra_env) in enumerate(bad_cases):
+    for idx, (label, extra_args, extra_env, expected_hint) in enumerate(bad_cases):
         env = {**CLIENT_ENV, **extra_env, "LETMEKNOW_HOME": home(f"bad-{idx}")}
         res = subprocess.run(
             [BIN, *extra_args],
             env=env, capture_output=True, text=True, encoding="utf-8", timeout=15,
         )
-        check(res.returncode != 0, f"fail-closed rejects {label} (exit={res.returncode}, stderr={res.stderr.strip()!r})")
+        hint_ok = expected_hint is None or expected_hint in res.stderr
+        check(
+            res.returncode != 0 and hint_ok,
+            f"fail-closed rejects {label} (exit={res.returncode}, stderr={res.stderr.strip()!r})",
+        )
 
 
 def main():

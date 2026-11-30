@@ -2213,6 +2213,7 @@ dependencies = [
  "lmk-core",
  "lmk-membership",
  "lmk-proto",
+ "lmk-testing",
  "reqwest",
  "rusqlite",
  "serde",

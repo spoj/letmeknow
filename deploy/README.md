@@ -105,11 +105,13 @@ The protocol's limits (entry and page sizes, the 30 days a log let go is remembe
 | `--sf-mib-at-once-in-all <MiB>` | 512 | carrier bytes in flight over all sources |
 | `--sf-watches-total` | 16384 | concurrent `/sf/1/watch` long-polls over all sources |
 | `--sf-put-mib-per-day <MiB>` | 2048 | carrier bytes each source may PUT per day |
+| `--max-connections` | 4096 | concurrent TLS connections over all clients |
+| `--max-connections-per-ip` | 64 | concurrent TLS connections per client IP or IPv6 `/64` (IPv6 `/48` gets 16x) |
 
 Per address means an IPv4 address or an IPv6 `/64`, and a `/48` gets 16 times as much.
 
 ## Sizing
 
-- **Personal VPS (`deploy/letmeknow.service`, 1 vCPU, 1 GB RAM, 10 GB SSD):** `--disk 2048 --mib-at-once-in-all 64 --sf-disk 2048 --sf-min-free 1024 --sf-mib-at-once 48 --sf-mib-at-once-in-all 128 --sf-watches-total 2048` (`LimitNOFILE=65536`). Setting `--sf-mib-at-once 48` allows a single client to overlap two `16 MiB + 128 KiB` transfers (`32.25 MiB`) while keeping combined Plane 1 + Plane 2 in-flight buffers (`64 + 128 = 192 MiB`) safely inside `1 GB` RAM.
+- **Personal VPS (`deploy/letmeknow.service`, 1 vCPU, 1 GB RAM, 10 GB SSD):** `--disk 2048 --mib-at-once-in-all 64 --sources 32768 --max-connections 1024 --sf-disk 2048 --sf-min-free 1024 --sf-mib-at-once 48 --sf-mib-at-once-in-all 128 --sf-watches-total 2048` (`LimitNOFILE=65536`, `MemoryHigh=700M`, `MemoryMax=850M`). Setting `--sf-mib-at-once 48` allows a single client to overlap two `16 MiB + 128 KiB` transfers (`32.25 MiB`) while keeping combined Plane 1 + Plane 2 in-flight buffers (`64 + 128 = 192 MiB`) safely inside `1 GB` RAM.
 - **Team (`2 vCPU, 4 GB RAM, 50 GB NVMe`):** `--disk 16384 --sf-disk 24576`.
 - **Public 100,000 active devices (`4–8 cores, 16–32 GB RAM`, `LimitNOFILE=262144`):** Each device starting 10 sessions a day in two groups and sending ~20 messages produces ~2.5 million membership appends/day (~29/s average, ~290/s peak) and ~255 reads/s average (~2,500/s peak). A week of membership entries is ~140 GB (`--disk 204800` on a 250 GB datacenter SSD with power-loss protection, ~3 ms sync latency); run `carrier.db` on a separate NVMe via `--carrier-state` or split Plane 2 onto dedicated carrier hosts. `crates/membership/tests/load.rs` benchmarks the membership store (`cargo test --release -p lmk-membership --test load -- --ignored --nocapture`).

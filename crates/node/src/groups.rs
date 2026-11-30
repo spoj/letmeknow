@@ -6,11 +6,11 @@ use lmk_core::group::Change;
 use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
 
-use crate::admission::{PendingAdmission, admitting_key, admitting_prefix};
+use crate::admission::admitting_prefix;
 use crate::carrier::{
     CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix, unopened_prefix,
 };
-use crate::{Event, G, Inner, Leave, Member, State, Work, get, rec_key};
+use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key};
 
 const COMMIT_TRIES: u32 = 5;
 
@@ -86,12 +86,11 @@ impl Inner {
                     let mut st = self.lock();
                     let st = &mut *st;
                     st.groups.get_mut(gid).context("left the group")?.mls.cancel(&st.provider)?;
-                    // On permanent refusal, delete any pre-append PendingAdmission for this epoch.
-                    let key = admitting_key(gid, epoch);
-                    if get::<PendingAdmission>(&st.provider, &key)?.is_some() {
-                        st.provider.delete(&key)?;
-                        st.scrub = true;
-                    }
+                    // Retain any pre-append `node/admitting/<gid>/<epoch>` until the epoch advances:
+                    // `mls.cancel()` keeps the staged commit in `state.cancelled` (F23), so if an untrusted
+                    // membership service appends the refused Add anyway, `reading.rs::apply()` merges it and
+                    // `on_admission_applied()` still publishes `SfJoinResponse::Admitted` (otherwise
+                    // `reading.rs::apply()` / `duties::expire()` scrubs it once the epoch advances).
                     return Err(error);
                 }
                 Err(error) => tracing::debug!("appending a commit, which the log may show: {error:#}"),
