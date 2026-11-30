@@ -1991,7 +1991,7 @@ async fn serve_carrier_only_starts_without_membership_db_and_refuses_initialize(
     ])
     .unwrap();
     let Command::Serve(both_off) = both_off_cli.command else { panic!("not serve") };
-    let both_off_err = crate::serve(both_off).await.unwrap_err().to_string();
+    let both_off_err = crate::serve(*both_off).await.unwrap_err().to_string();
     assert!(both_off_err.contains("at least one"), "{both_off_err}");
 
     // `--initialize` with `--membership=false` fails cleanly.
@@ -2005,7 +2005,7 @@ async fn serve_carrier_only_starts_without_membership_db_and_refuses_initialize(
     ])
     .unwrap();
     let Command::Serve(init_serve) = init_cli.command else { panic!("not serve") };
-    let init_err = crate::serve(init_serve).await.unwrap_err().to_string();
+    let init_err = crate::serve(*init_serve).await.unwrap_err().to_string();
     assert!(init_err.contains("membership"), "{init_err}");
     assert!(!state.join("membership.db").exists());
 
@@ -2026,7 +2026,7 @@ async fn serve_carrier_only_starts_without_membership_db_and_refuses_initialize(
     ])
     .unwrap();
     let Command::Serve(serve_args) = cli.command else { panic!("not serve") };
-    let mut task = tokio::spawn(crate::serve(serve_args));
+    let mut task = tokio::spawn(crate::serve(*serve_args));
 
     let listening = async {
         while tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, https_port)).await.is_err() {
@@ -2183,7 +2183,7 @@ fn serve_config_forwards_sources_and_connection_caps() {
     ])
     .unwrap();
     let Command::Serve(serve) = cli.command else { panic!("not serve") };
-    let (config, initialize) = crate::build_serve_config(serve).unwrap();
+    let (config, initialize) = crate::build_serve_config(*serve).unwrap();
     assert!(!initialize);
     assert_eq!(config.max_connections, 1_024);
     assert_eq!(config.max_connections_per_ip, 16);

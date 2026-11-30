@@ -59,7 +59,7 @@ pub enum Command {
     /// Print instructions for agents
     Skill,
     /// Run a membership authority and/or store-and-forward carrier
-    Serve(Serve),
+    Serve(Box<Serve>),
     #[command(flatten)]
     Request(Request),
 }

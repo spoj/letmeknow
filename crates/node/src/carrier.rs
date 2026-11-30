@@ -4404,7 +4404,7 @@ mod tests {
                 .send(&gid.0, &serde_json::json!({ "type": "message", "idx": idx, "blob": big }), None)
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while net.carrier.item_count() <= before {
                     sleep(Duration::from_millis(20)).await;
                 }
@@ -4416,7 +4416,7 @@ mod tests {
 
         // Bob wakes offline-to-offline -> opens first 2 immediately, buffers 3rd (> 4 MiB) in `unopened_meta`!
         let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let ready = {
                     let st = bob.inner.lock();

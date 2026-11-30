@@ -26,7 +26,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             print!("{}", letmeknow::SKILL);
             return Ok(());
         }
-        Command::Serve(serve) => return letmeknow::serve(serve).await,
+        Command::Serve(serve) => return letmeknow::serve(*serve).await,
         _ => {}
     }
     let device = device_dir(cli.home.as_deref())?;
