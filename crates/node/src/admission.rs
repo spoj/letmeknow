@@ -24,6 +24,7 @@ use lmk_proto::sf::{self, SfJoinResponse};
 use lmk_proto::{Answer, Bytes};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroize;
 
@@ -51,36 +52,74 @@ pub(crate) const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
 /// Bounded in-process retry schedule when `admit_sf_join` hits a transient error (ms).
 const ADMIT_TRANSIENT_RETRY_MS: [u64; 3] = [2_000, 5_000, 10_000];
 
-/// The answer to a secret no rule admits by: whether it is unknown, used or expired is not told.
-const UNKNOWN: &str = "unknown, used or expired invite";
-const INVITER_LEFT: &str = "its inviter left the group";
-const MEMBER_ALREADY: &str = "this session is a member already";
-const FOR_ANOTHER: &str = "this invite is for another member";
-const NOT_ADMITTED: &str = "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)";
+/// Definitive admission policy refusals (carried on the wire inside `Answer::Refused`).
+/// `Display` strings are part of the v0.27 wire contract and MUST stay byte-identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+enum AdmitRefusal {
+    /// The answer to a secret no rule admits by: whether it is unknown, used or expired is not told.
+    #[error("unknown, used or expired invite")]
+    Unknown,
+    #[error("its inviter left the group")]
+    InviterLeft,
+    #[error("this session is a member already")]
+    MemberAlready,
+    #[error("this invite is for another member")]
+    ForAnother,
+    #[error("the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)")]
+    NotAdmitted,
+}
 
-/// Distinguishes definitive admission refusals (which warrant an inviter-authenticated terminal `Answer::Refused`)
-/// from transient network/race/service errors (which must never emit a terminal `Answer::Refused`).
+/// Distinguishes expected policy refusals and unexpected definitive refusals (which warrant an
+/// inviter-authenticated terminal `Answer::Refused`) from transient network/race/service errors
+/// (which must never emit a terminal `Answer::Refused`).
 enum AdmitError {
+    /// Expected policy refusal (logged at debug only, no `Event::Warning`).
+    Policy(AdmitRefusal),
+    /// Unexpected definitive refusal (logged via `Event::Warning` as well as `Answer::Refused`).
     Refused(String),
     Transient(anyhow::Error),
 }
 
-/// Proof that a per-`(gid, invite_hash)` rate-limit slot was reserved for an inbound `SfJoinRequest`.
-pub(crate) struct JoinRequestSlot(());
+/// Decoded inbound `SfJoinRequest` awaiting concurrency and per-invite rate-limit admission.
+pub(crate) struct InboundJoinRequest {
+    pub(crate) invite_sk: [u8; 32],
+    pub(crate) joiner_eph_pk: [u8; 32],
+    pub(crate) join: Join,
+}
+
+impl Drop for InboundJoinRequest {
+    fn drop(&mut self) {
+        self.invite_sk.zeroize();
+    }
+}
+
+/// Proof that both a concurrency permit and a per-`(gid, invite_hash)` rate-limit slot were reserved for this
+/// exact inbound join request. Constructible ONLY via [`Inner::try_reserve_join_request_slot`].
+pub(crate) struct AdmittedJoinRequest {
+    gid: Vec<u8>,
+    invite_hash: [u8; 32],
+    req: InboundJoinRequest,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AdmittedJoinRequest {
+    pub(crate) fn gid(&self) -> &[u8] {
+        &self.gid
+    }
+}
 
 fn classify_admit_commit_error(error: anyhow::Error) -> AdmitError {
-    let msg = format!("{error:#}");
-    if [UNKNOWN, INVITER_LEFT, MEMBER_ALREADY, FOR_ANOTHER, NOT_ADMITTED].contains(&msg.as_str()) {
-        return AdmitError::Refused(msg);
+    if let Some(&refusal) = error.downcast_ref::<AdmitRefusal>() {
+        return AdmitError::Policy(refusal);
     }
     if error.is::<CommitRejected>() {
-        return AdmitError::Refused(msg);
+        return AdmitError::Refused(format!("{error:#}"));
     }
     if let Some(refused) = error.downcast_ref::<lmk_membership::Refused>() {
         return if matches!(refused.0.as_str(), "busy" | "rate" | "quota") {
             AdmitError::Transient(error)
         } else {
-            AdmitError::Refused(msg)
+            AdmitError::Refused(format!("{error:#}"))
         };
     }
     AdmitError::Transient(error)
@@ -291,13 +330,23 @@ impl Node {
 }
 
 /// Whether `g`, as it stands, admits a joiner by its key and leaf data, by an invite, as the inviter `me`.
-fn admits(g: &G, me: &[u8], (joiner, leaf): &(Vec<u8>, Leaf), rule: &Rule) -> Result<()> {
+fn admits(g: &G, me: &[u8], (joiner, leaf): &(Vec<u8>, Leaf), rule: &Rule) -> std::result::Result<(), AdmitRefusal> {
     let members = g.mls.members();
-    ensure!(corrected() < rule.expires && !g.mls.used(&rule.hash.0), UNKNOWN);
-    ensure!(g.mls.joined(&rule.by.0) == Some(rule.joined) && g.left(&rule.by.0).is_none(), INVITER_LEFT);
-    ensure!(rule.to.as_ref().is_none_or(|to| to.0 == *joiner), FOR_ANOTHER);
-    ensure!(members.iter().all(|member| member.key != *joiner), MEMBER_ALREADY);
-    ensure!(g.mls.admits(leaf) || (g.mls.admin(me) && g.mls.admin(&rule.by.0)), NOT_ADMITTED);
+    if !(corrected() < rule.expires && !g.mls.used(&rule.hash.0)) {
+        return Err(AdmitRefusal::Unknown);
+    }
+    if !(g.mls.joined(&rule.by.0) == Some(rule.joined) && g.left(&rule.by.0).is_none()) {
+        return Err(AdmitRefusal::InviterLeft);
+    }
+    if !rule.to.as_ref().is_none_or(|to| to.0 == *joiner) {
+        return Err(AdmitRefusal::ForAnother);
+    }
+    if !members.iter().all(|member| member.key != *joiner) {
+        return Err(AdmitRefusal::MemberAlready);
+    }
+    if !(g.mls.admits(leaf) || (g.mls.admin(me) && g.mls.admin(&rule.by.0))) {
+        return Err(AdmitRefusal::NotAdmitted);
+    }
     Ok(())
 }
 
@@ -868,26 +917,31 @@ impl Inner {
         Ok(Bytes(gid))
     }
 
-    /// Reserves one per-minute inbound join-request slot for `(gid, invite_hash)`.
-    /// Returns `None` if `MAX_JOIN_REQUESTS_PER_MIN` has already been reached in the last 60 s.
-    pub(crate) fn try_reserve_join_request_slot(&self, gid: &[u8], invite_hash: [u8; 32]) -> Option<JoinRequestSlot> {
-        if !self.join_req_times.lock().unwrap().try_take((gid.to_vec(), invite_hash), now()) {
+    /// Reserves one per-minute inbound join-request slot for `(gid, invite_hash)` and binds `permit` and `req`
+    /// into an [`AdmittedJoinRequest`]. Returns `None` (releasing `permit`) if `MAX_JOIN_REQUESTS_PER_MIN` has
+    /// already been reached in the last 60 s.
+    pub(crate) fn try_reserve_join_request_slot(
+        &self,
+        gid: Vec<u8>,
+        invite_hash: [u8; 32],
+        req: InboundJoinRequest,
+        permit: OwnedSemaphorePermit,
+    ) -> Option<AdmittedJoinRequest> {
+        if !self.join_req_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
+            drop(permit);
             return None;
         }
-        Some(JoinRequestSlot(()))
+        Some(AdmittedJoinRequest { gid, invite_hash, req, _permit: permit })
     }
 
     /// Inviter-only handler for a pulled `SfJoinRequest` on `join_req_tag`.
-    /// Caller must first reserve a rate-limit slot via [`Self::try_reserve_join_request_slot`].
-    pub(crate) async fn handle_join_request(
-        self: &Arc<Self>,
-        gid: Vec<u8>,
-        invite_hash: [u8; 32],
-        invite_sk: [u8; 32],
-        joiner_eph_pk: [u8; 32],
-        join: Join,
-        _slot: JoinRequestSlot,
-    ) {
+    /// Consumes the [`AdmittedJoinRequest`] produced by [`Self::try_reserve_join_request_slot`], keeping its
+    /// semaphore permit alive across retries.
+    pub(crate) async fn handle_join_request(self: &Arc<Self>, admitted: AdmittedJoinRequest) {
+        let AdmittedJoinRequest { gid, invite_hash, req, _permit } = admitted;
+        let invite_sk = req.invite_sk;
+        let joiner_eph_pk = req.joiner_eph_pk;
+        let join = req.join.clone();
         let inflight_key = (gid.clone(), invite_hash, joiner_eph_pk);
         if !self.admitting_inflight.lock().unwrap().insert(inflight_key.clone()) {
             return;
@@ -932,58 +986,62 @@ impl Inner {
             }
         };
 
-        match result {
-            Ok(()) => {}
+        let refused = match result {
+            Ok(()) => return,
             Err(AdmitError::Transient(error)) => {
                 // Never publish terminal authenticated `Refused` on transient network / busy / race errors.
                 tracing::debug!("transient error handling join request for {}: {error:#}", crate::hex(&gid));
+                return;
+            }
+            Err(AdmitError::Policy(refusal)) => {
+                let text = refusal.to_string();
+                tracing::debug!("refused a join: {text}");
+                text
             }
             Err(AdmitError::Refused(refused)) => {
-                if [UNKNOWN, INVITER_LEFT, MEMBER_ALREADY, FOR_ANOTHER, NOT_ADMITTED].contains(&refused.as_str()) {
-                    tracing::debug!("refused a join: {refused}");
-                } else {
-                    self.warn(Some(&gid), format!("refused a join: {refused}"));
-                }
-                // Rate-limit outbound `Answer::Refused` PUTs per `(gid, invite_hash)`.
-                if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
-                    tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
-                    return;
-                }
-                // Send inviter-authenticated Refused ONLY when no commit is still staged/in-flight for `gid`.
-                let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
-                let resp_ch = sf::join_resp_keys(&gid_arr, &invite_hash, &joiner_eph_pk);
-                let resp: SfJoinResponse = Answer::Refused { refused };
-                let Ok(inner) = serde_json::to_vec(&resp) else { return };
-                let Ok(wire) = sf::seal_v2_with_key(
-                    &resp_ch.tag,
-                    &joiner_eph_pk,
-                    &invite_sk,
-                    sf::SF_KIND_JOIN_RESPONSE,
-                    &inner,
-                ) else {
-                    return;
-                };
-                let mut st = self.lock();
-                if st.groups.get(&gid).is_some_and(|g| g.mls.posted().is_some()) {
-                    tracing::debug!("suppressing Refused while a commit is staged for {}", crate::hex(&gid));
-                    return;
-                }
-                let carrier_urls = st
-                    .invite_sks
-                    .get(&(gid.clone(), invite_hash))
-                    .map(|sk| sk.carrier_urls.clone())
-                    .unwrap_or_else(|| st.resolve_group_carrier_urls(&gid));
-                st.carrier_out.push(CarrierOp::Upload {
-                    upload: Upload {
-                        tag: resp_ch.tag,
-                        write_sk: resp_ch.write_sk,
-                        wire,
-                        carrier_urls,
-                    },
-                    then: UploadCompletion::JoinResponse { gid, admitting_epoch: None },
-                });
+                self.warn(Some(&gid), format!("refused a join: {refused}"));
+                refused
             }
+        };
+
+        // Rate-limit outbound `Answer::Refused` PUTs per `(gid, invite_hash)`.
+        if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
+            tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
+            return;
         }
+        // Send inviter-authenticated Refused ONLY when no commit is still staged/in-flight for `gid`.
+        let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
+        let resp_ch = sf::join_resp_keys(&gid_arr, &invite_hash, &joiner_eph_pk);
+        let resp: SfJoinResponse = Answer::Refused { refused };
+        let Ok(inner) = serde_json::to_vec(&resp) else { return };
+        let Ok(wire) = sf::seal_v2_with_key(
+            &resp_ch.tag,
+            &joiner_eph_pk,
+            &invite_sk,
+            sf::SF_KIND_JOIN_RESPONSE,
+            &inner,
+        ) else {
+            return;
+        };
+        let mut st = self.lock();
+        if st.groups.get(&gid).is_some_and(|g| g.mls.posted().is_some()) {
+            tracing::debug!("suppressing Refused while a commit is staged for {}", crate::hex(&gid));
+            return;
+        }
+        let carrier_urls = st
+            .invite_sks
+            .get(&(gid.clone(), invite_hash))
+            .map(|sk| sk.carrier_urls.clone())
+            .unwrap_or_else(|| st.resolve_group_carrier_urls(&gid));
+        st.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: resp_ch.tag,
+                write_sk: resp_ch.write_sk,
+                wire,
+                carrier_urls,
+            },
+            then: UploadCompletion::JoinResponse { gid, admitting_epoch: None },
+        });
     }
 
     async fn admit_sf_join(
@@ -996,21 +1054,21 @@ impl Inner {
     ) -> std::result::Result<(), AdmitError> {
         let Join { group, by, joined, secret, key_package, leave } = join;
         if group.0 != expected_gid {
-            return Err(AdmitError::Refused(UNKNOWN.into()));
+            return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
         let gid = group.0;
-        let gid_arr: [u8; 16] = gid.as_slice().try_into().map_err(|_| AdmitError::Refused(UNKNOWN.into()))?;
+        let gid_arr: [u8; 16] = gid.as_slice().try_into().map_err(|_| AdmitError::Policy(AdmitRefusal::Unknown))?;
         let invited = Invited::new(by, joined, &secret.0);
         let hash = invited.hash(&gid);
         if hash.0.as_slice() != expected_hash.as_slice() {
-            return Err(AdmitError::Refused(UNKNOWN.into()));
+            return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
 
         let (rule, joiner, kp_ref, carrier_urls) = {
             let st = self.lock();
             let me = st.me();
             if invited.by.0 != me {
-                return Err(AdmitError::Refused(UNKNOWN.into()));
+                return Err(AdmitError::Policy(AdmitRefusal::Unknown));
             }
             let rule = st
                 .groups
@@ -1022,7 +1080,7 @@ impl Inner {
                         .find(|r| r.by == invited.by && r.joined == joined && r.hash == hash)
                         .cloned()
                 })
-                .ok_or_else(|| AdmitError::Refused(UNKNOWN.into()))?;
+                .ok_or(AdmitError::Policy(AdmitRefusal::Unknown))?;
             let joiner = key_package_leaf(&st.provider, &key_package.0)
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
             let kp_ref = key_package_reference(&st.provider, &key_package.0)
@@ -1066,8 +1124,8 @@ impl Inner {
 
         {
             let st = self.lock();
-            let g = st.group(&gid).map_err(|_| AdmitError::Refused(INVITER_LEFT.into()))?;
-            admits(g, st.me(), &joiner, &rule).map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
+            let g = st.group(&gid).map_err(|_| AdmitError::Policy(AdmitRefusal::InviterLeft))?;
+            admits(g, st.me(), &joiner, &rule).map_err(AdmitError::Policy)?;
         }
 
         let add = Change { add: vec![key_package.0.clone()], invite: Some(invited), ..Change::default() };
@@ -1166,5 +1224,20 @@ mod tests {
         assert_eq!(parse_admitting_key(b"node/admitting/short"), None);
         let empty_gid = admitting_key(b"", 99);
         assert_eq!(parse_admitting_key(&empty_gid), None);
+    }
+
+    #[test]
+    fn admit_refusal_display_and_downcast_classification() {
+        assert_eq!(AdmitRefusal::Unknown.to_string(), "unknown, used or expired invite");
+        assert_eq!(AdmitRefusal::InviterLeft.to_string(), "its inviter left the group");
+        assert_eq!(AdmitRefusal::MemberAlready.to_string(), "this session is a member already");
+        assert_eq!(AdmitRefusal::ForAnother.to_string(), "this invite is for another member");
+        assert_eq!(
+            AdmitRefusal::NotAdmitted.to_string(),
+            "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"
+        );
+
+        let wrapped = anyhow::Error::new(AdmitRefusal::Unknown).context("extra context must not change classification");
+        assert!(matches!(classify_admit_commit_error(wrapped), AdmitError::Policy(AdmitRefusal::Unknown)));
     }
 }

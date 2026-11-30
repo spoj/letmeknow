@@ -23,6 +23,7 @@ use super::{
     MAX_SUMMARY_AUTHORS, MAX_SUMMARY_BODY, MAX_SUMMARY_RANGES, MAX_SUMMARY_SIGNED_JSON, PULL_PAGE_LIMIT,
     SIGNED_INTRO, WAKEUP_COOLDOWN_MS, WIRE_DEDUP_CAP, WIRE_DEDUP_TTL_MS,
 };
+use crate::admission::InboundJoinRequest;
 use crate::logs::authority;
 use crate::{Inner, Step, Work, get, hex, now, put};
 
@@ -835,8 +836,8 @@ impl CarrierManager {
                 join_backpressure_cursor = Some(seq.saturating_sub(1));
                 break;
             };
-            let Some(slot) = inner.try_reserve_join_request_slot(&gid, invite_hash) else {
-                drop(permit);
+            let req = InboundJoinRequest { invite_sk, joiner_eph_pk, join };
+            let Some(admitted) = inner.try_reserve_join_request_slot(gid.clone(), invite_hash, req, permit) else {
                 tracing::debug!(
                     "deferring rate-limited join request at seq {seq} for {}",
                     hex(&gid)
@@ -845,10 +846,9 @@ impl CarrierManager {
                 break;
             };
             let inner = inner.clone();
-            let gid_task = gid.clone();
-            self.spawn_group_task(gid, async move {
-                let _permit = permit;
-                inner.handle_join_request(gid_task, invite_hash, invite_sk, joiner_eph_pk, join, slot).await;
+            let gid_task = admitted.gid().to_vec();
+            self.spawn_group_task(gid_task, async move {
+                inner.handle_join_request(admitted).await;
             });
         }
         let has_invite_role =
