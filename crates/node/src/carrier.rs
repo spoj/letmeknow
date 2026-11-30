@@ -1121,6 +1121,7 @@ impl Default for Breaker {
 struct ServerState {
     breaker: Breaker,
     rate_limited_until: u64,
+    breaker_recovery_gen: u64,
     last_store_epoch: Option<String>,
     last_store_epoch_reset_at: Option<u64>,
     store_epoch_gen: Arc<AtomicU64>,
@@ -1416,6 +1417,10 @@ impl CarrierManager {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().store_epoch_gen.clone()
     }
 
+    fn breaker_recovery_gen(&self, url: &str) -> u64 {
+        self.servers.lock().unwrap().get(url).map_or(0, |st| st.breaker_recovery_gen)
+    }
+
     /// Read-only check whether `url` is currently backed off (rate-limited, `Open`, or `HalfOpen`) without mutating
     /// circuit-breaker state.
     fn is_backed_off(&self, url: &str, now_ms: u64) -> bool {
@@ -1476,6 +1481,9 @@ impl CarrierManager {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
         let recovered = matches!(st.breaker, Breaker::Open { .. } | Breaker::HalfOpen { .. });
+        if recovered {
+            st.breaker_recovery_gen = st.breaker_recovery_gen.saturating_add(1);
+        }
         st.breaker = Breaker::Closed { failures: 0 };
 
         let mut epoch_changed = None;
@@ -1530,7 +1538,7 @@ impl CarrierManager {
         {
             let mut servers = self.servers.lock().unwrap();
             let st = servers.entry(url.to_owned()).or_default();
-            if let CarrierError::RateLimited { retry_after } = err {
+            if let CarrierError::RateLimited { retry_after } | CarrierError::Overloaded { retry_after } = err {
                 let ms = retry_after
                     .map(|d| d.as_millis().min(600_000) as u64)
                     .unwrap_or(30_000);
@@ -2244,6 +2252,7 @@ impl CarrierManager {
         let mut ephemeral_cursors: HashMap<[u8; 32], u64> = HashMap::new();
         let gen_arc = self.store_epoch_gen_arc(&url);
         let mut last_gen = gen_arc.load(Ordering::Acquire) & !STORE_EPOCH_IN_FLIGHT_MASK;
+        let mut last_recovery_gen = self.breaker_recovery_gen(&url);
 
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
@@ -2262,6 +2271,17 @@ impl CarrierManager {
                 let subs = self.subscriptions.lock().unwrap();
                 subs.get(&url).cloned().unwrap_or_default()
             };
+            // L1: on breaker recovery, discard in-memory empty-page group skips so group tags re-verify from durable cursors.
+            let cur_recovery_gen = self.breaker_recovery_gen(&url);
+            if cur_recovery_gen != last_recovery_gen {
+                last_recovery_gen = cur_recovery_gen;
+                ephemeral_cursors.retain(|t, _| {
+                    tag_map.get(t).is_some_and(|rs| rs.iter().any(|r| !matches!(r, TagRole::GroupEpoch { .. })))
+                });
+                pulled_once.retain(|t| {
+                    tag_map.get(t).is_some_and(|rs| rs.iter().any(|r| !matches!(r, TagRole::GroupEpoch { .. })))
+                });
+            }
             if tag_map.is_empty() {
                 let notified = self.sub_notify.notified();
                 tokio::pin!(notified);
@@ -2476,7 +2496,12 @@ impl CarrierManager {
         for role in roles {
             let c = match role {
                 TagRole::GroupEpoch { gid, epoch, .. } => {
-                    get::<u64>(&st.provider, &cursor_key(gid, *epoch, url)).ok().flatten().unwrap_or(0)
+                    let durable = get::<u64>(&st.provider, &cursor_key(gid, *epoch, url))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                    let skip = ephemeral.get(&tag).copied().unwrap_or(0);
+                    durable.max(skip)
                 }
                 TagRole::InviteReq { .. } | TagRole::InviteResp { .. } => ephemeral.get(&tag).copied().unwrap_or(0),
             };
@@ -2535,6 +2560,13 @@ impl CarrierManager {
                 // Re-loop from cursor 0 after wipe without clobbering the reset cursor with stale pre-wipe `next_seq`.
                 continue;
             }
+            if recovered
+                && roles.iter().all(|r| matches!(r, TagRole::GroupEpoch { .. }))
+                && ephemeral.remove(&tag).is_some()
+            {
+                // L1: on breaker recovery, drop any pre-outage in-memory empty-page skip and re-pull from durable cursor.
+                continue;
+            }
             let next_seq = page.next_cursor.as_u64().unwrap_or(cur_seq);
             match self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, ephemeral, &gen_arc, gen_before) {
                 IngestOutcome::Wiped => {
@@ -2571,6 +2603,7 @@ impl CarrierManager {
             return IngestOutcome::Ok;
         }
         struct DecodedJoinReq {
+            seq: u64,
             gid: Vec<u8>,
             invite_hash: [u8; 32],
             invite_sk: [u8; 32],
@@ -2687,6 +2720,7 @@ impl CarrierManager {
                             && let Ok(join) = serde_json::from_slice::<lmk_proto::peer::Join>(&payload)
                         {
                             join_reqs.push(DecodedJoinReq {
+                                seq: item_cursor,
                                 gid: gid.clone(),
                                 invite_hash: *invite_hash,
                                 invite_sk: *invite_sk,
@@ -2802,26 +2836,22 @@ impl CarrierManager {
                     }
                 }
             }
-            // F31 + F15: advance durable_cursor monotonically ONLY for still-active retained epochs,
-            // never regressing backwards and never advancing past a backpressured in-window message.
-            for role in roles {
-                match role {
-                    TagRole::GroupEpoch { gid, epoch, .. } => {
-                        if st.groups.get(gid).is_some_and(|g| g.epochs.contains_key(epoch)) {
-                            let key = cursor_key(gid, *epoch, url);
-                            let existing = get::<u64>(&st.provider, &key).ok().flatten().unwrap_or(0);
-                            let target = match backpressure_cursors.get(&(gid.clone(), *epoch)) {
-                                Some(&capped) => existing.max(capped),
-                                None => existing.max(next_seq),
-                            };
-                            if target > existing {
-                                let _ = put(&st.provider, &key, &target);
-                            }
+            // F31 + F15 + L1: advance durable_cursor monotonically ONLY for still-active retained epochs
+            // on non-empty pages, never regressing backwards and never advancing past a backpressured item.
+            if !page.items.is_empty() && next_seq <= i64::MAX as u64 {
+                for role in roles {
+                    if let TagRole::GroupEpoch { gid, epoch, .. } = role
+                        && st.groups.get(gid).is_some_and(|g| g.epochs.contains_key(epoch))
+                    {
+                        let key = cursor_key(gid, *epoch, url);
+                        let existing = get::<u64>(&st.provider, &key).ok().flatten().unwrap_or(0);
+                        let target = match backpressure_cursors.get(&(gid.clone(), *epoch)) {
+                            Some(&capped) => existing.max(capped),
+                            None => existing.max(next_seq),
+                        };
+                        if target > existing {
+                            let _ = put(&st.provider, &key, &target);
                         }
-                    }
-                    TagRole::InviteReq { .. } | TagRole::InviteResp { .. } => {
-                        let e = ephemeral.entry(tag).or_insert(0);
-                        *e = (*e).max(next_seq);
                     }
                 }
             }
@@ -2858,18 +2888,54 @@ impl CarrierManager {
                 self.trigger_wakeup(inner, gid, cur_epoch);
             }
         }
-        // F30: bound concurrent `handle_join_request` tasks via semaphore so 256-item pages cannot spawn task storms.
-        for DecodedJoinReq { gid, invite_hash, invite_sk, joiner_eph_pk, join } in join_reqs {
+        // F30 + M2: bound concurrent `handle_join_request` tasks via semaphore and per-invite rate limit;
+        // if a request cannot be dispatched right now, stop before it and cap `ephemeral[tag]` so it retries.
+        let mut join_backpressure_cursor: Option<u64> = None;
+        for DecodedJoinReq { seq, gid, invite_hash, invite_sk, joiner_eph_pk, join } in join_reqs {
             let Ok(permit) = self.join_handler_sem.clone().try_acquire_owned() else {
-                tracing::debug!("dropping excess concurrent join request for {}", hex(&gid));
+                tracing::debug!(
+                    "deferring concurrent join request at seq {seq} for {} (semaphore full)",
+                    hex(&gid)
+                );
+                join_backpressure_cursor = Some(seq.saturating_sub(1));
+                break;
+            };
+            let Some(slot) = inner.try_reserve_join_request_slot(&gid, invite_hash) else {
+                drop(permit);
+                tracing::debug!(
+                    "deferring rate-limited join request at seq {seq} for {}",
+                    hex(&gid)
+                );
+                join_backpressure_cursor = Some(seq.saturating_sub(1));
                 break;
             };
             let inner = inner.clone();
             let gid_task = gid.clone();
             self.spawn_group_task(gid, async move {
                 let _permit = permit;
-                inner.handle_join_request(gid_task, invite_hash, invite_sk, joiner_eph_pk, join).await;
+                inner.handle_join_request(gid_task, invite_hash, invite_sk, joiner_eph_pk, join, slot).await;
             });
+        }
+        let has_invite_role =
+            roles.iter().any(|r| matches!(r, TagRole::InviteReq { .. } | TagRole::InviteResp { .. }));
+        if page.items.is_empty() {
+            // L1: keep empty-page skips strictly in-memory so expired/evicted tags don't spin `/sf/1/watch`,
+            // while never persisting them to SQLite and rejecting implausible `> i64::MAX` values.
+            if next_seq <= i64::MAX as u64 {
+                let e = ephemeral.entry(tag).or_insert(0);
+                *e = (*e).max(next_seq);
+            }
+        } else if has_invite_role {
+            let target = match join_backpressure_cursor {
+                Some(capped) => capped,
+                None => next_seq,
+            };
+            if target <= i64::MAX as u64 {
+                let e = ephemeral.entry(tag).or_insert(0);
+                *e = (*e).max(target);
+            }
+        } else {
+            ephemeral.remove(&tag);
         }
         for (secret_hash, sender_eph_pk, resp) in join_resps {
             let inner = inner.clone();
@@ -2877,7 +2943,7 @@ impl CarrierManager {
                 inner.handle_join_response(secret_hash, sender_eph_pk, resp).await;
             });
         }
-        if backpressure_cursors.is_empty() {
+        if backpressure_cursors.is_empty() && join_backpressure_cursor.is_none() {
             IngestOutcome::Ok
         } else {
             IngestOutcome::Backpressure
@@ -4824,6 +4890,373 @@ mod tests {
             timeout(Duration::from_millis(50), poked).await.is_err(),
             "no-op refresh_directories must set st.quiet = true and not wake poke"
         );
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// M1: HTTP 503 (`CarrierError::Overloaded`) must NOT open the per-URL circuit breaker (even after
+    /// `>= CB_FAILURE_THRESHOLD` failures) and must honor `Retry-After` backoff on `record_error`,
+    /// `put_multi`, and `pull_current`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn m1_overloaded_503_does_not_open_breaker_and_honors_retry_after() {
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let fault = FaultCarrier::new();
+        fault.set_error(CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) });
+        fault.fail_pulls.store(10, Ordering::SeqCst);
+        fault.fail_puts.store(10, Ordering::SeqCst);
+
+        let mut map = HashMap::new();
+        map.insert(url.clone(), fault.clone());
+        let carriers = Arc::new(Mutex::new(map));
+        let cfg = Config { carriers: fault_factory(carriers), ..net.config(1) };
+
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        stop_node_tasks(&alice).await;
+        alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
+
+        let ep = alice.epoch(&gid.0).unwrap();
+        let ec = alice.inner.lock().group(&gid.0).unwrap().epochs[&ep].clone();
+        let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_HELD_INLINE, b"hi").unwrap();
+
+        // Repeated 503 Overloaded failures (well past CB_FAILURE_THRESHOLD = 3) must NOT open the breaker.
+        for _ in 0..(CB_FAILURE_THRESHOLD + 2) {
+            alice.inner.carrier.record_error(
+                &alice.inner,
+                &url,
+                &CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) },
+            );
+        }
+        assert!(!alice.inner.carrier.is_open(&url), "503 Overloaded must not open the circuit breaker");
+        let now_ms = now();
+        assert!(alice.inner.carrier.is_backed_off(&url, now_ms), "503 Overloaded must set Retry-After backoff");
+        assert!(alice.inner.carrier.try_acquire_attempt(&url, now_ms).is_none());
+        let wait_ms = alice.inner.carrier.next_open_wait(&url, now_ms).expect("expected Retry-After wait");
+        assert!((5_000..=7_500).contains(&wait_ms), "expected ~7s Retry-After wait, got {wait_ms} ms");
+        assert!(
+            alice.inner.carrier.try_acquire_attempt(&url, now_ms + 8_000).is_some(),
+            "URL must become usable again once Retry-After elapses without HalfOpen probe"
+        );
+
+        // Clear backoff and verify `pull_current` + `put_multi` hitting 503 do not open the breaker.
+        alice.inner.carrier.servers.lock().unwrap().entry(url.clone()).or_default().rate_limited_until = 0;
+        assert!(!alice.inner.carrier.pull_current(&alice.inner, &gid.0, Duration::from_secs(2)).await);
+        assert!(!alice.inner.carrier.is_open(&url), "pull_current 503 must not open breaker");
+        assert!(alice.inner.carrier.is_backed_off(&url, now()));
+
+        alice.inner.carrier.servers.lock().unwrap().entry(url.clone()).or_default().rate_limited_until = 0;
+        assert!(!alice.inner.carrier.put_multi(&alice.inner, std::slice::from_ref(&url), &ec.keys.tag, &ec.keys.write_sk, wire).await);
+        assert!(!alice.inner.carrier.is_open(&url), "put_multi 503 must not open breaker");
+        assert!(alice.inner.carrier.is_backed_off(&url, now()));
+
+        // `Overloaded { retry_after: None }` also backs off with default without opening the breaker.
+        alice.inner.carrier.servers.lock().unwrap().entry(url.clone()).or_default().rate_limited_until = 0;
+        alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Overloaded { retry_after: None });
+        assert!(!alice.inner.carrier.is_open(&url));
+        assert!(alice.inner.carrier.is_backed_off(&url, now()));
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// M2: When inbound join requests saturate `join_handler_sem` (>8 concurrent) OR hit `MAX_JOIN_REQUESTS_PER_MIN`,
+    /// `ingest_pull_page` must cap `ephemeral_cursors[tag]` BEFORE the first undelivered request, return
+    /// `IngestOutcome::Backpressure`, and process the deferred requests on retry without losing them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        let invite = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
+
+        let invite_hash: [u8; 32] = lmk_core::group::Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret)
+            .hash(&invite.group)
+            .0
+            .try_into()
+            .unwrap();
+        let req_ch = sf::join_req_keys(&invite.group, &invite_hash);
+        let invite_sk = alice.inner.lock().invite_sks[&(gid.0.clone(), invite_hash)].sk;
+
+        // Part A: Direct `ingest_pull_page` test for both semaphore saturation (>8) and per-invite rate limit.
+        stop_node_tasks(&alice).await;
+        alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
+
+        let make_join_item = |seq: u64| {
+            let join = lmk_proto::peer::Join {
+                group: gid.clone(),
+                by: Bytes(invite.by.to_vec()),
+                joined: invite.joined,
+                secret: Bytes(invite.secret.to_vec()),
+                key_package: Bytes(vec![seq as u8; 32]),
+                leave: None,
+            };
+            let payload = serde_json::to_vec(&join).unwrap();
+            let (wire, _) = sf::seal_v2(&req_ch.tag, &invite.invite_pk, sf::SF_KIND_JOIN_REQUEST, &payload).unwrap();
+            PulledItem { cursor: Cursor::from_u64(seq), wire }
+        };
+
+        // Hold 6 of 8 permits -> only 2 slots free; page has 10 requests at seqs 1..=10.
+        let held_permits: Vec<_> = (0..(MAX_CONCURRENT_JOIN_HANDLERS - 2))
+            .map(|_| alice.inner.carrier.join_handler_sem.clone().try_acquire_owned().unwrap())
+            .collect();
+        let page = PullPage {
+            items: (1..=10).map(make_join_item).collect(),
+            next_cursor: Cursor::from_u64(10),
+            has_more: false,
+            store_epoch: None,
+        };
+        let roles = vec![TagRole::InviteReq { gid: gid.0.clone(), invite_hash, invite_sk }];
+        let mut eph = HashMap::new();
+        let gen_arc = AtomicU64::new(0);
+        let outcome = alice.inner.carrier.ingest_pull_page(
+            &alice.inner,
+            &url,
+            req_ch.tag,
+            &roles,
+            &page,
+            10,
+            &mut eph,
+            &gen_arc,
+            0,
+        );
+        assert_eq!(outcome, IngestOutcome::Backpressure, "semaphore saturation must report Backpressure");
+        assert_eq!(
+            eph.get(&req_ch.tag).copied(),
+            Some(2),
+            "ephemeral cursor must stop BEFORE seq 3 (the first deferred join request)"
+        );
+        let reserved_after_first = alice
+            .inner
+            .join_req_times
+            .lock()
+            .unwrap()
+            .get(&(gid.0.clone(), invite_hash))
+            .map_or(0, |q| q.len());
+        assert_eq!(reserved_after_first, 2, "deferred join requests must not consume rate-limit slots");
+        drop(held_permits);
+        // Wait for the 2 spawned invalid-KP handlers to finish and release their permits.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alice.inner.carrier.join_handler_sem.available_permits() < MAX_CONCURRENT_JOIN_HANDLERS {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Retry with remaining seqs 3..=10 -> all 8 fit now!
+        let retry_page = PullPage {
+            items: (3..=10).map(make_join_item).collect(),
+            next_cursor: Cursor::from_u64(10),
+            has_more: false,
+            store_epoch: None,
+        };
+        let outcome2 = alice.inner.carrier.ingest_pull_page(
+            &alice.inner,
+            &url,
+            req_ch.tag,
+            &roles,
+            &retry_page,
+            10,
+            &mut eph,
+            &gen_arc,
+            0,
+        );
+        assert_eq!(outcome2, IngestOutcome::Ok);
+        assert_eq!(eph.get(&req_ch.tag).copied(), Some(10));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alice.inner.carrier.join_handler_sem.available_permits() < MAX_CONCURRENT_JOIN_HANDLERS {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Now saturate per-invite rate limit (`MAX_JOIN_REQUESTS_PER_MIN`) and verify cursor caps before seq 11
+        // without leaking semaphore permits!
+        {
+            let now_ms = now();
+            let mut map = alice.inner.join_req_times.lock().unwrap();
+            let times = map.entry((gid.0.clone(), invite_hash)).or_default();
+            times.clear();
+            for _ in 0..crate::admission::MAX_JOIN_REQUESTS_PER_MIN {
+                times.push_back(now_ms);
+            }
+        }
+        let rl_page = PullPage {
+            items: vec![make_join_item(11), make_join_item(12)],
+            next_cursor: Cursor::from_u64(12),
+            has_more: false,
+            store_epoch: None,
+        };
+        let outcome3 = alice.inner.carrier.ingest_pull_page(
+            &alice.inner,
+            &url,
+            req_ch.tag,
+            &roles,
+            &rl_page,
+            12,
+            &mut eph,
+            &gen_arc,
+            0,
+        );
+        assert_eq!(outcome3, IngestOutcome::Backpressure, "rate-limited join request must report Backpressure");
+        assert_eq!(eph.get(&req_ch.tag).copied(), Some(10), "ephemeral cursor must stay at 10 before rate-limited seq 11");
+        assert_eq!(
+            alice.inner.carrier.join_handler_sem.available_permits(),
+            MAX_CONCURRENT_JOIN_HANDLERS,
+            "rate-limited join request must release its semaphore permit"
+        );
+
+        // Part B: End-to-end live watcher test — saturate ALL 8 permits on a fresh inviter while Bob joins,
+        // wait until the watcher pulls and hits backpressure, then release permits and verify Bob's join succeeds!
+        alice.shutdown().await.unwrap();
+        let alice2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+        let gid2 = alice2.create(net.settings()).unwrap();
+        let invite2 = alice2.invite(&gid2.0, INVITE_VALID, None).await.unwrap();
+        let all_permits: Vec<_> = (0..MAX_CONCURRENT_JOIN_HANDLERS)
+            .map(|_| alice2.inner.carrier.join_handler_sem.clone().try_acquire_owned().unwrap())
+            .collect();
+        let bob_join = tokio::spawn({
+            let invite2 = invite2.clone();
+            async move {
+                let res = bob.join(&invite2, None).await;
+                let _ = bob.shutdown().await;
+                res
+            }
+        });
+        // Give Bob time to upload SfJoinRequest and Alice2's watcher time to pull it while semaphore is full.
+        sleep(Duration::from_millis(300)).await;
+        assert!(!bob_join.is_finished(), "Bob must still be waiting while all join permits are held");
+        // Releasing the permits lets Alice2's watcher retry from the capped ephemeral cursor and admit Bob!
+        drop(all_permits);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), bob_join).await.unwrap().unwrap().unwrap(),
+            gid2,
+            "deferred join request must succeed on retry once permits free up"
+        );
+
+        alice2.shutdown().await.unwrap();
+    }
+
+    /// L1: An empty pull page (`items = []`) must NEVER persist a durable SQLite cursor advance (even with
+    /// `next_seq = u64::MAX` or a large valid jump), while an expired/evicted tag's in-memory skip prevents
+    /// `/sf/1/watch` from spinning and still delivers subsequent real items.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn l1_empty_page_never_persists_durable_cursor_and_expired_tag_does_not_spin() {
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let fault = FaultCarrier::new();
+        let mut map = HashMap::new();
+        map.insert(url.clone(), fault.clone());
+        let carriers = Arc::new(Mutex::new(map));
+        let cfg = Config { carriers: fault_factory(carriers), ..net.config(1) };
+
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        stop_node_tasks(&alice).await;
+        alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
+
+        let (ep, ec) = {
+            let st = alice.inner.lock();
+            let ep = st.group(&gid.0).unwrap().mls.epoch();
+            let ec = st.group(&gid.0).unwrap().epochs[&ep].clone();
+            put(&st.provider, &cursor_key(&gid.0, ep, &url), &10u64).unwrap();
+            (ep, ec)
+        };
+        let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
+        let mut eph = HashMap::new();
+        let gen_arc = AtomicU64::new(0);
+
+        // 1. Empty page with `next_seq = u64::MAX` must NOT advance durable SQLite cursor OR in-memory skip.
+        let poison_page = PullPage {
+            items: Vec::new(),
+            next_cursor: Cursor::from_u64(u64::MAX),
+            has_more: false,
+            store_epoch: None,
+        };
+        alice.inner.carrier.ingest_pull_page(
+            &alice.inner,
+            &url,
+            ec.keys.tag,
+            &roles,
+            &poison_page,
+            u64::MAX,
+            &mut eph,
+            &gen_arc,
+            0,
+        );
+        assert_eq!(
+            get::<u64>(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(),
+            Some(10),
+            "empty page with u64::MAX must never pin durable SQLite cursor"
+        );
+        assert_eq!(eph.get(&ec.keys.tag).copied(), None, "u64::MAX must not enter in-memory skip map");
+
+        // 2. Empty page with valid `next_seq = 500_000` (e.g. TTL-expired tag) must NOT persist to SQLite,
+        //    but updates in-memory skip so `/sf/1/watch` won't spin.
+        let expired_page = PullPage {
+            items: Vec::new(),
+            next_cursor: Cursor::from_u64(500_000),
+            has_more: false,
+            store_epoch: None,
+        };
+        alice.inner.carrier.ingest_pull_page(
+            &alice.inner,
+            &url,
+            ec.keys.tag,
+            &roles,
+            &expired_page,
+            500_000,
+            &mut eph,
+            &gen_arc,
+            0,
+        );
+        assert_eq!(
+            get::<u64>(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(),
+            Some(10),
+            "empty page must never persist durable SQLite cursor advance"
+        );
+        assert_eq!(eph.get(&ec.keys.tag).copied(), Some(500_000));
+
+        // 3. Live watcher with an evicted/expired tag (`head_seq = 2`, `items = []`) must NOT spin pulls
+        //    and must keep durable SQLite cursor at 0 until a real item arrives at seq 3.
+        put(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &0u64).unwrap();
+        let dummy1 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"old1").unwrap();
+        let dummy2 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"old2").unwrap();
+        fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, dummy1).await.unwrap();
+        fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, dummy2).await.unwrap();
+        assert_eq!(fault.inner.evict_tag(&ec.keys.tag), 2);
+
+        fault.pull_count.store(0, Ordering::SeqCst);
+        alice.inner.carrier.sync_subscriptions(&alice.inner);
+        sleep(Duration::from_millis(350)).await;
+        let pulls_after_evict = fault.pull_count.load(Ordering::SeqCst);
+        assert!(
+            (1..=3).contains(&pulls_after_evict),
+            "watcher must not spin on expired/evicted tag (saw {pulls_after_evict} pulls in 350 ms)"
+        );
+        assert_eq!(
+            get::<u64>(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(),
+            Some(0),
+            "durable SQLite cursor must stay 0 across empty evicted-tag pull"
+        );
+
+        // Now upload a real item at seq 3 -> watcher wakes, pulls it, and persists durable cursor >= 3!
+        let real3 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"new3").unwrap();
+        fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, real3).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let c = get::<u64>(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap().unwrap_or(0);
+                if c >= 3 {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("real post-eviction item at seq 3 must advance durable SQLite cursor");
 
         alice.shutdown().await.unwrap();
     }

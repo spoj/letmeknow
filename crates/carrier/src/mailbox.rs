@@ -199,6 +199,17 @@ impl HttpMailboxCarrier {
                 "pull response next_seq {next_seq} regressed below requested cursor {after}"
             )));
         }
+        if next_seq > i64::MAX as u64 {
+            return Err(CarrierError::Protocol(format!(
+                "pull response next_seq {next_seq} exceeds maximum valid sequence {}",
+                i64::MAX
+            )));
+        }
+        if raw_items.is_empty() && has_more {
+            return Err(CarrierError::Protocol(
+                "pull response set has_more on an empty page".into(),
+            ));
+        }
         if let Some(&(last_seq, _)) = raw_items.last()
             && next_seq != last_seq
         {
@@ -414,7 +425,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Duration {
 fn map_status_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> CarrierError {
     match status.as_u16() {
         429 => CarrierError::RateLimited { retry_after: Some(parse_retry_after(headers)) },
-        503 => CarrierError::Overloaded,
+        503 => CarrierError::Overloaded { retry_after: Some(parse_retry_after(headers)) },
         507 => CarrierError::StorageFull,
         408 => CarrierError::Timeout,
         500..=599 => CarrierError::Transport(format!("HTTP {}", status.as_u16())),
@@ -756,11 +767,28 @@ mod tests {
         assert_eq!(err, CarrierError::RateLimited { retry_after: Some(Duration::from_secs(17)) });
         assert!(!err.is_breaker_trip());
 
-        // 503 -> Overloaded
+        // 503 -> Overloaded (does NOT trip breaker; parses Retry-After with default fallback)
         *status_to_return.lock().unwrap() = (503, None, b"busy".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
-        assert_eq!(err, CarrierError::Overloaded);
-        assert!(err.is_breaker_trip());
+        assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(30)) });
+        assert!(!err.is_breaker_trip());
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(30)));
+
+        *status_to_return.lock().unwrap() = (503, Some("9".into()), b"busy".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(9)) });
+        assert!(!err.is_breaker_trip());
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(9)));
+
+        *status_to_return.lock().unwrap() = (503, Some("0".into()), b"busy".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(1)) });
+        assert!(!err.is_breaker_trip());
+
+        *status_to_return.lock().unwrap() = (503, Some("999999".into()), b"busy".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(3600)) });
+        assert!(!err.is_breaker_trip());
 
         // 507 -> StorageFull
         *status_to_return.lock().unwrap() = (507, None, b"full".to_vec());
@@ -988,6 +1016,34 @@ mod tests {
                             .body(Full::new(HyperBytes::from(body)))
                             .unwrap()
                     }
+                    "u64_max_empty_pull" => {
+                        let body = sf::encode_pull_response(u64::MAX, false, &[]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
+                    "over_i64_max_empty_pull" => {
+                        let body = sf::encode_pull_response((i64::MAX as u64) + 1, false, &[]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
+                    "has_more_empty_pull" => {
+                        let body = sf::encode_pull_response(5, true, &[]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
+                    "expired_tag_empty_pull" => {
+                        let body = sf::encode_pull_response(50, false, &[]).unwrap();
+                        Response::builder()
+                            .status(200)
+                            .body(Full::new(HyperBytes::from(body)))
+                            .unwrap()
+                    }
                     "rate_limit_huge" => Response::builder()
                         .status(429)
                         .header("retry-after", "999999999999999")
@@ -1077,6 +1133,25 @@ mod tests {
             carrier.pull(&tag, &Cursor::from_u64(5), 10).await,
             Err(CarrierError::Protocol(_))
         ));
+
+        // L1: empty pull response with next_seq = u64::MAX or > i64::MAX or has_more = true rejected fail-closed.
+        for bad_empty in ["u64_max_empty_pull", "over_i64_max_empty_pull", "has_more_empty_pull"] {
+            *mode.lock().unwrap() = bad_empty;
+            assert!(
+                matches!(
+                    carrier.pull(&tag, &Cursor::from_u64(5), 10).await,
+                    Err(CarrierError::Protocol(_))
+                ),
+                "expected Protocol rejection for {bad_empty}"
+            );
+        }
+
+        // Legitimate empty pull response after TTL expiry/eviction (after < next_seq <= i64::MAX, has_more = false) succeeds.
+        *mode.lock().unwrap() = "expired_tag_empty_pull";
+        let ok_empty = carrier.pull(&tag, &Cursor::from_u64(5), 10).await.unwrap();
+        assert!(ok_empty.items.is_empty());
+        assert!(!ok_empty.has_more);
+        assert_eq!(ok_empty.next_cursor, Cursor::from_u64(50));
 
         // 429 Retry-After clamping (1..=3600) and default (30s) on absent/unparseable values.
         *mode.lock().unwrap() = "rate_limit_huge";
