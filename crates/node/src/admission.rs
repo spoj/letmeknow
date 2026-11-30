@@ -218,8 +218,7 @@ impl Node {
         // Resolve `Directory.carriers` before snapshotting `SavedInviteSk.carrier_urls` so fresh split-host
         // `Carrier::Directory` inviters watch and advertise the real external carriers instead of a 404 fallback.
         let dir_target = {
-            let mut st = self.inner.lock();
-            st.quiet = true;
+            let st = self.inner.read_state();
             let g = st.group(gid)?;
             let settings = g.mls.settings();
             let effective_carrier = match settings.carrier {
@@ -295,7 +294,7 @@ impl Node {
                 self.send(gid, &rule, None).await?;
             }
         }
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let g = st.group(gid)?;
         let Service::Serve { domain, key, .. } = g.mls.settings().membership else {
             bail!("unsupported membership service");
@@ -811,7 +810,7 @@ impl Inner {
             let notified = self.join_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.lock().groups.contains_key(link.group.as_slice()) {
+            if self.read_state().groups.contains_key(link.group.as_slice()) {
                 return Ok(Bytes(link.group.to_vec()));
             }
             if let Some(reason) = self.join_refusals.lock().unwrap().remove(&secret_hash) {
@@ -832,7 +831,7 @@ impl Inner {
         sender_eph_pk: [u8; 32],
         resp: SfJoinResponse,
     ) {
-        let Some(pending) = self.lock().pending_joins.get(&secret_hash).cloned() else {
+        let Some(pending) = self.read_state().pending_joins.get(&secret_hash).cloned() else {
             return;
         };
         match resp {
@@ -868,11 +867,7 @@ impl Inner {
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
         // Ensure `st.dir_carriers` is populated before `add_group()` / `merge()` snapshot carrier URLs
         // (crucial after a restart on split-host `Carrier::Directory` deployments).
-        let needs_dir = {
-            let mut st = self.lock();
-            st.quiet = true;
-            !st.dir_carriers.contains_key(&pending.domain)
-        };
+        let needs_dir = !self.read_state().dir_carriers.contains_key(&pending.domain);
         if needs_dir {
             let _ = self.resolve_directory_urls(&pending.domain, &pending.service_key).await;
         }
@@ -974,8 +969,7 @@ impl Inner {
                         return;
                     }
                     let still_active = {
-                        let mut st = self.lock();
-                        st.quiet = true;
+                        let st = self.read_state();
                         st.groups.contains_key(&gid) && st.invite_sks.contains_key(&(gid.clone(), invite_hash))
                     };
                     if !still_active {
@@ -1065,7 +1059,7 @@ impl Inner {
         }
 
         let (rule, joiner, kp_ref, carrier_urls) = {
-            let st = self.lock();
+            let st = self.read_state();
             let me = st.me();
             if invited.by.0 != me {
                 return Err(AdmitError::Policy(AdmitRefusal::Unknown));
@@ -1096,14 +1090,14 @@ impl Inner {
         let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
 
         // Idempotent re-reply if this KeyPackage was already added by us (checked before and after caught_up).
-        let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
                 .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
                 .map_err(AdmitError::Transient);
         }
         self.caught_up(&gid).await.map_err(AdmitError::Transient)?;
-        let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
                 .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
@@ -1123,7 +1117,7 @@ impl Inner {
         }
 
         {
-            let st = self.lock();
+            let st = self.read_state();
             let g = st.group(&gid).map_err(|_| AdmitError::Policy(AdmitRefusal::InviterLeft))?;
             admits(g, st.me(), &joiner, &rule).map_err(AdmitError::Policy)?;
         }
@@ -1168,7 +1162,7 @@ impl Inner {
             Ok(Some(_)) => Ok(()),
             Ok(None) => Err(AdmitError::Transient(anyhow::anyhow!("an Add has effect"))),
             Err(error) => {
-                let existing = self.lock().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
+                let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
                 if let Some(epoch) = existing {
                     self.re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
                         .map_err(AdmitError::Transient)

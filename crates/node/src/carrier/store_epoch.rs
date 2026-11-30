@@ -344,8 +344,7 @@ impl CarrierManager {
                     return (false, None);
                 }
                 let persisted = {
-                    let mut st = inner.lock();
-                    st.quiet = true;
+                    let st = inner.read_state();
                     get::<String>(&st.provider, &store_epoch_key(url)).ok().flatten()
                 };
                 match self.registry.finish_hydration(url, persisted, new_ep) {

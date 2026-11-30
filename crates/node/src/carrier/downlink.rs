@@ -160,8 +160,7 @@ impl CarrierManager {
         }
         let mut new_subs: HashMap<String, HashMap<[u8; 32], Vec<TagRole>>> = HashMap::new();
         {
-            let mut st = inner.lock();
-            st.quiet = true;
+            let st = inner.read_state();
             let now_corrected = corrected();
             for (gid, g) in &st.groups {
                 if !g.mls.active() || !st.at_head(gid) {
@@ -375,8 +374,7 @@ impl CarrierManager {
             // 2. Build `(tag, cursor)` pairs for `/sf/1/watch` (chunks of <= 64).
             let mut watch_pairs: Vec<([u8; 32], Cursor)> = Vec::with_capacity(tag_map.len());
             {
-                let mut st = inner.lock();
-                st.quiet = true;
+                let st = inner.read_state();
                 for (&tag, roles) in &tag_map {
                     let c = cursors.cursor(&st, &url, tag, roles);
                     watch_pairs.push((tag, Cursor::from_u64(c)));
@@ -424,8 +422,7 @@ impl CarrierManager {
                             let Some(roles) = tag_map.get(&ready_tag) else { continue };
                             let head_seq = head_cursor.as_u64().unwrap_or(0);
                             let cur_seq = {
-                                let mut st = inner.lock();
-                                st.quiet = true;
+                                let st = inner.read_state();
                                 cursors.cursor(&st, &url, ready_tag, roles)
                             };
                             if head_seq <= cur_seq {
@@ -505,8 +502,7 @@ impl CarrierManager {
                 continue;
             };
             let cur_seq = {
-                let mut st = inner.lock();
-                st.quiet = true;
+                let st = inner.read_state();
                 cursors.cursor(&st, url, tag, roles)
             };
             let cursor = Cursor::from_u64(cur_seq);
@@ -827,6 +823,7 @@ impl CarrierManager {
         // F30 + M2: bound concurrent `handle_join_request` tasks via semaphore and per-invite rate limit;
         // if a request cannot be dispatched right now, stop before it and cap `ephemeral[tag]` so it retries.
         let mut join_backpressure_cursor: Option<u64> = None;
+        let mut to_spawn = Vec::new();
         for DecodedJoinReq { seq, gid, invite_hash, invite_sk, joiner_eph_pk, join } in join_reqs {
             let Ok(permit) = self.join_handler_sem.clone().try_acquire_owned() else {
                 tracing::debug!(
@@ -845,6 +842,9 @@ impl CarrierManager {
                 join_backpressure_cursor = Some(seq.saturating_sub(1));
                 break;
             };
+            to_spawn.push(admitted);
+        }
+        for admitted in to_spawn {
             let inner = inner.clone();
             let gid_task = admitted.gid().to_vec();
             self.spawn_group_task(gid_task, async move {
@@ -950,11 +950,7 @@ impl CarrierManager {
             if mgr.is_shutdown() {
                 return;
             }
-            let new_epoch = {
-                let mut st = inner.lock();
-                st.quiet = true;
-                st.groups.get(&gid_task).map(|g| g.mls.epoch())
-            };
+            let new_epoch = inner.read_state().groups.get(&gid_task).map(|g| g.mls.epoch());
             let mut w = mgr.wakeup.lock().unwrap();
             w.in_flight.remove(&gid_task);
             if new_epoch == Some(epoch) {

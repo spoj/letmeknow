@@ -242,7 +242,7 @@ impl Inner {
         self.spawn(async move {
             loop {
                 if let Err(error) = inner.pass(&gid).await
-                    && inner.lock().groups.contains_key(&gid)
+                    && inner.read_state().groups.contains_key(&gid)
                 {
                     inner.time(&gid, now() + RETRY);
                     inner.warn(Some(&gid), format!("{error:#}"));
@@ -258,7 +258,7 @@ impl Inner {
 
     async fn pass(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
         let (log, at) = {
-            let st = self.lock();
+            let st = self.read_state();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
             let log = &st.logs[&g.rec.log.0];
             (g.rec.log.0.clone(), log.lapsed.map_or(log.stale_at(), |(since, _)| since + LAPSE_WAIT))
@@ -272,7 +272,7 @@ impl Inner {
                 return Ok(());
             }
             let stale = {
-                let st = self.lock();
+                let st = self.read_state();
                 st.groups.get(gid).map(|g| st.logs[&g.rec.log.0].stale_at())
             };
             if let Some(at) = stale {

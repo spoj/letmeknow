@@ -816,7 +816,7 @@ impl State {
 impl Node {
     /// The other current members' latest verified summaries of the group.
     pub fn heard(&self, gid: &[u8]) -> Result<Vec<Heard>> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let g = st.group(gid)?;
         let me = st.me();
         let heard = g
@@ -835,7 +835,7 @@ impl Node {
     /// This session's chat messages no other staying entitled member holds yet (sealed in the current epoch): they
     /// need this session until one does. Their ids and payloads.
     pub fn only_here(&self, gid: &[u8]) -> Result<Vec<(Bytes, serde_json::Value)>> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let g = st.group(gid)?;
         let me = st.me();
         let Some(mine) = g.current(me) else { return Ok(Vec::new()) };
@@ -864,7 +864,7 @@ impl Node {
 
     /// Whether this session's client showed a held message.
     pub fn shown(&self, gid: &[u8], id: &[u8]) -> Result<bool> {
-        let st = self.inner.lock();
+        let st = self.inner.read_state();
         let Some(record) = st.record(gid, id)? else { return Ok(false) };
         let g = st.group(gid)?;
         Ok(g.author(&record.header.author.0, record.header.joined).is_none_or(|a| a.shown.contains(record.header.seq)))

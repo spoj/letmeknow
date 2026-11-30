@@ -148,8 +148,7 @@ impl Inner {
     /// carrier URLs, active `invite_sks`, and syncing subscriptions only on verified successful fetches.
     pub(crate) async fn refresh_directories(self: &Arc<Self>) {
         let domains: Vec<(String, [u8; 32])> = {
-            let mut st = self.lock();
-            st.quiet = true;
+            let st = self.read_state();
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for g in st.groups.values() {

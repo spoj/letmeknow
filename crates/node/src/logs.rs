@@ -414,7 +414,7 @@ impl Inner {
     pub(crate) async fn refresh(self: &Arc<Self>, gid: &[u8], check: Check) -> Result<Cleared> {
         loop {
             let (id, service, capability, cache_hit, at_head) = {
-                let st = self.lock();
+                let st = self.read_state();
                 let id = st.group(gid)?.rec.log.0.clone();
                 let log = st.log(&id)?;
                 let cache_hit = check == Check::Cached && log.fresh(Instant::now()) && !log.stale();
@@ -446,7 +446,7 @@ impl Inner {
                         return Err(SendError::Unverified(message).into());
                     }
                     let (moved, lapsed, stale, contradicted, behind) = {
-                        let st = self.lock();
+                        let st = self.read_state();
                         let cur = st.group(gid)?.rec.log.0.clone();
                         let log = st.log(&cur)?;
                         (cur != id, log.lapsed.is_some(), log.stale(), log.contradicted, !st.at_head(gid) || log.behind_seen())
@@ -499,7 +499,7 @@ impl Inner {
                 Outcome::CatchUp => {
                     self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
                     let cleared = {
-                        let st = self.lock();
+                        let st = self.read_state();
                         let cur = st.group(gid)?.rec.log.0.clone();
                         let log = st.log(&cur)?;
                         (st.at_head(gid)
@@ -537,7 +537,7 @@ impl Inner {
     pub(crate) async fn read_log(&self, id: &[u8], verify: bool) -> Result<()> {
         loop {
             let (capability, service, frontier) = {
-                let st = self.lock();
+                let st = self.read_state();
                 let Ok(capability) = st.capability(id) else { return Ok(()) };
                 let log = st.log(id)?;
                 (capability, log.service.clone(), log.frontier(id)?)
@@ -550,7 +550,7 @@ impl Inner {
                         self.contradicted(&mut self.lock(), id, contradiction, "this session");
                     }
                     if matches!(error.downcast_ref::<Refused>(), Some(Refused(lmk_proto::membership::Refusal::Policy)))
-                        && self.lock().log(id).is_ok_and(Log::stale)
+                        && self.read_state().log(id).is_ok_and(Log::stale)
                     {
                         let expired = Expired(id.try_into()?);
                         return self.lapse(&mut self.lock(), id).and(Err(expired.into()));
@@ -746,8 +746,7 @@ impl Inner {
     /// Performs a single unbatched `/heads` check for `gid`, triggering `read_group` if the log has new entries.
     pub(crate) async fn check_group_head_once(self: &Arc<Self>, gid: &[u8]) {
         let info = {
-            let mut st = self.lock();
-            st.quiet = true;
+            let st = self.read_state();
             let Some(g) = st.groups.get(gid) else { return };
             if !g.mls.active() {
                 return;

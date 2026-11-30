@@ -96,7 +96,7 @@ impl Inner {
             }
             self.caught_up(gid).await?;
             // The one commit of this session's that can apply is the one it posted.
-            if built.as_ref() == Some(&entry) && self.lock().group(gid)?.rec.committed == epoch + 1 {
+            if built.as_ref() == Some(&entry) && self.read_state().group(gid)?.rec.committed == epoch + 1 {
                 return Ok(Some(epoch));
             }
         }
@@ -106,9 +106,9 @@ impl Inner {
     /// Reads a group's logs from their service, each epoch's it moves to, through the current one's end.
     pub(crate) async fn read_group(&self, gid: &[u8]) -> Result<()> {
         loop {
-            let log = self.lock().group(gid)?.rec.log.0.clone();
+            let log = self.read_state().group(gid)?.rec.log.0.clone();
             self.read(&log).await?;
-            if self.lock().group(gid)?.rec.log.0 == log {
+            if self.read_state().group(gid)?.rec.log.0 == log {
                 return Ok(());
             }
         }
@@ -128,7 +128,7 @@ impl Inner {
             tokio::pin!(advanced);
             advanced.as_mut().enable();
             let (log, at_head) = {
-                let st = self.lock();
+                let st = self.read_state();
                 let g = st.group(gid)?;
                 ensure!(g.mls.active(), "this session was removed from the group");
                 (g.rec.log.0.clone(), st.at_head(gid))

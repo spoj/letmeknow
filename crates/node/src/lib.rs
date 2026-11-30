@@ -481,6 +481,20 @@ pub(crate) struct State {
     pub(crate) time: u64,
 }
 
+/// Read-only view of state: holds the state mutex without opening a SQLite write transaction, flushing outbox,
+/// or waking `polling()`.
+pub(crate) struct ReadStep<'a> {
+    guard: MutexGuard<'a, State>,
+}
+
+impl Deref for ReadStep<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+
 /// One step: the state, locked, with a transaction open on its storage; committed when the step ends, and only then
 /// what it produced goes out.
 pub(crate) struct Step<'a> {
@@ -693,6 +707,11 @@ impl Inner {
 
     pub(crate) fn warn(&self, group: Option<&[u8]>, text: String) {
         self.events.send(Event::Warning { group: group.map(|gid| Bytes(gid.to_vec())), text }).ok();
+    }
+
+    /// Acquires read-only access to state without opening a SQLite write transaction or waking `polling()`.
+    pub(crate) fn read_state(&self) -> ReadStep<'_> {
+        ReadStep { guard: self.state.lock().unwrap() }
     }
 
     /// Starts a step.
@@ -946,6 +965,72 @@ mod tests {
         let second = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
         assert!(matches!(first, Event::Warning { group: Some(ref g), ref text } if *g == gid && text == "first warning"));
         assert!(matches!(second, Event::Warning { group: None, ref text } if text == "second warning"));
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_only_getters_do_not_wake_polling_or_open_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node.db");
+        let net = TestNet::new();
+        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let gid = node.create(net.settings()).unwrap();
+        let msg_id = node
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "hello" }), None)
+            .await
+            .unwrap();
+
+        // Stop background tasks so only direct calls below can trigger `poke`.
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        // Drain any stored `poke` permit left by `create()` / `send()` before `polling()` was aborted.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1), node.inner.poke.notified()).await;
+
+        // Hold SQLite's write lock on a second connection via `BEGIN IMMEDIATE`: any read-only getter that
+        // erroneously opened a transactional `Step` (`BEGIN IMMEDIATE`) would block here for `BUSY` (60 s).
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let notified = node.inner.poke.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let me = node.key();
+        assert!(node.groups().contains(&gid));
+        assert_eq!(node.epoch(&gid.0).unwrap(), 0);
+        let _ = node.settings(&gid.0).unwrap();
+        assert_eq!(node.members(&gid.0).unwrap().len(), 1);
+        assert_eq!(node.presence(&gid.0).unwrap().len(), 1);
+        assert!(node.admin(&gid.0, &me.0).unwrap());
+        assert!(!node.leaving(&gid.0));
+        assert!(!node.left(&gid.0, &me.0).unwrap());
+        assert!(node.message(&gid.0, &msg_id.0).unwrap().is_some());
+        assert!(!node.messages(&gid.0).unwrap().is_empty());
+        let _ = node.only_here(&gid.0).unwrap();
+        let _ = node.shown(&gid.0, &msg_id.0).unwrap();
+        let _ = node.log(&gid.0).unwrap();
+        assert!(node.heard(&gid.0).unwrap().is_empty());
+        let _ = node.intros(&gid.0).unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut notified).await.is_err(),
+            "read-only Node getters must not wake polling() / poke"
+        );
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+
+        // Sanity control: a transactional `lock()` Step DOES wake `poke`.
+        drop(node.inner.lock());
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut notified).await.unwrap();
+
         node.shutdown().await.unwrap();
     }
 }
