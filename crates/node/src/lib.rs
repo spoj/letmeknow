@@ -980,8 +980,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Stop background tasks so only direct calls below can trigger `poke`.
-        node.inner.carrier.shutdown();
+        // Stop and join all background tasks (carrier + node) so only direct calls below can trigger `poke`.
+        node.inner.carrier.shutdown_and_wait().await;
         let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
         for task in &tasks {
             task.abort();

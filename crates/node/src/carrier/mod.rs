@@ -242,21 +242,39 @@ impl CarrierManager {
     }
 
     pub(crate) fn shutdown(&self) {
+        for h in self.abort_all() {
+            drop(h);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn shutdown_and_wait(&self) {
+        for h in self.abort_all() {
+            let _ = h.await;
+        }
+    }
+
+    fn abort_all(&self) -> Vec<tokio::task::JoinHandle<()>> {
         self.shutdown.store(true, Ordering::SeqCst);
         self.sub_notify.notify_waiters();
+        let mut handles = Vec::new();
         for (_, h) in self.watchers.lock().unwrap().drain() {
             h.abort();
+            handles.push(h);
         }
-        for (_, handles) in self.group_tasks.lock().unwrap().drain() {
-            for h in handles {
+        for (_, group_handles) in self.group_tasks.lock().unwrap().drain() {
+            for h in group_handles {
                 h.abort();
+                handles.push(h);
             }
         }
         for h in self.tasks.lock().unwrap().drain(..) {
             h.abort();
+            handles.push(h);
         }
         self.subscriptions.lock().unwrap().clear();
         self.held_queues.lock().unwrap().clear();
+        handles
     }
 
     fn spawn_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {

@@ -961,11 +961,14 @@ impl CarrierManager {
                     w.pending.remove(&gid_task);
                     return;
                 }
-                let new_epoch = inner.read_state().groups.get(&gid_task).map(|g| g.mls.epoch());
+                let state_after = {
+                    let st = inner.read_state();
+                    st.groups.get(&gid_task).map(|g| (g.mls.epoch(), st.at_head(&gid_task)))
+                };
                 let mut w = mgr.wakeup.lock().unwrap();
                 let had_pending = w.pending.remove(&gid_task);
-                match new_epoch {
-                    Some(ep) if ep == cur_epoch => {
+                match state_after {
+                    Some((ep, true)) if ep == cur_epoch => {
                         if had_pending && !reran_noop {
                             // A verified hint arrived while this read was in flight; re-run once immediately before
                             // applying no-op backoff so a commit landing right after our HTTP read isn't dropped.
@@ -977,7 +980,14 @@ impl CarrierManager {
                         *entry = advance_backoff(entry.0, now(), &WAKEUP_COOLDOWN_MS);
                         return;
                     }
-                    Some(ep) => {
+                    Some((ep, false)) if ep == cur_epoch => {
+                        // `read_group` fetched new unapplied entries (e.g. a commit paused at the EvictPull gate),
+                        // so this was NOT a no-op poll: clear cooldowns and exit without falsely backing off.
+                        w.cooldowns.retain(|(g, _), _| *g != gid_task);
+                        w.in_flight.remove(&gid_task);
+                        return;
+                    }
+                    Some((ep, _)) => {
                         // Epoch advanced: clear cooldowns and drain any hint that arrived while we were reading.
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
                         if had_pending {

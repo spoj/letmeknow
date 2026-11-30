@@ -1604,9 +1604,14 @@ async fn trigger_wakeup_records_pending_hint_and_bounds_noop_rerun() {
     })
     .await
     .expect("wakeup should advance epoch and clear in_flight + pending");
-    assert!(bob.inner.carrier.wakeup.lock().unwrap().cooldowns.is_empty());
+    assert!(
+        !bob.inner.carrier.wakeup.lock().unwrap().cooldowns.contains_key(&(gid.0.clone(), ep1)),
+        "advancing from ep1 must clear ep1 cooldowns"
+    );
 
-    // 3. No-op wakeup with a mid-flight duplicate hint re-runs at most once, then applies backoff and stops.
+    // 3. Clear any ep2 cooldown left if the mid-flight pending hint re-ran at ep2, then verify a no-op wakeup with a
+    //    mid-flight duplicate hint re-runs at most once, applies ep2 backoff, and stops.
+    bob.inner.carrier.wakeup.lock().unwrap().cooldowns.clear();
     bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep2);
     bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep2);
     timeout(Duration::from_secs(5), async {
