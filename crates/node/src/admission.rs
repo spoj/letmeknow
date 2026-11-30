@@ -42,7 +42,7 @@ const JOIN_PENDING_TTL_MS: u64 = 24 * 3600 * 1000;
 /// after which `sweep_expired_invite_sks()` scrubs `node/invite_sk/*` at runtime.
 const INVITE_SK_REFUSAL_GRACE_MS: u64 = 60_000;
 /// Maximum inbound join requests handled per minute per `(gid, invite_hash)`.
-const MAX_JOIN_REQUESTS_PER_MIN: usize = 20;
+pub(crate) const MAX_JOIN_REQUESTS_PER_MIN: usize = 20;
 /// Maximum outbound `Answer::Refused` PUTs per minute per `(gid, invite_hash)`.
 const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
 /// Bounded in-process retry schedule when `admit_sf_join` hits a transient error (ms).
@@ -61,6 +61,9 @@ enum AdmitError {
     Refused(String),
     Transient(anyhow::Error),
 }
+
+/// Proof that a per-`(gid, invite_hash)` rate-limit slot was reserved for an inbound `SfJoinRequest`.
+pub(crate) struct JoinRequestSlot(());
 
 fn classify_admit_commit_error(error: anyhow::Error) -> AdmitError {
     let msg = format!("{error:#}");
@@ -825,7 +828,24 @@ impl Inner {
         Ok(Bytes(gid))
     }
 
+    /// Reserves one per-minute inbound join-request slot for `(gid, invite_hash)`.
+    /// Returns `None` if `MAX_JOIN_REQUESTS_PER_MIN` has already been reached in the last 60 s.
+    pub(crate) fn try_reserve_join_request_slot(&self, gid: &[u8], invite_hash: [u8; 32]) -> Option<JoinRequestSlot> {
+        let now_ms = now();
+        let mut req_times = self.join_req_times.lock().unwrap();
+        let times = req_times.entry((gid.to_vec(), invite_hash)).or_default();
+        while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
+            times.pop_front();
+        }
+        if times.len() >= MAX_JOIN_REQUESTS_PER_MIN {
+            return None;
+        }
+        times.push_back(now_ms);
+        Some(JoinRequestSlot(()))
+    }
+
     /// Inviter-only handler for a pulled `SfJoinRequest` on `join_req_tag`.
+    /// Caller must first reserve a rate-limit slot via [`Self::try_reserve_join_request_slot`].
     pub(crate) async fn handle_join_request(
         self: &Arc<Self>,
         gid: Vec<u8>,
@@ -833,22 +853,8 @@ impl Inner {
         invite_sk: [u8; 32],
         joiner_eph_pk: [u8; 32],
         join: Join,
+        _slot: JoinRequestSlot,
     ) {
-        let rate_key = (gid.clone(), invite_hash);
-        {
-            let now_ms = now();
-            let mut req_times = self.join_req_times.lock().unwrap();
-            let times = req_times.entry(rate_key.clone()).or_default();
-            while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
-                times.pop_front();
-            }
-            if times.len() >= MAX_JOIN_REQUESTS_PER_MIN {
-                tracing::debug!("rate-limiting inbound join requests for {}", crate::hex(&gid));
-                return;
-            }
-            times.push_back(now_ms);
-        }
-
         let inflight_key = (gid.clone(), invite_hash, joiner_eph_pk);
         if !self.admitting_inflight.lock().unwrap().insert(inflight_key.clone()) {
             return;
@@ -909,7 +915,7 @@ impl Inner {
                 {
                     let now_ms = now();
                     let mut ref_times = self.join_refusal_times.lock().unwrap();
-                    let times = ref_times.entry(rate_key).or_default();
+                    let times = ref_times.entry((gid.clone(), invite_hash)).or_default();
                     while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
                         times.pop_front();
                     }

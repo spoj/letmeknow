@@ -98,7 +98,7 @@ pub enum CarrierError {
     #[error("carrier rate limited")]
     RateLimited { retry_after: Option<Duration> },
     #[error("carrier overloaded")]
-    Overloaded,
+    Overloaded { retry_after: Option<Duration> },
     #[error("carrier storage full")]
     StorageFull,
     #[error("carrier rejected request (HTTP {0}): {1}")]
@@ -110,29 +110,29 @@ pub enum CarrierError {
 impl CarrierError {
     /// Whether this error should count toward tripping a per-URL circuit breaker.
     ///
-    /// - `Transport`, `Timeout`, `Overloaded`, `StorageFull` (507), `Protocol`, `Rejected(3xx)`,
+    /// - `Transport`, `Timeout`, `StorageFull` (507), `Protocol`, `Rejected(3xx)`,
     ///   endpoint-dead statuses `Rejected(404 | 405 | 410)`, and `Rejected(>=500)` trip the
     ///   breaker so a broken, retired, disabled, or redirecting endpoint fails over.
-    /// - `RateLimited` (429) honors `Retry-After` and does NOT trip the breaker.
+    /// - `RateLimited` (429) and `Overloaded` (503) honor `Retry-After` and do NOT trip the breaker.
     /// - Other `Rejected(4xx)` (e.g. `400`, `403`, `413`) do NOT trip the breaker.
     pub fn is_breaker_trip(&self) -> bool {
         match self {
             Self::Transport(_)
             | Self::Timeout
-            | Self::Overloaded
             | Self::StorageFull
             | Self::Protocol(_) => true,
             Self::Rejected(status, _) => {
                 *status >= 500 || (300..=399).contains(status) || matches!(status, 404 | 405 | 410)
             }
-            Self::RateLimited { .. } => false,
+            Self::RateLimited { .. } | Self::Overloaded { .. } => false,
         }
     }
 
-    /// Returns the server-advised backoff duration if this error is [`CarrierError::RateLimited`].
+    /// Returns the server-advised backoff duration if this error is [`CarrierError::RateLimited`]
+    /// or [`CarrierError::Overloaded`].
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::RateLimited { retry_after } => *retry_after,
+            Self::RateLimited { retry_after } | Self::Overloaded { retry_after } => *retry_after,
             _ => None,
         }
     }
@@ -196,7 +196,6 @@ mod tests {
     fn breaker_trip_classification() {
         assert!(CarrierError::Transport("reset".into()).is_breaker_trip());
         assert!(CarrierError::Timeout.is_breaker_trip());
-        assert!(CarrierError::Overloaded.is_breaker_trip());
         assert!(CarrierError::StorageFull.is_breaker_trip());
         assert!(CarrierError::Protocol("bad frame".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(302, "redirect".into()).is_breaker_trip());
@@ -208,6 +207,12 @@ mod tests {
         let rl = CarrierError::RateLimited { retry_after: Some(Duration::from_secs(7)) };
         assert!(!rl.is_breaker_trip());
         assert_eq!(rl.retry_after(), Some(Duration::from_secs(7)));
+        let ov = CarrierError::Overloaded { retry_after: Some(Duration::from_secs(12)) };
+        assert!(!ov.is_breaker_trip());
+        assert_eq!(ov.retry_after(), Some(Duration::from_secs(12)));
+        let ov_none = CarrierError::Overloaded { retry_after: None };
+        assert!(!ov_none.is_breaker_trip());
+        assert_eq!(ov_none.retry_after(), None);
         assert!(!CarrierError::Rejected(400, "bad request".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(403, "forbidden".into()).is_breaker_trip());
         assert!(!CarrierError::Rejected(413, "too large".into()).is_breaker_trip());

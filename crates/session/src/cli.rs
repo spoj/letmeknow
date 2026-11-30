@@ -725,18 +725,39 @@ pub fn private_dir(dir: &Path) -> Result<()> {
     Ok(std::fs::create_dir_all(dir)?)
 }
 
-/// Writes `contents` whole beside `path`, readable only by this user, and renames it into place.
+/// Writes `contents` whole beside `path`, readable only by this user, syncs it, and renames it into place.
 pub fn private_file(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
     let new = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?.write_all(contents)?;
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    std::fs::write(&new, contents)?;
-    Ok(std::fs::rename(&new, path)?)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&new)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&new);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&new, path) {
+        let _ = std::fs::remove_file(&new);
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1012,5 +1033,33 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "aborted channel port should stop listening");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn private_file_writes_atomically_and_overwrites_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("attachment.bin");
+
+        super::private_file(&target, b"first version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first version");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // Overwrite existing target cleanly and verify no temp `.new-*` files remain.
+        super::private_file(&target, b"second longer atomic replacement").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second longer atomic replacement");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["attachment.bin"]);
     }
 }
