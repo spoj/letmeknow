@@ -72,6 +72,9 @@ pub(super) const MAX_CONCURRENT_JOIN_HANDLERS: usize = 8;
 /// Base debounce window for publishing a batched `Summary` (`1_000..=2_000 ms`).
 pub(crate) const SUMMARY_DEBOUNCE_MIN_MS: u64 = 1_000;
 pub(crate) const SUMMARY_DEBOUNCE_JITTER_MS: u64 = 1_000;
+/// Minimum spacing between consecutive successful `Summary` publications (`5_000 ms`, <= 12/min, comfortably below
+/// `SUMMARY_VERIFY_PER_MIN = 20/min`) so continuous inflow coalesces without hitting receiver verification limits.
+pub(crate) const SUMMARY_MIN_SPACING_MS: u64 = 5_000;
 /// Cooldown before Rule 2 wipe/eviction re-ack Summary re-publication (`5 min`).
 pub(crate) const SUMMARY_REACK_COOLDOWN_MS: u64 = 300_000;
 

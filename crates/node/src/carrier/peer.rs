@@ -446,7 +446,7 @@ impl State {
         let g = self.group_mut(gid)?;
         let (other, _) = other_uncut_sealed_digest(g, &me);
         if !other.is_empty() {
-            g.summary.mark_dirty(now);
+            g.summary.mark_dirty_immediate(now);
         }
         Ok(())
     }

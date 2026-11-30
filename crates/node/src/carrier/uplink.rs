@@ -13,8 +13,8 @@ use tokio::task::JoinSet;
 use super::breaker::AttemptGuard;
 use super::sweep::EvictTarget;
 use super::{
-    CarrierManager, PULL_CURRENT_COOLDOWN_MS, SUMMARY_DEBOUNCE_JITTER_MS, SUMMARY_DEBOUNCE_MIN_MS, epoch_seed,
-    jitter_ms,
+    CarrierManager, PULL_CURRENT_COOLDOWN_MS, SUMMARY_DEBOUNCE_JITTER_MS, SUMMARY_DEBOUNCE_MIN_MS,
+    SUMMARY_MIN_SPACING_MS, epoch_seed, jitter_ms,
 };
 use crate::{Inner, now};
 
@@ -139,11 +139,18 @@ impl OutboxLane {
     }
 }
 
-/// Debounced `Summary` outbox lane (`dirty == dirty_since.is_some()`).
+/// Debounced, rate-capped `Summary` outbox lane (`dirty == dirty_since.is_some()`).
+///
+/// Keeps the prompt first ACK (`1_000..=2_000 ms`) when quiet, enforces at least [`SUMMARY_MIN_SPACING_MS`]
+/// (`5_000 ms`, <= 12/min) between consecutive successful publications under continuous inflow, and guarantees a
+/// trailing flush whenever new items arrive during an in-flight publication. `StoreEpochWipe` re-acks bypass the
+/// minimum spacing via [`Self::mark_dirty_immediate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SummaryLane {
     lane: OutboxLane,
     dirty_since: Option<u64>,
+    last_pub_at: Option<u64>,
+    bypass_spacing: bool,
 }
 
 impl SummaryLane {
@@ -166,8 +173,15 @@ impl SummaryLane {
         self.dirty_since.get_or_insert(now_ms);
     }
 
+    /// Marks dirty for an immediate post-wipe re-ack (`StoreEpochWipe`), bypassing [`SUMMARY_MIN_SPACING_MS`].
+    pub(crate) fn mark_dirty_immediate(&mut self, now_ms: u64) {
+        self.dirty_since.get_or_insert(now_ms);
+        self.bypass_spacing = true;
+    }
+
     pub(crate) fn clear_dirty_and_reset(&mut self) {
         self.dirty_since = None;
+        self.bypass_spacing = false;
         self.lane.rearm();
     }
 
@@ -175,8 +189,9 @@ impl SummaryLane {
         self.lane.rearm();
     }
 
-    /// Returns when this dirty summary is due to upload (retry timestamp if backing off, otherwise debounced
-    /// `dirty_since + [1000..=2000] ms`), or `None` if clean or already in flight.
+    /// Returns when this dirty summary is due to upload (retry timestamp if backing off, otherwise
+    /// `max(dirty_since + [1000..=2000] ms, last_pub_at + SUMMARY_MIN_SPACING_MS)` unless `bypass_spacing` is set),
+    /// or `None` if clean or already in flight.
     pub(crate) fn wake_at(&self, signed: u64, gid: &[u8]) -> Option<u64> {
         let dirty_at = self.dirty_since?;
         if self.lane.is_in_flight() {
@@ -186,18 +201,28 @@ impl SummaryLane {
             Some(at)
         } else {
             let debounce = SUMMARY_DEBOUNCE_MIN_MS + ((signed ^ epoch_seed(gid)) % (SUMMARY_DEBOUNCE_JITTER_MS + 1));
-            Some(dirty_at.saturating_add(debounce))
+            let debounced_at = dirty_at.saturating_add(debounce);
+            if self.bypass_spacing {
+                Some(debounced_at)
+            } else if let Some(last_pub) = self.last_pub_at {
+                Some(debounced_at.max(last_pub.saturating_add(SUMMARY_MIN_SPACING_MS)))
+            } else {
+                Some(debounced_at)
+            }
         }
     }
 
     pub(crate) fn begin(&mut self) {
         self.dirty_since = None;
+        self.bypass_spacing = false;
         self.lane.begin();
     }
 
     pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
         self.lane.finish(ok, now_ms, ladder);
-        if !ok {
+        if ok {
+            self.last_pub_at = Some(now_ms);
+        } else {
             self.dirty_since.get_or_insert(now_ms);
         }
     }
@@ -207,6 +232,8 @@ impl SummaryLane {
         self.lane.clear_in_flight();
         self.lane.rearm();
         self.dirty_since = Some(dirty_at);
+        self.last_pub_at = None;
+        self.bypass_spacing = false;
     }
 }
 
