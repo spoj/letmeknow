@@ -482,6 +482,7 @@ impl CarrierManager {
                 {
                     let mut w = self.wakeup.lock().unwrap();
                     w.in_flight.remove(&gid);
+                    w.pending.remove(&gid);
                     w.cooldowns.retain(|(g, _), _| *g != gid);
                 }
                 {

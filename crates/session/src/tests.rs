@@ -88,13 +88,21 @@ impl World {
     }
 
     async fn open_session(&self, config: Config) -> (crate::session::Session, mpsc::UnboundedReceiver<lmk_node::Event>) {
+        self.open_session_with_carriers(config, self.network.carriers.clone()).await
+    }
+
+    async fn open_session_with_carriers(
+        &self,
+        config: Config,
+        carriers: lmk_node::CarrierFactory,
+    ) -> (crate::session::Session, mpsc::UnboundedReceiver<lmk_node::Event>) {
         let db = crate::store::open(&config.dir.join("session.db")).unwrap();
         let provider = lmk_core::provider::SqliteProvider::open(&config.dir.join("session.db")).unwrap();
         let node_config = lmk_node::Config {
             home: config.membership.clone(),
             post: self.network.post.clone(),
             resolve: self.network.resolve.clone(),
-            carriers: self.network.carriers.clone(),
+            carriers,
             device: crate::device(&config.device).unwrap(),
         };
         let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
@@ -2893,6 +2901,45 @@ fn device_initializes_atomically_via_lock_handles_zero_byte_and_preserves_corrup
     assert_eq!(std::fs::read(corrupt_dir.path().join("device.json")).unwrap(), corrupt_bytes, "corrupt device.json must be preserved untouched");
 }
 
+struct GatedWatchCarrier {
+    inner: Arc<dyn lmk_carrier::EnvelopeCarrier>,
+}
+
+impl lmk_carrier::EnvelopeCarrier for GatedWatchCarrier {
+    fn put<'a>(
+        &'a self,
+        tag: &'a [u8; 32],
+        auth: &'a ed25519_dalek::SigningKey,
+        wire: Vec<u8>,
+    ) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
+        self.inner.put(tag, auth, wire)
+    }
+
+    fn pull<'a>(
+        &'a self,
+        tag: &'a [u8; 32],
+        cursor: &'a lmk_carrier::Cursor,
+        limit: usize,
+    ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::PullPage, lmk_carrier::CarrierError>> {
+        self.inner.pull(tag, cursor, limit)
+    }
+
+    fn watch<'a>(
+        &'a self,
+        _tags: &'a [([u8; 32], lmk_carrier::Cursor)],
+        timeout: Duration,
+    ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
+        Box::pin(async move {
+            tokio::time::sleep(timeout).await;
+            Ok(lmk_carrier::WatchResult { ready: Vec::new(), store_epoch: None })
+        })
+    }
+}
+
+fn watch_muted_carriers(inner: lmk_node::CarrierFactory) -> lmk_node::CarrierFactory {
+    Arc::new(move |url: &str| Ok(Arc::new(GatedWatchCarrier { inner: inner(url)? }) as Arc<dyn lmk_carrier::EnvelopeCarrier>))
+}
+
 #[test]
 fn send_to_newly_joined_member_catches_up_before_resolving() {
     local(async {
@@ -2900,13 +2947,18 @@ fn send_to_newly_joined_member_catches_up_before_resolving() {
         let (alice, mut bob, g) = pair(&world).await;
         bob.stop().await;
 
-        // Carol joins while Bob is stopped so Bob's persisted state does not yet include Carol.
+        // Open Bob at epoch 1 with carrier watch muted so startup `/heads` finishes at epoch 1 and Carol's later
+        // `EpochMoved` carrier hint cannot reach Bob before our `send --to` (while `put`/`pull` still work).
+        let (mut session, events) = world
+            .open_session_with_carriers(world.config("bob", "bob"), watch_muted_carriers(world.network.carriers.clone()))
+            .await;
+
+        // Carol joins while Bob's carrier watch is muted and `heads_safety_loop` is asleep.
         let inv = alice.cmd(&["invite", "--group", &g]).await.unwrap();
         let mut carol = world.start("carol").await;
         carol.cmd(&["join", inv["link"].as_str().unwrap()]).await.unwrap();
 
-        // Reopen Bob and prove Carol is not in Bob's local member table yet.
-        let (mut session, events) = world.open_session(world.config("bob", "bob")).await;
+        // Prove Carol is deterministically absent from Bob's local member table.
         let (members_tx, members_rx) = oneshot::channel();
         session.handle(crate::session::Inbound::Request(Request::Members { group: Some(g.clone()), all: true }, members_tx));
         let before = members_rx.await.unwrap();
@@ -2915,7 +2967,6 @@ fn send_to_newly_joined_member_catches_up_before_resolving() {
             "precondition: bob must not have seen carol's join yet: {before}"
         );
 
-        // Queue `send --to <carol>` before the session loop yields so it executes while Bob is still behind.
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (send_tx, send_rx) = oneshot::channel();
         inbound_tx
@@ -2966,9 +3017,156 @@ fn send_to_newly_joined_member_catches_up_before_resolving() {
         let bad = tokio::time::timeout(WAIT, bad_rx).await.unwrap().unwrap();
         let bad_err = bad["error"].as_str().expect("unknown recipient must still fail");
         assert!(bad_err.contains("no member of") && bad_err.contains("deadbeefdeadbeef"), "unexpected error: {bad_err}");
+        assert!(
+            !bad_err.contains("could not read the group's log") && !bad_err.contains("timed out"),
+            "authoritative miss after clean catch-up must not report a log-read error: {bad_err}"
+        );
 
         let delivered = carol.told(&["message"]).await;
         assert_eq!(delivered["content"], "welcome carol");
+
+        let _ = stop_tx.send(());
+        done.await.unwrap();
+    });
+}
+
+#[test]
+fn send_to_missing_member_surfaces_catchup_error_when_log_unreachable() {
+    local(async {
+        let world = world("send-to-catchup-err").await;
+        let (mut alice, mut bob, g) = pair(&world).await;
+        alice.stop().await;
+        bob.stop().await;
+
+        let config = world.config("bob", "bob");
+        // Stop only the backend while keeping the temp dir alive so Bob's session DB remains readable.
+        let World { _backend, network, root: _root, domain: _, key } = world;
+        drop(_backend);
+
+        let db = crate::store::open(&config.dir.join("session.db")).unwrap();
+        let provider = lmk_core::provider::SqliteProvider::open(&config.dir.join("session.db")).unwrap();
+        let node_config = lmk_node::Config {
+            home: config.membership.clone(),
+            post: network.post.clone(),
+            resolve: network.resolve.clone(),
+            carriers: network.carriers.clone(),
+            device: crate::device(&config.device).unwrap(),
+        };
+        let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
+        let held = Arc::new(crate::lock::SessionLock::try_acquire(&config.dir).unwrap());
+        let membership = lmk_proto::group::Service::Serve {
+            key: lmk_proto::Bytes(hex::decode(&key).unwrap()),
+            domain: config.membership.clone(),
+            rest: Default::default(),
+        };
+        let session = crate::session::Session::open(config, db, node, held, membership).await.unwrap();
+
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (bad_tx, bad_rx) = oneshot::channel();
+        inbound_tx
+            .send(crate::session::Inbound::Request(
+                Request::Send {
+                    group: Some(g),
+                    to: vec!["deadbeefdeadbeef".into()],
+                    only: false,
+                    reply_to: None,
+                    urgent: false,
+                    attach: None,
+                    attach_name: String::new(),
+                    text: "offline send".into(),
+                },
+                bad_tx,
+            ))
+            .unwrap();
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let done = tokio::task::spawn_local(async move {
+            crate::session::run(session, inbound_rx, events, |_| Ok(()), async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let res = tokio::time::timeout(WAIT, bad_rx).await.unwrap().unwrap();
+        let err = res["error"].as_str().expect("missing recipient while offline must error");
+        assert!(
+            err.contains("no member of") && err.contains("deadbeefdeadbeef") && err.contains("could not read the group's log:"),
+            "offline catch-up failure must be surfaced instead of looking authoritative: {err}"
+        );
+
+        let _ = stop_tx.send(());
+        done.await.unwrap();
+    });
+}
+
+#[test]
+fn admins_add_and_invite_for_catch_up_on_newly_joined_member() {
+    local(async {
+        let world = world("sister-catchup").await;
+        let (alice, mut bob, g) = pair(&world).await;
+        alice.cmd(&["admins", "add", &bob.fp]).await.unwrap();
+        bob.stop().await;
+
+        // Open Bob with carrier watch muted so startup `/heads` finishes before Carol and Dave join and carrier
+        // `EpochMoved` hints cannot reach Bob, while `pull` still drains EvictPull immediately without backoff.
+        let (session, events) = world
+            .open_session_with_carriers(world.config("bob", "bob"), watch_muted_carriers(world.network.carriers.clone()))
+            .await;
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let done = tokio::task::spawn_local(async move {
+            crate::session::run(session, inbound_rx, events, |_| Ok(()), async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        // 1. Carol joins while Bob's carrier watch is muted: `invite --for <carol>` catches up top-level groups.
+        let inv = alice.cmd(&["invite", "--group", &g]).await.unwrap();
+        let carol = world.start("carol").await;
+        carol.cmd(&["join", inv["link"].as_str().unwrap()]).await.unwrap();
+
+        let (m_tx, m_rx) = oneshot::channel();
+        inbound_tx.send(crate::session::Inbound::Request(Request::Members { group: Some(g.clone()), all: true }, m_tx)).unwrap();
+        let before = tokio::time::timeout(WAIT, m_rx).await.unwrap().unwrap();
+        assert!(!before["members"].as_array().unwrap().iter().any(|m| m["fp"] == carol.fp));
+
+        let (inv_tx, inv_rx) = oneshot::channel();
+        inbound_tx
+            .send(crate::session::Inbound::Request(
+                Request::Invite { group: None, for_member: Some(carol.fp.clone()), carry: 7, valid: 60, carrier: vec![] },
+                inv_tx,
+            ))
+            .unwrap();
+        let invited = tokio::time::timeout(WAIT, inv_rx).await.unwrap().unwrap();
+        assert!(invited.get("error").is_none(), "invite --for newcomer must catch up and succeed: {invited}");
+        assert_eq!(invited["for"], carol.fp);
+
+        // 2. Dave joins while Bob's carrier watch is still muted: `admins add <dave>` catches up and promotes Dave.
+        let inv2 = alice.cmd(&["invite", "--group", &g]).await.unwrap();
+        let dave = world.start("dave").await;
+        dave.cmd(&["join", inv2["link"].as_str().unwrap()]).await.unwrap();
+
+        let (m_tx, m_rx) = oneshot::channel();
+        inbound_tx.send(crate::session::Inbound::Request(Request::Members { group: Some(g.clone()), all: true }, m_tx)).unwrap();
+        let before = tokio::time::timeout(WAIT, m_rx).await.unwrap().unwrap();
+        assert!(!before["members"].as_array().unwrap().iter().any(|m| m["fp"] == dave.fp));
+
+        let (adm_tx, adm_rx) = oneshot::channel();
+        inbound_tx
+            .send(crate::session::Inbound::Request(
+                Request::Admins { group: Some(g.clone()), action: Some(crate::cli::Action::Add), keys: vec![dave.fp.clone()] },
+                adm_tx,
+            ))
+            .unwrap();
+        let admins = tokio::time::timeout(WAIT, adm_rx).await.unwrap().unwrap();
+        assert!(admins.get("error").is_none(), "admins add newcomer must catch up and succeed: {admins}");
+        assert!(
+            admins["admins"].as_array().unwrap().iter().any(|a| a["fp"] == dave.fp),
+            "dave must be in admins list: {admins}"
+        );
 
         let _ = stop_tx.send(());
         done.await.unwrap();

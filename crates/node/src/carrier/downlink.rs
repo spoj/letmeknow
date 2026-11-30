@@ -66,6 +66,8 @@ impl WireDedup {
 #[derive(Default)]
 pub(super) struct WakeupState {
     pub(super) in_flight: HashSet<Vec<u8>>,
+    /// Groups that received another verified `EpochMoved` hint while a wakeup read was already in flight.
+    pub(super) pending: HashSet<Vec<u8>>,
     /// Per-(gid, epoch) no-op poll backoff: `(consecutive_noops, next_allowed_at_ms)`.
     pub(super) cooldowns: HashMap<(Vec<u8>, u64), (u32, u64)>,
 }
@@ -924,8 +926,9 @@ impl CarrierManager {
         )
     }
 
-    /// Single-flight `WakeupGate` with per-`(gid, epoch)` no-op exponential cooldown (`5s -> 15s -> 45s -> 120s -> 300s`).
-    fn trigger_wakeup(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64) {
+    /// Single-flight `WakeupGate` with dirty-flag re-run for hints arriving mid-flight and per-`(gid, epoch)` no-op
+    /// exponential cooldown (`5s -> 15s -> 45s -> 120s -> 300s`).
+    pub(super) fn trigger_wakeup(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64) {
         if self.is_shutdown() {
             return;
         }
@@ -933,6 +936,7 @@ impl CarrierManager {
         {
             let mut w = self.wakeup.lock().unwrap();
             if w.in_flight.contains(&gid) {
+                w.pending.insert(gid);
                 return;
             }
             if let Some(&(_, next_at)) = w.cooldowns.get(&(gid.clone(), epoch))
@@ -940,26 +944,57 @@ impl CarrierManager {
             {
                 return;
             }
+            w.pending.remove(&gid);
             w.in_flight.insert(gid.clone());
         }
         let mgr = self.clone();
         let inner = inner.clone();
         let gid_task = gid.clone();
         self.spawn_group_task(gid, async move {
-            let _ = inner.read_group(&gid_task).await;
-            if mgr.is_shutdown() {
-                return;
-            }
-            let new_epoch = inner.read_state().groups.get(&gid_task).map(|g| g.mls.epoch());
-            let mut w = mgr.wakeup.lock().unwrap();
-            w.in_flight.remove(&gid_task);
-            if new_epoch == Some(epoch) {
-                // No-op poll: apply exponential backoff for (gid, epoch).
-                let entry = w.cooldowns.entry((gid_task, epoch)).or_insert((0, 0));
-                *entry = advance_backoff(entry.0, now(), &WAKEUP_COOLDOWN_MS);
-            } else {
-                // Epoch advanced (or group left): clear cooldowns for `gid`.
-                w.cooldowns.retain(|(g, _), _| *g != gid_task);
+            let mut cur_epoch = epoch;
+            let mut reran_noop = false;
+            loop {
+                let _ = inner.read_group(&gid_task).await;
+                if mgr.is_shutdown() {
+                    let mut w = mgr.wakeup.lock().unwrap();
+                    w.in_flight.remove(&gid_task);
+                    w.pending.remove(&gid_task);
+                    return;
+                }
+                let new_epoch = inner.read_state().groups.get(&gid_task).map(|g| g.mls.epoch());
+                let mut w = mgr.wakeup.lock().unwrap();
+                let had_pending = w.pending.remove(&gid_task);
+                match new_epoch {
+                    Some(ep) if ep == cur_epoch => {
+                        if had_pending && !reran_noop {
+                            // A verified hint arrived while this read was in flight; re-run once immediately before
+                            // applying no-op backoff so a commit landing right after our HTTP read isn't dropped.
+                            reran_noop = true;
+                            continue;
+                        }
+                        w.in_flight.remove(&gid_task);
+                        let entry = w.cooldowns.entry((gid_task, cur_epoch)).or_insert((0, 0));
+                        *entry = advance_backoff(entry.0, now(), &WAKEUP_COOLDOWN_MS);
+                        return;
+                    }
+                    Some(ep) => {
+                        // Epoch advanced: clear cooldowns and drain any hint that arrived while we were reading.
+                        w.cooldowns.retain(|(g, _), _| *g != gid_task);
+                        if had_pending {
+                            cur_epoch = ep;
+                            reran_noop = false;
+                            continue;
+                        }
+                        w.in_flight.remove(&gid_task);
+                        return;
+                    }
+                    None => {
+                        // Group left: drop all wakeup state.
+                        w.in_flight.remove(&gid_task);
+                        w.cooldowns.retain(|(g, _), _| *g != gid_task);
+                        return;
+                    }
+                }
             }
         });
     }

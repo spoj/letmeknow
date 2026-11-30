@@ -31,8 +31,8 @@ use crate::{message_id, short};
 const FORGET: Duration = Duration::from_secs(3600);
 /// How long the log keeps a line of no group the session is in, in days.
 const KEEP: u64 = 7;
-/// Upper bound on catching up the group's membership log when `send` references a member not yet in local state.
-const SEND_CATCHUP: Duration = Duration::from_secs(10);
+/// Upper bound on catching up a group's membership log when a command names a member not yet in local state.
+const CATCHUP: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub dir: PathBuf,
@@ -550,42 +550,46 @@ impl Session {
                 }
             }
             Request::Invite { group, for_member, carry, valid, carrier } => {
-                let target = for_member.map(|fp| known_member(&node, &fp)).transpose();
-                let gid = match (target, group) {
-                    (Err(error), _) => Err(error),
-                    (Ok(target), Some(group)) => self.resolve(Some(group)).and_then(|gid| {
-                        if let Some(sub) = node.settings(&gid.0)?.subgroup {
-                            let member = target.as_ref().context("inviting into a subgroup requires --for naming one of its declared members")?;
-                            ensure!(sub.members.contains(&member.key), "{} is not a declared member of this subgroup", fp(&member.key.0));
-                        }
-                        if let Some(member) = &target {
-                            ensure!(!node.members(&gid.0)?.iter().any(|m| m.key == member.key), "{} is a member of {} already", fp(&member.key.0), b64(&gid.0));
-                        }
-                        Ok((gid, target))
-                    }),
-                    (Ok(target), None) => {
-                        let carrier = if carrier.is_empty() {
-                            Ok(Carrier::Directory)
-                        } else {
-                            lmk_proto::carrier::check_carrier_urls(&carrier).map(|()| Carrier::Mailbox { urls: carrier, rest: Default::default() })
-                        };
-                        carrier.and_then(|carrier| {
-                            node.create(Settings {
-                                protocol: PROTOCOL,
-                                carry,
-                                update: UPDATE,
-                                membership: self.membership.clone(),
-                                carrier: Some(carrier),
-                                admins: vec![],
-                                admitted: vec![],
-                                subgroup: None,
-                            })
-                            .map(|gid| (gid, target))
-                        })
-                    }
-                };
+                let existing_gid = group.map(|group| self.resolve(Some(group))).transpose();
+                let membership = self.membership.clone();
                 let invite = async move {
-                    let (gid, target) = gid?;
+                    let existing_gid = existing_gid?;
+                    let carrier = if existing_gid.is_none() {
+                        if carrier.is_empty() {
+                            Some(Carrier::Directory)
+                        } else {
+                            lmk_proto::carrier::check_carrier_urls(&carrier)?;
+                            Some(Carrier::Mailbox { urls: carrier, rest: Default::default() })
+                        }
+                    } else {
+                        None
+                    };
+                    let target = match for_member {
+                        Some(fp) => Some(resolve_known_member(&node, &fp, existing_gid.as_ref()).await?),
+                        None => None,
+                    };
+                    let gid = match existing_gid {
+                        Some(gid) => {
+                            if let Some(sub) = node.settings(&gid.0)?.subgroup {
+                                let member = target.as_ref().context("inviting into a subgroup requires --for naming one of its declared members")?;
+                                ensure!(sub.members.contains(&member.key), "{} is not a declared member of this subgroup", fp(&member.key.0));
+                            }
+                            if let Some(member) = &target {
+                                ensure!(!node.members(&gid.0)?.iter().any(|m| m.key == member.key), "{} is a member of {} already", fp(&member.key.0), b64(&gid.0));
+                            }
+                            gid
+                        }
+                        None => node.create(Settings {
+                            protocol: PROTOCOL,
+                            carry,
+                            update: UPDATE,
+                            membership,
+                            carrier,
+                            admins: vec![],
+                            admitted: vec![],
+                            subgroup: None,
+                        })?,
+                    };
                     let valid = valid.saturating_mul(60_000);
                     let expires = short::iso(lmk_proto::clock::corrected().saturating_add(valid));
                     let invite = node.invite(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
@@ -648,6 +652,7 @@ impl Session {
         let lists = async move {
             let gid = gid?;
             if let Some(action) = action {
+                node.caught_up(&gid.0).await?;
                 let (settings, members) = (node.settings(&gid.0)?, node.members(&gid.0)?);
                 let devices = members.iter().filter_map(|m| Some(m.device.as_ref()?.key.clone()));
                 let known: Vec<Bytes> = match (action, admitted) {
@@ -1074,33 +1079,73 @@ struct Prepared {
     text: String,
 }
 
+type CatchupOutcome = Result<Result<()>, tokio::time::error::Elapsed>;
+
+enum Lookup<T> {
+    Found(T),
+    Missing(anyhow::Error),
+    Ambiguous(anyhow::Error),
+}
+
+fn annotate_miss(miss: anyhow::Error, caught: Option<&CatchupOutcome>) -> anyhow::Error {
+    match caught {
+        Some(Ok(Err(err))) => anyhow::anyhow!("{miss:#} (could not read the group's log: {err:#})"),
+        Some(Err(_)) => anyhow::anyhow!("{miss:#} (timed out reading the group's log)"),
+        _ => miss,
+    }
+}
+
+fn lookup_member_in(gid: &Bytes, members: &[Member], prefix: &str) -> Lookup<Member> {
+    let mut found: Vec<Member> = members.iter().filter(|m| !prefix.is_empty() && fp(&m.key.0).starts_with(prefix)).cloned().collect();
+    match found.len() {
+        1 => Lookup::Found(found.remove(0)),
+        0 => Lookup::Missing(anyhow::anyhow!("no member of {} has a fingerprint that begins {prefix}", b64(&gid.0))),
+        _ => Lookup::Ambiguous(anyhow::anyhow!("several members of {} have fingerprints that begin {prefix}; give more of it", b64(&gid.0))),
+    }
+}
+
+/// Resolves `fps` in `gid`, reading the group's log once (with verified cache stamping) when any non-empty prefix
+/// matches no local member yet (or when `require_peer` is true and only this session is present). Ambiguous prefixes
+/// and already-known members incur no extra round trip.
+async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String], require_peer: bool) -> Result<Vec<Member>> {
+    let needs_catchup = {
+        let members = node.members(&gid.0)?;
+        (require_peer && members.len() <= 1)
+            || fps.iter().any(|target| !target.is_empty() && matches!(lookup_member_in(gid, &members, target), Lookup::Missing(_)))
+    };
+    let caught = if needs_catchup {
+        Some(tokio::time::timeout(CATCHUP, node.caught_up_verified(&gid.0)).await)
+    } else {
+        None
+    };
+    let members = node.members(&gid.0)?;
+    if require_peer && members.len() <= 1 {
+        return Err(annotate_miss(anyhow::anyhow!("no other member is in this subgroup"), caught.as_ref()));
+    }
+    let mut addressed = Vec::new();
+    for target in fps {
+        let member = match lookup_member_in(gid, &members, target) {
+            Lookup::Found(member) => member,
+            Lookup::Missing(err) => return Err(annotate_miss(err, caught.as_ref())),
+            Lookup::Ambiguous(err) => return Err(err),
+        };
+        if !addressed.contains(&member) {
+            addressed.push(member);
+        }
+    }
+    if addressed.is_empty() && require_peer {
+        let me = node.key();
+        addressed = members.into_iter().filter(|m| m.key != me).collect();
+    }
+    Ok(addressed)
+}
+
 /// Resolves recipients (catching up on the group's membership log once if a `--to` fingerprint or subgroup peer is not
 /// yet in local state) and sends a chat message, stamped with the time it is sent.
 async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
     let Prepared { gid, to, only, reply_to, urgent, attachment, text } = prepared;
     let is_subgroup = node.settings(&gid.0)?.subgroup.is_some();
-    let needs_catchup = {
-        let members = node.members(&gid.0)?;
-        (is_subgroup && members.len() <= 1)
-            || to.iter().any(|fp| !fp.is_empty() && !members.iter().any(|m| lmk_node::fp(&m.key.0).starts_with(fp)))
-    };
-    if needs_catchup {
-        let _ = tokio::time::timeout(SEND_CATCHUP, node.caught_up(&gid.0)).await;
-    }
-    if is_subgroup && node.members(&gid.0)?.len() <= 1 {
-        bail!("no other member is in this subgroup");
-    }
-    let mut addressed: Vec<Member> = Vec::new();
-    for target in &to {
-        let member = member_by_fp(node, &gid, target)?;
-        if !addressed.contains(&member) {
-            addressed.push(member);
-        }
-    }
-    if addressed.is_empty() && is_subgroup {
-        let me = node.key();
-        addressed = node.members(&gid.0)?.into_iter().filter(|m| m.key != me).collect();
-    }
+    let addressed = members_by_fp(node, &gid, &to, is_subgroup).await?;
     let pinned: Option<Vec<Bytes>> = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
     let to_hashes: Vec<Bytes> = addressed.iter().map(|m| Bytes(Sha256::digest(&m.key.0)[..8].to_vec())).collect();
     let to_hex: Vec<String> = to_hashes.iter().map(|to| hex::encode(&to.0)).collect();
@@ -1113,13 +1158,11 @@ async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
     Ok(answer)
 }
 
-/// The member of a group whose fingerprint begins with `fp`.
-fn member_by_fp(node: &Node, gid: &Bytes, fp: &str) -> Result<Member> {
-    let mut found: Vec<Member> = node.members(&gid.0)?.into_iter().filter(|m| !fp.is_empty() && lmk_node::fp(&m.key.0).starts_with(fp)).collect();
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => bail!("no member of {} has a fingerprint that begins {fp}", b64(&gid.0)),
-        _ => bail!("several members of {} have fingerprints that begin {fp}; give more of it", b64(&gid.0)),
+/// The member of a group whose fingerprint begins with `prefix`.
+fn member_by_fp(node: &Node, gid: &Bytes, prefix: &str) -> Result<Member> {
+    match lookup_member_in(gid, &node.members(&gid.0)?, prefix) {
+        Lookup::Found(member) => Ok(member),
+        Lookup::Missing(err) | Lookup::Ambiguous(err) => Err(err),
     }
 }
 
@@ -1160,21 +1203,73 @@ fn listed_lists(node: &Node, gid: &Bytes) -> Result<Value> {
     Ok(json!({ "group": b64(&gid.0), "admins": admins, "admitted": admitted }))
 }
 
-/// The member of any of this session's groups, other than this session, whose fingerprint begins with `fp`.
-fn known_member(node: &Node, fp: &str) -> Result<Member> {
+/// The member of any of this session's groups, other than this session, whose fingerprint begins with `prefix`.
+fn lookup_known_member(node: &Node, prefix: &str) -> Result<Lookup<Member>> {
     let me = node.key();
     let mut found: Vec<Member> = Vec::new();
     for gid in node.groups() {
         for member in node.members(&gid.0)? {
-            if member.key != me && !fp.is_empty() && lmk_node::fp(&member.key.0).starts_with(fp) && !found.iter().any(|m| m.key == member.key) {
+            if member.key != me && !prefix.is_empty() && fp(&member.key.0).starts_with(prefix) && !found.iter().any(|m| m.key == member.key) {
                 found.push(member);
             }
         }
     }
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => bail!("no known member has a fingerprint that begins {fp}"),
-        _ => bail!("several members have fingerprints that begin {fp}; give more of it"),
+    Ok(match found.len() {
+        1 => Lookup::Found(found.remove(0)),
+        0 => Lookup::Missing(anyhow::anyhow!("no known member has a fingerprint that begins {prefix}")),
+        _ => Lookup::Ambiguous(anyhow::anyhow!("several members have fingerprints that begin {prefix}; give more of it")),
+    })
+}
+
+/// Resolves `--for <prefix>` against known members of this session's groups, catching up candidate groups once on a
+/// zero-match miss (the parent group when `target_gid` names a subgroup, otherwise all top-level groups).
+async fn resolve_known_member(node: &Node, prefix: &str, target_gid: Option<&Bytes>) -> Result<Member> {
+    match lookup_known_member(node, prefix)? {
+        Lookup::Found(member) => return Ok(member),
+        Lookup::Ambiguous(err) => return Err(err),
+        Lookup::Missing(err) if prefix.is_empty() => return Err(err),
+        Lookup::Missing(_) => {}
+    }
+    let candidates: Vec<Bytes> = match target_gid.and_then(|gid| node.settings(&gid.0).ok()).and_then(|s| s.subgroup) {
+        Some(sub) => vec![sub.parent],
+        None => node
+            .groups()
+            .into_iter()
+            .filter(|gid| node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_none())
+            .collect(),
+    };
+    let caught = if candidates.is_empty() {
+        None
+    } else {
+        Some(
+            tokio::time::timeout(CATCHUP, async {
+                let mut set = JoinSet::new();
+                for gid in candidates {
+                    let node = node.clone();
+                    set.spawn_local(async move { node.caught_up(&gid.0).await });
+                }
+                let mut first_err: Option<anyhow::Error> = None;
+                while let Some(res) = set.join_next().await {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+                        Ok(Err(_)) => {}
+                        Err(err) if first_err.is_none() => first_err = Some(err.into()),
+                        Err(_) => {}
+                    }
+                }
+                match first_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                }
+            })
+            .await,
+        )
+    };
+    match lookup_known_member(node, prefix)? {
+        Lookup::Found(member) => Ok(member),
+        Lookup::Missing(err) => Err(annotate_miss(err, caught.as_ref())),
+        Lookup::Ambiguous(err) => Err(err),
     }
 }
 

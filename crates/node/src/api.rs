@@ -278,6 +278,12 @@ impl Node {
         self.inner.caught_up(gid).await
     }
 
+    /// Like [`Node::caught_up`], and stamps the refresh cache on a clean terminal read of the current epoch's log so a
+    /// following [`Node::send`] does not need an extra `/heads` round trip.
+    pub async fn caught_up_verified(&self, gid: &[u8]) -> Result<()> {
+        self.inner.caught_up_with(gid, true).await
+    }
+
     /// The reference of a group's current log, its epoch's, at its membership service.
     pub fn log(&self, gid: &[u8]) -> Result<Bytes> {
         Ok(self.inner.read_state().group(gid)?.rec.log.clone())

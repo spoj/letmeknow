@@ -1552,3 +1552,79 @@ async fn l1_empty_page_never_persists_durable_cursor_and_expired_tag_does_not_sp
 
     alice.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trigger_wakeup_records_pending_hint_and_bounds_noop_rerun() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    let ep1 = bob.epoch(&gid.0).unwrap();
+
+    // Shut down only Alice's carrier manager so Alice won't push an `EpochMoved` hint to Bob, while keeping both
+    // nodes' log-advance tasks running so commits and `trigger_wakeup`'s `read_group` apply cleanly. Retain only
+    // Alice's current epoch (`ep1`) in `g.epochs` so advancing to `ep2` does not wait 60s on the EvictPull gate.
+    alice.inner.lock().group_mut(&gid.0).unwrap().epochs.retain(|&e, _| e == ep1);
+    alice.inner.carrier.shutdown();
+
+    // 1. A hint arriving while a wakeup is in flight sets `pending` instead of being dropped.
+    {
+        let mut w = bob.inner.carrier.wakeup.lock().unwrap();
+        w.in_flight.insert(gid.0.clone());
+    }
+    bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep1);
+    assert!(bob.inner.carrier.wakeup.lock().unwrap().pending.contains(&gid.0));
+    {
+        let mut w = bob.inner.carrier.wakeup.lock().unwrap();
+        w.in_flight.clear();
+        w.pending.clear();
+    }
+
+    // 2. When Alice commits a new epoch while Bob has a wakeup in flight + pending hint, Bob drains it and advances.
+    let bob_key = bob.key();
+    alice.change_settings(&gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
+    let ep2 = alice.epoch(&gid.0).unwrap();
+    assert!(ep2 > ep1);
+    bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep1);
+    bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep1);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let w = bob.inner.carrier.wakeup.lock().unwrap();
+                !w.in_flight.contains(&gid.0) && !w.pending.contains(&gid.0)
+            };
+            if done && bob.epoch(&gid.0).unwrap() == ep2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("wakeup should advance epoch and clear in_flight + pending");
+    assert!(bob.inner.carrier.wakeup.lock().unwrap().cooldowns.is_empty());
+
+    // 3. No-op wakeup with a mid-flight duplicate hint re-runs at most once, then applies backoff and stops.
+    bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep2);
+    bob.inner.carrier.trigger_wakeup(&bob.inner, gid.0.clone(), ep2);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let done = {
+                let w = bob.inner.carrier.wakeup.lock().unwrap();
+                !w.in_flight.contains(&gid.0) && !w.pending.contains(&gid.0)
+            };
+            if done {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no-op wakeup must terminate and apply cooldown");
+    assert!(bob.inner.carrier.wakeup.lock().unwrap().cooldowns.contains_key(&(gid.0.clone(), ep2)));
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
