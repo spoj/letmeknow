@@ -35,9 +35,9 @@ use crate::{Inner, Member};
 pub(crate) use keys::{
     cursor_prefix, epoch_key, epoch_prefix, invite_sk_key, invite_sk_prefix, summary_prefix,
 };
-pub(crate) use peer::{CarrierSummary, EpochCarrier, OutboxRetry, SavedInviteSk, SlidingWindowLimiter};
+pub(crate) use peer::{CarrierSummary, EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use sweep::EvictTarget;
-pub(crate) use uplink::CarrierOp;
+pub(crate) use uplink::{Backoff, CarrierOp, IntroLane, OutboxLane, SummaryLane, Upload, UploadCompletion};
 
 // ── Constants ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -75,9 +75,9 @@ pub(crate) const SUMMARY_DEBOUNCE_JITTER_MS: u64 = 1_000;
 pub(crate) const SUMMARY_REACK_COOLDOWN_MS: u64 = 300_000;
 
 /// Bounded in-process retry backoff ladder for failed carrier outbox PUTs (Summary, Intro, EpochMoved, Admission, Join).
-pub(super) const OUTBOX_RETRY_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
+pub(crate) const OUTBOX_RETRY_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
 /// Slower periodic re-upload backoff for unexpired `PendingJoin` after an initial PUT succeeded.
-pub(super) const JOIN_REUPLOAD_BACKOFF_MS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+pub(crate) const JOIN_REUPLOAD_BACKOFF_MS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 /// Per-`gid` retry cooldown ladder for non-advancing `PullCurrent` requests.
 pub(super) const PULL_CURRENT_COOLDOWN_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
 

@@ -1,5 +1,6 @@
-//! Outbound carrier operations (`CarrierOp`), dispatch, per-`(gid, epoch)` serialized `HeldInline` upload queues,
-//! and multi-URL `put_multi`.
+//! Typed outbox retry lanes (`Backoff`, `OutboxLane`, `SummaryLane`, `IntroLane`), unified outbound carrier
+//! operations (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), dispatch, per-`(gid, epoch)` serialized
+//! `HeldInline` upload queues, and multi-URL `put_multi`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,67 +12,353 @@ use tokio::task::JoinSet;
 
 use super::breaker::AttemptGuard;
 use super::sweep::EvictTarget;
-use super::{CarrierManager, JOIN_REUPLOAD_BACKOFF_MS, OUTBOX_RETRY_BACKOFF_MS, PULL_CURRENT_COOLDOWN_MS};
-use crate::admission::admitting_key;
+use super::{
+    CarrierManager, PULL_CURRENT_COOLDOWN_MS, SUMMARY_DEBOUNCE_JITTER_MS, SUMMARY_DEBOUNCE_MIN_MS, epoch_seed,
+    jitter_ms,
+};
 use crate::{Inner, now};
 
-pub(crate) enum CarrierOp {
-    UploadHeld {
-        gid: Vec<u8>,
-        epoch: u64,
-        seq: u64,
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
-    },
+/// Advances a monotonic retry `step` along `ladder`, clamping the index at the last rung.
+pub(crate) fn advance_backoff(step: u32, now_ms: u64, ladder: &[u64]) -> (u32, u64) {
+    let idx = (step as usize).min(ladder.len() - 1);
+    (step.saturating_add(1), now_ms.saturating_add(ladder[idx]))
+}
+
+/// Saturating retry backoff state (`step` + optional `next_at` timestamp).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Backoff {
+    step: u32,
+    next_at: Option<u64>,
+}
+
+impl Backoff {
+    pub(crate) fn reset(&mut self) {
+        self.step = 0;
+        self.next_at = None;
+    }
+
+    pub(crate) fn fail(&mut self, now_ms: u64, ladder: &[u64]) {
+        let (step, at) = advance_backoff(self.step, now_ms, ladder);
+        self.step = step;
+        self.next_at = Some(at);
+    }
+
+    pub(crate) fn due(&self, now_ms: u64) -> bool {
+        self.next_at.is_none_or(|at| now_ms >= at)
+    }
+
+    pub(crate) fn next_at(&self) -> Option<u64> {
+        self.next_at
+    }
+
+    /// Arms step 0 of a jittered re-upload ladder (`REUPLOAD_BACKOFF_MS[0] ± 15%`).
+    pub(crate) fn arm_first_jittered(&mut self, now_ms: u64, ladder: &[u64], seed: u64) {
+        self.step = 0;
+        self.next_at = Some(now_ms + jitter_ms(ladder[0], seed));
+    }
+
+    /// Advances to the next clamped rung of a jittered re-upload ladder (`(step + 1).min(len - 1)`).
+    pub(crate) fn advance_jittered(&mut self, now_ms: u64, ladder: &[u64], seed: u64) {
+        let next_step = (self.step + 1).min((ladder.len() - 1) as u32);
+        self.step = next_step;
+        self.next_at = Some(now_ms + jitter_ms(ladder[next_step as usize], seed));
+    }
+}
+
+/// Single-flight outbox upload lane with backoff on failure and safe recovery re-arming.
+///
+/// Invariants:
+/// - At most one PUT is in flight per lane.
+/// - [`Self::rearm`] resets backoff and NEVER clears `in_flight`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutboxLane {
+    in_flight: bool,
+    backoff: Backoff,
+}
+
+impl OutboxLane {
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub(crate) fn is_due(&self, now_ms: u64) -> bool {
+        !self.in_flight && self.backoff.due(now_ms)
+    }
+
+    pub(crate) fn retry_at(&self) -> Option<u64> {
+        self.backoff.next_at()
+    }
+
+    /// Marks an upload in flight and clears any pending retry timestamp (preserving `step`).
+    pub(crate) fn begin(&mut self) {
+        self.in_flight = true;
+        self.backoff.next_at = None;
+    }
+
+    /// Marks a freshly created upload in flight and resets any prior backoff step.
+    pub(crate) fn begin_fresh(&mut self) {
+        self.in_flight = true;
+        self.backoff.reset();
+    }
+
+    /// Resets backoff on carrier recovery / wipe without touching `in_flight`.
+    pub(crate) fn rearm(&mut self) {
+        self.backoff.reset();
+    }
+
+    /// Clears `in_flight` without modifying backoff state (e.g. when a superseded upload returns).
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.in_flight = false;
+    }
+
+    /// Completes an in-flight upload: resets backoff on success or advances along `ladder` on failure.
+    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
+        self.in_flight = false;
+        if ok {
+            self.backoff.reset();
+        } else {
+            self.backoff.fail(now_ms, ladder);
+        }
+    }
+
+    /// Completes an in-flight upload, advancing the shared `step` counter along `ladder` even on success
+    /// (used by the joining lane so periodic re-uploads back off across successful attempts).
+    pub(crate) fn finish_always_advance(&mut self, now_ms: u64, ladder: &[u64]) {
+        self.in_flight = false;
+        self.backoff.fail(now_ms, ladder);
+    }
+
+    /// Next poll wakeup when not in flight (`retry_at`, or `now_ms` if immediately due).
+    pub(crate) fn wake_at(&self, now_ms: u64) -> Option<u64> {
+        (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(now_ms))
+    }
+
+    /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due — matching `OutboxRetry`).
+    pub(crate) fn wake_at_or_zero(&self) -> Option<u64> {
+        (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(0))
+    }
+}
+
+/// Debounced `Summary` outbox lane (`dirty == dirty_since.is_some()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SummaryLane {
+    lane: OutboxLane,
+    dirty_since: Option<u64>,
+}
+
+impl SummaryLane {
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.lane.is_in_flight()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_at(&self) -> Option<u64> {
+        self.lane.retry_at()
+    }
+
+    pub(crate) fn mark_dirty(&mut self, now_ms: u64) {
+        self.dirty_since.get_or_insert(now_ms);
+    }
+
+    pub(crate) fn clear_dirty_and_reset(&mut self) {
+        self.dirty_since = None;
+        self.lane.rearm();
+    }
+
+    pub(crate) fn rearm(&mut self) {
+        self.lane.rearm();
+    }
+
+    /// Returns when this dirty summary is due to upload (retry timestamp if backing off, otherwise debounced
+    /// `dirty_since + [1000..=2000] ms`), or `None` if clean or already in flight.
+    pub(crate) fn wake_at(&self, signed: u64, gid: &[u8]) -> Option<u64> {
+        let dirty_at = self.dirty_since?;
+        if self.lane.is_in_flight() {
+            return None;
+        }
+        if let Some(at) = self.lane.retry_at() {
+            Some(at)
+        } else {
+            let debounce = SUMMARY_DEBOUNCE_MIN_MS + ((signed ^ epoch_seed(gid)) % (SUMMARY_DEBOUNCE_JITTER_MS + 1));
+            Some(dirty_at.saturating_add(debounce))
+        }
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.dirty_since = None;
+        self.lane.begin();
+    }
+
+    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
+        self.lane.finish(ok, now_ms, ladder);
+        if !ok {
+            self.dirty_since.get_or_insert(now_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_dirty_for_test(&mut self, dirty_at: u64) {
+        self.lane.clear_in_flight();
+        self.lane.rearm();
+        self.dirty_since = Some(dirty_at);
+    }
+}
+
+/// Coalesced `Intro` outbox lane (preserves dirty-while-in-flight coalescing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IntroLane {
+    lane: OutboxLane,
+    dirty: bool,
+}
+
+impl IntroLane {
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.lane.is_in_flight()
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(crate) fn is_due(&self, now_ms: u64) -> bool {
+        self.dirty && self.lane.is_due(now_ms)
+    }
+
+    pub(crate) fn wake_at(&self, now_ms: u64) -> Option<u64> {
+        self.dirty.then(|| self.lane.wake_at(now_ms)).flatten()
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.dirty = false;
+        self.lane.begin();
+    }
+
+    pub(crate) fn rearm(&mut self) {
+        self.lane.rearm();
+    }
+
+    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
+        self.lane.finish(ok, now_ms, ladder);
+        if !ok {
+            self.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_clean_for_test(&mut self) {
+        self.lane.clear_in_flight();
+        self.dirty = false;
+    }
+}
+
+/// Shared carrier PUT payload carried by every upload operation.
+pub(crate) struct Upload {
+    pub tag: [u8; 32],
+    pub write_sk: SigningKey,
+    pub wire: Vec<u8>,
+    pub carrier_urls: Vec<String>,
+}
+
+/// Explicit task abort scope for an outbound upload.
+pub(crate) enum UploadScope {
+    /// Tracked under `group_tasks[gid]`: aborted on `ForgetGroup(gid)` and `shutdown`.
+    Group(Vec<u8>),
+    /// Tracked under node-wide `tasks`: survives `ForgetGroup`, aborted only on `shutdown`.
+    Node,
+}
+
+/// Post-PUT completion action and explicit task scope for [`CarrierOp::Upload`].
+pub(crate) enum UploadCompletion {
     /// Standalone fire-and-forget upload outside `held_queues` and `group_tasks` (used for terminal `Control::Leave`
     /// emitted in the same step as `ForgetGroup`).
-    UploadTerminal {
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
-    },
-    UploadSummary {
+    Terminal,
+    Summary {
         gid: Vec<u8>,
         epoch: u64,
         digest: [u8; 32],
         signed_at: u64,
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
     },
-    UploadIntro {
+    Intro {
         gid: Vec<u8>,
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
     },
-    UploadEpochMoved {
+    EpochMoved {
         gid: Vec<u8>,
         ending_epoch: u64,
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
     },
-    UploadJoinRequest {
+    JoinRequest {
         secret_hash: [u8; 32],
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
     },
-    UploadJoinResponse {
+    JoinResponse {
         gid: Vec<u8>,
         admitting_epoch: Option<u64>,
-        tag: [u8; 32],
-        write_sk: SigningKey,
-        wire: Vec<u8>,
-        carrier_urls: Vec<String>,
+    },
+}
+
+impl UploadCompletion {
+    fn scope(&self) -> UploadScope {
+        match self {
+            UploadCompletion::Terminal | UploadCompletion::JoinRequest { .. } => UploadScope::Node,
+            UploadCompletion::Summary { gid, .. }
+            | UploadCompletion::Intro { gid }
+            | UploadCompletion::EpochMoved { gid, .. }
+            | UploadCompletion::JoinResponse { gid, .. } => UploadScope::Group(gid.clone()),
+        }
+    }
+
+    fn apply(self, inner: &Arc<Inner>, ok: bool) {
+        match self {
+            UploadCompletion::Terminal | UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
+            UploadCompletion::Summary { gid, epoch, digest, signed_at } => {
+                let mut st = inner.lock();
+                let now_ms = st.tick();
+                st.finish_summary_upload(&gid, epoch, digest, signed_at, ok, now_ms);
+            }
+            UploadCompletion::Intro { gid } => {
+                let mut st = inner.lock();
+                let now_ms = st.tick();
+                st.finish_intro_upload(&gid, ok, now_ms);
+            }
+            UploadCompletion::EpochMoved { gid, ending_epoch } => {
+                let mut st = inner.lock();
+                let now_ms = st.tick();
+                st.finish_epoch_moved_upload(&gid, ending_epoch, ok, now_ms);
+            }
+            UploadCompletion::JoinRequest { secret_hash } => {
+                let mut st = inner.lock();
+                let now_ms = st.tick();
+                st.finish_join_request_upload(secret_hash, ok, now_ms);
+            }
+            UploadCompletion::JoinResponse { gid, admitting_epoch: Some(epoch) } => {
+                let mut st = inner.lock();
+                let now_ms = st.tick();
+                st.finish_join_response_upload(&gid, epoch, ok, now_ms);
+            }
+        }
+    }
+}
+
+pub(crate) enum CarrierOp {
+    /// Serialized ascending-`seq` `HeldInline` upload per `(gid, epoch)` (owned by `enqueue_held` worker).
+    UploadHeld {
+        gid: Vec<u8>,
+        epoch: u64,
+        seq: u64,
+        upload: Upload,
+    },
+    /// One-shot carrier upload with explicit abort scope and completion callback.
+    Upload {
+        upload: Upload,
+        then: UploadCompletion,
     },
     EvictPull {
         gid: Vec<u8>,
@@ -87,10 +374,7 @@ pub(crate) enum CarrierOp {
 
 pub(super) struct HeldUpload {
     pub(super) seq: u64,
-    pub(super) tag: [u8; 32],
-    pub(super) write_sk: SigningKey,
-    pub(super) wire: Vec<u8>,
-    pub(super) carrier_urls: Vec<String>,
+    pub(super) upload: Upload,
 }
 
 #[derive(Default)]
@@ -100,175 +384,38 @@ pub(super) struct HeldQueueState {
 }
 
 impl CarrierManager {
+    /// Spawns one upload task under `then.scope()` with the fixed sequence:
+    /// `put_multi` -> shutdown check -> `then.apply(inner, ok)`.
+    fn spawn_upload(self: &Arc<Self>, inner: &Arc<Inner>, upload: Upload, then: UploadCompletion) {
+        let scope = then.scope();
+        let mgr = self.clone();
+        let inner = inner.clone();
+        let fut = async move {
+            let ok = mgr
+                .put_multi(&inner, &upload.carrier_urls, &upload.tag, &upload.write_sk, upload.wire)
+                .await;
+            if mgr.is_shutdown() {
+                return;
+            }
+            then.apply(&inner, ok);
+        };
+        match scope {
+            UploadScope::Group(gid) => self.spawn_group_task(gid, fut),
+            UploadScope::Node => self.spawn_task(fut),
+        }
+    }
+
     /// Dispatches one `CarrierOp` produced by a committed `Step`.
     pub(crate) fn dispatch(self: &Arc<Self>, inner: &Arc<Inner>, op: CarrierOp) {
         if self.is_shutdown() {
             return;
         }
         match op {
-            CarrierOp::UploadHeld { gid, epoch, seq, tag, write_sk, wire, carrier_urls } => {
-                self.enqueue_held(inner, gid, epoch, HeldUpload { seq, tag, write_sk, wire, carrier_urls });
+            CarrierOp::UploadHeld { gid, epoch, seq, upload } => {
+                self.enqueue_held(inner, gid, epoch, HeldUpload { seq, upload });
             }
-            CarrierOp::UploadTerminal { tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                self.spawn_task(async move {
-                    let _ = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                });
-            }
-            CarrierOp::UploadSummary { gid, epoch, digest, signed_at, tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                let gid_task = gid.clone();
-                self.spawn_group_task(gid, async move {
-                    let ok = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    let mut st = inner.lock();
-                    let now_ms = st.tick();
-                    if let Some(g) = st.groups.get_mut(&gid_task) {
-                        g.summary_in_flight = false;
-                        if ok {
-                            g.rec.summary_pub_epoch = epoch;
-                            g.rec.summary_pub_digest = digest;
-                            g.rec.summary_pub_at = signed_at;
-                            g.rec.summary_published = true;
-                            g.summary_retry_step = 0;
-                            g.summary_retry_at = None;
-                            let _ = st.save(&gid_task);
-                            let _ = st.maybe_mark_summary_dirty(&gid_task, now_ms);
-                        } else {
-                            let step = g.summary_retry_step;
-                            let idx = (step as usize).min(OUTBOX_RETRY_BACKOFF_MS.len() - 1);
-                            g.summary_retry_step = step.saturating_add(1);
-                            g.summary_retry_at = Some(now_ms.saturating_add(OUTBOX_RETRY_BACKOFF_MS[idx]));
-                            g.summary_dirty = true;
-                            g.summary_dirty_at.get_or_insert(now_ms);
-                        }
-                    }
-                });
-            }
-            CarrierOp::UploadIntro { gid, tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                let gid_task = gid.clone();
-                self.spawn_group_task(gid, async move {
-                    let ok = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    let mut st = inner.lock();
-                    let now_ms = st.tick();
-                    if let Some(g) = st.groups.get_mut(&gid_task) {
-                        g.intro_in_flight = false;
-                        if ok {
-                            g.intro_retry_step = 0;
-                            g.intro_retry_at = None;
-                        } else {
-                            let step = g.intro_retry_step;
-                            let idx = (step as usize).min(OUTBOX_RETRY_BACKOFF_MS.len() - 1);
-                            g.intro_retry_step = step.saturating_add(1);
-                            g.intro_retry_at = Some(now_ms.saturating_add(OUTBOX_RETRY_BACKOFF_MS[idx]));
-                            g.intro_dirty = true;
-                        }
-                    }
-                });
-            }
-            CarrierOp::UploadJoinRequest { secret_hash, tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                self.spawn_task(async move {
-                    let ok = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    let mut st = inner.lock();
-                    let now_ms = st.tick();
-                    if !st.pending_joins.contains_key(&secret_hash) {
-                        st.joining_retry.remove(&secret_hash);
-                        st.quiet = true;
-                        return;
-                    }
-                    let entry = st.joining_retry.entry(secret_hash).or_default();
-                    entry.in_flight = false;
-                    let step = entry.step;
-                    entry.step = step.saturating_add(1);
-                    let delay = if ok {
-                        let idx = (step as usize).min(JOIN_REUPLOAD_BACKOFF_MS.len() - 1);
-                        JOIN_REUPLOAD_BACKOFF_MS[idx]
-                    } else {
-                        let idx = (step as usize).min(OUTBOX_RETRY_BACKOFF_MS.len() - 1);
-                        OUTBOX_RETRY_BACKOFF_MS[idx]
-                    };
-                    entry.next_at = now_ms.saturating_add(delay);
-                });
-            }
-            CarrierOp::UploadEpochMoved { gid, ending_epoch, tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                let gid_task = gid.clone();
-                self.spawn_group_task(gid, async move {
-                    let ok = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    let mut st = inner.lock();
-                    let now_ms = st.tick();
-                    if let Some(g) = st.groups.get_mut(&gid_task) {
-                        g.epoch_moved_in_flight = false;
-                        if ok {
-                            if g.rec.pending_epoch_moved.as_ref().is_some_and(|(ep, _)| *ep == ending_epoch) {
-                                g.rec.pending_epoch_moved = None;
-                                g.epoch_moved_retry_step = 0;
-                                g.epoch_moved_retry_at = None;
-                                let _ = st.save(&gid_task);
-                            }
-                        } else if g.rec.pending_epoch_moved.is_some() {
-                            let step = g.epoch_moved_retry_step;
-                            let idx = (step as usize).min(OUTBOX_RETRY_BACKOFF_MS.len() - 1);
-                            g.epoch_moved_retry_step = step.saturating_add(1);
-                            g.epoch_moved_retry_at = Some(now_ms.saturating_add(OUTBOX_RETRY_BACKOFF_MS[idx]));
-                        }
-                    }
-                });
-            }
-            CarrierOp::UploadJoinResponse { gid, admitting_epoch, tag, write_sk, wire, carrier_urls } => {
-                let mgr = self.clone();
-                let inner = inner.clone();
-                let gid_task = gid.clone();
-                self.spawn_group_task(gid, async move {
-                    let ok = mgr.put_multi(&inner, &carrier_urls, &tag, &write_sk, wire).await;
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    let Some(epoch) = admitting_epoch else {
-                        return;
-                    };
-                    let mut st = inner.lock();
-                    let now_ms = st.tick();
-                    if !st.groups.contains_key(&gid_task) {
-                        st.admitting_retry.remove(&(gid_task, epoch));
-                        return;
-                    }
-                    let key = admitting_key(&gid_task, epoch);
-                    if ok {
-                        st.admitting_retry.remove(&(gid_task, epoch));
-                        if st.provider.get(&key).ok().flatten().is_some() {
-                            let _ = st.provider.delete(&key);
-                            st.scrub = true;
-                        }
-                    } else if st.provider.get(&key).ok().flatten().is_some() {
-                        let entry = st.admitting_retry.entry((gid_task, epoch)).or_default();
-                        entry.in_flight = false;
-                        let step = entry.step;
-                        let idx = (step as usize).min(OUTBOX_RETRY_BACKOFF_MS.len() - 1);
-                        entry.step = step.saturating_add(1);
-                        entry.next_at = now_ms.saturating_add(OUTBOX_RETRY_BACKOFF_MS[idx]);
-                    } else {
-                        st.admitting_retry.remove(&(gid_task, epoch));
-                    }
-                });
+            CarrierOp::Upload { upload, then } => {
+                self.spawn_upload(inner, upload, then);
             }
             CarrierOp::EvictPull { gid, position, targets } => {
                 let mgr = self.clone();
@@ -316,9 +463,7 @@ impl CarrierManager {
                             pc.cooldowns.remove(&gid_task);
                         } else {
                             let entry = pc.cooldowns.entry(gid_task).or_insert((0, 0));
-                            let idx = (entry.0 as usize).min(PULL_CURRENT_COOLDOWN_MS.len() - 1);
-                            entry.0 = entry.0.saturating_add(1);
-                            entry.1 = now().saturating_add(PULL_CURRENT_COOLDOWN_MS[idx]);
+                            *entry = advance_backoff(entry.0, now(), &PULL_CURRENT_COOLDOWN_MS);
                         }
                     }
                     drop(guard);
@@ -398,7 +543,13 @@ impl CarrierManager {
                     }
                 };
                 let _ = mgr
-                    .put_multi(&inner, &next.carrier_urls, &next.tag, &next.write_sk, next.wire)
+                    .put_multi(
+                        &inner,
+                        &next.upload.carrier_urls,
+                        &next.upload.tag,
+                        &next.upload.write_sk,
+                        next.upload.wire,
+                    )
                     .await;
             }
         });

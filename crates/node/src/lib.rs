@@ -335,27 +335,14 @@ pub(crate) struct G {
     pub(crate) active_healthy_servers: usize,
     /// Whether any carrier URL for this group is currently in `Open` circuit state.
     pub(crate) carrier_degraded: bool,
-    /// Whether a debounced `Summary` upload is pending (anti-storm Rules 1-3).
-    pub(crate) summary_dirty: bool,
-    /// Timestamp when `summary_dirty` was first set (for 1-2 s debounce).
-    pub(crate) summary_dirty_at: Option<u64>,
-    /// Whether an `UploadSummary` HTTP PUT is currently in flight (committed only on `put_multi == true`).
-    pub(crate) summary_in_flight: bool,
-    /// Backoff retry timestamp & step after a failed `UploadSummary`.
-    pub(crate) summary_retry_at: Option<u64>,
-    pub(crate) summary_retry_step: u32,
-    /// Retry state for own `UploadIntro` when a transient PUT fails.
-    pub(crate) intro_dirty: bool,
-    pub(crate) intro_in_flight: bool,
-    pub(crate) intro_retry_at: Option<u64>,
-    pub(crate) intro_retry_step: u32,
-    /// Retry state for `pending_epoch_moved` `UploadEpochMoved`.
-    pub(crate) epoch_moved_in_flight: bool,
-    pub(crate) epoch_moved_retry_at: Option<u64>,
-    pub(crate) epoch_moved_retry_step: u32,
+    /// Debounced `Summary` outbox lane (anti-storm Rules 1-3).
+    pub(crate) summary: carrier::SummaryLane,
+    /// Coalesced own `Intro` outbox lane.
+    pub(crate) intro: carrier::IntroLane,
+    /// Pending `EpochMoved` hint outbox lane.
+    pub(crate) epoch_moved: carrier::OutboxLane,
     /// Own unheld re-upload backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
-    pub(crate) reupload_step: u32,
-    pub(crate) next_reupload_at: Option<u64>,
+    pub(crate) reupload: carrier::Backoff,
     /// Per-URL cooldown timestamps for `Open -> Closed` recovery re-uploads (`>= 5m`) and wipe re-uploads (`>= 30s`).
     pub(crate) last_recovery_reupload_at: HashMap<String, u64>,
     pub(crate) last_wipe_reupload_at: HashMap<String, u64>,
@@ -382,21 +369,11 @@ impl G {
             last_sweep_started_at: 0,
             active_healthy_servers: 1,
             carrier_degraded: false,
-            // Rule 3: State::open() and G::new() NEVER set summary_dirty.
-            summary_dirty: false,
-            summary_dirty_at: None,
-            summary_in_flight: false,
-            summary_retry_at: None,
-            summary_retry_step: 0,
-            intro_dirty: false,
-            intro_in_flight: false,
-            intro_retry_at: None,
-            intro_retry_step: 0,
-            epoch_moved_in_flight: false,
-            epoch_moved_retry_at: None,
-            epoch_moved_retry_step: 0,
-            reupload_step: 0,
-            next_reupload_at: None,
+            // Rule 3: State::open() and G::new() NEVER set summary dirty.
+            summary: carrier::SummaryLane::default(),
+            intro: carrier::IntroLane::default(),
+            epoch_moved: carrier::OutboxLane::default(),
+            reupload: carrier::Backoff::default(),
             last_recovery_reupload_at: HashMap::new(),
             last_wipe_reupload_at: HashMap::new(),
             next_heads_check_at: 0,
@@ -440,9 +417,9 @@ pub(crate) struct State {
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.
     pub(crate) pending_joins: BTreeMap<[u8; 32], admission::PendingJoin>,
     /// In-process retry tracking for committed `node/admitting/<gid>/<epoch>` responses.
-    pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxRetry>,
+    pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxLane>,
     /// In-process retry tracking for unexpired `node/joining/<secret_hash>` requests.
-    pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxRetry>,
+    pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxLane>,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
     /// The latest time a step saw, in milliseconds.

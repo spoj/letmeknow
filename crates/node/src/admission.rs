@@ -27,7 +27,10 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout};
 use zeroize::Zeroize;
 
-use crate::carrier::{CarrierOp, SavedInviteSk, invite_sk_key};
+use crate::carrier::{
+    CarrierOp, JOIN_REUPLOAD_BACKOFF_MS, OUTBOX_RETRY_BACKOFF_MS, SavedInviteSk, Upload, UploadCompletion,
+    invite_sk_key,
+};
 use crate::groups::CommitRejected;
 use crate::reading::commit_key;
 use crate::{G, Inner, Node, Rec, Rule, State, get, now, put};
@@ -388,9 +391,49 @@ impl State {
     /// Seals and enqueues `SfJoinRequest` for a persisted `PendingJoin`.
     pub(crate) fn enqueue_join_request(&mut self, secret_hash: [u8; 32], pending: &PendingJoin) -> Result<()> {
         let op = seal_join_request(secret_hash, pending)?;
-        self.joining_retry.entry(secret_hash).or_default().in_flight = true;
+        self.joining_retry.entry(secret_hash).or_default().begin();
         self.carrier_out.push(op);
         Ok(())
+    }
+
+    /// Handles post-PUT completion for an outbound `SfJoinRequest`.
+    /// Preserves the joining-lane backoff schedule where `step` advances on both success and failure so periodic
+    /// re-uploads back off across attempts.
+    pub(crate) fn finish_join_request_upload(&mut self, secret_hash: [u8; 32], ok: bool, now_ms: u64) {
+        if !self.pending_joins.contains_key(&secret_hash) {
+            self.joining_retry.remove(&secret_hash);
+            self.quiet = true;
+            return;
+        }
+        let ladder: &[u64] = if ok { &JOIN_REUPLOAD_BACKOFF_MS } else { &OUTBOX_RETRY_BACKOFF_MS };
+        self.joining_retry
+            .entry(secret_hash)
+            .or_default()
+            .finish_always_advance(now_ms, ladder);
+    }
+
+    /// Handles post-PUT completion for a committed `node/admitting/<gid>/<epoch>` response.
+    pub(crate) fn finish_join_response_upload(&mut self, gid: &[u8], epoch: u64, ok: bool, now_ms: u64) {
+        let retry_key = (gid.to_vec(), epoch);
+        if !self.groups.contains_key(gid) {
+            self.admitting_retry.remove(&retry_key);
+            return;
+        }
+        let key = admitting_key(gid, epoch);
+        if ok {
+            self.admitting_retry.remove(&retry_key);
+            if self.provider.get(&key).ok().flatten().is_some() {
+                let _ = self.provider.delete(&key);
+                self.scrub = true;
+            }
+        } else if self.provider.get(&key).ok().flatten().is_some() {
+            self.admitting_retry
+                .entry(retry_key)
+                .or_default()
+                .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+        } else {
+            self.admitting_retry.remove(&retry_key);
+        }
     }
 
     /// Called ONLY inside `reading.rs::apply()` when `applied.own && applied.admission.is_some()`.
@@ -432,14 +475,18 @@ impl State {
             sf::SF_KIND_JOIN_RESPONSE,
             &inner,
         )?;
-        self.admitting_retry.entry((gid.to_vec(), pending.epoch)).or_default().in_flight = true;
-        self.carrier_out.push(CarrierOp::UploadJoinResponse {
-            gid: gid.to_vec(),
-            admitting_epoch: Some(pending.epoch),
-            tag: pending.join_resp_tag,
-            write_sk: SigningKey::from_bytes(&pending.join_resp_write_sk),
-            wire,
-            carrier_urls: pending.carrier_urls.clone(),
+        self.admitting_retry.entry((gid.to_vec(), pending.epoch)).or_default().begin();
+        self.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: pending.join_resp_tag,
+                write_sk: SigningKey::from_bytes(&pending.join_resp_write_sk),
+                wire,
+                carrier_urls: pending.carrier_urls.clone(),
+            },
+            then: UploadCompletion::JoinResponse {
+                gid: gid.to_vec(),
+                admitting_epoch: Some(pending.epoch),
+            },
         });
         Ok(())
     }
@@ -487,7 +534,7 @@ impl State {
         let due_admissions: Vec<(Vec<u8>, u64)> = self
             .admitting_retry
             .iter()
-            .filter(|(_, r)| !r.in_flight && now_ms >= r.next_at)
+            .filter(|(_, r)| r.is_due(now_ms))
             .map(|(k, _)| k.clone())
             .collect();
         for (gid, epoch) in due_admissions {
@@ -524,7 +571,7 @@ impl State {
         let due_joins: Vec<[u8; 32]> = self
             .joining_retry
             .iter()
-            .filter(|(_, r)| !r.in_flight && now_ms >= r.next_at)
+            .filter(|(_, r)| r.is_due(now_ms))
             .map(|(h, _)| *h)
             .collect();
         for secret_hash in due_joins {
@@ -555,15 +602,13 @@ impl State {
                 continue;
             }
             let Some((gid, _)) = parse_admitting_key(&key) else { continue };
-            if self.admitting_retry.get(&(gid.clone(), pending.epoch)).is_some_and(|r| r.in_flight) {
+            if self.admitting_retry.get(&(gid.clone(), pending.epoch)).is_some_and(|r| r.is_in_flight()) {
                 continue;
             }
             let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
                 continue;
             };
-            let entry = self.admitting_retry.entry((gid.clone(), pending.epoch)).or_default();
-            entry.step = 0;
-            entry.next_at = 0;
+            self.admitting_retry.entry((gid.clone(), pending.epoch)).or_default().rearm();
             self.enqueue_committed_admission(&gid, &pending, &admitted)?;
         }
 
@@ -573,15 +618,13 @@ impl State {
             .filter(|(h, p)| {
                 now_corrected < p.expires
                     && p.carrier_urls.iter().any(|u| u == url)
-                    && !self.joining_retry.get(*h).is_some_and(|r| r.in_flight)
+                    && !self.joining_retry.get(*h).is_some_and(|r| r.is_in_flight())
             })
             .map(|(h, _)| *h)
             .collect();
         for secret_hash in join_keys {
             let pending = self.pending_joins[&secret_hash].clone();
-            let entry = self.joining_retry.entry(secret_hash).or_default();
-            entry.step = 0;
-            entry.next_at = 0;
+            self.joining_retry.entry(secret_hash).or_default().rearm();
             if let Err(err) = self.enqueue_join_request(secret_hash, &pending) {
                 tracing::warn!("re-enqueueing pending join for {url} failed: {err:#}");
             }
@@ -625,12 +668,14 @@ fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<Car
         sf::SF_KIND_JOIN_REQUEST,
         &inner,
     )?;
-    Ok(CarrierOp::UploadJoinRequest {
-        secret_hash,
-        tag: req_ch.tag,
-        write_sk: req_ch.write_sk,
-        wire,
-        carrier_urls: pending.carrier_urls.clone(),
+    Ok(CarrierOp::Upload {
+        upload: Upload {
+            tag: req_ch.tag,
+            write_sk: req_ch.write_sk,
+            wire,
+            carrier_urls: pending.carrier_urls.clone(),
+        },
+        then: UploadCompletion::JoinRequest { secret_hash },
     })
 }
 
@@ -707,10 +752,7 @@ impl Inner {
             };
             put(&st.provider, &joining_key(&secret_hash), &pending)?;
             st.pending_joins.insert(secret_hash, pending);
-            let retry = st.joining_retry.entry(secret_hash).or_default();
-            retry.in_flight = true;
-            retry.step = 0;
-            retry.next_at = 0;
+            st.joining_retry.entry(secret_hash).or_default().begin_fresh();
             st.carrier_out.push(op);
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
@@ -931,13 +973,14 @@ impl Inner {
                     .get(&(gid.clone(), invite_hash))
                     .map(|sk| sk.carrier_urls.clone())
                     .unwrap_or_else(|| st.resolve_group_carrier_urls(&gid));
-                st.carrier_out.push(CarrierOp::UploadJoinResponse {
-                    gid,
-                    admitting_epoch: None,
-                    tag: resp_ch.tag,
-                    write_sk: resp_ch.write_sk,
-                    wire,
-                    carrier_urls,
+                st.carrier_out.push(CarrierOp::Upload {
+                    upload: Upload {
+                        tag: resp_ch.tag,
+                        write_sk: resp_ch.write_sk,
+                        wire,
+                        carrier_urls,
+                    },
+                    then: UploadCompletion::JoinResponse { gid, admitting_epoch: None },
                 });
             }
         }
@@ -1098,13 +1141,14 @@ impl Inner {
             sf::SF_KIND_JOIN_RESPONSE,
             &inner,
         )?;
-        st.carrier_out.push(CarrierOp::UploadJoinResponse {
-            gid: gid.to_vec(),
-            admitting_epoch: None,
-            tag: resp_ch.tag,
-            write_sk: resp_ch.write_sk.clone(),
-            wire,
-            carrier_urls,
+        st.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: resp_ch.tag,
+                write_sk: resp_ch.write_sk.clone(),
+                wire,
+                carrier_urls,
+            },
+            then: UploadCompletion::JoinResponse { gid: gid.to_vec(), admitting_epoch: None },
         });
         Ok(())
     }

@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use super::keys::cursor_key;
 use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
+use super::uplink::advance_backoff;
 use super::{
     CarrierManager, MAX_EPOCH_MOVED_JSON, MAX_INTRO_SIGNED_JSON, MAX_JOIN_REQUEST_JSON, MAX_JOIN_RESPONSE_JSON,
     MAX_SUMMARY_AUTHORS, MAX_SUMMARY_BODY, MAX_SUMMARY_RANGES, MAX_SUMMARY_SIGNED_JSON, PULL_PAGE_LIMIT,
@@ -959,9 +960,7 @@ impl CarrierManager {
             if new_epoch == Some(epoch) {
                 // No-op poll: apply exponential backoff for (gid, epoch).
                 let entry = w.cooldowns.entry((gid_task, epoch)).or_insert((0, 0));
-                let idx = (entry.0 as usize).min(WAKEUP_COOLDOWN_MS.len() - 1);
-                entry.0 = entry.0.saturating_add(1);
-                entry.1 = now().saturating_add(WAKEUP_COOLDOWN_MS[idx]);
+                *entry = advance_backoff(entry.0, now(), &WAKEUP_COOLDOWN_MS);
             } else {
                 // Epoch advanced (or group left): clear cooldowns for `gid`.
                 w.cooldowns.retain(|(g, _), _| *g != gid_task);

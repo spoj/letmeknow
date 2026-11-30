@@ -237,10 +237,9 @@ impl State {
 
         if let Ok(g) = self.group_mut(gid)
             && g.rec.pending_epoch_moved.is_some()
-            && !g.epoch_moved_in_flight
+            && !g.epoch_moved.is_in_flight()
         {
-            g.epoch_moved_retry_step = 0;
-            g.epoch_moved_retry_at = None;
+            g.epoch_moved.rearm();
             let _ = self.enqueue_pending_epoch_moved(gid);
         }
 
@@ -261,10 +260,8 @@ impl State {
                     let _ = self.enqueue_unheld_uploads(gid);
                 }
                 if let Ok(g) = self.group_mut(gid) {
-                    g.intro_retry_step = 0;
-                    g.intro_retry_at = None;
-                    g.summary_retry_step = 0;
-                    g.summary_retry_at = None;
+                    g.intro.rearm();
+                    g.summary.rearm();
                 }
                 let _ = self.enqueue_own_intro(gid);
                 let _ = self.force_summary_reack(gid, now_ms);
@@ -287,14 +284,12 @@ impl State {
                     return RearmOutcome::Rearmed;
                 }
                 if let Ok(g) = self.group_mut(gid) {
-                    g.summary_retry_step = 0;
-                    g.summary_retry_at = None;
+                    g.summary.rearm();
                 }
                 let _ = self.maybe_mark_summary_dirty(gid, now_ms);
-                if self.groups.get(gid).is_some_and(|g| g.intro_dirty && !g.intro_in_flight) {
+                if self.groups.get(gid).is_some_and(|g| g.intro.is_dirty() && !g.intro.is_in_flight()) {
                     if let Ok(g) = self.group_mut(gid) {
-                        g.intro_retry_step = 0;
-                        g.intro_retry_at = None;
+                        g.intro.rearm();
                     }
                     let _ = self.enqueue_own_intro(gid);
                 }

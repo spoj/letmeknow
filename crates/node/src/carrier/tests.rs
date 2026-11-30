@@ -262,18 +262,14 @@ async fn f09_summary_and_intro_commit_only_after_put_and_recover_on_url_recovery
         let mut st = alice.inner.lock();
         let g = st.group_mut(&gid.0).unwrap();
         g.rec.summary_published = false;
-        g.summary_in_flight = false;
-        g.summary_dirty = true;
-        g.summary_dirty_at = Some(0);
-        g.summary_retry_at = None;
-        g.intro_in_flight = false;
-        g.intro_dirty = false;
+        g.summary.reset_dirty_for_test(0);
+        g.intro.reset_clean_for_test();
         let t = st.tick();
         st.maybe_publish_summary(&gid.0, t + 10_000).unwrap();
         st.enqueue_own_intro(&gid.0).unwrap();
         let g = st.group(&gid.0).unwrap();
         assert!(!g.rec.summary_published, "summary_published must remain false before PUT succeeds");
-        assert!(g.summary_in_flight, "summary_in_flight must be true while PUT is pending");
+        assert!(g.summary.is_in_flight(), "summary_in_flight must be true while PUT is pending");
         std::mem::take(&mut st.carrier_out)
     };
     for op in ops {
@@ -286,7 +282,10 @@ async fn f09_summary_and_intro_commit_only_after_put_and_recover_on_url_recovery
             let done = {
                 let st = alice.inner.lock();
                 let g = st.group(&gid.0).unwrap();
-                !g.summary_in_flight && !g.intro_in_flight && g.summary_retry_at.is_some() && g.intro_dirty
+                !g.summary.is_in_flight()
+                    && !g.intro.is_in_flight()
+                    && g.summary.retry_at().is_some()
+                    && g.intro.is_dirty()
             };
             if done {
                 break;
@@ -307,7 +306,7 @@ async fn f09_summary_and_intro_commit_only_after_put_and_recover_on_url_recovery
             let ok = {
                 let st = alice.inner.lock();
                 let g = st.group(&gid.0).unwrap();
-                g.rec.summary_published && !g.intro_dirty && !g.intro_in_flight
+                g.rec.summary_published && !g.intro.is_dirty() && !g.intro.is_in_flight()
             };
             if ok {
                 break;
@@ -466,10 +465,16 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
             let all_armed = {
                 let st = alice.inner.lock();
                 let g = st.group(&gid.0).unwrap();
-                !g.epoch_moved_in_flight
-                    && g.epoch_moved_retry_at.is_some()
-                    && st.admitting_retry.get(&(gid.0.clone(), ep)).is_some_and(|r| !r.in_flight && r.next_at > 0)
-                    && st.joining_retry.get(&secret_hash).is_some_and(|r| !r.in_flight && r.next_at > 0)
+                !g.epoch_moved.is_in_flight()
+                    && g.epoch_moved.retry_at().is_some()
+                    && st
+                        .admitting_retry
+                        .get(&(gid.0.clone(), ep))
+                        .is_some_and(|r| !r.is_in_flight() && r.retry_at().is_some())
+                    && st
+                        .joining_retry
+                        .get(&secret_hash)
+                        .is_some_and(|r| !r.is_in_flight() && r.retry_at().is_some())
             };
             if all_armed {
                 break;
@@ -1059,11 +1064,14 @@ async fn f33_terminal_leave_survives_same_step_forget_and_group_tasks_abort() {
     let before = net.carrier.tag_item_count(&ec.keys.tag);
     alice.inner.carrier.dispatch(
         &alice.inner,
-        CarrierOp::UploadTerminal {
-            tag: ec.keys.tag,
-            write_sk: ec.keys.write_sk.clone(),
-            wire: leave_wire,
-            carrier_urls: vec![url],
+        CarrierOp::Upload {
+            upload: Upload {
+                tag: ec.keys.tag,
+                write_sk: ec.keys.write_sk.clone(),
+                wire: leave_wire,
+                carrier_urls: vec![url],
+            },
+            then: UploadCompletion::Terminal,
         },
     );
     alice.inner.carrier.dispatch(&alice.inner, CarrierOp::ForgetGroup(gid.0.clone()));

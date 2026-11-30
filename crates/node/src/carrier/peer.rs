@@ -17,10 +17,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use super::keys::{cursor_epoch_prefix, epoch_key, epoch_prefix, parse_invite_sk_key, summary_key, summary_prefix};
-use super::uplink::CarrierOp;
-use super::{
-    Heard, SUMMARY_DEBOUNCE_JITTER_MS, SUMMARY_DEBOUNCE_MIN_MS, SUMMARY_REACK_COOLDOWN_MS, epoch_seed,
-};
+use super::uplink::{CarrierOp, Upload, UploadCompletion};
+use super::{Heard, OUTBOX_RETRY_BACKOFF_MS, SUMMARY_REACK_COOLDOWN_MS};
 #[cfg(test)]
 use super::{MAX_SUMMARY_AUTHORS, MAX_SUMMARY_BODY, MAX_SUMMARY_RANGES, SIGNED_INTRO};
 use crate::{G, Node, State, now, put};
@@ -195,14 +193,6 @@ impl Drop for SavedInviteSk {
     fn drop(&mut self) {
         self.sk.zeroize();
     }
-}
-
-/// In-memory retry tracking for durable outbox entries (`node/admitting/*` and `node/joining/*`).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct OutboxRetry {
-    pub in_flight: bool,
-    pub step: u32,
-    pub next_at: u64,
 }
 
 /// Computes `other_uncut_sealed(g, me)` and its canonical SHA-256 digest (anti-storm Summary Rule 1).
@@ -399,26 +389,24 @@ impl State {
             return Ok(());
         }
         if !g.rec.summary_published || (epoch, digest) != (g.rec.summary_pub_epoch, g.rec.summary_pub_digest) {
-            g.summary_dirty = true;
-            g.summary_dirty_at.get_or_insert(now);
+            g.summary.mark_dirty(now);
         }
         Ok(())
     }
 
-    /// Anti-storm Rule 2: marks `g.summary_dirty = true` for wipe/eviction re-ack if `other_uncut_sealed` is
+    /// Anti-storm Rule 2: marks `g.summary` dirty for wipe/eviction re-ack if `other_uncut_sealed` is
     /// non-empty and the `300 s` cooldown has passed.
     pub(crate) fn mark_summary_reack(&mut self, gid: &[u8], now: u64) -> Result<()> {
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
         let (other, _) = other_uncut_sealed_digest(g, &me);
         if !other.is_empty() && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
-            g.summary_dirty = true;
-            g.summary_dirty_at.get_or_insert(now);
+            g.summary.mark_dirty(now);
         }
         Ok(())
     }
 
-    /// Marks `g.summary_dirty = true` immediately on a verified `X-Lmk-Store-Epoch` rotation (which is already
+    /// Marks `g.summary` dirty immediately on a verified `X-Lmk-Store-Epoch` rotation (which is already
     /// rate-limited to at most 1 per 10 minutes per URL) whenever `other_uncut_sealed` is non-empty, so a freshly
     /// wiped dropbox receives our current-epoch confirmation without waiting 300 s.
     pub(crate) fn force_summary_reack(&mut self, gid: &[u8], now: u64) -> Result<()> {
@@ -426,46 +414,31 @@ impl State {
         let g = self.group_mut(gid)?;
         let (other, _) = other_uncut_sealed_digest(g, &me);
         if !other.is_empty() {
-            g.summary_dirty = true;
-            g.summary_dirty_at.get_or_insert(now);
+            g.summary.mark_dirty(now);
         }
         Ok(())
     }
 
-    /// Debounced Summary signing & upload: runs ONLY when `g.summary_dirty && !g.summary_in_flight && st.at_head(gid)`
+    /// Debounced Summary signing & upload: runs ONLY when `g.summary` is dirty & idle, `st.at_head(gid)`,
     /// and the debounce / retry backoff window has elapsed. `summary_pub_*` is committed ONLY after `put_multi` succeeds.
     pub(crate) fn maybe_publish_summary(&mut self, gid: &[u8], now: u64) -> Result<()> {
-        let (me, epoch, dirty_at, retry_at, jitter_seed) = {
+        let (me, epoch) = {
             let g = self.group(gid)?;
-            if !g.mls.active() || !g.summary_dirty || g.summary_in_flight || !self.at_head(gid) {
+            if !g.mls.active() || !self.at_head(gid) {
                 return Ok(());
             }
-            (
-                self.me().to_vec(),
-                g.mls.epoch(),
-                g.summary_dirty_at.unwrap_or(now),
-                g.summary_retry_at,
-                g.rec.signed ^ epoch_seed(gid),
-            )
+            let Some(due_at) = g.summary.wake_at(g.rec.signed, gid) else {
+                return Ok(());
+            };
+            if now < due_at {
+                return Ok(());
+            }
+            (self.me().to_vec(), g.mls.epoch())
         };
-        if let Some(at) = retry_at {
-            if now < at {
-                return Ok(());
-            }
-        } else {
-            let debounce = SUMMARY_DEBOUNCE_MIN_MS + (jitter_seed % (SUMMARY_DEBOUNCE_JITTER_MS + 1));
-            if now < dirty_at.saturating_add(debounce) {
-                return Ok(());
-            }
-        }
         let g = self.group(gid)?;
         let (other, digest) = other_uncut_sealed_digest(g, &me);
         if other.is_empty() {
-            let g = self.group_mut(gid)?;
-            g.summary_dirty = false;
-            g.summary_dirty_at = None;
-            g.summary_retry_at = None;
-            g.summary_retry_step = 0;
+            self.group_mut(gid)?.summary.clear_dirty_and_reset();
             return Ok(());
         }
         let held: Vec<Seqs> = g.rec.authors.iter().filter_map(|a| a.seqs(&a.servable)).collect();
@@ -500,23 +473,41 @@ impl State {
         let g = self.group_mut(gid)?;
         g.rec.version = summary.version;
         g.rec.signed = now;
-        g.summary_in_flight = true;
-        g.summary_dirty = false;
-        g.summary_dirty_at = None;
-        g.summary_retry_at = None;
+        g.summary.begin();
         self.save(gid)?;
 
-        self.carrier_out.push(CarrierOp::UploadSummary {
-            gid: gid.to_vec(),
-            epoch,
-            digest,
-            signed_at: now,
-            tag: ec.keys.tag,
-            write_sk: ec.keys.write_sk.clone(),
-            wire,
-            carrier_urls: ec.carrier_urls,
+        self.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: ec.keys.tag,
+                write_sk: ec.keys.write_sk.clone(),
+                wire,
+                carrier_urls: ec.carrier_urls,
+            },
+            then: UploadCompletion::Summary { gid: gid.to_vec(), epoch, digest, signed_at: now },
         });
         Ok(())
+    }
+
+    pub(super) fn finish_summary_upload(
+        &mut self,
+        gid: &[u8],
+        epoch: u64,
+        digest: [u8; 32],
+        signed_at: u64,
+        ok: bool,
+        now_ms: u64,
+    ) {
+        if let Some(g) = self.groups.get_mut(gid) {
+            g.summary.finish(ok, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+            if ok {
+                g.rec.summary_pub_epoch = epoch;
+                g.rec.summary_pub_digest = digest;
+                g.rec.summary_pub_at = signed_at;
+                g.rec.summary_published = true;
+                let _ = self.save(gid);
+                let _ = self.maybe_mark_summary_dirty(gid, now_ms);
+            }
+        }
     }
 
     /// Ingests a `SF_KIND_SUMMARY` payload with pre-deser caps, monotonic pre-verify fast-reject, Ed25519 signature
@@ -691,8 +682,8 @@ impl State {
             if !g.mls.active() {
                 return Ok(());
             }
-            if g.intro_in_flight {
-                g.intro_dirty = true;
+            if g.intro.is_in_flight() {
+                g.intro.mark_dirty();
                 return Ok(());
             }
             g.intros().find(|(intro, _)| intro.member.0 == me).map(|(_, s)| s.clone())
@@ -701,25 +692,30 @@ impl State {
         let ec = self.ensure_epoch_keys(gid)?;
         let inner = serde_json::to_vec(&signed)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_INTRO, &inner)?;
-        let g = self.group_mut(gid)?;
-        g.intro_in_flight = true;
-        g.intro_dirty = false;
-        g.intro_retry_at = None;
-        self.carrier_out.push(CarrierOp::UploadIntro {
-            gid: gid.to_vec(),
-            tag: ec.keys.tag,
-            write_sk: ec.keys.write_sk.clone(),
-            wire,
-            carrier_urls: ec.carrier_urls,
+        self.group_mut(gid)?.intro.begin();
+        self.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: ec.keys.tag,
+                write_sk: ec.keys.write_sk.clone(),
+                wire,
+                carrier_urls: ec.carrier_urls,
+            },
+            then: UploadCompletion::Intro { gid: gid.to_vec() },
         });
         Ok(())
+    }
+
+    pub(super) fn finish_intro_upload(&mut self, gid: &[u8], ok: bool, now_ms: u64) {
+        if let Some(g) = self.groups.get_mut(gid) {
+            g.intro.finish(ok, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+        }
     }
 
     /// Re-seals and enqueues a persisted `g.rec.pending_epoch_moved` onto the ending epoch's snapshotted carrier URLs.
     pub(crate) fn enqueue_pending_epoch_moved(&mut self, gid: &[u8]) -> Result<()> {
         {
             let g = self.group(gid)?;
-            if g.epoch_moved_in_flight {
+            if g.epoch_moved.is_in_flight() {
                 return Ok(());
             }
         }
@@ -730,26 +726,42 @@ impl State {
             // Ending epoch keys were already evicted by a later epoch; clear pending hint.
             let g = self.group_mut(gid)?;
             g.rec.pending_epoch_moved = None;
-            g.epoch_moved_retry_at = None;
-            g.epoch_moved_retry_step = 0;
+            g.epoch_moved.rearm();
             self.save(gid)?;
             return Ok(());
         };
         let moved = EpochMoved { epoch: ending_epoch + 1, head };
         let inner = serde_json::to_vec(&moved)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_EPOCH_MOVED, &inner)?;
-        let g = self.group_mut(gid)?;
-        g.epoch_moved_in_flight = true;
-        g.epoch_moved_retry_at = None;
-        self.carrier_out.push(CarrierOp::UploadEpochMoved {
-            gid: gid.to_vec(),
-            ending_epoch,
-            tag: ec.keys.tag,
-            write_sk: ec.keys.write_sk.clone(),
-            wire,
-            carrier_urls: ec.carrier_urls,
+        self.group_mut(gid)?.epoch_moved.begin();
+        self.carrier_out.push(CarrierOp::Upload {
+            upload: Upload {
+                tag: ec.keys.tag,
+                write_sk: ec.keys.write_sk.clone(),
+                wire,
+                carrier_urls: ec.carrier_urls,
+            },
+            then: UploadCompletion::EpochMoved { gid: gid.to_vec(), ending_epoch },
         });
         Ok(())
+    }
+
+    pub(super) fn finish_epoch_moved_upload(&mut self, gid: &[u8], ending_epoch: u64, ok: bool, now_ms: u64) {
+        if let Some(g) = self.groups.get_mut(gid) {
+            if ok {
+                if g.rec.pending_epoch_moved.as_ref().is_some_and(|(ep, _)| *ep == ending_epoch) {
+                    g.rec.pending_epoch_moved = None;
+                    g.epoch_moved.finish(true, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+                    let _ = self.save(gid);
+                } else {
+                    g.epoch_moved.clear_in_flight();
+                }
+            } else if g.rec.pending_epoch_moved.is_some() {
+                g.epoch_moved.finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+            } else {
+                g.epoch_moved.clear_in_flight();
+            }
+        }
     }
 
     /// Prunes a removed member's summary, intro, and passive `last_seen`.

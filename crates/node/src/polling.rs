@@ -9,8 +9,7 @@ use lmk_proto::group::Service;
 use tokio::time::{sleep, timeout};
 
 use crate::carrier::{
-    CarrierOp, HEADS_OFFLINE_MS, HEADS_WATCHING_MS, REUPLOAD_BACKOFF_MS, SUMMARY_DEBOUNCE_JITTER_MS,
-    SUMMARY_DEBOUNCE_MIN_MS, epoch_seed, jitter_ms, jitter_pct,
+    CarrierOp, HEADS_OFFLINE_MS, HEADS_WATCHING_MS, REUPLOAD_BACKOFF_MS, epoch_seed, jitter_pct,
 };
 use crate::held::HOLD_OFF;
 use crate::{Inner, State, now};
@@ -36,23 +35,16 @@ impl State {
         };
         for (gid, g) in self.groups.iter().filter(|(_, g)| g.mls.active()) {
             let at_head = self.at_head(gid);
-            if g.summary_dirty && !g.summary_in_flight && at_head {
-                if let Some(at) = g.summary_retry_at {
-                    bump(at);
-                } else {
-                    let dirty_at = g.summary_dirty_at.unwrap_or(now);
-                    let debounce =
-                        SUMMARY_DEBOUNCE_MIN_MS + ((g.rec.signed ^ epoch_seed(gid)) % (SUMMARY_DEBOUNCE_JITTER_MS + 1));
-                    bump(dirty_at.saturating_add(debounce));
-                }
+            if at_head && let Some(at) = g.summary.wake_at(g.rec.signed, gid) {
+                bump(at);
             }
-            if g.intro_dirty && !g.intro_in_flight && at_head {
-                bump(g.intro_retry_at.unwrap_or(now));
+            if at_head && let Some(at) = g.intro.wake_at(now) {
+                bump(at);
             }
-            if g.rec.pending_epoch_moved.is_some() && !g.epoch_moved_in_flight {
-                bump(g.epoch_moved_retry_at.unwrap_or(now));
+            if g.rec.pending_epoch_moved.is_some() && let Some(at) = g.epoch_moved.wake_at(now) {
+                bump(at);
             }
-            if at_head && g.active_healthy_servers > 0 && let Some(at) = g.next_reupload_at {
+            if at_head && g.active_healthy_servers > 0 && let Some(at) = g.reupload.next_at() {
                 bump(at);
             }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
@@ -64,13 +56,13 @@ impl State {
             }
         }
         for r in self.admitting_retry.values() {
-            if !r.in_flight {
-                bump(r.next_at);
+            if let Some(at) = r.wake_at_or_zero() {
+                bump(at);
             }
         }
         for r in self.joining_retry.values() {
-            if !r.in_flight {
-                bump(r.next_at);
+            if let Some(at) = r.wake_at_or_zero() {
+                bump(at);
             }
         }
         for pending in self.pending_joins.values() {
@@ -135,10 +127,8 @@ impl Inner {
         let (waiting, has_unopened, retry_intro, retry_epoch_moved) = (
             g.evict.is_waiting(),
             !g.unopened_meta.is_empty(),
-            g.intro_dirty && !g.intro_in_flight && g.intro_retry_at.is_none_or(|at| now_ms >= at),
-            g.rec.pending_epoch_moved.is_some()
-                && !g.epoch_moved_in_flight
-                && g.epoch_moved_retry_at.is_none_or(|at| now_ms >= at),
+            g.intro.is_due(now_ms),
+            g.rec.pending_epoch_moved.is_some() && g.epoch_moved.is_due(now_ms),
         );
 
         // 1. Debounced Summary upload (suppressed while !at_head).
@@ -173,27 +163,23 @@ impl Inner {
         if st.at_head(gid) {
             let has_unheld = st.has_unheld(gid)?;
             if !has_unheld {
-                let g = st.group_mut(gid)?;
-                g.next_reupload_at = None;
-                g.reupload_step = 0;
+                st.group_mut(gid)?.reupload.reset();
             } else {
-                let (next_at, step, healthy) = {
+                let (next_at, healthy) = {
                     let g = st.group(gid)?;
-                    (g.next_reupload_at, g.reupload_step, g.active_healthy_servers)
+                    (g.reupload.next_at(), g.active_healthy_servers)
                 };
                 match next_at {
                     None => {
-                        let g = st.group_mut(gid)?;
-                        g.reupload_step = 0;
-                        g.next_reupload_at = Some(now_ms + jitter_ms(REUPLOAD_BACKOFF_MS[0], now_ms ^ epoch_seed(gid)));
+                        st.group_mut(gid)?
+                            .reupload
+                            .arm_first_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
                     }
                     Some(at) if now_ms >= at && healthy > 0 => {
                         st.enqueue_unheld_uploads(gid)?;
-                        let next_step = (step + 1).min((REUPLOAD_BACKOFF_MS.len() - 1) as u32);
-                        let g = st.group_mut(gid)?;
-                        g.reupload_step = next_step;
-                        g.next_reupload_at =
-                            Some(now_ms + jitter_ms(REUPLOAD_BACKOFF_MS[next_step as usize], now_ms ^ epoch_seed(gid)));
+                        st.group_mut(gid)?
+                            .reupload
+                            .advance_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
                     }
                     _ => {}
                 }
