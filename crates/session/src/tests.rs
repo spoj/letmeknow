@@ -2608,6 +2608,87 @@ fn forget_persists_pending_cleanup_and_retries_on_open_and_tick() {
 }
 
 #[test]
+fn publish_persists_pending_forget_before_dropping_from_groups_json() {
+    local(async {
+        let world = world("publish-pending-forget").await;
+        let (mut alice, _bob, active_group) = pair(&world).await;
+        alice.stop().await;
+
+        let config = Config { detached: true, ..world.config("alice", "alice") };
+        let dir = config.dir.clone();
+        let db = crate::store::open(&dir.join("session.db")).unwrap();
+
+        let gone = lmk_proto::Bytes(vec![0x33; 16]);
+        let gone_b64 = serde_json::to_value(&gone).unwrap().as_str().unwrap().to_owned();
+        let secret = "publish-pending-forget-secret";
+        let now_iso = crate::short::iso(lmk_proto::clock::now());
+        let line = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": secret }).to_string();
+        let att_dir = dir.join("attachments").join(hex::encode(&gone.0));
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let att_file = att_dir.join("secret.txt");
+        std::fs::write(&att_file, secret).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)",
+            rusqlite::params![&gone.0[..], &gone.0[..], lmk_proto::clock::now(), att_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO held (line) VALUES (?)", [&line]).unwrap();
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl")).unwrap();
+        std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes()).unwrap();
+        drop(log);
+
+        // Put `gone` into groups.json while node.groups() only has `active_group`, simulating a departed group.
+        let baseline = vec![active_group.clone(), gone_b64.clone()];
+        std::fs::write(dir.join("groups.json"), serde_json::to_string(&baseline).unwrap()).unwrap();
+
+        let read_groups_json = || -> Vec<String> {
+            serde_json::from_slice(&std::fs::read(dir.join("groups.json")).unwrap()).unwrap()
+        };
+
+        // Case 1: If inserting into pending_forget fails, publish() must preserve `gone` in groups.json / baseline.
+        db.execute_batch("CREATE TRIGGER fail_pending_insert BEFORE INSERT ON pending_forget BEGIN SELECT RAISE(FAIL, 'db readonly'); END")
+            .unwrap();
+        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
+        session.publish();
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 0, "trigger blocked pending_forget insert");
+        assert!(read_groups_json().contains(&gone_b64), "departed group must stay in groups.json when pending_forget insert fails");
+        assert!(att_dir.exists(), "local artifacts were not cleaned up yet");
+        session.shutdown().await;
+        drop(session);
+
+        // Case 2: Once pending_forget insert succeeds (even if prune fails), pending_forget is persisted before groups.json drops `gone`.
+        db.execute_batch("DROP TRIGGER fail_pending_insert").unwrap();
+        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END")
+            .unwrap();
+        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
+        session.publish();
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 1, "pending_forget must be persisted before dropping from groups.json");
+        assert_eq!(read_groups_json(), vec![active_group.clone()], "groups.json drops departed group once pending_forget is durable");
+        assert!(att_dir.exists(), "prune failure left attachment dir for retry");
+        session.shutdown().await;
+        drop(session);
+
+        // Case 3: Restart completes cleanup from pending_forget even though `gone` is no longer in groups.json.
+        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
+        let (session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 0, "Session::open must finish and clear pending_forget");
+        assert!(!att_dir.exists(), "attachment dir must be removed on restart");
+        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret));
+        assert_eq!(read_groups_json(), vec![active_group]);
+        session.shutdown().await;
+    });
+}
+
+#[test]
 fn prune_streams_log_and_batches_held_rows_over_500() {
     local(async {
         let world = world("prune-stream-batch").await;

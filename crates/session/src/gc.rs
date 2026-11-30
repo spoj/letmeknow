@@ -97,11 +97,42 @@ struct CandidateEvidence {
     actual_groups: Vec<String>,
 }
 
+/// Restores a file's modification time on drop unless disarmed.
+struct MtimeGuard {
+    path: PathBuf,
+    mtime: SystemTime,
+    armed: bool,
+}
+
+impl MtimeGuard {
+    fn new(path: PathBuf, mtime: SystemTime) -> Self {
+        Self { path, mtime, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        self.armed = false;
+        std::fs::File::options().write(true).open(&self.path)?.set_modified(self.mtime)
+    }
+}
+
+impl Drop for MtimeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::File::options().write(true).open(&self.path).and_then(|file| file.set_modified(self.mtime));
+        }
+    }
+}
+
 /// Owns the exclusive lock on a stopped-session candidate together with its post-lock evidence.
 struct LockedCandidate {
+    // Declared before `lock` so non-rename drops restore `session.lock` mtime before releasing the lock.
+    lock_mtime: Option<MtimeGuard>,
     lock: SessionLock,
     dir: PathBuf,
-    created_lock: bool,
     evidence: CandidateEvidence,
 }
 
@@ -117,20 +148,16 @@ impl LockedCandidate {
         let Some(actual_ran) = last_ran_excluding(&dir, created_lock.then_some("session.lock")) else {
             return Ok(None);
         };
-        let restore_lock = |lock: &SessionLock| {
-            if created_lock {
-                let _ = lock.set_modified(actual_ran);
-            }
-        };
+        let lock_mtime = created_lock.then(|| MtimeGuard::new(dir.join("session.lock"), actual_ran));
         let groups_meta = read_json_list(&dir.join("groups.json"));
         let subgroups_meta = read_json_list(&dir.join("subgroups.json"));
         if matches!(groups_meta, MetadataRead::Invalid) || matches!(subgroups_meta, MetadataRead::Invalid) {
-            restore_lock(&lock);
             return Ok(None);
         }
         let db_path = dir.join("session.db");
         let actual_groups: Vec<String> = if db_path.exists() {
-            let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok());
+            let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()).unwrap_or(actual_ran);
+            let mut db_guard = MtimeGuard::new(db_path.clone(), db_mtime);
             // Reading recovers a WAL that a killed session left into its database: it did not run for that.
             let groups = {
                 let provider = SqliteProvider::open(&db_path)?;
@@ -139,18 +166,17 @@ impl LockedCandidate {
                     .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
                     .collect()
             };
-            std::fs::File::options().write(true).open(&db_path)?.set_modified(db_mtime.unwrap_or(actual_ran))?;
+            db_guard.restore()?;
             groups
         } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
             Vec::new()
         } else {
-            restore_lock(&lock);
             return Ok(None);
         };
         Ok(Some(Self {
+            lock_mtime,
             lock,
             dir,
-            created_lock,
             evidence: CandidateEvidence {
                 name: name.to_owned(),
                 actual_ran,
@@ -165,16 +191,16 @@ impl LockedCandidate {
         &self.evidence
     }
 
-    fn restore_lock_mtime(&self) {
-        if self.created_lock {
-            let _ = self.lock.set_modified(self.evidence.actual_ran);
-        }
-    }
-
     /// Consumes the locked candidate and renames its directory aside using platform-correct lock
     /// ordering.
-    fn rename_aside(self, dest: &Path) -> Result<()> {
-        self.lock.rename_dir(&self.dir, dest)
+    fn rename_aside(mut self, dest: &Path) -> Result<()> {
+        let result = self.lock.rename_dir(&self.dir, dest);
+        if result.is_ok()
+            && let Some(guard) = &mut self.lock_mtime
+        {
+            guard.disarm();
+        }
+        result
     }
 }
 
@@ -253,7 +279,6 @@ fn mark_aside(sessions: &Path, own: &Path, warnings: &mut Vec<String>) -> Result
             // Rescan per candidate so a session renamed aside earlier stops counting as cover.
             let (newest_other_ran, covering_others) = scan_other_sessions(sessions, own, Some(name))?;
             if !is_eligible(candidate.evidence(), newest_other_ran, &covering_others) {
-                candidate.restore_lock_mtime();
                 return Ok(());
             }
             candidate.rename_aside(&sessions.join(format!(".gone-{name}")))
@@ -431,5 +456,110 @@ mod tests {
         // Invalid subgroups.json => ineligible even when top-level group is covered.
         let invalid_sub = candidate("a", BASE, present(&["g1"]), MetadataRead::Invalid, &["g1"]);
         assert!(!is_eligible(&invalid_sub, newest, &[other("b", BASE + 1, &["g1"])]));
+    }
+
+    #[test]
+    fn mtime_guard_restores_on_drop_and_skips_when_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "data").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(10 * DAY);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(past).unwrap();
+
+        // Armed guard restores mtime on drop.
+        {
+            let _guard = MtimeGuard::new(path.clone(), past);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now()).unwrap();
+        }
+        let restored = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let delta = restored.duration_since(past).or_else(|_| past.duration_since(restored)).unwrap();
+        assert!(delta < Duration::from_secs(2), "armed guard must restore mtime on drop (delta={delta:?})");
+
+        // Disarmed guard leaves the updated mtime intact.
+        let recent = SystemTime::now();
+        {
+            let mut guard = MtimeGuard::new(path.clone(), past);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(recent).unwrap();
+            guard.disarm();
+        }
+        let kept = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(kept > past + Duration::from_secs(9 * DAY), "disarmed guard must not rewind mtime");
+    }
+
+    #[tokio::test]
+    async fn delete_stopped_preserves_mtime_when_probe_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * DAY);
+        let set_all_mtimes = |dir: &Path, time: SystemTime| {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(time).unwrap();
+            }
+        };
+
+        // Case 1: no pre-existing session.lock and corrupt (non-SQLite) session.db; SqliteProvider::open fails.
+        let corrupt_db = sessions.join("corrupt-db");
+        std::fs::create_dir_all(&corrupt_db).unwrap();
+        std::fs::write(corrupt_db.join("groups.json"), "[]").unwrap();
+        std::fs::write(corrupt_db.join("session.db"), b"not a sqlite database").unwrap();
+        set_all_mtimes(&corrupt_db, ten_days_ago);
+
+        // Case 2: no pre-existing session.lock and valid SQLite session.db with corrupt node/groups;
+        // SqliteProvider::open succeeds (recovering/touching session.db), then lmk_node::groups fails.
+        let corrupt_groups_db = sessions.join("corrupt-groups-db");
+        std::fs::create_dir_all(&corrupt_groups_db).unwrap();
+        {
+            let provider = SqliteProvider::open(&corrupt_groups_db.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"{corrupt-json").unwrap();
+        }
+        std::fs::write(corrupt_groups_db.join("groups.json"), "[]").unwrap();
+        set_all_mtimes(&corrupt_groups_db, ten_days_ago);
+
+        // Case 3 (Unix): unreadable session.db with no pre-existing session.lock.
+        #[cfg(unix)]
+        let unreadable_db = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = sessions.join("unreadable-db");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("groups.json"), "[]").unwrap();
+            std::fs::write(dir.join("session.db"), b"placeholder").unwrap();
+            set_all_mtimes(&dir, ten_days_ago);
+            std::fs::set_permissions(dir.join("session.db"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            dir
+        };
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.iter().any(|w| w.contains("corrupt-db")), "expected warning for corrupt-db: {warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("corrupt-groups-db")),
+            "expected warning for corrupt-groups-db: {warnings:?}"
+        );
+
+        let assert_still_old = |label: &str, dir: &Path| {
+            assert!(dir.exists(), "{label} must remain on disk");
+            let ran = last_ran(dir).expect("last_ran should be readable");
+            let delta = ran.duration_since(ten_days_ago).or_else(|_| ten_days_ago.duration_since(ran)).unwrap();
+            assert!(delta < Duration::from_secs(2), "{label} last_ran must stay ~10 days old (delta={delta:?})");
+        };
+
+        assert!(corrupt_db.join("session.lock").exists());
+        assert_still_old("corrupt-db", &corrupt_db);
+        assert!(corrupt_groups_db.join("session.lock").exists());
+        assert_still_old("corrupt-groups-db", &corrupt_groups_db);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_path = unreadable_db.join("session.db");
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+            let is_root = std::env::var("USER").as_deref() == Ok("root");
+            if !is_root {
+                assert_still_old("unreadable-db", &unreadable_db);
+            }
+        }
     }
 }

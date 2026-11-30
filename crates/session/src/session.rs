@@ -199,25 +199,42 @@ impl Session {
     /// Lets go of the groups this session is no longer in, removed or left, hands its node the machine's leaves once it is
     /// in a group it was not, and writes its groups, by id, to `groups.json` in its directory, for `sessions`, when they
     /// changed.
-    fn publish(&mut self) {
+    pub(crate) fn publish(&mut self) {
         let groups = self.node.groups();
         if groups == self.groups {
             return;
         }
         let joined = groups.iter().any(|gid| !self.groups.contains(gid));
-        let gone: Vec<Bytes> = std::mem::replace(&mut self.groups, groups).into_iter().filter(|gid| !self.groups.contains(gid)).collect();
+        let gone: Vec<Bytes> = self.groups.iter().filter(|gid| !groups.contains(gid)).cloned().collect();
+        let mut recorded_gone = Vec::new();
+        let mut kept_gone = Vec::new();
         for gid in gone {
+            match self.record_pending_forget(&gid) {
+                Ok(()) => recorded_gone.push(gid),
+                Err(error) => {
+                    self.warn(format!("letting go of a group: {error:#}"));
+                    kept_gone.push(gid);
+                }
+            }
+        }
+        let mut next_groups = groups.clone();
+        next_groups.extend(kept_gone);
+        let baseline_changed = next_groups != self.groups;
+        self.groups = next_groups;
+        for gid in recorded_gone {
             if let Err(error) = self.forget(&gid) {
                 self.warn(format!("letting go of a group: {error:#}"));
             }
         }
         if joined {
-            for gid in &self.groups {
+            for gid in &groups {
                 let _ = self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0]);
             }
             self.deliver();
         }
-        self.write_groups();
+        if baseline_changed {
+            self.write_groups();
+        }
     }
 
     /// Hands the node the machine's leaves (`crate::keep_leave`), and deletes those of its groups that name a membership
@@ -782,6 +799,12 @@ impl Session {
         Ok(())
     }
 
+    /// Persists a `pending_forget` record for a departed group before local cleanup or advancing `groups.json`.
+    fn record_pending_forget(&self, gid: &Bytes) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&gid.0])?;
+        Ok(())
+    }
+
     /// Clears what the session kept of a group it is no longer in, its lines in the log too.
     ///
     /// Persists a `pending_forget` record before deleting anything so partial failures (e.g. full disk during `prune`)
@@ -791,7 +814,7 @@ impl Session {
             self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
             return Ok(());
         }
-        self.db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&gid.0])?;
+        self.record_pending_forget(gid)?;
         let group = json!(gid);
         self.out.retain(|(item, _)| item["group"] != group || item["type"] == "removed");
         self.complete_forget(gid)
