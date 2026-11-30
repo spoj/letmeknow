@@ -75,7 +75,6 @@ impl SessionLock {
     }
 
     /// Sets `session.lock`'s modification time to `time`.
-    #[cfg(test)]
     pub(crate) fn set_modified(&self, time: SystemTime) -> std::io::Result<()> {
         self.file.set_modified(time)
     }

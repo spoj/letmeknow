@@ -520,7 +520,13 @@ impl State {
         let key = admitting_key(gid, epoch);
         if ok {
             if self.provider.get(&key).ok().flatten().is_some() {
-                let _ = self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch });
+                if let Err(err) = self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch }) {
+                    tracing::warn!("deleting completed admission row failed: {err:#}");
+                    self.admitting_retry
+                        .entry(retry_key)
+                        .or_default()
+                        .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+                }
             } else {
                 self.admitting_retry.remove(&retry_key);
             }

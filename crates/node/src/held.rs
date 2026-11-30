@@ -386,9 +386,10 @@ impl State {
 
     /// Drops a persisted unopened ciphertext from SQLite without returning it.
     pub(crate) fn drop_unopened(&mut self, gid: &[u8], claim: &(Bytes, u64, u64)) -> Result<()> {
-        if self.group_mut(gid)?.unopened_meta.remove(claim).is_some() {
+        if self.group(gid)?.unopened_meta.contains_key(claim) {
             let key = unopened_key(gid, &claim.0.0, claim.1, claim.2);
             self.provider.delete(&key)?;
+            self.group_mut(gid)?.unopened_meta.remove(claim);
             self.scrub = true;
         }
         Ok(())

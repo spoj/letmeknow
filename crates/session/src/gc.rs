@@ -192,15 +192,14 @@ impl LockedCandidate {
     }
 
     /// Consumes the locked candidate and renames its directory aside using platform-correct lock
-    /// ordering.
+    /// ordering. Restores any GC-created lock's mtime through the held handle *before* releasing
+    /// the lock so a failed rename can never overwrite a newly started session's heartbeat.
     fn rename_aside(mut self, dest: &Path) -> Result<()> {
-        let result = self.lock.rename_dir(&self.dir, dest);
-        if result.is_ok()
-            && let Some(guard) = &mut self.lock_mtime
-        {
+        if let Some(mut guard) = self.lock_mtime.take() {
+            let _ = self.lock.set_modified(guard.mtime);
             guard.disarm();
         }
-        result
+        self.lock.rename_dir(&self.dir, dest)
     }
 }
 

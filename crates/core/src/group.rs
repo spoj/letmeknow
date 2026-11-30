@@ -700,12 +700,19 @@ impl Group {
             Ok(group)
         })();
         match result {
-            Ok(group) => {
-                sp.release()?;
-                Ok(group)
-            }
+            Ok(group) => match sp.release() {
+                Ok(()) => Ok(group),
+                Err(ReleaseError::RolledBack { release }) => Err(release),
+                Err(ReleaseError::RollbackFailed { release, rollback }) => {
+                    eprintln!("letmeknow: fatal: joining group savepoint release failed ({release:#}) and rollback failed ({rollback:#})");
+                    std::process::abort();
+                }
+            },
             Err(err) => {
-                sp.rollback()?;
+                if let Err(rollback) = sp.rollback() {
+                    eprintln!("letmeknow: fatal: joining group savepoint rollback failed ({rollback:#}) after {err:#}");
+                    std::process::abort();
+                }
                 Err(err)
             }
         }
@@ -885,25 +892,41 @@ impl Group {
         let aad = self.mls.aad().to_vec();
         let sp = provider.begin_savepoint()?;
         let result = f(self);
-        if keep(&result) {
-            match sp.release() {
-                Ok(()) => return result,
+        let reload_or_abort = |this: &mut Self, why: &str| {
+            let id = this.mls.group_id().clone();
+            match MlsGroup::load(provider.storage(), &id)
+                .map_err(anyhow::Error::from)
+                .and_then(|opt| opt.context("the group is gone from storage"))
+            {
+                Ok(mls) => {
+                    this.mls = mls;
+                    this.mls.set_aad(aad);
+                    this.state = state;
+                }
                 Err(err) => {
-                    if matches!(err, ReleaseError::RolledBack { .. }) {
-                        let id = self.mls.group_id().clone();
-                        self.mls = MlsGroup::load(provider.storage(), &id)?.context("the group is gone from storage")?;
-                        self.mls.set_aad(aad);
-                        self.state = state;
-                    }
-                    return Err(err.into());
+                    eprintln!("letmeknow: fatal: {why}: reloading MLS group failed: {err:#}");
+                    std::process::abort();
                 }
             }
+        };
+        if keep(&result) {
+            return match sp.release() {
+                Ok(()) => result,
+                Err(ReleaseError::RolledBack { release }) => {
+                    reload_or_abort(self, "after savepoint release rollback");
+                    Err(release)
+                }
+                Err(ReleaseError::RollbackFailed { release, rollback }) => {
+                    eprintln!("letmeknow: fatal: savepoint release failed ({release:#}) and rollback failed ({rollback:#})");
+                    std::process::abort();
+                }
+            };
         }
-        sp.rollback()?;
-        let id = self.mls.group_id().clone();
-        self.mls = MlsGroup::load(provider.storage(), &id)?.context("the group is gone from storage")?;
-        self.mls.set_aad(aad);
-        self.state = state;
+        if let Err(rollback) = sp.rollback() {
+            eprintln!("letmeknow: fatal: rolling back guarded MLS operation failed: {rollback:#}");
+            std::process::abort();
+        }
+        reload_or_abort(self, "after guarded MLS rollback");
         result
     }
 

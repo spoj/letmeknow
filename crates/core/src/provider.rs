@@ -145,31 +145,47 @@ impl SqliteProvider {
 
     /// Begins a nested SQLite savepoint guarded by an RAII [`Savepoint`] handle.
     pub fn begin_savepoint(&self) -> Result<Savepoint<'_>> {
-        self.savepoint()?;
-        Ok(Savepoint { provider: self, active: true })
+        let depth = self.savepoint()?;
+        Ok(Savepoint { provider: self, depth, active: true })
     }
 
     /// A point within the step to roll back to; savepoints nest.
-    fn savepoint(&self) -> Result<()> {
+    fn savepoint(&self) -> Result<u32> {
         let next = self.savepoints.get().checked_add(1).context("savepoint nesting overflow")?;
         self.db.execute_batch(&format!("SAVEPOINT s{next}"))?;
         self.savepoints.set(next);
-        Ok(())
+        Ok(next)
     }
 
     /// Undoes every write since the innermost savepoint, and drops it.
+    #[cfg(test)]
     fn rollback_to(&self) -> Result<()> {
         let n = self.savepoints.get();
-        let next = n.checked_sub(1).context("no active savepoint to roll back")?;
+        anyhow::ensure!(n > 0, "no active savepoint to roll back");
+        self.rollback_to_depth(n)
+    }
+
+    fn rollback_to_depth(&self, expected: u32) -> Result<()> {
+        let n = self.savepoints.get();
+        anyhow::ensure!(n == expected && n > 0, "savepoint rollback out of LIFO order (expected depth {expected}, current {n})");
+        let next = n - 1;
         self.db.execute_batch(&format!("ROLLBACK TO s{n}; RELEASE s{n}"))?;
         self.savepoints.set(next);
         Ok(())
     }
 
     /// Drops the innermost savepoint, keeping what was written since.
+    #[cfg(test)]
     fn release(&self) -> Result<()> {
         let n = self.savepoints.get();
-        let next = n.checked_sub(1).context("no active savepoint to release")?;
+        anyhow::ensure!(n > 0, "no active savepoint to release");
+        self.release_depth(n)
+    }
+
+    fn release_depth(&self, expected: u32) -> Result<()> {
+        let n = self.savepoints.get();
+        anyhow::ensure!(n == expected && n > 0, "savepoint release out of LIFO order (expected depth {expected}, current {n})");
+        let next = n - 1;
         self.db.execute_batch(&format!("RELEASE s{n}"))?;
         self.savepoints.set(next);
         Ok(())
@@ -255,22 +271,25 @@ impl std::error::Error for ReleaseError {}
 #[must_use = "a savepoint rolls back immediately if dropped without calling release() or rollback()"]
 pub struct Savepoint<'a> {
     provider: &'a SqliteProvider,
+    depth: u32,
     active: bool,
 }
 
 impl Savepoint<'_> {
     /// Releases the savepoint, keeping its writes in the enclosing transaction.
     ///
+    /// Enforces LIFO nesting against the savepoint's creation depth before issuing SQL.
     /// On SQLite `RELEASE` failure, immediately rolls back the savepoint so no half-applied writes remain.
     pub fn release(mut self) -> std::result::Result<(), ReleaseError> {
-        match self.provider.release() {
+        let depth = self.depth;
+        match self.provider.release_depth(depth) {
             Ok(()) => {
                 self.active = false;
                 Ok(())
             }
             Err(release) => {
                 self.active = false;
-                match self.provider.rollback_to() {
+                match self.provider.rollback_to_depth(depth) {
                     Ok(()) => Err(ReleaseError::RolledBack { release }),
                     Err(rollback) => Err(ReleaseError::RollbackFailed { release, rollback }),
                 }
@@ -278,10 +297,10 @@ impl Savepoint<'_> {
         }
     }
 
-    /// Explicitly rolls back every write since the savepoint and drops it.
+    /// Explicitly rolls back every write since the savepoint and drops it, enforcing LIFO depth order.
     pub fn rollback(mut self) -> Result<()> {
         self.active = false;
-        self.provider.rollback_to()
+        self.provider.rollback_to_depth(self.depth)
     }
 }
 
@@ -289,7 +308,13 @@ impl Drop for Savepoint<'_> {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            let _ = self.provider.rollback_to();
+            if let Err(err) = self.provider.rollback_to_depth(self.depth) {
+                if std::thread::panicking() {
+                    return;
+                }
+                eprintln!("letmeknow: fatal: rolling back dropped savepoint s{} failed: {err:#}", self.depth);
+                std::process::abort();
+            }
         }
     }
 }
@@ -511,5 +536,25 @@ mod tests {
             "expected RollbackFailed when savepoint was externally invalidated, got: {err:?}"
         );
         assert_eq!(provider.savepoints.get(), 1);
+    }
+
+    #[test]
+    fn savepoint_guard_enforces_lifo_nesting_order() {
+        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+        let outer = provider.begin_savepoint().unwrap();
+        provider.put(b"outer", b"1").unwrap();
+        let inner = provider.begin_savepoint().unwrap();
+        provider.put(b"inner", b"2").unwrap();
+        // Attempting to roll back `outer` while `inner` is still active must fail without touching `inner`.
+        assert!(outer.rollback().is_err());
+        assert_eq!(provider.savepoints.get(), 2);
+        // Inner can still roll back cleanly, followed by rolling back the remaining outer savepoint.
+        inner.rollback().unwrap();
+        assert_eq!(provider.savepoints.get(), 1);
+        assert_eq!(provider.get(b"inner").unwrap(), None);
+        assert_eq!(provider.get(b"outer").unwrap(), Some(b"1".to_vec()));
+        provider.rollback_to().unwrap();
+        assert_eq!(provider.savepoints.get(), 0);
+        assert_eq!(provider.get(b"outer").unwrap(), None);
     }
 }

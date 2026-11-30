@@ -1502,14 +1502,24 @@ async fn l1_empty_page_never_persists_durable_cursor_and_expired_tag_does_not_sp
     );
     assert_eq!(eph.ephemeral_for(&ec.keys.tag), Some(500_000));
 
-    // 3. Live watcher with an evicted/expired tag (`head_seq = 2`, `items = []`) must NOT spin pulls
-    //    and must keep durable SQLite cursor at 0 until a real item arrives at seq 3.
+    // 3. Live watcher with an evicted/expired tag (`items = []`) must NOT spin pulls
+    //    and must keep durable SQLite cursor at 0 until a real post-eviction item arrives.
     put(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &0u64).unwrap();
+    // Clear any initial Intro Alice may have uploaded before `stop_node_tasks`, then seed 2 items and evict them.
+    let _ = fault.inner.evict_tag(&ec.keys.tag);
     let dummy1 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"old1").unwrap();
     let dummy2 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"old2").unwrap();
     fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, dummy1).await.unwrap();
     fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, dummy2).await.unwrap();
     assert_eq!(fault.inner.evict_tag(&ec.keys.tag), 2);
+    let evicted_head = fault
+        .inner
+        .pull(&ec.keys.tag, &Cursor::default(), 1)
+        .await
+        .unwrap()
+        .next_cursor
+        .as_u64()
+        .unwrap();
 
     fault.pull_count.store(0, Ordering::SeqCst);
     alice.inner.carrier.sync_subscriptions(&alice.inner);
@@ -1525,20 +1535,20 @@ async fn l1_empty_page_never_persists_durable_cursor_and_expired_tag_does_not_sp
         "durable SQLite cursor must stay 0 across empty evicted-tag pull"
     );
 
-    // Now upload a real item at seq 3 -> watcher wakes, pulls it, and persists durable cursor >= 3!
+    // Now upload a real item after `evicted_head` -> watcher wakes, pulls it, and persists durable cursor!
     let real3 = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"new3").unwrap();
     fault.inner.put(&ec.keys.tag, &ec.keys.write_sk, real3).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let c = get::<u64>(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap().unwrap_or(0);
-            if c >= 3 {
+            if c > evicted_head {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("real post-eviction item at seq 3 must advance durable SQLite cursor");
+    .expect("real post-eviction item must advance durable SQLite cursor");
 
     alice.shutdown().await.unwrap();
 }
