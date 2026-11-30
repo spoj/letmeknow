@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use lmk_carrier::CarrierError;
 
 use super::store_epoch::{ResetInFlight, StoreEpochGen};
-use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_RESET_COOLDOWN_MS, epoch_seed, jitter_ms};
+use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_RESET_COOLDOWN_MS, jitter_ms, url_seed};
 use crate::now;
 
 #[derive(Clone, Debug)]
@@ -255,7 +255,7 @@ impl ServerRegistry {
                 Breaker::Closed { failures } => {
                     let next_f = failures + 1;
                     if next_f >= CB_FAILURE_THRESHOLD {
-                        let backoff = jitter_ms(CB_BACKOFF_MS[0], now_ms ^ epoch_seed(url.as_bytes()));
+                        let backoff = jitter_ms(CB_BACKOFF_MS[0], now_ms ^ url_seed(url));
                         st.breaker = Breaker::Open { trips: 1, probe_at: now_ms.saturating_add(backoff) };
                         transitioned_open = true;
                     } else {
@@ -268,7 +268,7 @@ impl ServerRegistry {
                 Breaker::HalfOpen { trips, .. } | Breaker::Open { trips, .. } => {
                     let next_trips = trips.saturating_add(1);
                     let idx = (next_trips.saturating_sub(1) as usize).min(CB_BACKOFF_MS.len() - 1);
-                    let backoff = jitter_ms(CB_BACKOFF_MS[idx], now_ms ^ epoch_seed(url.as_bytes()));
+                    let backoff = jitter_ms(CB_BACKOFF_MS[idx], now_ms ^ url_seed(url));
                     st.breaker = Breaker::Open { trips: next_trips, probe_at: now_ms.saturating_add(backoff) };
                     transitioned_open = true;
                 }
@@ -318,5 +318,30 @@ impl ServerRegistry {
     #[cfg(test)]
     pub(super) fn clear_rate_limit_for_test(&self, url: &str) {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().rate_limited_until = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_https_urls_produce_distinct_breaker_jitter_seeds() {
+        let u1 = "https://carrier-one.example";
+        let u2 = "https://carrier-two.example";
+        assert_ne!(url_seed(u1), url_seed(u2));
+
+        let reg = ServerRegistry::default();
+        let now_ms = 1_700_000_000_000;
+        let err = CarrierError::Transport("boom".into());
+        for _ in 0..CB_FAILURE_THRESHOLD {
+            reg.record_error(u1, &err, now_ms);
+            reg.record_error(u2, &err, now_ms);
+        }
+        assert_ne!(
+            reg.next_open_wait(u1, now_ms),
+            reg.next_open_wait(u2, now_ms),
+            "distinct https:// carrier URLs must receive decorrelated Open backoff jitter"
+        );
     }
 }
