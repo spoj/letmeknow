@@ -202,13 +202,45 @@ pub struct MaintainReport {
     pub vacuumed: bool,
 }
 
-struct WriterState {
-    conn: Connection,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoreTotals {
     logical_bytes: u64,
     active_tags: u64,
     /// Count of tags with `total_bytes >= 64 KiB` (used for dynamic fair share so 4 KiB Sybil
     /// tags cannot collapse `fair` down to `64 KiB`).
     fair_active_tags: u64,
+}
+
+impl StoreTotals {
+    fn on_delete(&mut self, size: u64, tag_after: Option<(i64, i64)>) {
+        self.logical_bytes = self.logical_bytes.saturating_sub(size);
+        if let Some((new_count, new_bytes)) = tag_after {
+            let new_bytes = new_bytes.max(0) as u64;
+            let old_bytes = new_bytes.saturating_add(size);
+            if new_count == 0 {
+                self.active_tags = self.active_tags.saturating_sub(1);
+            }
+            if old_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes < FAIR_ACTIVE_TAG_MIN_BYTES {
+                self.fair_active_tags = self.fair_active_tags.saturating_sub(1);
+            }
+        }
+    }
+
+    fn on_insert(&mut self, cur_count: u64, cur_bytes: u64, incoming: u64) {
+        let new_bytes = cur_bytes.saturating_add(incoming);
+        if cur_count == 0 {
+            self.active_tags = self.active_tags.saturating_add(1);
+        }
+        if cur_bytes < FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES {
+            self.fair_active_tags = self.fair_active_tags.saturating_add(1);
+        }
+        self.logical_bytes = self.logical_bytes.saturating_add(incoming);
+    }
+}
+
+struct WriterState {
+    conn: Connection,
+    totals: StoreTotals,
 }
 
 struct ReadPool {
@@ -270,21 +302,28 @@ impl Drop for ReadConn<'_> {
     }
 }
 
+enum Backing {
+    Memory,
+    Disk {
+        dir: PathBuf,
+        db_path: PathBuf,
+        readers: ReadPool,
+    },
+}
+
 /// Isolated SQLite dropbox store for Plane 2.
 pub struct MailboxStore {
     config: StoreConfig,
-    dir: Option<PathBuf>,
-    db_path: Option<PathBuf>,
+    backing: Backing,
     store_epoch: [u8; 8],
     store_epoch_hex: String,
     writer: Mutex<WriterState>,
-    readers: Option<ReadPool>,
 }
 
 impl fmt::Debug for MailboxStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MailboxStore")
-            .field("ram_only", &self.config.ram_only)
+            .field("ram_only", &matches!(self.backing, Backing::Memory))
             .field("store_epoch", &self.store_epoch_hex)
             .finish()
     }
@@ -429,7 +468,7 @@ fn init_schema(conn: &mut Connection, bump_existing_seq: bool) -> Result<[u8; 8]
     Ok(epoch)
 }
 
-fn load_totals(conn: &Connection) -> Result<(u64, u64, u64)> {
+fn load_totals(conn: &Connection) -> Result<StoreTotals> {
     let (bytes, active, fair_active): (i64, i64, i64) = conn.query_row(
         "SELECT COALESCE(SUM(total_bytes), 0),
                 COALESCE(SUM(CASE WHEN item_count > 0 THEN 1 ELSE 0 END), 0),
@@ -438,52 +477,316 @@ fn load_totals(conn: &Connection) -> Result<(u64, u64, u64)> {
         [FAIR_ACTIVE_TAG_MIN_BYTES as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok((
-        bytes.max(0) as u64,
-        active.max(0) as u64,
-        fair_active.max(0) as u64,
-    ))
+    Ok(StoreTotals {
+        logical_bytes: bytes.max(0) as u64,
+        active_tags: active.max(0) as u64,
+        fair_active_tags: fair_active.max(0) as u64,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn delete_row_and_update_meta(
-    tx: &rusqlite::Transaction<'_>,
-    id: i64,
-    tag: &[u8],
-    size: u64,
-    now_ms: u64,
-    logical_bytes: &mut u64,
-    active_tags: &mut u64,
-    fair_active_tags: &mut u64,
-) -> Result<()> {
-    let deleted = tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
-    if deleted == 0 {
-        return Ok(());
+#[derive(Clone, Copy)]
+struct TagState {
+    head_seq: Option<u64>,
+    item_count: u64,
+    total_bytes: u64,
+}
+
+struct WriteTx<'c> {
+    tx: rusqlite::Transaction<'c>,
+    totals: StoreTotals,
+}
+
+impl<'c> WriteTx<'c> {
+    fn begin(conn: &'c mut Connection, totals: StoreTotals) -> rusqlite::Result<Self> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok(Self { tx, totals })
     }
-    let updated: Option<(i64, i64)> = tx
-        .query_row(
-            "UPDATE tag_meta
-             SET item_count = MAX(0, item_count - 1),
-                 total_bytes = MAX(0, total_bytes - ?2),
-                 updated_at = CASE WHEN item_count - 1 <= 0 THEN ?3 ELSE updated_at END
-             WHERE tag = ?1
-             RETURNING item_count, total_bytes",
-            params![tag, size.min(i64::MAX as u64) as i64, now_ms as i64],
+
+    fn totals(&self) -> StoreTotals {
+        self.totals
+    }
+
+    fn freelist_bytes(&self) -> rusqlite::Result<u64> {
+        let (freelist_count, page_size): (i64, i64) = self.tx.query_row(
+            "SELECT (SELECT freelist_count FROM pragma_freelist_count),
+                    (SELECT page_size FROM pragma_page_size)",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    *logical_bytes = logical_bytes.saturating_sub(size);
-    if let Some((new_count, new_bytes)) = updated {
-        let new_bytes = new_bytes.max(0) as u64;
-        let old_bytes = new_bytes.saturating_add(size);
-        if new_count == 0 {
-            *active_tags = active_tags.saturating_sub(1);
-        }
-        if old_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes < FAIR_ACTIVE_TAG_MIN_BYTES {
-            *fair_active_tags = fair_active_tags.saturating_sub(1);
-        }
+        )?;
+        Ok((freelist_count.max(0) as u64).saturating_mul(page_size.max(0) as u64))
     }
-    Ok(())
+
+    fn delete_row_and_update_meta(
+        &mut self,
+        id: i64,
+        tag: &[u8],
+        size: u64,
+        now_ms: u64,
+    ) -> rusqlite::Result<()> {
+        let deleted = self.tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+        if deleted == 0 {
+            return Ok(());
+        }
+        let updated: Option<(i64, i64)> = self
+            .tx
+            .query_row(
+                "UPDATE tag_meta
+                 SET item_count = MAX(0, item_count - 1),
+                     total_bytes = MAX(0, total_bytes - ?2),
+                     updated_at = CASE WHEN item_count - 1 <= 0 THEN ?3 ELSE updated_at END
+                 WHERE tag = ?1
+                 RETURNING item_count, total_bytes",
+                params![tag, size.min(i64::MAX as u64) as i64, now_ms as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        self.totals.on_delete(size, updated);
+        Ok(())
+    }
+
+    fn expire_ttl_batch(&mut self, ttl_cutoff: u64, now_ms: u64) -> rusqlite::Result<(usize, u64)> {
+        let expired: Vec<(i64, Vec<u8>, u64)> = {
+            let mut stmt = self.tx.prepare_cached(SQL_TTL_EXPIRE)?;
+            stmt.query_map(params![ttl_cutoff as i64, TTL_PASS_MAX_ROWS as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut expired_rows = 0usize;
+        let mut ttl_bytes = 0u64;
+        for (id, row_tag, size) in expired {
+            if ttl_bytes > 0 && ttl_bytes.saturating_add(size) > TTL_PASS_MAX_BYTES {
+                break;
+            }
+            self.delete_row_and_update_meta(id, &row_tag, size, now_ms)?;
+            ttl_bytes = ttl_bytes.saturating_add(size);
+            expired_rows += 1;
+        }
+        Ok((expired_rows, ttl_bytes))
+    }
+
+    fn evict_to_target(
+        &mut self,
+        need: u64,
+        target: u64,
+        fair_share_bytes: u64,
+        ttl_cutoff: u64,
+        now_ms: u64,
+    ) -> rusqlite::Result<u64> {
+        // Phase A: TTL expiry first (bounded 1024 rows / 64 MiB).
+        let (_, mut freed) = self.expire_ttl_batch(ttl_cutoff, now_ms)?;
+
+        // Phase B1: Fair-share-prioritized eviction (capped 256 MiB / 4096 rows).
+        // Uses `fair_active_tags` (tags >= 64 KiB) so 4 KiB Sybil tags cannot collapse `fair`.
+        let mut b_rows = 0usize;
+        let mut b_bytes = 0u64;
+        let fair_cap = fair_share_bytes.max(64 << 10);
+        while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
+            let fair = (target / self.totals.fair_active_tags.max(1)).clamp(64 << 10, fair_cap);
+            let fair_i64 = fair.min(i64::MAX as u64) as i64;
+            let victim: Option<(Vec<u8>, u64)> = self
+                .tx
+                .prepare_cached(SQL_FAIR_VICTIM)?
+                .query_row([fair_i64], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? as u64))
+                })
+                .optional()?;
+            let Some((victim_tag, mut victim_bytes)) = victim else {
+                break;
+            };
+            let limit = EVICT_BATCH_ROWS.min(EVICT_PASS_MAX_ROWS - b_rows);
+            let rows: Vec<(i64, u64)> = {
+                let mut stmt = self.tx.prepare_cached(SQL_TAG_OLDEST)?;
+                stmt.query_map(params![victim_tag.as_slice(), limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (id, size) in rows {
+                self.delete_row_and_update_meta(id, &victim_tag, size, now_ms)?;
+                victim_bytes = victim_bytes.saturating_sub(size);
+                freed = freed.saturating_add(size);
+                b_rows += 1;
+                b_bytes = b_bytes.saturating_add(size);
+                if victim_bytes <= fair
+                    || freed >= need
+                    || b_rows >= EVICT_PASS_MAX_ROWS
+                    || b_bytes >= EVICT_PASS_MAX_BYTES
+                {
+                    break;
+                }
+            }
+        }
+
+        // Phase B2: Anti-Sybil global FIFO fallback.
+        while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
+            let limit = EVICT_BATCH_ROWS.min(EVICT_PASS_MAX_ROWS - b_rows);
+            let rows: Vec<(i64, Vec<u8>, u64)> = {
+                let mut stmt = self.tx.prepare_cached(SQL_GLOBAL_OLDEST)?;
+                stmt.query_map([limit as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (id, row_tag, size) in rows {
+                self.delete_row_and_update_meta(id, &row_tag, size, now_ms)?;
+                freed = freed.saturating_add(size);
+                b_rows += 1;
+                b_bytes = b_bytes.saturating_add(size);
+                if freed >= need
+                    || b_rows >= EVICT_PASS_MAX_ROWS
+                    || b_bytes >= EVICT_PASS_MAX_BYTES
+                {
+                    break;
+                }
+            }
+        }
+
+        Ok(freed)
+    }
+
+    fn trim_tag_fifo(
+        &mut self,
+        tag: &[u8; 32],
+        incoming: u64,
+        tag_items: u64,
+        tag_bytes: u64,
+        now_ms: u64,
+    ) -> rusqlite::Result<TagState> {
+        let current_meta: Option<(u64, u64, u64)> = self
+            .tx
+            .query_row(
+                "SELECT head_seq, item_count, total_bytes FROM tag_meta WHERE tag = ?1",
+                [tag.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                },
+            )
+            .optional()?;
+        let (head_seq, mut item_count, mut total_bytes) = match current_meta {
+            Some(v) => (Some(v.0), v.1, v.2),
+            None => (None, 0, 0),
+        };
+        while item_count.saturating_add(1) > tag_items
+            || total_bytes.saturating_add(incoming) > tag_bytes
+        {
+            let rows: Vec<(i64, u64)> = {
+                let mut stmt = self.tx.prepare_cached(SQL_TAG_OLDEST)?;
+                stmt.query_map(params![tag.as_slice(), 256i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for (id, size) in rows {
+                self.delete_row_and_update_meta(id, tag.as_slice(), size, now_ms)?;
+                item_count = item_count.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(size);
+                if item_count.saturating_add(1) <= tag_items
+                    && total_bytes.saturating_add(incoming) <= tag_bytes
+                {
+                    break;
+                }
+            }
+        }
+        Ok(TagState {
+            head_seq,
+            item_count,
+            total_bytes,
+        })
+    }
+
+    fn insert_item(
+        &mut self,
+        tag: &[u8; 32],
+        sha256: &[u8; 32],
+        wire: &[u8],
+        before: TagState,
+        now_ms: u64,
+    ) -> rusqlite::Result<u64> {
+        let incoming = wire.len() as u64;
+        self.tx.execute(
+            "INSERT INTO items (tag, sha256, size, created_at, wire) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                tag.as_slice(),
+                sha256.as_slice(),
+                incoming as i64,
+                now_ms as i64,
+                wire
+            ],
+        )?;
+        let seq = self.tx.last_insert_rowid() as u64;
+
+        let new_count = before.item_count.saturating_add(1);
+        let new_bytes = before.total_bytes.saturating_add(incoming);
+        match before.head_seq {
+            Some(old_head) => {
+                self.tx.execute(
+                    "UPDATE tag_meta SET head_seq = ?2, item_count = ?3, total_bytes = ?4, updated_at = ?5 WHERE tag = ?1",
+                    params![
+                        tag.as_slice(),
+                        old_head.max(seq) as i64,
+                        new_count as i64,
+                        new_bytes as i64,
+                        now_ms as i64
+                    ],
+                )?;
+            }
+            None => {
+                self.tx.execute(
+                    "INSERT INTO tag_meta (tag, head_seq, item_count, total_bytes, updated_at) VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![tag.as_slice(), seq as i64, incoming as i64, now_ms as i64],
+                )?;
+            }
+        }
+        self.totals
+            .on_insert(before.item_count, before.total_bytes, incoming);
+        Ok(seq)
+    }
+
+    fn gc_idle_tags(&self, idle_cutoff: u64) -> rusqlite::Result<usize> {
+        let idle_tags: Vec<Vec<u8>> = {
+            let mut stmt = self.tx.prepare_cached(SQL_IDLE_TAGS)?;
+            stmt.query_map(params![idle_cutoff as i64, IDLE_GC_MAX_ROWS as i64], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut gc_tags = 0usize;
+        for idle_tag in idle_tags {
+            gc_tags += self.tx.execute(
+                "DELETE FROM tag_meta WHERE tag = ?1 AND item_count = 0",
+                [idle_tag.as_slice()],
+            )?;
+        }
+        Ok(gc_tags)
+    }
+
+    fn commit(self, into: &mut StoreTotals) -> rusqlite::Result<()> {
+        self.tx.commit()?;
+        *into = self.totals;
+        Ok(())
+    }
 }
 
 fn floors(sf_min_free: Option<u64>, fs_total: u64) -> (u64, u64) {
@@ -515,7 +818,7 @@ impl MailboxStore {
         ensure!(config.tag_items > 0, "tag_items must be positive");
         ensure!(config.tag_bytes > 0, "tag_bytes must be positive");
 
-        let (mut conn, dir, db_path) = if config.ram_only {
+        let (mut conn, disk_paths) = if config.ram_only {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(
                 "PRAGMA page_size = 8192;
@@ -525,7 +828,7 @@ impl MailboxStore {
                  PRAGMA cache_size = -16384;
                  PRAGMA busy_timeout = 250;",
             )?;
-            (conn, None, None)
+            (conn, None)
         } else {
             let dir = dir.context("carrier state directory required when ram_only is false")?;
             ensure_dir(&dir)?;
@@ -557,36 +860,36 @@ impl MailboxStore {
                  PRAGMA busy_timeout = 250;
                  PRAGMA journal_size_limit = 67108864;",
             )?;
-            (conn, Some(dir), Some(db_path))
+            (conn, Some((dir, db_path)))
         };
 
-        let store_epoch = init_schema(&mut conn, !config.ram_only)?;
+        let store_epoch = init_schema(&mut conn, disk_paths.is_some())?;
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
         ensure!(
             auto_vacuum == 2,
             "carrier.db must use auto_vacuum=INCREMENTAL (2), found {auto_vacuum}"
         );
 
-        let (logical_bytes, active_tags, fair_active_tags) = load_totals(&conn)?;
-        let readers = match &db_path {
-            Some(path) => Some(ReadPool::open(path)?),
-            None => None,
+        let totals = load_totals(&conn)?;
+        let backing = match disk_paths {
+            Some((dir, db_path)) => {
+                let readers = ReadPool::open(&db_path)?;
+                Backing::Disk {
+                    dir,
+                    db_path,
+                    readers,
+                }
+            }
+            None => Backing::Memory,
         };
         let store_epoch_hex = hex::encode(store_epoch);
 
         Ok(Self {
             config,
-            dir,
-            db_path,
+            backing,
             store_epoch,
             store_epoch_hex,
-            writer: Mutex::new(WriterState {
-                conn,
-                logical_bytes,
-                active_tags,
-                fair_active_tags,
-            }),
-            readers,
+            writer: Mutex::new(WriterState { conn, totals }),
         })
     }
 
@@ -595,7 +898,10 @@ impl MailboxStore {
     }
 
     pub fn db_path(&self) -> Option<&Path> {
-        self.db_path.as_deref()
+        match &self.backing {
+            Backing::Memory => None,
+            Backing::Disk { db_path, .. } => Some(db_path.as_path()),
+        }
     }
 
     pub fn store_epoch(&self) -> [u8; 8] {
@@ -607,15 +913,28 @@ impl MailboxStore {
     }
 
     pub fn logical_bytes(&self) -> u64 {
-        self.writer.lock().unwrap().logical_bytes
+        self.writer.lock().unwrap().totals.logical_bytes
     }
 
     pub fn active_tags(&self) -> u64 {
-        self.writer.lock().unwrap().active_tags
+        self.writer.lock().unwrap().totals.active_tags
     }
 
     pub fn fair_active_tags(&self) -> u64 {
-        self.writer.lock().unwrap().fair_active_tags
+        self.writer.lock().unwrap().totals.fair_active_tags
+    }
+
+    fn with_read_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        match &self.backing {
+            Backing::Disk { readers, .. } => {
+                let mut conn = readers.checkout();
+                f(conn.conn_mut())
+            }
+            Backing::Memory => {
+                let mut state = self.writer.lock().unwrap();
+                f(&mut state.conn)
+            }
+        }
     }
 
     fn ttl_ms(&self) -> u64 {
@@ -641,7 +960,8 @@ impl MailboxStore {
             return Err(PutError::TooLarge);
         }
 
-        let mut state = self.writer.lock().unwrap();
+        let mut state_guard = self.writer.lock().unwrap();
+        let state = &mut *state_guard;
         let ttl_cutoff = now_ms.saturating_sub(self.ttl_ms());
 
         // 0. Fast idempotent dedup check (refreshes `created_at` on live hit unless at hard floor
@@ -656,11 +976,15 @@ impl MailboxStore {
         let expired_ghost = match existing {
             Some((id, created_at, _)) if (created_at.max(0) as u64) >= ttl_cutoff => {
                 if (created_at.max(0) as u64) < now_ms {
-                    let can_refresh = match &self.dir {
-                        Some(dir) => measure_fs_for(dir, self.config.space_probe.as_ref())
-                            .ok()
-                            .is_some_and(|(free, total)| free >= floors(self.config.sf_min_free, total).1),
-                        None => true,
+                    let can_refresh = match &self.backing {
+                        Backing::Disk { dir, .. } => {
+                            measure_fs_for(dir, self.config.space_probe.as_ref())
+                                .ok()
+                                .is_some_and(|(free, total)| {
+                                    free >= floors(self.config.sf_min_free, total).1
+                                })
+                        }
+                        Backing::Memory => true,
                     };
                     if can_refresh {
                         state.conn.execute(
@@ -684,17 +1008,18 @@ impl MailboxStore {
         if incoming > self.config.sf_disk {
             return Err(PutError::StorageFull);
         }
-        let fs_info = if let Some(dir) = &self.dir {
-            let (free, total) = measure_fs_for(dir, self.config.space_probe.as_ref())?;
-            let (soft, hard) = floors(self.config.sf_min_free, total);
-            // Hard floor: refuse immediately with 507 BEFORE consuming `allow_new_tag`
-            // or wiping carrier.db.
-            if free.saturating_sub(incoming) < hard {
-                return Err(PutError::StorageFull);
+        let fs_info = match &self.backing {
+            Backing::Disk { dir, .. } => {
+                let (free, total) = measure_fs_for(dir, self.config.space_probe.as_ref())?;
+                let (soft, hard) = floors(self.config.sf_min_free, total);
+                // Hard floor: refuse immediately with 507 BEFORE consuming `allow_new_tag`
+                // or wiping carrier.db.
+                if free.saturating_sub(incoming) < hard {
+                    return Err(PutError::StorageFull);
+                }
+                Some((free, soft))
             }
-            Some((free, soft))
-        } else {
-            None
+            Backing::Memory => None,
         };
 
         // 2. Check new-tag quota BEFORE modifying/evicting anything.
@@ -715,26 +1040,13 @@ impl MailboxStore {
             .saturating_mul(70)
             .saturating_add(((self.config.sf_disk % 100) * 70) / 100);
 
-        let mut logical_bytes = state.logical_bytes;
-        let mut active_tags = state.active_tags;
-        let mut fair_active_tags = state.fair_active_tags;
         let mut trigger_maintain = false;
-
-        let tx = state
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut wtx = WriteTx::begin(&mut state.conn, state.totals)?;
 
         // Freelist-aware OS free-space guard inside the write transaction (Opus #7).
         let mut need_soft = 0u64;
         if let Some((fs_free, soft_floor)) = fs_info {
-            let (freelist_count, page_size): (i64, i64) = tx.query_row(
-                "SELECT (SELECT freelist_count FROM pragma_freelist_count),
-                        (SELECT page_size FROM pragma_page_size)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let freelist_bytes =
-                (freelist_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
+            let freelist_bytes = wtx.freelist_bytes()?;
             let effective_free = fs_free.saturating_add(freelist_bytes);
 
             // Soft floor: account for reclaimable freelist before evicting live items.
@@ -746,7 +1058,7 @@ impl MailboxStore {
                 let deficit = soft_floor.saturating_sub(effective_free.saturating_sub(incoming));
                 // Only run soft-floor eviction when carrier.db's live bytes can actually recover
                 // the soft floor (never wipe carrier.db for an unrecoverable external disk fill).
-                if logical_bytes >= deficit {
+                if wtx.totals().logical_bytes >= deficit {
                     need_soft = deficit;
                 }
             }
@@ -754,149 +1066,26 @@ impl MailboxStore {
 
         // Delete expired dedup ghost atomically before eviction/insert so `(tag, sha256)` is free.
         if let Some((ghost_id, ghost_size)) = expired_ghost {
-            delete_row_and_update_meta(
-                &tx,
-                ghost_id,
-                tag.as_slice(),
-                ghost_size,
-                now_ms,
-                &mut logical_bytes,
-                &mut active_tags,
-                &mut fair_active_tags,
-            )?;
+            wtx.delete_row_and_update_meta(ghost_id, tag.as_slice(), ghost_size, now_ms)?;
         }
 
-        let over_logical = logical_bytes.saturating_add(incoming) > logical_cap;
+        let over_logical = wtx.totals().logical_bytes.saturating_add(incoming) > logical_cap;
         let under_soft = need_soft > 0;
 
         if over_logical || under_soft {
-            let need_logical = logical_bytes.saturating_add(incoming).saturating_sub(target);
+            let need_logical = wtx
+                .totals()
+                .logical_bytes
+                .saturating_add(incoming)
+                .saturating_sub(target);
             let need = need_logical.max(need_soft);
-            let mut freed: u64 = 0;
-
-            // Phase A: TTL expiry first (bounded 1024 rows / 64 MiB).
-            let expired: Vec<(i64, Vec<u8>, u64)> = {
-                let mut stmt = tx.prepare_cached(SQL_TTL_EXPIRE)?;
-                stmt.query_map(params![ttl_cutoff as i64, TTL_PASS_MAX_ROWS as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, i64>(2)? as u64,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            let mut ttl_bytes = 0u64;
-            for (id, row_tag, size) in expired {
-                if ttl_bytes > 0 && ttl_bytes.saturating_add(size) > TTL_PASS_MAX_BYTES {
-                    break;
-                }
-                delete_row_and_update_meta(
-                    &tx,
-                    id,
-                    &row_tag,
-                    size,
-                    now_ms,
-                    &mut logical_bytes,
-                    &mut active_tags,
-                    &mut fair_active_tags,
-                )?;
-                ttl_bytes = ttl_bytes.saturating_add(size);
-                freed = freed.saturating_add(size);
-            }
-
-            // Phase B1: Fair-share-prioritized eviction (capped 256 MiB / 4096 rows).
-            // Uses `fair_active_tags` (tags >= 64 KiB) so 4 KiB Sybil tags cannot collapse `fair`.
-            let mut b_rows = 0usize;
-            let mut b_bytes = 0u64;
-            let fair_cap = self.config.fair_share_bytes.max(64 << 10);
-            while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
-                let fair = (target / fair_active_tags.max(1)).clamp(64 << 10, fair_cap);
-                let fair_i64 = fair.min(i64::MAX as u64) as i64;
-                let victim: Option<(Vec<u8>, u64)> = tx
-                    .prepare_cached(SQL_FAIR_VICTIM)?
-                    .query_row([fair_i64], |r| {
-                        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? as u64))
-                    })
-                    .optional()?;
-                let Some((victim_tag, mut victim_bytes)) = victim else {
-                    break;
-                };
-                let limit = EVICT_BATCH_ROWS.min(EVICT_PASS_MAX_ROWS - b_rows);
-                let rows: Vec<(i64, u64)> = {
-                    let mut stmt = tx.prepare_cached(SQL_TAG_OLDEST)?;
-                    stmt.query_map(params![victim_tag.as_slice(), limit as i64], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                if rows.is_empty() {
-                    break;
-                }
-                for (id, size) in rows {
-                    delete_row_and_update_meta(
-                        &tx,
-                        id,
-                        &victim_tag,
-                        size,
-                        now_ms,
-                        &mut logical_bytes,
-                        &mut active_tags,
-                        &mut fair_active_tags,
-                    )?;
-                    victim_bytes = victim_bytes.saturating_sub(size);
-                    freed = freed.saturating_add(size);
-                    b_rows += 1;
-                    b_bytes = b_bytes.saturating_add(size);
-                    if victim_bytes <= fair
-                        || freed >= need
-                        || b_rows >= EVICT_PASS_MAX_ROWS
-                        || b_bytes >= EVICT_PASS_MAX_BYTES
-                    {
-                        break;
-                    }
-                }
-            }
-
-            // Phase B2: Anti-Sybil global FIFO fallback.
-            while freed < need && b_rows < EVICT_PASS_MAX_ROWS && b_bytes < EVICT_PASS_MAX_BYTES {
-                let limit = EVICT_BATCH_ROWS.min(EVICT_PASS_MAX_ROWS - b_rows);
-                let rows: Vec<(i64, Vec<u8>, u64)> = {
-                    let mut stmt = tx.prepare_cached(SQL_GLOBAL_OLDEST)?;
-                    stmt.query_map([limit as i64], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, Vec<u8>>(1)?,
-                            r.get::<_, i64>(2)? as u64,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                if rows.is_empty() {
-                    break;
-                }
-                for (id, row_tag, size) in rows {
-                    delete_row_and_update_meta(
-                        &tx,
-                        id,
-                        &row_tag,
-                        size,
-                        now_ms,
-                        &mut logical_bytes,
-                        &mut active_tags,
-                        &mut fair_active_tags,
-                    )?;
-                    freed = freed.saturating_add(size);
-                    b_rows += 1;
-                    b_bytes = b_bytes.saturating_add(size);
-                    if freed >= need
-                        || b_rows >= EVICT_PASS_MAX_ROWS
-                        || b_bytes >= EVICT_PASS_MAX_BYTES
-                    {
-                        break;
-                    }
-                }
-            }
+            let freed = wtx.evict_to_target(
+                need,
+                target,
+                self.config.fair_share_bytes,
+                ttl_cutoff,
+                now_ms,
+            )?;
 
             if under_soft && freed > 0 {
                 trigger_maintain = true;
@@ -904,108 +1093,18 @@ impl MailboxStore {
         }
 
         // 3. Per-tag FIFO cap (8192 items / 128 MiB by default).
-        let current_meta: Option<(u64, u64, u64)> = tx
-            .query_row(
-                "SELECT head_seq, item_count, total_bytes FROM tag_meta WHERE tag = ?1",
-                [tag.as_slice()],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as u64,
-                        r.get::<_, i64>(1)? as u64,
-                        r.get::<_, i64>(2)? as u64,
-                    ))
-                },
-            )
-            .optional()?;
-        let (prev_head, mut cur_count, mut cur_bytes) = match current_meta {
-            Some(v) => (Some(v.0), v.1, v.2),
-            None => (None, 0, 0),
-        };
-        while cur_count.saturating_add(1) > self.config.tag_items
-            || cur_bytes.saturating_add(incoming) > self.config.tag_bytes
-        {
-            let rows: Vec<(i64, u64)> = {
-                let mut stmt = tx.prepare_cached(SQL_TAG_OLDEST)?;
-                stmt.query_map(params![tag.as_slice(), 256i64], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u64))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            if rows.is_empty() {
-                break;
-            }
-            for (id, size) in rows {
-                delete_row_and_update_meta(
-                    &tx,
-                    id,
-                    tag.as_slice(),
-                    size,
-                    now_ms,
-                    &mut logical_bytes,
-                    &mut active_tags,
-                    &mut fair_active_tags,
-                )?;
-                cur_count = cur_count.saturating_sub(1);
-                cur_bytes = cur_bytes.saturating_sub(size);
-                if cur_count.saturating_add(1) <= self.config.tag_items
-                    && cur_bytes.saturating_add(incoming) <= self.config.tag_bytes
-                {
-                    break;
-                }
-            }
-        }
+        let before = wtx.trim_tag_fifo(
+            tag,
+            incoming,
+            self.config.tag_items,
+            self.config.tag_bytes,
+            now_ms,
+        )?;
 
         // 4. Insert item (`seq = items.id`, global monotonic AUTOINCREMENT).
-        tx.execute(
-            "INSERT INTO items (tag, sha256, size, created_at, wire) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                tag.as_slice(),
-                sha256.as_slice(),
-                incoming as i64,
-                now_ms as i64,
-                wire
-            ],
-        )?;
-        let seq = tx.last_insert_rowid() as u64;
+        let seq = wtx.insert_item(tag, sha256, wire, before, now_ms)?;
 
-        let new_count = cur_count.saturating_add(1);
-        let new_bytes = cur_bytes.saturating_add(incoming);
-        match prev_head {
-            Some(old_head) => {
-                tx.execute(
-                    "UPDATE tag_meta SET head_seq = ?2, item_count = ?3, total_bytes = ?4, updated_at = ?5 WHERE tag = ?1",
-                    params![
-                        tag.as_slice(),
-                        old_head.max(seq) as i64,
-                        new_count as i64,
-                        new_bytes as i64,
-                        now_ms as i64
-                    ],
-                )?;
-                if cur_count == 0 {
-                    active_tags = active_tags.saturating_add(1);
-                }
-                if cur_bytes < FAIR_ACTIVE_TAG_MIN_BYTES && new_bytes >= FAIR_ACTIVE_TAG_MIN_BYTES {
-                    fair_active_tags = fair_active_tags.saturating_add(1);
-                }
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO tag_meta (tag, head_seq, item_count, total_bytes, updated_at) VALUES (?1, ?2, 1, ?3, ?4)",
-                    params![tag.as_slice(), seq as i64, incoming as i64, now_ms as i64],
-                )?;
-                active_tags = active_tags.saturating_add(1);
-                if incoming >= FAIR_ACTIVE_TAG_MIN_BYTES {
-                    fair_active_tags = fair_active_tags.saturating_add(1);
-                }
-            }
-        }
-        logical_bytes = logical_bytes.saturating_add(incoming);
-
-        tx.commit()?;
-        state.logical_bytes = logical_bytes;
-        state.active_tags = active_tags;
-        state.fair_active_tags = fair_active_tags;
+        wtx.commit(&mut state.totals)?;
 
         Ok(PutResult {
             seq,
@@ -1019,13 +1118,7 @@ impl MailboxStore {
     /// Drops the RO connection before returning.
     pub fn pull(&self, tag: &[u8; 32], after: u64, limit: u32) -> Result<PullPage> {
         let limit = limit.clamp(1, SF_PULL_MAX_LIMIT) as usize;
-        if let Some(pool) = &self.readers {
-            let mut conn = pool.checkout();
-            pull_with_conn(conn.conn_mut(), tag, after, limit)
-        } else {
-            let mut state = self.writer.lock().unwrap();
-            pull_with_conn(&mut state.conn, tag, after, limit)
-        }
+        self.with_read_conn(|conn| pull_with_conn(conn, tag, after, limit))
     }
 
     /// Bounded read-only pull encoded directly into a single binary `/sf/1/pull` response buffer.
@@ -1044,18 +1137,12 @@ impl MailboxStore {
             return Ok(PullEncoded::NoHeadroom);
         }
         let limit = limit.clamp(1, SF_PULL_MAX_LIMIT) as usize;
-        if let Some(pool) = &self.readers {
-            let mut conn = pool.checkout();
-            pull_encoded_with_conn(conn.conn_mut(), tag, after, limit, max_bytes)
-        } else {
-            let mut state = self.writer.lock().unwrap();
-            pull_encoded_with_conn(&mut state.conn, tag, after, limit, max_bytes)
-        }
+        self.with_read_conn(|conn| pull_encoded_with_conn(conn, tag, after, limit, max_bytes))
     }
 
     /// Runs a final truncating WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) on disk DBs.
     pub fn checkpoint(&self) -> Result<()> {
-        if self.config.ram_only {
+        if matches!(self.backing, Backing::Memory) {
             return Ok(());
         }
         let state = self.writer.lock().unwrap();
@@ -1069,13 +1156,7 @@ impl MailboxStore {
         if tags.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(pool) = &self.readers {
-            let mut conn = pool.checkout();
-            heads_with_conn(conn.conn_mut(), tags)
-        } else {
-            let state = self.writer.lock().unwrap();
-            heads_with_conn(&state.conn, tags)
-        }
+        self.with_read_conn(|conn| heads_with_conn(conn, tags))
     }
 
     /// Background maintenance pass (run every `10 s` by `CarrierService`).
@@ -1093,109 +1174,66 @@ impl MailboxStore {
     ///    `PRAGMA wal_checkpoint(TRUNCATE)`.
     pub fn maintain_urgent(&self, now_ms: u64, urgent: bool) -> Result<MaintainReport> {
         let now_ms = now_ms.min(i64::MAX as u64);
-        let under_soft = match &self.dir {
-            Some(dir) => measure_fs_for(dir, self.config.space_probe.as_ref())
+        let under_soft = match &self.backing {
+            Backing::Disk { dir, .. } => measure_fs_for(dir, self.config.space_probe.as_ref())
                 .ok()
                 .is_some_and(|(free, total)| free < floors(self.config.sf_min_free, total).0),
-            None => false,
+            Backing::Memory => false,
         };
         let freelist_threshold = if urgent || under_soft {
             0
         } else {
             FREELIST_VACUUM_THRESHOLD
         };
-        let mut state = self.writer.lock().unwrap();
-        let mut logical_bytes = state.logical_bytes;
-        let mut active_tags = state.active_tags;
-        let mut fair_active_tags = state.fair_active_tags;
+        let mut state_guard = self.writer.lock().unwrap();
+        let state = &mut *state_guard;
         let mut report = MaintainReport::default();
 
-        let tx = state
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut wtx = WriteTx::begin(&mut state.conn, state.totals)?;
 
         // 1. TTL sweep.
         let ttl_cutoff = now_ms.saturating_sub(self.ttl_ms());
-        let expired: Vec<(i64, Vec<u8>, u64)> = {
-            let mut stmt = tx.prepare_cached(SQL_TTL_EXPIRE)?;
-            stmt.query_map(params![ttl_cutoff as i64, TTL_PASS_MAX_ROWS as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)? as u64,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut ttl_bytes = 0u64;
-        for (id, row_tag, size) in expired {
-            if ttl_bytes > 0 && ttl_bytes.saturating_add(size) > TTL_PASS_MAX_BYTES {
-                break;
-            }
-            delete_row_and_update_meta(
-                &tx,
-                id,
-                &row_tag,
-                size,
-                now_ms,
-                &mut logical_bytes,
-                &mut active_tags,
-                &mut fair_active_tags,
-            )?;
-            ttl_bytes = ttl_bytes.saturating_add(size);
-            report.expired_rows += 1;
-        }
+        let (expired_rows, _) = wtx.expire_ttl_batch(ttl_cutoff, now_ms)?;
+        report.expired_rows = expired_rows;
 
         // 2. Idle `tag_meta` GC (safe because `items.id` is `AUTOINCREMENT`).
         let idle_cutoff = now_ms.saturating_sub(self.ttl_ms().max(IDLE_TAG_MIN_MS));
-        let idle_tags: Vec<Vec<u8>> = {
-            let mut stmt = tx.prepare_cached(SQL_IDLE_TAGS)?;
-            stmt.query_map(params![idle_cutoff as i64, IDLE_GC_MAX_ROWS as i64], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for idle_tag in idle_tags {
-            report.gc_tags += tx.execute(
-                "DELETE FROM tag_meta WHERE tag = ?1 AND item_count = 0",
-                [idle_tag.as_slice()],
-            )?;
-        }
+        report.gc_tags = wtx.gc_idle_tags(idle_cutoff)?;
 
-        tx.commit()?;
-        state.logical_bytes = logical_bytes;
-        state.active_tags = active_tags;
-        state.fair_active_tags = fair_active_tags;
+        wtx.commit(&mut state.totals)?;
 
         // 3 & 4. Checkpoint + conditional incremental vacuum + second checkpoint.
-        if self.config.ram_only {
-            let freelist: i64 = state
-                .conn
-                .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-            if freelist > freelist_threshold {
-                run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
-                report.vacuumed = true;
-            }
-        } else {
-            let (busy, _, _): (i64, i64, i64) = state.conn.query_row(
-                "PRAGMA wal_checkpoint(TRUNCATE)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            report.checkpoint_busy = busy;
-            if busy == 0 {
+        match &self.backing {
+            Backing::Memory => {
                 let freelist: i64 = state
                     .conn
                     .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
                 if freelist > freelist_threshold {
                     run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
-                    let (busy2, _, _): (i64, i64, i64) = state.conn.query_row(
-                        "PRAGMA wal_checkpoint(TRUNCATE)",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?;
-                    report.checkpoint_busy = busy2;
                     report.vacuumed = true;
+                }
+            }
+            Backing::Disk { .. } => {
+                let (busy, _, _): (i64, i64, i64) = state.conn.query_row(
+                    "PRAGMA wal_checkpoint(TRUNCATE)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                report.checkpoint_busy = busy;
+                if busy == 0 {
+                    let freelist: i64 = state
+                        .conn
+                        .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+                    if freelist > freelist_threshold {
+                        run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
+                        let (busy2, _, _): (i64, i64, i64) = state.conn.query_row(
+                            "PRAGMA wal_checkpoint(TRUNCATE)",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?;
+                        report.checkpoint_busy = busy2;
+                        report.vacuumed = true;
+                    }
                 }
             }
         }
@@ -1372,4 +1410,79 @@ fn heads_with_conn(conn: &Connection, tags: &[[u8; 32]]) -> Result<Vec<([u8; 32]
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_totals_tracks_fair_threshold_crossings() {
+        let mut t = StoreTotals::default();
+        // First 32 KiB item activates tag but stays below 64 KiB fair threshold.
+        t.on_insert(0, 0, 32 << 10);
+        assert_eq!(
+            t,
+            StoreTotals {
+                logical_bytes: 32 << 10,
+                active_tags: 1,
+                fair_active_tags: 0,
+            }
+        );
+        // Second 32 KiB item crosses 64 KiB threshold.
+        t.on_insert(1, 32 << 10, 32 << 10);
+        assert_eq!(
+            t,
+            StoreTotals {
+                logical_bytes: 64 << 10,
+                active_tags: 1,
+                fair_active_tags: 1,
+            }
+        );
+        // Deleting one 32 KiB item drops below 64 KiB while staying active.
+        t.on_delete(32 << 10, Some((1, 32 << 10)));
+        assert_eq!(
+            t,
+            StoreTotals {
+                logical_bytes: 32 << 10,
+                active_tags: 1,
+                fair_active_tags: 0,
+            }
+        );
+        // Deleting the last item deactivates the tag.
+        t.on_delete(32 << 10, Some((0, 0)));
+        assert_eq!(t, StoreTotals::default());
+    }
+
+    #[test]
+    fn write_tx_rollback_leaves_store_totals_unchanged() {
+        let store = MailboxStore::open(
+            None,
+            StoreConfig {
+                ram_only: true,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        let tag = [0x42u8; 32];
+        let sha = [0x99u8; 32];
+        let wire = vec![0u8; 64 << 10];
+        {
+            let mut guard = store.writer.lock().unwrap();
+            let state = &mut *guard;
+            let mut wtx = WriteTx::begin(&mut state.conn, state.totals).unwrap();
+            let before = wtx
+                .trim_tag_fifo(&tag, wire.len() as u64, 10, 1 << 20, 1_000)
+                .unwrap();
+            wtx.insert_item(&tag, &sha, &wire, before, 1_000).unwrap();
+            assert_eq!(wtx.totals().logical_bytes, 64 << 10);
+            assert_eq!(wtx.totals().active_tags, 1);
+            assert_eq!(wtx.totals().fair_active_tags, 1);
+            // Drop `wtx` without calling `commit` -> SQLite rolls back and `state.totals` stays 0.
+        }
+        assert_eq!(store.logical_bytes(), 0);
+        assert_eq!(store.active_tags(), 0);
+        assert_eq!(store.fair_active_tags(), 0);
+        assert!(store.pull(&tag, 0, 10).unwrap().items.is_empty());
+    }
 }
