@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, MAX_MESSAGE};
+use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::{Control, type_of};
 use lmk_proto::held::Header;
@@ -285,6 +286,13 @@ impl G {
     }
 }
 
+/// Saves a record under its id, and its membership and seq, using a disjoint `SqliteProvider` borrow.
+pub(crate) fn store_in(provider: &SqliteProvider, gid: &[u8], record: &Record) -> Result<()> {
+    let h = &record.header;
+    put(provider, &seq_key(gid, &h.author.0, h.joined, h.seq), &record.id)?;
+    put(provider, &record_key(gid, &record.id.0), record)
+}
+
 impl State {
     pub(crate) fn record(&self, gid: &[u8], id: &[u8]) -> Result<Option<Record>> {
         get(&self.provider, &record_key(gid, id))
@@ -301,9 +309,7 @@ impl State {
 
     /// Saves a record under its id, and its membership and seq.
     pub(crate) fn store(&self, gid: &[u8], record: &Record) -> Result<()> {
-        let h = &record.header;
-        put(&self.provider, &seq_key(gid, &h.author.0, h.joined, h.seq), &record.id)?;
-        put(&self.provider, &record_key(gid, &record.id.0), record)
+        store_in(&self.provider, gid, record)
     }
 
     /// Deletes a record, and its membership and seq's, and its delivery index's.
@@ -784,7 +790,7 @@ impl Inner {
             if above_cut {
                 author.sealed.insert(h.seq, opened.epoch);
             }
-            (g.sweep_gen, h.author.0 != me && above_cut && opened.epoch == current_epoch, already_delivered)
+            (g.sweep_gen, h.author.0 != me && above_cut, already_delivered)
         };
         let delivered = already_delivered.then(|| Delivered {
             index: 0,

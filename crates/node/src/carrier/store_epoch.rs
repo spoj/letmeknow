@@ -257,7 +257,7 @@ impl State {
                     if let Ok(g) = self.group_mut(gid) {
                         g.last_wipe_reupload_at.insert(url.to_owned(), now_ms);
                     }
-                    let _ = self.enqueue_unheld_uploads(gid);
+                    let _ = self.start_refresh_rotation(gid, now_ms);
                 }
                 if let Ok(g) = self.group_mut(gid) {
                     g.intro.rearm();
@@ -302,7 +302,7 @@ impl State {
                     if let Ok(g) = self.group_mut(gid) {
                         g.last_recovery_reupload_at.insert(url.to_owned(), now_ms);
                     }
-                    let _ = self.enqueue_unheld_uploads(gid);
+                    let _ = self.start_refresh_rotation(gid, now_ms);
                 }
                 RearmOutcome::Rearmed
             }

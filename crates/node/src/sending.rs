@@ -1,9 +1,10 @@
-//! Sending held messages over S&F carriers: a send is sealed, saved, delivered locally, and queued for serialized
-//! `seq`-ordered upload to the group's current-epoch carrier tag. The author keeps its plaintext until a commit's cut
-//! keeps it, and `unheld()` relies strictly on verified persisted peer `Summary` frames for the CURRENT epoch.
+//! Sending held messages over S&F carriers: publish once, accept cumulative any-epoch receipts (R1), reseal only the
+//! R1-held cut tip (`reseal_tip`), and refresh R1-unheld records lazily via a paced cursor rotation (`<= 1 / 2 s`,
+//! `<= 500 / epoch`). Every own `HeldInline` sealing uploaded onto `(gid, epoch)` is freshly produced in the same
+//! `Step` that appends it to the `(gid, epoch)` FIFO (I1: FIFO order == MLS seal generation order).
 
 use anyhow::{Context, Result};
-use lmk_core::group::{FRAMING, MAX_MESSAGE};
+use lmk_core::group::{self as core, FRAMING, MAX_CUT_STEP, MAX_MESSAGE};
 use lmk_proto::Bytes;
 use lmk_proto::group::{Control, type_of};
 use lmk_proto::held::{self, Header, Ref};
@@ -11,11 +12,15 @@ use lmk_proto::peer::Summary;
 use lmk_proto::sf;
 use serde_json::Value;
 
-use crate::carrier::{CarrierOp, REUPLOAD_BACKOFF_MS, Upload, UploadCompletion};
-use crate::held::Record;
-use crate::{Inner, SendError, State, days, now};
+use crate::carrier::peer::ensure_epoch_keys_in;
+use crate::carrier::{
+    CarrierOp, EpochCarrier, REFRESH_INTERVAL_MS, REFRESH_MAX_PER_EPOCH, REUPLOAD_BACKOFF_MS, Upload,
+    UploadCompletion, epoch_seed,
+};
+use crate::held::{Record, store_in};
+use crate::{Inner, SendError, State, days, now, put, rec_key, reload_or_abort, resolve_savepoint};
 
-/// Whether a held message upload enters the per-`(gid, epoch)` serialized queue (`Queued`) or runs as a
+/// Whether a held message upload enters the per-`(gid, epoch)` serialized FIFO (`Queued`) or runs as a
 /// standalone node-scoped upload that survives `ForgetGroup` (`Terminal`, used for terminal `Control::Leave`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UploadMode {
@@ -24,34 +29,29 @@ pub(crate) enum UploadMode {
 }
 
 impl State {
-    /// Verified persisted summaries from other current members strictly for the group's CURRENT epoch.
-    pub(crate) fn current_epoch_summaries(&self, gid: &[u8]) -> Result<Vec<&Summary>> {
+    /// Verified persisted summaries from other current members (from any epoch, R1).
+    pub(crate) fn peer_summaries(&self, gid: &[u8]) -> Result<Vec<&Summary>> {
         let g = self.group(gid)?;
-        let (me, epoch) = (self.me(), g.mls.epoch());
+        let me = self.me();
         Ok(g.summaries
             .values()
             .map(|h| &h.summary)
-            .filter(|s| {
-                s.member.0 != me
-                    && s.epoch == epoch
-                    && g.mls.joined(&s.member.0) == Some(s.joined)
-            })
+            .filter(|s| s.member.0 != me && g.mls.joined(&s.member.0) == Some(s.joined))
             .collect())
     }
 
-    /// Other current members whose persisted verified Summary confirms holding `(author_key, author_joined, seq)`
-    /// sealed in the CURRENT epoch.
+    /// Other current members whose latest verified Summary (from any epoch, R1) confirms holding
+    /// `(author_key, author_joined, seq)` in `Summary.held`.
     pub(crate) fn holders_of_author(&self, gid: &[u8], author_key: &[u8], author_joined: u64, seq: u64) -> Result<Vec<Bytes>> {
         let holds = |s: &&Summary| {
-            s.sealed
+            s.held
                 .iter()
                 .any(|x| x.key.0 == author_key && x.joined == author_joined && x.seqs.contains(seq))
         };
-        Ok(self.current_epoch_summaries(gid)?.into_iter().filter(holds).map(|s| s.member.clone()).collect())
+        Ok(self.peer_summaries(gid)?.into_iter().filter(holds).map(|s| s.member.clone()).collect())
     }
 
-    /// Other current members whose persisted verified Summary confirms holding this session's message `seq` sealed in
-    /// the CURRENT epoch.
+    /// Other current members whose latest verified Summary confirms holding this session's message `seq` (R1).
     #[allow(dead_code)]
     pub(crate) fn holders_of(&self, gid: &[u8], seq: u64) -> Result<Vec<Bytes>> {
         let me = self.me();
@@ -59,10 +59,10 @@ impl State {
         self.holders_of_author(gid, me, joined, seq)
     }
 
-    /// 1B All-Members Cut Rule: whether EVERY staying entitled member (other than `author_key`, active within `carry`
-    /// days) holds `(author_key, author_joined, record.header.seq)` sealed in the CURRENT epoch — meaning each such
-    /// member is either `me` (the committer, who already holds `record` sealed in `current_epoch`) OR has a verified
-    /// current-epoch `Summary` listing `(author_key, author_joined, seq)`.
+    /// 1B All-Members Cut Rule with R1 cumulative receipts: whether EVERY staying entitled member (other than
+    /// `author_key`, active within `carry` days) holds `(author_key, author_joined, record.header.seq)` — meaning each
+    /// such member is either `me` (who holds `record` locally) OR has a verified `Summary` from any epoch listing
+    /// `(author_key, author_joined, seq)` in `Summary.held`.
     ///
     /// Members absent longer than `carry` days (`last_activity + carry_ms < now`) are exempt so a permanently offline
     /// member never deadlocks cuts.
@@ -109,7 +109,7 @@ impl State {
     }
 
     /// Whether this session's message still waits for at least one staying active entitled member to confirm holding it
-    /// sealed in the current epoch (1B all-members cut rule).
+    /// under R1 (1B all-members cut rule).
     pub(crate) fn unheld(&self, gid: &[u8], record: &Record, removing: &[u32]) -> Result<bool> {
         Ok(!self.all_active_entitled_hold(gid, &record.header.author.0, record.header.joined, record, removing)?)
     }
@@ -165,20 +165,14 @@ impl State {
         Ok(())
     }
 
-    /// Enqueues one serialized `HeldInline` upload for `(gid, epoch, seq)` to the current epoch's carrier URLs.
-    pub(crate) fn enqueue_held_upload(&mut self, gid: &[u8], epoch: u64, seq: u64, ciphertext: &[u8]) -> Result<()> {
-        self.enqueue_held_upload_with_mode(gid, epoch, seq, ciphertext, UploadMode::Queued)
-    }
-
-    /// Checks whether this session has any own un-cut message in `gid` with `unheld() == true` at the current epoch.
+    /// Checks whether this session has any own un-cut message in `gid` with plaintext still held and `unheld() == true`.
     pub(crate) fn has_unheld(&self, gid: &[u8]) -> Result<bool> {
         let g = self.group(gid)?;
         let me = self.me();
-        let epoch = g.mls.epoch();
         let Some(mine) = g.current(me) else { return Ok(false) };
         for seq in mine.cut + 1..=mine.last() {
             if let Some(record) = self.record_at(gid, me, mine.joined, seq)?
-                && record.sealing.as_ref().is_some_and(|(e, _)| *e == epoch)
+                && record.plaintext.is_some()
                 && self.unheld(gid, &record, &[])?
             {
                 return Ok(true);
@@ -187,42 +181,269 @@ impl State {
         Ok(false)
     }
 
-    /// Enqueues serialized `seq`-ordered uploads for all own unheld items of `gid` at the current epoch.
-    /// Returns whether at least one item was queued.
-    pub(crate) fn enqueue_unheld_uploads(&mut self, gid: &[u8]) -> Result<bool> {
-        let (me, epoch, mine) = {
+    /// Atomically reseals ONE own record in the current epoch inside a SQLite savepoint and pushes ONE
+    /// `CarrierOp::UploadHeld` onto `(gid, epoch)` FIFO (obeying I1). Rule 3: NEVER sets `g.summary` dirty.
+    fn reseal_one(&mut self, gid: &[u8], mut record: Record, set_refresh_cursor: bool) -> Result<bool> {
+        let Some(plaintext) = record.plaintext.clone() else {
+            return Ok(false);
+        };
+        let me = self.me().to_vec();
+        let (joined, seq) = (record.header.joined, record.header.seq);
+        let prev_sealed = self.group(gid)?.author(&me, joined).and_then(|a| a.sealed.get(&seq).copied());
+        let prev_refresh = self.group(gid)?.rec.refresh;
+
+        let sp = self.provider.begin_savepoint()?;
+        let sealed_res = (|| -> Result<(u64, EpochCarrier, bool, Vec<u8>)> {
+            let g = self.groups.get_mut(gid).context("this session is not in that group")?;
+            let epoch = g.mls.epoch();
+            let ciphertext = g.mls.seal(&self.provider, &self.session, &plaintext.0)?;
+            record.sealing = Some((epoch, Bytes(ciphertext.clone())));
+            store_in(&self.provider, gid, &record)?;
+            g.author_mut(&me, joined).context("its own membership")?.sealed.insert(seq, epoch);
+            if set_refresh_cursor {
+                g.rec.refresh = Some(seq);
+            }
+            put(&self.provider, &rec_key(gid), &g.rec)?;
+            let (ec, scrubbed) = ensure_epoch_keys_in(&self.provider, &mut self.groups, &self.dir_carriers, gid)?;
+            let wire = sf::seal_v1(
+                &ec.keys.tag,
+                &ec.keys.outer_aead_key,
+                &ec.keys.nonce_key,
+                sf::SF_KIND_HELD_INLINE,
+                &ciphertext,
+            )?;
+            Ok((epoch, ec, scrubbed, wire))
+        })();
+
+        let (epoch, ec, scrubbed, wire) = match resolve_savepoint(sp, "resealing a held message", sealed_res) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                reload_or_abort(
+                    "reloading group state after reseal rollback",
+                    (|| -> Result<()> {
+                        let reloaded = core::Group::load(&self.provider, gid)?;
+                        let g = self.group_mut(gid)?;
+                        g.mls = reloaded;
+                        if let Some(author) = g.author_mut(&me, joined) {
+                            match prev_sealed {
+                                Some(ep) => {
+                                    author.sealed.insert(seq, ep);
+                                }
+                                None => {
+                                    author.sealed.remove(&seq);
+                                }
+                            }
+                        }
+                        g.rec.refresh = prev_refresh;
+                        self.load_epoch_keys(gid)?;
+                        Ok(())
+                    })(),
+                );
+                return Err(err);
+            }
+        };
+
+        if scrubbed {
+            self.scrub = true;
+        }
+        self.carrier_out.push(CarrierOp::UploadHeld {
+            gid: gid.to_vec(),
+            epoch,
+            seq,
+            upload: Upload {
+                tag: ec.keys.tag,
+                write_sk: ec.keys.write_sk.clone(),
+                wire,
+                carrier_urls: ec.carrier_urls,
+            },
+        });
+        self.present(gid)?;
+        self.save(gid)?;
+        Ok(true)
+    }
+
+    /// If the highest contiguous R1-held own prefix above `mine.cut` ends at `tip_seq` and `tip_seq` is not already
+    /// sealed in the current epoch, reseals ONLY `tip_seq` in the current epoch (at most 1 PUT/epoch, idempotent).
+    pub(crate) fn reseal_tip(&mut self, gid: &[u8]) -> Result<bool> {
+        if !self.at_head(gid) {
+            return Ok(false);
+        }
+        self.reseal_tip_for(gid, &[])
+    }
+
+    /// Like [`Self::reseal_tip`], accounting for members in `removing` (used right before `cut_for` in `commit_with`).
+    pub(crate) fn reseal_tip_for(&mut self, gid: &[u8], removing: &[u32]) -> Result<bool> {
+        let (epoch, me, mine, start_seq, cut_id) = {
             let g = self.group(gid)?;
             if !g.mls.active() {
                 return Ok(false);
             }
             let me = self.me().to_vec();
-            let Some(mine) = g.current(&me).cloned() else { return Ok(false) };
-            (me, g.mls.epoch(), mine)
+            let Some(mine) = g.current(&me).cloned() else {
+                return Ok(false);
+            };
+            let Some(cut_entry) = g.mls.cut().iter().find(|r| r.key.0 == me && r.joined == mine.joined) else {
+                return Ok(false);
+            };
+            (g.mls.epoch(), me, mine, cut_entry.seq, cut_entry.id.clone())
         };
-        let mut to_upload = Vec::new();
-        for seq in mine.cut + 1..=mine.last() {
-            if let Some(record) = self.record_at(gid, &me, mine.joined, seq)?
-                && let Some((sealed, ct)) = &record.sealing
-                && *sealed == epoch
-                && self.unheld(gid, &record, &[])?
-            {
-                to_upload.push((seq, ct.0.clone()));
+        let max_seq = mine.last().min(start_seq.saturating_add(MAX_CUT_STEP));
+        let mut walk_seq = start_seq;
+        let mut walk_id = cut_id;
+        let mut tip: Option<Record> = None;
+        while walk_seq < max_seq {
+            let Some(record) = self.record_at(gid, &me, mine.joined, walk_seq + 1)? else {
+                break;
+            };
+            let chained = record.header.prev.as_ref().map(|(id, _)| id) == (walk_seq > 0).then_some(&walk_id);
+            if !chained || !self.all_active_entitled_hold(gid, &me, mine.joined, &record, removing)? {
+                break;
             }
+            walk_seq += 1;
+            walk_id = record.id.clone();
+            tip = Some(record);
         }
-        if to_upload.is_empty() {
-            self.group_mut(gid)?.reupload.reset();
+        let Some(tip_record) = tip else {
+            return Ok(false);
+        };
+        if tip_record.sealing.as_ref().is_some_and(|(e, _)| *e == epoch) || tip_record.plaintext.is_none() {
             return Ok(false);
         }
-        for (seq, ct) in to_upload {
-            self.enqueue_held_upload(gid, epoch, seq, &ct)?;
+        self.reseal_one(gid, tip_record, false)
+    }
+
+    /// Starts (or refreshes the sweep boundary of) a paced background refresh rotation over own R1-unheld records,
+    /// resuming after the persisted `Rec.refresh` cursor so the tail cannot starve across epochs or restarts.
+    pub(crate) fn start_refresh_rotation(&mut self, gid: &[u8], now_ms: u64) -> Result<bool> {
+        if !self.group(gid)?.mls.active() || !self.has_unheld(gid)? {
+            return Ok(false);
+        }
+        let me = self.me().to_vec();
+        let g = self.group_mut(gid)?;
+        let Some(mine) = g.current(&me) else {
+            return Ok(false);
+        };
+        let (first, last) = (mine.cut.saturating_add(1), mine.last());
+        if first > last {
+            return Ok(false);
+        }
+        let (next_seq, stop_seq) = match g.rec.refresh {
+            Some(c) if c >= first && c < last => (c.saturating_add(1), c),
+            _ => (first, last),
+        };
+        g.refresh_active = true;
+        g.refresh_next_at = Some(now_ms);
+        g.refresh_next_seq = next_seq;
+        g.refresh_stop_seq = Some(stop_seq);
+        Ok(true)
+    }
+
+    /// Executes at most one paced refresh sealing (`<= 1 / 2 s`, `<= 500 / epoch`) when the current-epoch FIFO is empty.
+    pub(crate) fn step_refresh_rotation(&mut self, gid: &[u8], now_ms: u64, fifo_empty: bool) -> Result<bool> {
+        let (epoch, me, mine, next_seq, stop_seq) = {
+            let g = self.group(gid)?;
+            if !g.mls.active() || !self.at_head(gid) || !g.refresh_active || g.active_healthy_servers == 0 {
+                return Ok(false);
+            }
+            let Some(due_at) = g.refresh_next_at else {
+                return Ok(false);
+            };
+            if now_ms < due_at {
+                return Ok(false);
+            }
+            if !fifo_empty {
+                self.group_mut(gid)?.refresh_next_at = Some(now_ms.saturating_add(REFRESH_INTERVAL_MS));
+                return Ok(false);
+            }
+            let epoch = g.mls.epoch();
+            let me = self.me().to_vec();
+            let g = self.group_mut(gid)?;
+            if g.refresh_epoch != epoch {
+                g.refresh_epoch = epoch;
+                g.refresh_count = 0;
+            }
+            if g.refresh_count >= REFRESH_MAX_PER_EPOCH {
+                g.refresh_next_at = None;
+                return Ok(false);
+            }
+            let Some(mine) = g.current(&me).cloned() else {
+                g.refresh_active = false;
+                g.refresh_next_at = None;
+                g.refresh_stop_seq = None;
+                return Ok(false);
+            };
+            let stop = g.refresh_stop_seq.unwrap_or_else(|| mine.last());
+            (epoch, me, mine, g.refresh_next_seq, stop)
+        };
+
+        let (first, last) = (mine.cut.saturating_add(1), mine.last());
+        let mut found: Option<(Record, bool)> = None;
+        if first <= last {
+            let scan = |start: u64, end: u64, post_wrap: bool| -> Result<Option<(Record, bool)>> {
+                for seq in start..=end {
+                    if let Some(rec) = self.record_at(gid, &me, mine.joined, seq)?
+                        && rec.plaintext.is_some()
+                        && self.unheld(gid, &rec, &[])?
+                    {
+                        return Ok(Some((rec, post_wrap)));
+                    }
+                }
+                Ok(None)
+            };
+            if next_seq > stop_seq {
+                found = scan(next_seq.max(first), last, false)?;
+                if found.is_none() && stop_seq >= first {
+                    found = scan(first, stop_seq.min(last), true)?;
+                }
+            } else if stop_seq >= first {
+                found = scan(next_seq.max(first), stop_seq.min(last), true)?;
+            }
+        }
+
+        let Some((record, in_post_wrap)) = found else {
+            self.finish_refresh_rotation(gid, now_ms)?;
+            return Ok(false);
+        };
+        let seq = record.header.seq;
+        self.reseal_one(gid, record, true)?;
+
+        let finished = (in_post_wrap && seq >= stop_seq.min(last)) || (!in_post_wrap && seq >= last && stop_seq < first);
+        let g = self.group_mut(gid)?;
+        g.refresh_epoch = epoch;
+        g.refresh_count = g.refresh_count.saturating_add(1);
+        if finished {
+            self.finish_refresh_rotation(gid, now_ms)?;
+        } else {
+            g.refresh_next_seq = if !in_post_wrap && seq >= last { first } else { seq.saturating_add(1) };
+            g.refresh_next_at = if g.refresh_count >= REFRESH_MAX_PER_EPOCH {
+                None
+            } else {
+                Some(now_ms.saturating_add(REFRESH_INTERVAL_MS))
+            };
         }
         Ok(true)
+    }
+
+    fn finish_refresh_rotation(&mut self, gid: &[u8], now_ms: u64) -> Result<()> {
+        let still_unheld = self.has_unheld(gid)?;
+        let g = self.group_mut(gid)?;
+        g.refresh_active = false;
+        g.refresh_next_at = None;
+        g.refresh_stop_seq = None;
+        if !still_unheld {
+            g.reupload.reset();
+        } else if g.reupload.next_at().is_none() {
+            g.reupload.arm_first_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
+        } else {
+            g.reupload.advance_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
+        }
+        Ok(())
     }
 }
 
 impl Inner {
-    /// Sends a held payload in a step: seals it in the current epoch with this session's next seq (after resealing
-    /// prior un-cut messages if needed), delivers it to this session, and enqueues its `HeldInline` S&F upload.
+    /// Sends a held payload in a step: seals it in the current epoch with this session's next seq, delivers it to this
+    /// session, and appends its `HeldInline` S&F upload to the `(gid, epoch)` FIFO (I1).
     pub(crate) fn send(&self, st: &mut State, gid: &[u8], payload: &Value, reply_to: Option<&[u8]>, pinned: Option<&[Bytes]>) -> Result<Bytes> {
         self.send_with_mode(st, gid, payload, reply_to, pinned, UploadMode::Queued)
     }
@@ -238,7 +459,6 @@ impl Inner {
         pinned: Option<&[Bytes]>,
         mode: UploadMode,
     ) -> Result<Bytes> {
-        self.reseal_with_mode(st, gid, mode)?;
         let now = st.tick();
         let me = st.me().to_vec();
         let g = st.group(gid)?;
@@ -333,57 +553,10 @@ impl Inner {
         self.control(st, gid, &record.header)?;
         self.deliver(st, gid, record)?;
         st.enqueue_held_upload_with_mode(gid, epoch, seq, &ciphertext, mode)?;
-        if st.has_unheld(gid)? {
-            let g = st.group_mut(gid)?;
-            if g.reupload.next_at().is_none() {
-                g.reupload.arm_first_jittered(now, &REUPLOAD_BACKOFF_MS, now ^ seq);
-            }
+        if st.group(gid)?.reupload.next_at().is_none() && st.has_unheld(gid)? {
+            st.group_mut(gid)?.reupload.arm_first_jittered(now, &REUPLOAD_BACKOFF_MS, now ^ seq);
         }
         st.save(gid)?;
         Ok(id)
-    }
-
-    /// Seals this session's messages past its cut again in the current epoch, in ascending `seq` order, and queues
-    /// serialized `UploadHeld` uploads once per epoch while at the head of its log.
-    pub(crate) fn reseal(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        self.reseal_with_mode(st, gid, UploadMode::Queued)
-    }
-
-    fn reseal_with_mode(&self, st: &mut State, gid: &[u8], mode: UploadMode) -> Result<()> {
-        let (epoch, me, mine) = {
-            let g = st.group(gid)?;
-            let epoch = g.mls.epoch();
-            if g.rec.resealed >= epoch || !st.at_head(gid) {
-                return Ok(());
-            }
-            let me = st.me().to_vec();
-            let Some(mine) = g.current(&me).cloned() else { return Ok(()) };
-            (epoch, me, mine)
-        };
-        let now = st.tick();
-        let mut items = Vec::new();
-        for seq in mine.cut + 1..=mine.last() {
-            let mut record = st.record_at(gid, &me, mine.joined, seq)?.context("this session's message past its cut")?;
-            let plaintext = record.plaintext.clone().context("this session's plaintext past its cut")?;
-            let g = st.groups.get_mut(gid).unwrap();
-            let ciphertext = g.mls.seal(&st.provider, &st.session, &plaintext.0)?;
-            g.author_mut(&me, mine.joined).unwrap().sealed.insert(seq, epoch);
-            record.sealing = Some((epoch, Bytes(ciphertext.clone())));
-            st.store(gid, &record)?;
-            items.push((seq, ciphertext));
-        }
-        let g = st.group_mut(gid)?;
-        g.rec.resealed = epoch;
-        // Rule 3: reseal() NEVER sets g.summary_dirty.
-        if !items.is_empty() {
-            st.present(gid)?;
-            for (seq, ct) in items {
-                st.enqueue_held_upload_with_mode(gid, epoch, seq, &ct, mode)?;
-            }
-            if st.has_unheld(gid)? {
-                st.group_mut(gid)?.reupload.arm_first_jittered(now, &REUPLOAD_BACKOFF_MS, now ^ epoch);
-            }
-        }
-        st.save(gid)
     }
 }

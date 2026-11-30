@@ -53,23 +53,29 @@ fn next(g: &G, me: &[u8]) -> u64 {
 }
 
 impl State {
-    /// The cut a commit removing `removing` carries: per member of the epoch, from the cut state on, each seq this
-    /// session holds sealed in the current epoch whose `prev` chains to the last, by the proof of that sealing, ONLY
-    /// while EVERY staying active entitled member holds it sealed in the current epoch (1B all-members cut rule).
+    /// The cut a commit removing `removing` carries: per member of the epoch, walks contiguously from the current cut
+    /// through records whose `prev` chains and that EVERY staying active entitled member holds under R1 (any-epoch
+    /// cumulative `Summary.held`), advancing the cut endpoint to the highest walked record sealed in the current epoch
+    /// so core always receives a current-epoch signed endpoint (`new.sealed == epoch`).
     pub(crate) fn cut_for(&self, gid: &[u8], removing: &[u32]) -> Result<Vec<Cut>> {
         let g = self.group(gid)?;
         let epoch = g.mls.epoch();
         let mut cut = Vec::new();
         for r in g.mls.cut() {
             let mut kept = r.clone();
-            while kept.seq < r.seq + MAX_CUT_STEP {
-                let Some(record) = self.record_at(gid, &r.key.0, r.joined, kept.seq + 1)? else { break };
-                let Some((_, sealing)) = record.sealing.as_ref().filter(|(sealed, _)| *sealed == epoch) else { break };
-                let chained = record.header.prev.as_ref().map(|(id, _)| id) == (kept.seq > 0).then_some(&kept.id);
+            let mut walk_seq = r.seq;
+            let mut walk_id = r.id.clone();
+            while walk_seq < r.seq + MAX_CUT_STEP {
+                let Some(record) = self.record_at(gid, &r.key.0, r.joined, walk_seq + 1)? else { break };
+                let chained = record.header.prev.as_ref().map(|(id, _)| id) == (walk_seq > 0).then_some(&walk_id);
                 if !chained || !self.all_active_entitled_hold(gid, &r.key.0, r.joined, &record, removing)? {
                     break;
                 }
-                kept = core::claim(gid, &sealing.0)?;
+                walk_seq += 1;
+                walk_id = record.id;
+                if let Some((_, sealing)) = record.sealing.as_ref().filter(|(sealed, _)| *sealed == epoch) {
+                    kept = core::claim(gid, &sealing.0)?;
+                }
             }
             cut.push(kept);
         }
@@ -294,13 +300,13 @@ impl Inner {
                 let members_len = g.mls.members().len();
                 let local_exit = !parent_ok || (!departed.is_empty() && members_len.saturating_sub(departed.len()) <= 1);
                 if local_exit {
-                    if members_len > 1
-                        && let Ok(sig) = g.mls.leave(&st.session)
-                        && let Ok(leave) = serde_json::to_value(Control::Leave { sig })
-                    {
+                    if members_len > 1 {
+                        let sig = g.mls.leave(&st.session)?;
+                        let leave = serde_json::to_value(Control::Leave { sig })?;
                         // Emit terminal Leave upload outside `held_queues` and `group_tasks` so the immediately
-                        // following `ForgetGroup` does not erase it before upload runs.
-                        let _ = self.send_with_mode(&mut st, gid, &leave, None, None, UploadMode::Terminal);
+                        // following `ForgetGroup` does not erase it before upload runs; propagate errors so
+                        // `gone()` never runs without emitting Leave.
+                        self.send_with_mode(&mut st, gid, &leave, None, None, UploadMode::Terminal)?;
                     }
                     self.gone(&mut st, gid, None);
                     return Ok(());
@@ -633,12 +639,12 @@ mod tests {
             );
         }
 
-        // Advance epoch (Carol still offline within carry so cut stays below msg_seq); Alice reseals in new epoch!
+        // Advance epoch (Carol still offline within carry so cut stays below msg_seq; no bulk reseal under Path B).
         let d = Bytes(ed25519_dalek::SigningKey::from_bytes(&[55; 32]).verifying_key().to_bytes().to_vec());
         alice.change_settings(&gid.0, |s| s.admitted.push(d.clone())).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
 
-        // Wait for Bob to ingest Alice's reseal and publish Summary at the new epoch.
+        // Wait for Alice to hold Bob's verified R1 Summary confirming `msg_seq` in `Summary.held`.
         let alice_key = alice.key();
         let bob_key = bob.key();
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -646,12 +652,10 @@ mod tests {
                 let confirmed = {
                     let st = alice.inner.lock();
                     let g = st.group(&gid.0).unwrap();
-                    let ep = g.mls.epoch();
                     let bob_joined = g.mls.joined(&bob_key.0).unwrap();
                     let alice_joined = g.mls.joined(&alice_key.0).unwrap();
                     g.summaries.get(&(bob_key.clone(), bob_joined)).is_some_and(|cs| {
-                        cs.summary.epoch == ep
-                            && cs.summary.sealed.iter().any(|s| s.key == alice_key && s.joined == alice_joined && s.seqs.contains(msg_seq))
+                        cs.summary.held.iter().any(|s| s.key == alice_key && s.joined == alice_joined && s.seqs.contains(msg_seq))
                     })
                 };
                 if confirmed {

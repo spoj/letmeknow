@@ -256,11 +256,13 @@ struct Rec {
     /// This session's summary: its last version, and when it was signed.
     version: u64,
     signed: u64,
-    /// Anti-storm Summary publication tracking: epoch, canonical digest of `other_uncut_sealed`, timestamp, and flag.
+    /// Anti-storm Summary publication tracking: epoch, digests of `other_uncut_sealed` and `other_uncut_held`, timestamp, and flag.
     #[serde(default)]
     summary_pub_epoch: u64,
     #[serde(default)]
     summary_pub_digest: [u8; 32],
+    #[serde(default)]
+    summary_pub_held_digest: [u8; 32],
     #[serde(default)]
     summary_pub_at: u64,
     #[serde(default)]
@@ -270,8 +272,12 @@ struct Rec {
     last_seen: BTreeMap<Bytes, u64>,
     /// The epochs whose ending commits are saved, with when they applied.
     commits: Vec<(u64, u64)>,
-    /// The epoch this session's messages past its cut were last sealed again in.
+    /// Legacy v0.27.7 field kept for backwards-compatible `Rec` serialization.
+    #[serde(default)]
     resealed: u64,
+    /// Persisted cursor `seq` for paced background refresh rotation of own unheld messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh: Option<u64>,
     /// The epoch this session joined in.
     since: u64,
     /// When this session created or joined the group, in milliseconds.
@@ -341,9 +347,16 @@ pub(crate) struct G {
     pub(crate) intro: carrier::IntroLane,
     /// Pending `EpochMoved` hint outbox lane.
     pub(crate) epoch_moved: carrier::OutboxLane,
-    /// Own unheld re-upload backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
+    /// Own unheld refresh ladder backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
     pub(crate) reupload: carrier::Backoff,
-    /// Per-URL cooldown timestamps for `Open -> Closed` recovery re-uploads (`>= 5m`) and wipe re-uploads (`>= 30s`).
+    /// Paced background refresh rotation state (`<= 1 / 2 s`, `<= 500 / epoch`).
+    pub(crate) refresh_active: bool,
+    pub(crate) refresh_next_at: Option<u64>,
+    pub(crate) refresh_epoch: u64,
+    pub(crate) refresh_count: u32,
+    pub(crate) refresh_next_seq: u64,
+    pub(crate) refresh_stop_seq: Option<u64>,
+    /// Per-URL cooldown timestamps for `Open -> Closed` recovery refreshes (`>= 5m`) and wipe refreshes (`>= 30s`).
     pub(crate) last_recovery_reupload_at: HashMap<String, u64>,
     pub(crate) last_wipe_reupload_at: HashMap<String, u64>,
     /// Next scheduled unbatched `/heads` safety check timestamp (ms).
@@ -374,6 +387,12 @@ impl G {
             intro: carrier::IntroLane::default(),
             epoch_moved: carrier::OutboxLane::default(),
             reupload: carrier::Backoff::default(),
+            refresh_active: false,
+            refresh_next_at: None,
+            refresh_epoch: 0,
+            refresh_count: 0,
+            refresh_next_seq: 0,
+            refresh_stop_seq: None,
             last_recovery_reupload_at: HashMap::new(),
             last_wipe_reupload_at: HashMap::new(),
             next_heads_check_at: 0,
@@ -421,6 +440,12 @@ impl G {
             intro,
             epoch_moved,
             reupload,
+            refresh_active,
+            refresh_next_at,
+            refresh_epoch,
+            refresh_count,
+            refresh_next_seq,
+            refresh_stop_seq,
             last_recovery_reupload_at,
             last_wipe_reupload_at,
             next_heads_check_at,
@@ -446,6 +471,12 @@ impl G {
             intro,
             epoch_moved,
             reupload,
+            refresh_active,
+            refresh_next_at,
+            refresh_epoch,
+            refresh_count,
+            refresh_next_seq,
+            refresh_stop_seq,
             last_recovery_reupload_at,
             last_wipe_reupload_at,
             next_heads_check_at,

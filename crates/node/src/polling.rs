@@ -44,11 +44,17 @@ impl State {
             if g.rec.pending_epoch_moved.is_some() && let Some(at) = g.epoch_moved.wake_at(now) {
                 bump(at);
             }
-            if at_head && g.active_healthy_servers > 0 && let Some(at) = g.reupload.next_at() {
-                bump(at);
+            if at_head && g.active_healthy_servers > 0 {
+                if g.refresh_active {
+                    if let Some(at) = g.refresh_next_at {
+                        bump(at);
+                    }
+                } else if let Some(at) = g.reupload.next_at() {
+                    bump(at);
+                }
             }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
-            if pending || !g.unopened_meta.is_empty() || (g.rec.resealed < g.mls.epoch() && at_head) {
+            if pending || !g.unopened_meta.is_empty() {
                 bump(now + 1_000);
             }
             if let Some(at) = g.evict.next_wakeup(now) {
@@ -142,8 +148,8 @@ impl Inner {
             st.enqueue_pending_epoch_moved(gid)?;
         }
 
-        // 2. Reseal own un-cut messages at head.
-        self.reseal(st, gid)?;
+        // 2. Reseal only the R1-held cut tip at head (at most 1 PUT per epoch).
+        st.reseal_tip(gid)?;
 
         // 3. Re-check waiting EvictPull (handles bounded 30s/60s offline wait expiration).
         if waiting {
@@ -159,29 +165,37 @@ impl Inner {
             self.deliver_ready(st, gid)?;
         }
 
-        // 5. Own unheld re-upload exponential backoff (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
+        // 5. Own unheld refresh ladder (`5m -> 30m -> 2h -> 12h`, `±15%` jitter) + paced rotation (`<= 1/2s`, `<= 500/epoch`).
         if st.at_head(gid) {
             let has_unheld = st.has_unheld(gid)?;
             if !has_unheld {
-                st.group_mut(gid)?.reupload.reset();
+                let g = st.group_mut(gid)?;
+                g.reupload.reset();
+                g.refresh_active = false;
+                g.refresh_next_at = None;
+                g.refresh_stop_seq = None;
             } else {
-                let (next_at, healthy) = {
+                let (next_at, healthy, refresh_active) = {
                     let g = st.group(gid)?;
-                    (g.reupload.next_at(), g.active_healthy_servers)
+                    (g.reupload.next_at(), g.active_healthy_servers, g.refresh_active)
                 };
-                match next_at {
-                    None => {
-                        st.group_mut(gid)?
-                            .reupload
-                            .arm_first_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
+                if !refresh_active {
+                    match next_at {
+                        None => {
+                            st.group_mut(gid)?
+                                .reupload
+                                .arm_first_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
+                        }
+                        Some(at) if now_ms >= at && healthy > 0 => {
+                            st.start_refresh_rotation(gid, now_ms)?;
+                        }
+                        _ => {}
                     }
-                    Some(at) if now_ms >= at && healthy > 0 => {
-                        st.enqueue_unheld_uploads(gid)?;
-                        st.group_mut(gid)?
-                            .reupload
-                            .advance_jittered(now_ms, &REUPLOAD_BACKOFF_MS, now_ms ^ epoch_seed(gid));
-                    }
-                    _ => {}
+                }
+                if st.group(gid)?.refresh_active {
+                    let epoch = st.group(gid)?.mls.epoch();
+                    let fifo_empty = self.carrier.held_queue_empty(gid, epoch);
+                    st.step_refresh_rotation(gid, now_ms, fifo_empty)?;
                 }
             }
         }

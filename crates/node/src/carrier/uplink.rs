@@ -335,6 +335,7 @@ pub(crate) enum UploadCompletion {
         gid: Vec<u8>,
         epoch: u64,
         digest: [u8; 32],
+        held_digest: [u8; 32],
         signed_at: u64,
     },
     Intro {
@@ -367,10 +368,10 @@ impl UploadCompletion {
     fn apply(self, inner: &Arc<Inner>, ok: bool) {
         match self {
             UploadCompletion::Terminal | UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
-            UploadCompletion::Summary { gid, epoch, digest, signed_at } => {
+            UploadCompletion::Summary { gid, epoch, digest, held_digest, signed_at } => {
                 let mut st = inner.lock();
                 let now_ms = st.tick();
-                st.finish_summary_upload(&gid, epoch, digest, signed_at, ok, now_ms);
+                st.finish_summary_upload(&gid, epoch, digest, held_digest, signed_at, ok, now_ms);
             }
             UploadCompletion::Intro { gid } => {
                 let mut st = inner.lock();

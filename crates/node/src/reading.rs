@@ -223,8 +223,7 @@ impl Inner {
                     g.evict.clear_catchup();
                 }
                 if did_advance && st.group(gid)?.mls.active() {
-                    self.reseal(st, gid)?;
-                    let _ = st.enqueue_unheld_uploads(gid);
+                    st.reseal_tip(gid)?;
                     st.enqueue_own_intro(gid)?;
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
@@ -455,6 +454,9 @@ impl Inner {
         // Rule 3: apply() NEVER sets g.summary_dirty.
         g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
+        if g.refresh_active && g.refresh_epoch != current && g.refresh_next_at.is_none() {
+            g.refresh_next_at = Some(now);
+        }
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
         let me = st.me().to_vec();

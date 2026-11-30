@@ -48,7 +48,8 @@ pub struct Summary {
     /// Per membership with any, the seqs it holds a sealing of, to serve.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<Seqs>,
-    /// Per membership with any, the unkept seqs it holds sealed in `epoch`: a commit of that epoch keeps them on its word.
+    /// Per membership with any, the unkept seqs it holds sealed in `epoch` (kept on the wire for 0.27.7 committers;
+    /// 0.27.8+ committers accept cumulative any-epoch receipts from `held`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed: Vec<Seqs>,
 }

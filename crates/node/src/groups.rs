@@ -62,6 +62,7 @@ impl Inner {
                     Some(posted) => (posted.to_vec(), true, service, capability, epoch),
                     None => {
                         let Some(mut change) = change(st, g)? else { return Ok(None) };
+                        st.reseal_tip_for(gid, &change.remove)?;
                         change.cut = st.cut_for(gid, &change.remove)?;
                         let g = st.groups.get_mut(gid).unwrap();
                         let commit = g.mls.commit(&st.provider, &st.session, change).map_err(CommitRejected)?;

@@ -187,8 +187,11 @@ impl Inner {
                     tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
                 }
                 if st.at_head(gid) {
-                    if let Err(error) = st.enqueue_unheld_uploads(gid) {
-                        tracing::debug!("resuming unheld uploads for {}: {error:#}", hex(gid));
+                    if let Err(error) = st.reseal_tip(gid) {
+                        tracing::debug!("resuming tip reseal for {}: {error:#}", hex(gid));
+                    }
+                    if let Err(error) = st.start_refresh_rotation(gid, now_ms) {
+                        tracing::debug!("resuming refresh rotation for {}: {error:#}", hex(gid));
                     }
                     if let Err(error) = st.maybe_mark_summary_dirty(gid, now_ms) {
                         tracing::debug!("resuming pending summary for {}: {error:#}", hex(gid));

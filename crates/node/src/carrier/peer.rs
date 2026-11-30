@@ -12,6 +12,7 @@ use lmk_proto::Bytes;
 use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Control, Service, type_of};
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, SUMMARY, Seqs, Shown, Signed, Summary};
+use lmk_proto::ranges::Ranges;
 use lmk_proto::sf::{self, CarrierKeys, EpochMoved};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -196,31 +197,53 @@ impl Drop for SavedInviteSk {
     }
 }
 
-/// Computes `other_uncut_sealed(g, me)` and its canonical SHA-256 digest (anti-storm Summary Rule 1).
-fn other_uncut_sealed_digest(g: &G, me: &[u8]) -> (Vec<Seqs>, [u8; 32]) {
+struct UncutDigests {
+    has_held: bool,
+    held_digest: [u8; 32],
+    has_sealed: bool,
+    sealed_digest: [u8; 32],
+}
+
+/// Computes canonical digests for anti-storm Summary Rules 1-2:
+/// - `held_digest`: epoch-independent digest of other active authors' un-cut `servable` seqs (`seq > a.cut`, R1).
+/// - `sealed_digest`: current-epoch digest of other active authors' un-cut `sealed == epoch` seqs (`seq > a.cut`).
+fn other_uncut_digests(g: &G, me: &[u8]) -> UncutDigests {
     let epoch = g.mls.epoch();
-    let mut entries: Vec<Seqs> = g
-        .rec
-        .authors
-        .iter()
-        .filter(|a| a.key.0 != me)
-        .filter_map(|a| {
-            let seqs = a
-                .sealed
-                .iter()
-                .filter(|&(&seq, &sealed)| sealed == epoch && seq > a.cut)
-                .map(|(&seq, _)| seq)
-                .collect();
-            a.seqs(&seqs)
-        })
-        .collect();
-    entries.sort_by(|a, b| a.key.0.cmp(&b.key.0).then(a.joined.cmp(&b.joined)));
-    let mut hasher = Sha256::new();
-    hasher.update(epoch.to_be_bytes());
-    if let Ok(encoded) = serde_json::to_vec(&entries) {
-        hasher.update(&encoded);
+    let mut held_entries: Vec<Seqs> = Vec::new();
+    let mut sealed_entries: Vec<Seqs> = Vec::new();
+    for a in g.rec.authors.iter().filter(|a| a.key.0 != me && !a.ended) {
+        let held_seqs = a.servable.difference(&Ranges::range(0, a.cut));
+        if let Some(s) = a.seqs(&held_seqs) {
+            held_entries.push(s);
+        }
+        let sealed_seqs: Ranges = a
+            .sealed
+            .iter()
+            .filter(|&(&seq, &sealed)| sealed == epoch && seq > a.cut)
+            .map(|(&seq, _)| seq)
+            .collect();
+        if let Some(s) = a.seqs(&sealed_seqs) {
+            sealed_entries.push(s);
+        }
     }
-    (entries, hasher.finalize().into())
+    held_entries.sort_by(|a, b| a.key.0.cmp(&b.key.0).then(a.joined.cmp(&b.joined)));
+    sealed_entries.sort_by(|a, b| a.key.0.cmp(&b.key.0).then(a.joined.cmp(&b.joined)));
+
+    let mut held_hasher = Sha256::new();
+    if let Ok(encoded) = serde_json::to_vec(&held_entries) {
+        held_hasher.update(&encoded);
+    }
+    let mut sealed_hasher = Sha256::new();
+    sealed_hasher.update(epoch.to_be_bytes());
+    if let Ok(encoded) = serde_json::to_vec(&sealed_entries) {
+        sealed_hasher.update(&encoded);
+    }
+    UncutDigests {
+        has_held: !held_entries.is_empty(),
+        held_digest: held_hasher.finalize().into(),
+        has_sealed: !sealed_entries.is_empty(),
+        sealed_digest: sealed_hasher.finalize().into(),
+    }
 }
 
 impl G {
@@ -410,42 +433,43 @@ impl State {
         Ok(())
     }
 
-    /// Anti-storm Rule 1: sets `g.summary_dirty = true` ONLY when `other_uncut_sealed` is non-empty and
-    /// `(epoch, digest)` differs from the last published `(summary_pub_epoch, summary_pub_digest)`.
+    /// Anti-storm Rule 1: sets `g.summary` dirty ONLY when either other authors' un-cut `held` set is non-empty and
+    /// changed (epoch-independent, for R1 receipts) OR `other_uncut_current_sealed` is non-empty and `(epoch, digest)`
+    /// changed. Empty epoch bumps with unchanged `held` and empty current-epoch `sealed` publish 0 Summaries.
     pub(crate) fn maybe_mark_summary_dirty(&mut self, gid: &[u8], now: u64) -> Result<()> {
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
         let epoch = g.mls.epoch();
-        let (other, digest) = other_uncut_sealed_digest(g, &me);
-        if other.is_empty() {
-            return Ok(());
-        }
-        if !g.rec.summary_published || (epoch, digest) != (g.rec.summary_pub_epoch, g.rec.summary_pub_digest) {
+        let d = other_uncut_digests(g, &me);
+        let held_changed = d.has_held && (!g.rec.summary_published || d.held_digest != g.rec.summary_pub_held_digest);
+        let sealed_changed = d.has_sealed
+            && (!g.rec.summary_published || (epoch, d.sealed_digest) != (g.rec.summary_pub_epoch, g.rec.summary_pub_digest));
+        if held_changed || sealed_changed {
             g.summary.mark_dirty(now);
         }
         Ok(())
     }
 
-    /// Anti-storm Rule 2: marks `g.summary` dirty for wipe/eviction re-ack if `other_uncut_sealed` is
-    /// non-empty and the `300 s` cooldown has passed.
+    /// Anti-storm Rule 2: marks `g.summary` dirty for wipe/eviction re-ack if any other author has un-cut `held` or
+    /// current-epoch `sealed` seqs and the `300 s` cooldown has passed.
     pub(crate) fn mark_summary_reack(&mut self, gid: &[u8], now: u64) -> Result<()> {
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
-        let (other, _) = other_uncut_sealed_digest(g, &me);
-        if !other.is_empty() && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
+        let d = other_uncut_digests(g, &me);
+        if (d.has_held || d.has_sealed) && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
             g.summary.mark_dirty(now);
         }
         Ok(())
     }
 
     /// Marks `g.summary` dirty immediately on a verified `X-Lmk-Store-Epoch` rotation (which is already
-    /// rate-limited to at most 1 per 10 minutes per URL) whenever `other_uncut_sealed` is non-empty, so a freshly
-    /// wiped dropbox receives our current-epoch confirmation without waiting 300 s.
+    /// rate-limited to at most 1 per 10 minutes per URL) whenever any other author has un-cut `held` or current-epoch
+    /// `sealed` seqs, so a freshly wiped dropbox receives our confirmation without waiting 300 s.
     pub(crate) fn force_summary_reack(&mut self, gid: &[u8], now: u64) -> Result<()> {
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
-        let (other, _) = other_uncut_sealed_digest(g, &me);
-        if !other.is_empty() {
+        let d = other_uncut_digests(g, &me);
+        if d.has_held || d.has_sealed {
             g.summary.mark_dirty_immediate(now);
         }
         Ok(())
@@ -468,8 +492,8 @@ impl State {
             (self.me().to_vec(), g.mls.epoch())
         };
         let g = self.group(gid)?;
-        let (other, digest) = other_uncut_sealed_digest(g, &me);
-        if other.is_empty() {
+        let d = other_uncut_digests(g, &me);
+        if !d.has_held && !d.has_sealed {
             self.group_mut(gid)?.summary.clear_dirty_and_reset();
             return Ok(());
         }
@@ -515,16 +539,24 @@ impl State {
                 wire,
                 carrier_urls: ec.carrier_urls,
             },
-            then: UploadCompletion::Summary { gid: gid.to_vec(), epoch, digest, signed_at: now },
+            then: UploadCompletion::Summary {
+                gid: gid.to_vec(),
+                epoch,
+                digest: d.sealed_digest,
+                held_digest: d.held_digest,
+                signed_at: now,
+            },
         });
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_summary_upload(
         &mut self,
         gid: &[u8],
         epoch: u64,
         digest: [u8; 32],
+        held_digest: [u8; 32],
         signed_at: u64,
         ok: bool,
         now_ms: u64,
@@ -534,6 +566,7 @@ impl State {
             if ok {
                 g.rec.summary_pub_epoch = epoch;
                 g.rec.summary_pub_digest = digest;
+                g.rec.summary_pub_held_digest = held_digest;
                 g.rec.summary_pub_at = signed_at;
                 g.rec.summary_published = true;
                 let _ = self.save(gid);
@@ -839,8 +872,8 @@ impl Node {
         Ok(heard.collect())
     }
 
-    /// This session's chat messages no other staying entitled member holds yet (sealed in the current epoch): they
-    /// need this session until one does. Their ids and payloads.
+    /// This session's chat messages still waiting for at least one staying active entitled member to confirm holding
+    /// them (cumulative any-epoch receipts, R1): they need this session until confirmed. Their ids and payloads.
     pub fn only_here(&self, gid: &[u8]) -> Result<Vec<(Bytes, serde_json::Value)>> {
         let st = self.inner.read_state();
         let g = st.group(gid)?;

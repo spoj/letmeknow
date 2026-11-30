@@ -85,13 +85,17 @@ pub(crate) const JOIN_REUPLOAD_BACKOFF_MS: [u64; 4] = [15_000, 30_000, 60_000, 1
 /// Per-`gid` retry cooldown ladder for non-advancing `PullCurrent` requests.
 pub(super) const PULL_CURRENT_COOLDOWN_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
 
-/// Exponential backoff schedule for own unheld message re-uploads: `5m -> 30m -> 2h -> 12h` (`±15%` jitter).
+/// Exponential backoff schedule for own unheld message refresh rotations: `5m -> 30m -> 2h -> 12h` (`±15%` jitter).
 pub(crate) const REUPLOAD_BACKOFF_MS: [u64; 4] = [
     5 * 60 * 1000,
     30 * 60 * 1000,
     2 * 3600 * 1000,
     12 * 3600 * 1000,
 ];
+/// Minimum interval between paced background refresh sealings per group (`2 s`, <= 30/min/group).
+pub(crate) const REFRESH_INTERVAL_MS: u64 = 2_000;
+/// Maximum paced background refresh sealings per author per epoch (keeps receiver buffering < 1,000 and within 2,000 quota).
+pub(crate) const REFRESH_MAX_PER_EPOCH: u32 = 500;
 /// Cooldown per `(gid, url)` for unheld re-upload sweep on `Open -> Closed` circuit recovery (`5 min`).
 pub(super) const RECOVERY_REUPLOAD_COOLDOWN_MS: u64 = 5 * 60 * 1000;
 /// Cooldown per `(gid, url)` for unheld re-upload sweep on `X-Lmk-Store-Epoch` change / cursor rollback (`30 s`).
