@@ -2893,3 +2893,86 @@ fn device_initializes_atomically_via_lock_handles_zero_byte_and_preserves_corrup
     assert_eq!(std::fs::read(corrupt_dir.path().join("device.json")).unwrap(), corrupt_bytes, "corrupt device.json must be preserved untouched");
 }
 
+#[test]
+fn send_to_newly_joined_member_catches_up_before_resolving() {
+    local(async {
+        let world = world("send-to-catchup").await;
+        let (alice, mut bob, g) = pair(&world).await;
+        bob.stop().await;
+
+        // Carol joins while Bob is stopped so Bob's persisted state does not yet include Carol.
+        let inv = alice.cmd(&["invite", "--group", &g]).await.unwrap();
+        let mut carol = world.start("carol").await;
+        carol.cmd(&["join", inv["link"].as_str().unwrap()]).await.unwrap();
+
+        // Reopen Bob and prove Carol is not in Bob's local member table yet.
+        let (mut session, events) = world.open_session(world.config("bob", "bob")).await;
+        let (members_tx, members_rx) = oneshot::channel();
+        session.handle(crate::session::Inbound::Request(Request::Members { group: Some(g.clone()), all: true }, members_tx));
+        let before = members_rx.await.unwrap();
+        assert!(
+            !before["members"].as_array().unwrap().iter().any(|m| m["fp"] == carol.fp),
+            "precondition: bob must not have seen carol's join yet: {before}"
+        );
+
+        // Queue `send --to <carol>` before the session loop yields so it executes while Bob is still behind.
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (send_tx, send_rx) = oneshot::channel();
+        inbound_tx
+            .send(crate::session::Inbound::Request(
+                Request::Send {
+                    group: Some(g.clone()),
+                    to: vec![carol.fp.clone()],
+                    only: false,
+                    reply_to: None,
+                    urgent: false,
+                    attach: None,
+                    attach_name: String::new(),
+                    text: "welcome carol".into(),
+                },
+                send_tx,
+            ))
+            .unwrap();
+        let (bad_tx, bad_rx) = oneshot::channel();
+        inbound_tx
+            .send(crate::session::Inbound::Request(
+                Request::Send {
+                    group: Some(g.clone()),
+                    to: vec!["deadbeefdeadbeef".into()],
+                    only: false,
+                    reply_to: None,
+                    urgent: false,
+                    attach: None,
+                    attach_name: String::new(),
+                    text: "should fail".into(),
+                },
+                bad_tx,
+            ))
+            .unwrap();
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let done = tokio::task::spawn_local(async move {
+            crate::session::run(session, inbound_rx, events, |_| Ok(()), async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let sent = tokio::time::timeout(WAIT, send_rx).await.unwrap().unwrap();
+        assert!(sent.get("error").is_none(), "send --to newly joined member must catch up and succeed: {sent}");
+        assert_eq!(sent["to"], json!([carol.fp]));
+
+        let bad = tokio::time::timeout(WAIT, bad_rx).await.unwrap().unwrap();
+        let bad_err = bad["error"].as_str().expect("unknown recipient must still fail");
+        assert!(bad_err.contains("no member of") && bad_err.contains("deadbeefdeadbeef"), "unexpected error: {bad_err}");
+
+        let delivered = carol.told(&["message"]).await;
+        assert_eq!(delivered["content"], "welcome carol");
+
+        let _ = stop_tx.send(());
+        done.await.unwrap();
+    });
+}
+
+

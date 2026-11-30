@@ -31,6 +31,8 @@ use crate::{message_id, short};
 const FORGET: Duration = Duration::from_secs(3600);
 /// How long the log keeps a line of no group the session is in, in days.
 const KEEP: u64 = 7;
+/// Upper bound on catching up the group's membership log when `send` references a member not yet in local state.
+const SEND_CATCHUP: Duration = Duration::from_secs(10);
 
 pub struct Config {
     pub dir: PathBuf,
@@ -530,18 +532,18 @@ impl Session {
                 Ok(json!({ "group": b64(&gid.0), "intro": intro }))
             }),
             Request::Send { group, to, only, reply_to, urgent, attach, attach_name, text } => {
-                match self.message(group, to, only, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
-                    Ok(Prepared { gid, payload, reply_to, pinned }) => {
-                        _ = self.running.spawn_local(async move { Answered(send(&node, &gid, payload, reply_to, pinned).await, Some(reply)) });
+                match self.prepare_send(group, to, only, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
+                    Ok(prepared) => {
+                        _ = self.running.spawn_local(async move { Answered(send(&node, prepared).await, Some(reply)) });
                         return;
                     }
                     Err(error) => Err(error),
                 }
             }
             Request::SendOnly { group, to, reply_to, urgent, attach, attach_name, text } => {
-                match self.message(group, to, true, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
-                    Ok(Prepared { gid, payload, reply_to, pinned }) => {
-                        _ = self.running.spawn_local(async move { Answered(send(&node, &gid, payload, reply_to, pinned).await, Some(reply)) });
+                match self.prepare_send(group, to, true, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
+                    Ok(prepared) => {
+                        _ = self.running.spawn_local(async move { Answered(send(&node, prepared).await, Some(reply)) });
                         return;
                     }
                     Err(error) => Err(error),
@@ -859,9 +861,10 @@ impl Session {
 
     // Messages.
 
-    /// A chat message to send, the group it goes to, the message it answers, and any pinned recipient keys (`--only`).
+    /// Validates the local parts of a chat send (`group`, `reply_to`, `attach`, `--only`).
+    /// Recipient resolution happens asynchronously in [`send`] so an unrecognized `--to` can catch up first.
     #[allow(clippy::too_many_arguments)]
-    fn message(
+    fn prepare_send(
         &mut self,
         group: Option<String>,
         to: Vec<String>,
@@ -872,10 +875,6 @@ impl Session {
         text: String,
     ) -> Result<Prepared> {
         let gid = self.resolve(group)?;
-        let is_subgroup = self.node.settings(&gid.0)?.subgroup.is_some();
-        if is_subgroup && self.node.members(&gid.0)?.len() <= 1 {
-            bail!("no other member is in this subgroup");
-        }
         let reply_to = match reply_to {
             Some(id) => {
                 let target = self.find(&id)?;
@@ -891,20 +890,7 @@ impl Session {
         if only {
             ensure!(!to.is_empty(), "--only requires at least one --to recipient");
         }
-        let mut addressed: Vec<Member> = Vec::new();
-        for to in &to {
-            let member = member_by_fp(&self.node, &gid, to)?;
-            if !addressed.contains(&member) {
-                addressed.push(member);
-            }
-        }
-        if addressed.is_empty() && is_subgroup {
-            let me = self.node.key();
-            addressed = self.node.members(&gid.0)?.into_iter().filter(|m| m.key != me).collect();
-        }
-        let pinned = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
-        let to = addressed.iter().map(|m| Bytes(Sha256::digest(&m.key.0)[..8].to_vec())).collect();
-        Ok(Prepared { gid, payload: ChatMessage { content: text, to, urgent, attachment, sent_at: None }, reply_to, pinned })
+        Ok(Prepared { gid, to, only, reply_to, urgent, attachment, text })
     }
 
     /// Takes in a chat message, in delivery order: printed, with its attachment saved into a file only this user can read.
@@ -1080,19 +1066,49 @@ async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, l
 
 struct Prepared {
     gid: Bytes,
-    payload: ChatMessage,
+    to: Vec<String>,
+    only: bool,
     reply_to: Option<Bytes>,
-    pinned: Option<Vec<Bytes>>,
+    urgent: bool,
+    attachment: Option<Attachment>,
+    text: String,
 }
 
-/// Sends a chat message, a reply to `reply_to` if given, stamped with the time it is sent.
-async fn send(node: &Node, gid: &Bytes, mut payload: ChatMessage, reply_to: Option<Bytes>, pinned: Option<Vec<Bytes>>) -> Result<Value> {
-    payload.sent_at = Some(lmk_proto::clock::corrected());
-    let to: Vec<String> = payload.to.iter().map(|to| hex::encode(&to.0)).collect();
+/// Resolves recipients (catching up on the group's membership log once if a `--to` fingerprint or subgroup peer is not
+/// yet in local state) and sends a chat message, stamped with the time it is sent.
+async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
+    let Prepared { gid, to, only, reply_to, urgent, attachment, text } = prepared;
+    let is_subgroup = node.settings(&gid.0)?.subgroup.is_some();
+    let needs_catchup = {
+        let members = node.members(&gid.0)?;
+        (is_subgroup && members.len() <= 1)
+            || to.iter().any(|fp| !fp.is_empty() && !members.iter().any(|m| lmk_node::fp(&m.key.0).starts_with(fp)))
+    };
+    if needs_catchup {
+        let _ = tokio::time::timeout(SEND_CATCHUP, node.caught_up(&gid.0)).await;
+    }
+    if is_subgroup && node.members(&gid.0)?.len() <= 1 {
+        bail!("no other member is in this subgroup");
+    }
+    let mut addressed: Vec<Member> = Vec::new();
+    for target in &to {
+        let member = member_by_fp(node, &gid, target)?;
+        if !addressed.contains(&member) {
+            addressed.push(member);
+        }
+    }
+    if addressed.is_empty() && is_subgroup {
+        let me = node.key();
+        addressed = node.members(&gid.0)?.into_iter().filter(|m| m.key != me).collect();
+    }
+    let pinned: Option<Vec<Bytes>> = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
+    let to_hashes: Vec<Bytes> = addressed.iter().map(|m| Bytes(Sha256::digest(&m.key.0)[..8].to_vec())).collect();
+    let to_hex: Vec<String> = to_hashes.iter().map(|to| hex::encode(&to.0)).collect();
+    let payload = ChatMessage { content: text, to: to_hashes, urgent, attachment, sent_at: Some(lmk_proto::clock::corrected()) };
     let id = node.send_pinned(&gid.0, &serde_json::to_value(payload)?, reply_to.as_ref().map(|id| &id.0[..]), pinned.as_deref()).await?;
     let mut answer = json!({ "id": hex::encode(&id.0) });
-    if !to.is_empty() {
-        answer["to"] = json!(to);
+    if !to_hex.is_empty() {
+        answer["to"] = json!(to_hex);
     }
     Ok(answer)
 }
