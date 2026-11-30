@@ -200,7 +200,7 @@ pub(crate) struct CarrierManager {
     subscriptions: Mutex<UrlSubscriptions>,
     /// Active per-URL watcher tasks.
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
-    /// Per-`(gid, epoch)` serialized `HeldInline` upload queues (strict ascending `seq` order).
+    /// Per-`(gid, epoch)` serialized FIFO `HeldInline` upload queues (FIFO order == MLS seal generation order, I1).
     held_queues: Mutex<HashMap<(Vec<u8>, u64), HeldQueueState>>,
     /// Recent outer wire SHA-256 hashes with timestamps for bounded TTL cross-URL deduplication.
     wire_dedup: Mutex<WireDedup>,

@@ -4,11 +4,13 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use lmk_carrier::CarrierError;
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 
 use super::breaker::AttemptGuard;
 use super::sweep::EvictTarget;
@@ -17,6 +19,26 @@ use super::{
     SUMMARY_MIN_SPACING_MS, epoch_seed, jitter_ms,
 };
 use crate::{Inner, now};
+
+const HELD_RETRY_MIN_MS: u64 = 250;
+const HELD_RETRY_MAX_MS: u64 = 60_000;
+
+static NEXT_HELD_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Outcome of a multi-URL lockstep carrier PUT (`put_multi_outcome`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PutOutcome {
+    /// At least one attempted URL accepted the upload.
+    Ok,
+    /// Transient failure, backoff/breaker skip, or shutdown: caller must keep the item and retry.
+    Retry,
+    /// `urls` is empty or every URL in `urls` was attempted and returned a non-retryable 4xx: drop item.
+    Permanent,
+}
+
+fn is_permanent_put_error(err: &CarrierError) -> bool {
+    matches!(err, CarrierError::Rejected(code, _) if (400..=499).contains(code) && !matches!(code, 408 | 429))
+}
 
 /// Advances a monotonic retry `step` along `ladder`, clamping the index at the last rung.
 pub(crate) fn advance_backoff(step: u32, now_ms: u64, ladder: &[u64]) -> (u32, u64) {
@@ -375,7 +397,7 @@ impl UploadCompletion {
 }
 
 pub(crate) enum CarrierOp {
-    /// Serialized ascending-`seq` `HeldInline` upload per `(gid, epoch)` (owned by `enqueue_held` worker).
+    /// Serialized FIFO `HeldInline` upload per `(gid, epoch)` (FIFO order == MLS seal generation order, I1).
     UploadHeld {
         gid: Vec<u8>,
         epoch: u64,
@@ -406,8 +428,8 @@ pub(super) struct HeldUpload {
 
 #[derive(Default)]
 pub(super) struct HeldQueueState {
-    pub(super) queue: VecDeque<HeldUpload>,
-    pub(super) running: bool,
+    pub(super) queue: VecDeque<Arc<HeldUpload>>,
+    pub(super) worker_id: Option<u64>,
 }
 
 impl CarrierManager {
@@ -523,64 +545,133 @@ impl CarrierManager {
         }
     }
 
-    /// Serializes own `HeldInline` uploads strictly in ascending `seq` order per `(gid, epoch)`.
+    /// Returns `true` iff the `(gid, epoch)` held FIFO has no pending or retrying items.
+    /// Acquires only the `held_queues` leaf lock.
+    pub(crate) fn held_queue_empty(&self, gid: &[u8], epoch: u64) -> bool {
+        let queues = self.held_queues.lock().unwrap();
+        queues.get(&(gid.to_vec(), epoch)).is_none_or(|e| e.queue.is_empty())
+    }
+
+    /// Serializes own `HeldInline` uploads strictly in FIFO order per `(gid, epoch)` (I1: FIFO order == MLS seal
+    /// generation order). The worker peeks the head item and retries the exact same bytes on transient failure/429,
+    /// popping only on [`PutOutcome::Ok`] or [`PutOutcome::Permanent`].
     fn enqueue_held(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64, upload: HeldUpload) {
-        let should_spawn = {
+        let key = (gid.clone(), epoch);
+        let worker_id = {
             let mut queues = self.held_queues.lock().unwrap();
-            let entry = queues.entry((gid.clone(), epoch)).or_default();
-            // Insert maintaining ascending seq order (and replacing duplicate seqs with identical wire).
-            if let Some(pos) = entry.queue.iter().position(|u| u.seq >= upload.seq) {
-                if entry.queue[pos].seq == upload.seq {
-                    entry.queue[pos] = upload;
-                } else {
-                    entry.queue.insert(pos, upload);
-                }
-            } else {
-                entry.queue.push_back(upload);
+            if self.is_shutdown() {
+                return;
             }
-            if entry.running {
-                false
+            let entry = queues.entry(key.clone()).or_default();
+            entry.queue.push_back(Arc::new(upload));
+            if entry.worker_id.is_some() {
+                None
             } else {
-                entry.running = true;
-                true
+                let id = NEXT_HELD_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+                entry.worker_id = Some(id);
+                Some(id)
             }
         };
-        if !should_spawn {
+        let Some(worker_id) = worker_id else {
             return;
-        }
+        };
         let mgr = self.clone();
         let inner = inner.clone();
-        let gid_task = gid.clone();
         self.spawn_group_task(gid, async move {
+            struct HeldWorkerGuard {
+                mgr: Arc<CarrierManager>,
+                key: (Vec<u8>, u64),
+                worker_id: u64,
+            }
+            impl Drop for HeldWorkerGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut queues) = self.mgr.held_queues.lock()
+                        && let Some(entry) = queues.get_mut(&self.key)
+                        && entry.worker_id == Some(self.worker_id)
+                    {
+                        entry.worker_id = None;
+                        if entry.queue.is_empty() {
+                            queues.remove(&self.key);
+                        }
+                    }
+                }
+            }
+            let _guard = HeldWorkerGuard { mgr: mgr.clone(), key: key.clone(), worker_id };
+            let mut attempt: u32 = 0;
             loop {
                 if mgr.is_shutdown() {
                     break;
                 }
                 let next = {
                     let mut queues = mgr.held_queues.lock().unwrap();
-                    let Some(entry) = queues.get_mut(&(gid_task.clone(), epoch)) else {
+                    let Some(entry) = queues.get_mut(&key) else {
                         break;
                     };
-                    match entry.queue.pop_front() {
+                    match entry.queue.front().cloned() {
                         Some(item) => item,
                         None => {
-                            entry.running = false;
-                            queues.remove(&(gid_task.clone(), epoch));
+                            if entry.worker_id == Some(worker_id) {
+                                entry.worker_id = None;
+                                queues.remove(&key);
+                            }
                             break;
                         }
                     }
                 };
-                let _ = mgr
-                    .put_multi(
+                match mgr
+                    .put_multi_outcome(
                         &inner,
                         &next.upload.carrier_urls,
                         &next.upload.tag,
                         &next.upload.write_sk,
-                        next.upload.wire,
+                        &next.upload.wire,
                     )
-                    .await;
+                    .await
+                {
+                    PutOutcome::Ok | PutOutcome::Permanent => {
+                        let mut queues = mgr.held_queues.lock().unwrap();
+                        if let Some(entry) = queues.get_mut(&key)
+                            && entry.queue.front().is_some_and(|head| Arc::ptr_eq(head, &next))
+                        {
+                            entry.queue.pop_front();
+                        }
+                        attempt = 0;
+                    }
+                    PutOutcome::Retry => {
+                        if mgr.is_shutdown() {
+                            break;
+                        }
+                        let wait_ms = mgr.held_retry_wait_ms(&next.upload.carrier_urls, epoch, next.seq, attempt);
+                        attempt = attempt.saturating_add(1);
+                        sleep(Duration::from_millis(wait_ms)).await;
+                    }
+                }
             }
         });
+    }
+
+    /// Computes bounded decorrelated retry sleep (`[250 ms, 60 s]`) for a head held item: uses the earliest
+    /// `next_open_wait` across `urls` (with positive jitter so `Retry-After` has elapsed on wakeup) when every URL is
+    /// backed off, or bounded exponential backoff (`250 ms * 2^attempt ± 15%`) when at least one URL is eligible.
+    fn held_retry_wait_ms(&self, urls: &[String], epoch: u64, seq: u64, attempt: u32) -> u64 {
+        let now_ms = now();
+        let seed = now_ms ^ epoch ^ seq ^ u64::from(attempt);
+        let mut earliest_wait: Option<u64> = None;
+        let mut any_eligible = false;
+        for u in urls {
+            match self.next_open_wait(u, now_ms) {
+                Some(w) => earliest_wait = Some(earliest_wait.map_or(w, |cur| cur.min(w))),
+                None => any_eligible = true,
+            }
+        }
+        if !any_eligible && let Some(earliest) = earliest_wait {
+            let mix = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seed >> 30);
+            let extra = mix % (earliest / 10).max(50);
+            earliest.saturating_add(extra).clamp(HELD_RETRY_MIN_MS, HELD_RETRY_MAX_MS)
+        } else {
+            let base = HELD_RETRY_MIN_MS.saturating_mul(1u64 << attempt.min(8));
+            jitter_ms(base, seed).clamp(HELD_RETRY_MIN_MS, HELD_RETRY_MAX_MS)
+        }
     }
 
     /// Writes `wire` concurrently to ALL non-`Open` URLs in `urls` (succeeding if `>= 1` returns `Ok`).
@@ -593,8 +684,23 @@ impl CarrierManager {
         write_sk: &SigningKey,
         wire: Vec<u8>,
     ) -> bool {
-        if urls.is_empty() || self.is_shutdown() {
-            return false;
+        self.put_multi_outcome(inner, urls, tag, write_sk, &wire).await == PutOutcome::Ok
+    }
+
+    /// Writes `wire` concurrently to ALL non-`Open` URLs in `urls`, returning [`PutOutcome`].
+    pub(super) async fn put_multi_outcome(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        urls: &[String],
+        tag: &[u8; 32],
+        write_sk: &SigningKey,
+        wire: &[u8],
+    ) -> PutOutcome {
+        if self.is_shutdown() {
+            return PutOutcome::Retry;
+        }
+        if urls.is_empty() {
+            return PutOutcome::Permanent;
         }
         let now_ms = now();
         let targets: Vec<(String, AttemptGuard)> = urls
@@ -602,15 +708,16 @@ impl CarrierManager {
             .filter_map(|u| self.try_acquire_attempt(u, now_ms).map(|guard| (u.clone(), guard)))
             .collect();
         if targets.is_empty() {
-            return false;
+            return PutOutcome::Retry;
         }
+        let all_attempted = targets.len() == urls.len();
         let mut set = JoinSet::new();
         for (url, attempt) in targets {
             let mgr = self.clone();
             let inner = inner.clone();
             let tag = *tag;
             let write_sk = write_sk.clone();
-            let wire = wire.clone();
+            let wire = wire.to_vec();
             set.spawn(async move {
                 let _attempt = attempt;
                 let carrier = match mgr.get_carrier(&url) {
@@ -618,28 +725,41 @@ impl CarrierManager {
                     Err(err) => {
                         tracing::debug!("carrier handle for {url} failed: {err:#}");
                         mgr.record_error(&inner, &url, &CarrierError::Transport(format!("{err:#}")));
-                        return false;
+                        return PutOutcome::Retry;
                     }
                 };
                 match carrier.put(&tag, &write_sk, wire).await {
                     Ok(store_epoch) => {
                         let _ = mgr.complete_carrier_success(&inner, &url, store_epoch);
-                        true
+                        PutOutcome::Ok
                     }
                     Err(err) => {
                         tracing::debug!("carrier put to {url} failed: {err}");
                         mgr.record_error(&inner, &url, &err);
-                        false
+                        if is_permanent_put_error(&err) {
+                            PutOutcome::Permanent
+                        } else {
+                            PutOutcome::Retry
+                        }
                     }
                 }
             });
         }
         let mut any_ok = false;
+        let mut all_permanent = all_attempted;
         while let Some(res) = set.join_next().await {
-            if let Ok(true) = res {
-                any_ok = true;
+            match res {
+                Ok(PutOutcome::Ok) => any_ok = true,
+                Ok(PutOutcome::Permanent) => {}
+                Ok(PutOutcome::Retry) | Err(_) => all_permanent = false,
             }
         }
-        any_ok
+        if any_ok {
+            PutOutcome::Ok
+        } else if all_permanent {
+            PutOutcome::Permanent
+        } else {
+            PutOutcome::Retry
+        }
     }
 }
