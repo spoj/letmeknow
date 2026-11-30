@@ -322,7 +322,11 @@ mod tests {
     #[tokio::test]
     async fn refused_reads_track_no_sources_past_capacity() {
         lmk_proto::clock::set(|| 0);
-        let (_dir, service) = service(Policy { sources: 2, ..Policy::default() });
+        let (_dir, service) = service(Policy {
+            sources: 2,
+            read_bytes_per_minute: 1,
+            ..Policy::default()
+        });
         let post = async |route: Route, from: &str, body: &[u8]| {
             let admission = service.admit(from.parse().unwrap(), route, body.len()).unwrap();
             service.post(route, &admission, body).await.unwrap()
@@ -343,6 +347,7 @@ mod tests {
         let tracked = sources("2001:db8:0:1::1".parse().unwrap());
         assert_eq!((budgets.read_bytes.spent().len(), budgets.read_bytes.nets().values().sum::<u64>()), (2, 1));
         assert!(budgets.read_bytes.spent()[&tracked[1].0] > budgets.read_bytes.spent()[&tracked[0].0]);
+        assert!(budgets.read_bytes.overflow() > 0);
     }
 
     #[tokio::test]

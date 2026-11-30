@@ -52,7 +52,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How long accepting waits after an error (such as running out of file descriptors).
 const ACCEPT: Duration = Duration::from_millis(100);
 /// How long an HTTP/1.1 connection waits for request headers, idle between requests included.
-const HEADERS: Duration = Duration::from_secs(150);
+const HEADERS: Duration = Duration::from_secs(20);
 /// Maximum time to read a Plane 1 membership request body.
 const BODY: Duration = Duration::from_secs(15);
 /// Maximum time a Plane 1 membership response may take to drain per stream.
@@ -299,10 +299,12 @@ impl ServeConfig {
     }
 }
 
-/// Subnet-aware concurrent connection tracker (IPv4 `/32`, IPv6 `/64`, and IPv6 `/48` at `16x`)
-/// with RAII drop guard and redacted `Debug` (zero PII).
+/// Subnet-aware concurrent connection tracker (IPv4 `/32`, IPv6 `/64`, and IPv6 `/48` at `16x`,
+/// capped at `max(max_per_source, max_total / 8)`) with RAII drop guard and redacted `Debug`
+/// (zero PII).
 pub struct IpConnLimiter {
     max_per_source: usize,
+    max_total: usize,
     counts: Mutex<HashMap<Source, usize>>,
 }
 
@@ -310,15 +312,17 @@ impl fmt::Debug for IpConnLimiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IpConnLimiter")
             .field("max_per_source", &self.max_per_source)
+            .field("max_total", &self.max_total)
             .field("tracked_sources", &self.counts.lock().unwrap().len())
             .finish()
     }
 }
 
 impl IpConnLimiter {
-    pub fn new(max_per_source: usize) -> Arc<Self> {
+    pub fn new(max_per_source: usize, max_total: usize) -> Arc<Self> {
         Arc::new(Self {
             max_per_source: max_per_source.max(1),
+            max_total: max_total.max(1),
             counts: Mutex::new(HashMap::new()),
         })
     }
@@ -327,7 +331,12 @@ impl IpConnLimiter {
         let keys = sources(raw_ip);
         let mut counts = self.counts.lock().unwrap();
         for &(source, scale) in &keys {
-            let limit = self.max_per_source.saturating_mul(scale as usize);
+            let scaled = self.max_per_source.saturating_mul(scale as usize);
+            let limit = if scale > 1 {
+                scaled.min((self.max_total / 8).max(self.max_per_source))
+            } else {
+                scaled
+            };
             if counts.get(&source).copied().unwrap_or(0) >= limit {
                 return None;
             }
@@ -514,7 +523,7 @@ pub async fn serve_with_shutdown(
 
     let tls = Arc::new(tls);
     let conn_sem = Arc::new(Semaphore::new(max_connections));
-    let ip_limiter = IpConnLimiter::new(max_connections_per_ip);
+    let ip_limiter = IpConnLimiter::new(max_connections_per_ip, max_connections);
 
     let mut conn_tasks = JoinSet::new();
     tokio::pin!(shutdown);
@@ -821,7 +830,7 @@ async fn redirect(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
-    let ip_limiter = IpConnLimiter::new(max_connections_per_ip);
+    let ip_limiter = IpConnLimiter::new(max_connections_per_ip, max_connections.max(1));
     let mut tasks = JoinSet::new();
     loop {
         let (tcp, peer) = tokio::select! {

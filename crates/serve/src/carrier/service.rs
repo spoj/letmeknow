@@ -64,13 +64,17 @@ pub const SF_MAX_PUT_BYTES: usize = SF_BUCKETS[SF_BUCKETS.len() - 1]; // 16 MiB 
 pub const SF_MAX_PULL_REQ_BYTES: usize = 4 << 10;
 pub const SF_MAX_WATCH_REQ_BYTES: usize = 16 << 10;
 
-/// Per-route timeouts (plan.md §4.1 + Opus #6 tightening on `/pull` req read).
+/// Per-route timeouts (plan.md §4.1 + Opus #6 tightening on `/pull` req read + v0.27.2 M1).
 pub const SF_PUT_REQ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const SF_PUT_CHUNK_STALL: Duration = Duration::from_secs(10);
+pub const SF_PUT_RATE_GRACE: Duration = Duration::from_secs(5);
+pub const SF_PUT_MIN_BYTES_PER_SEC: u64 = 64 << 10;
 pub const SF_PUT_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SF_PULL_RESP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SF_PULL_CHUNK_STALL: Duration = Duration::from_secs(30);
-pub const SF_WATCH_REQ_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SF_WATCH_BODY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const SF_WATCH_REQ_TIMEOUT: Duration = SF_WATCH_BODY_TIMEOUT;
 pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const DB_WAIT: Duration = Duration::from_secs(2);
@@ -501,9 +505,18 @@ impl CarrierService {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
 
-        // Read request body with 120s timeout and exact `content_len` bound.
-        let body_bytes =
-            match read_limited(req.into_body(), content_len, SF_PUT_REQ_TIMEOUT).await {
+        // Read request body with 120s total cap, 10s per-chunk stall cap, and >= 64 KiB/s
+        // minimum upload progress after 5s grace.
+        let body_bytes = match read_limited_put(
+            req.into_body(),
+            content_len,
+            SF_PUT_REQ_TIMEOUT,
+            SF_PUT_CHUNK_STALL,
+            SF_PUT_RATE_GRACE,
+            SF_PUT_MIN_BYTES_PER_SEC,
+        )
+        .await
+        {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     // Charge PUT quotas on read failure/timeout so slow-loris floods still burn quota.
@@ -710,18 +723,16 @@ impl CarrierService {
         req: Request<Incoming>,
         deadline_tx: watch::Sender<Option<Instant>>,
     ) -> http::Result<Response<BoxBody>> {
-        let watch_admission = match self.0.watch_gate.try_admit(peer, 0) {
-            Ok(admission) => admission,
-            Err(AdmitError::SourceLimit) => {
-                return self.retry_response(StatusCode::TOO_MANY_REQUESTS, 1);
-            }
-            Err(AdmitError::GlobalLimit) => {
-                return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
-            }
-        };
+        // Charge per-source watch request rate quota FIRST, before reading the body or taking a
+        // watch_gate slot, so stalled or malformed watch floods still burn quota and cannot pin
+        // concurrency slots.
+        let peer_sources = lmk_membership::quota::sources(peer);
+        if let Err(retry_after) = self.charge_watch_quota(now(), &peer_sources) {
+            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
+        }
 
         let body_bytes =
-            match read_limited(req.into_body(), SF_MAX_WATCH_REQ_BYTES, SF_WATCH_REQ_TIMEOUT).await
+            match read_limited(req.into_body(), SF_MAX_WATCH_REQ_BYTES, SF_WATCH_BODY_TIMEOUT).await
             {
                 Ok(bytes) => bytes,
                 Err(ReadError::Timeout) => return self.empty_response(StatusCode::REQUEST_TIMEOUT),
@@ -755,11 +766,16 @@ impl CarrierService {
             afters.push(entry.after);
         }
 
-        // Charge per-source watch request rate quota BEFORE touching WatchHub or read_work.
-        let at = now();
-        if let Err(retry_after) = self.charge_watch_quota(at, watch_admission.sources()) {
-            return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
-        }
+        // Admit into watch_gate ONLY after watch rate quota is charged and body is validated.
+        let watch_admission = match self.0.watch_gate.try_admit(peer, 0) {
+            Ok(admission) => admission,
+            Err(AdmitError::SourceLimit) => {
+                return self.retry_response(StatusCode::TOO_MANY_REQUESTS, 1);
+            }
+            Err(AdmitError::GlobalLimit) => {
+                return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+            }
+        };
 
         // Step 1: Subscribe to WatchHub BEFORE DB check when waiting (`timeout_ms > 0`).
         // Skip WatchHub allocations completely on instant probes (`timeout_ms == 0`).
@@ -940,6 +956,81 @@ async fn read_limited(
             }
         }
     }
+}
+
+async fn read_limited_put<B>(
+    mut body: B,
+    max_bytes: usize,
+    total_timeout: Duration,
+    chunk_stall: Duration,
+    rate_grace: Duration,
+    min_bytes_per_sec: u64,
+) -> Result<Bytes, ReadError>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let started = Instant::now();
+    let total_deadline = started + total_timeout;
+    let mut chunk_deadline = started + chunk_stall;
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut bytes_read: usize = 0;
+
+    let rate_deadline_for = |read: usize| -> Instant {
+        let earned_ms =
+            (read as u128).saturating_mul(1_000) / (min_bytes_per_sec.max(1) as u128);
+        let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
+            .max(rate_grace)
+            .min(total_timeout);
+        started + budget
+    };
+
+    loop {
+        let step_deadline = total_deadline
+            .min(chunk_deadline)
+            .min(rate_deadline_for(bytes_read));
+
+        let frame = match tokio::time::timeout_at(step_deadline, body.frame()).await {
+            Err(_) => return Err(ReadError::Timeout),
+            Ok(None) => break,
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(_))) => return Err(ReadError::Other),
+        };
+
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            bytes_read = bytes_read
+                .checked_add(data.len())
+                .ok_or(ReadError::TooLarge)?;
+            if bytes_read > max_bytes {
+                return Err(ReadError::TooLarge);
+            }
+            chunks.push(data);
+            chunk_deadline = Instant::now() + chunk_stall;
+        }
+
+        // Enforce total and minimum-progress deadlines even when frames arrive without
+        // blocking (e.g. continuous 1-byte trickle below `min_bytes_per_sec` past `rate_grace`).
+        let now_inst = Instant::now();
+        if now_inst >= total_deadline {
+            return Err(ReadError::Timeout);
+        }
+        if bytes_read < max_bytes && now_inst >= rate_deadline_for(bytes_read) {
+            return Err(ReadError::Timeout);
+        }
+    }
+
+    Ok(match chunks.len() {
+        0 => Bytes::new(),
+        1 => chunks.pop().unwrap(),
+        _ => {
+            let mut out = Vec::with_capacity(bytes_read);
+            for chunk in chunks {
+                out.extend_from_slice(&chunk);
+            }
+            Bytes::from(out)
+        }
+    })
 }
 
 fn decode_strict_hex<const N: usize>(s: &str) -> Option<[u8; N]> {

@@ -1193,3 +1193,58 @@ fn sybil_4k_tags_do_not_collapse_fair_active_tags() {
     assert_eq!(store.active_tags(), 102);
     assert_eq!(store.fair_active_tags(), 2);
 }
+
+#[test]
+fn hard_floor_storage_full_does_not_consume_new_tag_quota() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let simulated_free = Arc::new(AtomicU64::new(5 << 30)); // 5 GiB free on 10 GiB fs.
+    let fs_total = 10u64 << 30;
+    let probe_free = simulated_free.clone();
+    let cfg = StoreConfig {
+        sf_disk: 64 << 20,
+        sf_min_free: Some(1 << 30), // soft = 1 GiB, hard = 512 MiB
+        space_probe: Some(Arc::new(move || {
+            Ok((probe_free.load(Ordering::Relaxed), fs_total))
+        })),
+        ..StoreConfig::default()
+    };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+
+    // Breach hard floor (400 MiB < 512 MiB): repeated PUTs on brand-new tags MUST return
+    // `StorageFull` without ever invoking `allow_new_tag`.
+    simulated_free.store(400 << 20, Ordering::Relaxed);
+    let new_tag_calls = AtomicUsize::new(0);
+    for i in 0u8..5 {
+        let tag = [0xe0 + i; 32];
+        let wire = vec![0xe0 + i; SF_BUCKETS[0]]; // 4 KiB
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        let err = store
+            .put(&tag, &sha, &wire, 1_000_000 + u64::from(i), || {
+                new_tag_calls.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+            .unwrap_err();
+        assert!(matches!(err, PutError::StorageFull), "expected StorageFull, got {err:?}");
+    }
+    assert_eq!(
+        new_tag_calls.load(Ordering::Relaxed),
+        0,
+        "StorageFull must never call or consume allow_new_tag"
+    );
+
+    // Once disk space recovers, the brand-new tag succeeds and consumes exactly 1 new-tag slot.
+    simulated_free.store(5 << 30, Ordering::Relaxed);
+    let tag = [0xe0u8; 32];
+    let wire = vec![0xe0u8; SF_BUCKETS[0]];
+    let sha: [u8; 32] = Sha256::digest(&wire).into();
+    let res = store
+        .put(&tag, &sha, &wire, 2_000_000, || {
+            new_tag_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+    assert!(res.is_new_tag);
+    assert_eq!(new_tag_calls.load(Ordering::Relaxed), 1);
+}
