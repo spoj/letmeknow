@@ -13,6 +13,8 @@ PRAGMA secure_delete = ON;
 CREATE TABLE IF NOT EXISTS taken (id BLOB PRIMARY KEY, gid BLOB NOT NULL, at INTEGER NOT NULL, attachment TEXT);
 -- The lines that wake the agent of a detached session, in order, until its reader prints it.
 CREATE TABLE IF NOT EXISTS held (seq INTEGER PRIMARY KEY, line TEXT NOT NULL);
+-- Groups the session left or was removed from whose local cleanup has not finished yet.
+CREATE TABLE IF NOT EXISTS pending_forget (gid BLOB PRIMARY KEY);
 ";
 
 pub fn open(path: &Path) -> Result<Connection> {

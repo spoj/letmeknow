@@ -13,15 +13,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cli::{Action, Channel, Request, private_file};
+use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
 use crate::policy::wakes;
 use crate::{message_id, short};
 
@@ -40,12 +41,45 @@ pub struct Config {
     pub detached: bool,
 }
 
-/// What arrives on a command channel: a request, and where its answer goes; or a reader attaching, and where the lines it
-/// prints go.
+/// Handle given to an attached detached-session reader.
+///
+/// The session uses SQLite `held` as the sole backlog: `wake` notifies the reader when new rows are
+/// inserted, `closed` resolves when the session shuts down, and `_alive` keeps the reader's
+/// attachment slot active until dropped.
+pub struct AttachedReader {
+    pub ready: String,
+    pub wake: Arc<Notify>,
+    closed: watch::Receiver<bool>,
+    _alive: Arc<()>,
+}
+
+impl AttachedReader {
+    /// Resolves once the session shuts down or is dropped.
+    pub async fn closed(&mut self) {
+        if *self.closed.borrow() {
+            return;
+        }
+        while self.closed.changed().await.is_ok() {
+            if *self.closed.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+struct ReaderSlot {
+    alive: Weak<()>,
+    wake: Arc<Notify>,
+}
+
+/// What arrives on a command channel: a request, and where its answer goes; or a reader attaching, fetching the next
+/// held line, or acknowledging one it printed.
 pub enum Inbound {
     Request(Request, oneshot::Sender<Value>),
-    /// A reader's lines go here, each held one with its seq.
-    Attach(mpsc::UnboundedSender<(Option<i64>, String)>),
+    /// A reader attaches; receives its handle or an error explaining why attachment was refused.
+    Attach(oneshot::Sender<Result<AttachedReader, String>>),
+    /// Fetch the lowest-`seq` held line from SQLite, one at a time.
+    NextHeld(oneshot::Sender<Option<(i64, String)>>),
     /// The held line of this seq was printed by a reader.
     Printed(i64),
 }
@@ -76,7 +110,9 @@ pub struct Session {
     /// What waits to be logged, and whether it also prints.
     out: Vec<(Value, bool)>,
     /// The reader attached to this detached session, while one is.
-    reader: Option<mpsc::UnboundedSender<(Option<i64>, String)>>,
+    reader: Option<ReaderSlot>,
+    /// Signals attached readers that the session is shutting down.
+    closed: watch::Sender<bool>,
     /// The last held line's seq, never one again while this process runs: SQLite gives a deleted last row's again, and a
     /// reader's word that it printed a line would then let a later one go.
     held_seq: i64,
@@ -91,6 +127,7 @@ fn b64(bytes: &[u8]) -> String {
 impl Session {
     pub async fn open(config: Config, db: Connection, node: Node, held: Arc<std::fs::File>, membership: Service) -> Result<Self> {
         let held_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM held", [], |row| row.get(0))?;
+        let (closed, _) = watch::channel(false);
         let mut session = Self {
             db,
             groups: Vec::new(),
@@ -104,6 +141,7 @@ impl Session {
             config,
             out: Vec::new(),
             reader: None,
+            closed,
             held_seq,
             running: JoinSet::new(),
         };
@@ -141,6 +179,9 @@ impl Session {
             }
         }
         if joined {
+            for gid in &self.groups {
+                let _ = self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0]);
+            }
             self.deliver();
         }
         self.write_groups();
@@ -267,44 +308,53 @@ impl Session {
         Ok(true)
     }
 
-    /// Holds a line that wakes the agent until a reader prints it, and gives it to the reader attached.
+    /// Holds a line that wakes the agent in SQLite until a reader prints it, and wakes the attached reader if any.
     fn hand(&mut self, line: String) -> Result<()> {
         self.held_seq += 1;
         self.db.execute("INSERT INTO held (seq, line) VALUES (?, ?)", params![self.held_seq, line])?;
-        if let Some(reader) = &self.reader && reader.send((Some(self.held_seq), line)).is_err() {
-            self.reader = None;
+        if let Some(reader) = &self.reader {
+            if reader.alive.strong_count() == 0 {
+                self.reader = None;
+            } else {
+                reader.wake.notify_one();
+            }
         }
         Ok(())
     }
 
-    /// Makes `reader` the reader of this detached session, unless it has one: it gets `ready`, then the lines held for it,
-    /// then those that come.
-    fn attach(&mut self, reader: mpsc::UnboundedSender<(Option<i64>, String)>) -> Result<()> {
+    /// Makes a new reader the reader of this detached session, unless it already has an active one.
+    fn attach(&mut self, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
         let fp = fp(&self.node.key().0);
         let refused = if !self.config.detached {
             Some(format!("session {fp} prints to the program that started it; one started with `listen --detached` takes a reader"))
-        } else if self.reader.as_ref().is_some_and(|reader| !reader.is_closed()) {
+        } else if self.reader.as_ref().is_some_and(|reader| reader.alive.strong_count() > 0) {
             Some(format!("session {fp} has a reader attached already"))
         } else {
             None
         };
         if let Some(error) = refused {
-            _ = reader.send((None, json!({ "error": error }).to_string()));
+            let _ = reply.send(Err(error));
             return Ok(());
         }
-        _ = reader.send((None, short::line(&self.ready()?)));
-        let held: Vec<(i64, String)> =
-            self.db.prepare("SELECT seq, line FROM held ORDER BY seq")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (seq, line) in held {
-            _ = reader.send((Some(seq), line));
-        }
-        self.reader = Some(reader);
+        let ready = short::line(&self.ready()?);
+        let wake = Arc::new(Notify::new());
+        let alive = Arc::new(());
+        let slot = ReaderSlot { alive: Arc::downgrade(&alive), wake: Arc::clone(&wake) };
+        let handle = AttachedReader { ready, wake, closed: self.closed.subscribe(), _alive: alive };
+        self.reader = Some(slot);
+        let _ = reply.send(Ok(handle));
         Ok(())
+    }
+
+    /// Fetches the single lowest-`seq` held line waiting for a detached reader.
+    fn next_held(&self) -> Result<Option<(i64, String)>> {
+        Ok(self.db.query_row("SELECT seq, line FROM held ORDER BY seq LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
 
     /// Rewrites the log without the lines of `gone` but its `removed`, and those older than their group's H, or than `KEEP` days where the
     /// session is in no such group; the lines held for a reader go as theirs in the log go.
     pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
+        const HELD_PRUNE_BATCH: i64 = 500;
         let now = lmk_proto::clock::now();
         let cutoff = |days: u64| short::iso(now.saturating_sub(days * 24 * 3600 * 1000));
         let mut cutoffs = std::collections::HashMap::new();
@@ -321,28 +371,77 @@ impl Session {
             Ok(item["at"].as_str().unwrap_or_default() >= group.and_then(|group| cutoffs.get(group)).unwrap_or(&other).as_str())
         };
         let path = self.log_path();
-        match std::fs::read(&path) {
-            Ok(log) => {
-                // A last line cut short, as when the disk filled while it was written, goes.
-                let whole = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-                let log = std::str::from_utf8(&log[..whole])?;
-                let mut kept = String::new();
-                for line in log.lines() {
-                    if keeps(line)? {
-                        kept.push_str(line);
-                        kept.push('\n');
-                    }
+        match std::fs::File::open(&path) {
+            Ok(src) => {
+                let tmp = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
                 }
-                private_file(&path, kept.as_bytes())?;
+                let stream_res = (|| -> Result<()> {
+                    let dst = opts.open(&tmp)?;
+                    let mut reader = BufReader::new(src);
+                    let mut writer = BufWriter::new(dst);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        let n = reader.read_until(b'\n', &mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        // A last line cut short, as when the disk filled while it was written, goes.
+                        if !buf.ends_with(b"\n") {
+                            break;
+                        }
+                        buf.pop();
+                        if buf.ends_with(b"\r") {
+                            buf.pop();
+                        }
+                        let line = std::str::from_utf8(&buf)?;
+                        if keeps(line)? {
+                            writer.write_all(line.as_bytes())?;
+                            writer.write_all(b"\n")?;
+                        }
+                    }
+                    writer.flush()?;
+                    let dst = writer.into_inner().map_err(|err| err.into_error())?;
+                    dst.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = stream_res {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                if let Err(err) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+                sync_parent_dir(&path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let held: Vec<(i64, String)> =
-            self.db.prepare("SELECT seq, line FROM held")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        for (seq, line) in held {
-            if !keeps(&line)? {
-                self.db.execute("DELETE FROM held WHERE seq = ?", [seq])?;
+        {
+            let mut cursor = i64::MIN;
+            let mut select = self.db.prepare("SELECT seq, line FROM held WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
+            let mut delete = self.db.prepare("DELETE FROM held WHERE seq = ?1")?;
+            loop {
+                let batch: Vec<(i64, String)> = select
+                    .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let count = batch.len();
+                for (seq, line) in batch {
+                    cursor = seq;
+                    if !keeps(&line)? {
+                        delete.execute([seq])?;
+                    }
+                }
+                if count < HELD_PRUNE_BATCH as usize {
+                    break;
+                }
             }
         }
         self.node.scrub()
@@ -355,6 +454,17 @@ impl Session {
             Inbound::Attach(reader) => {
                 if let Err(error) = self.attach(reader) {
                     self.warn(format!("attaching a reader: {error:#}"));
+                }
+                return;
+            }
+            Inbound::NextHeld(reply) => {
+                match self.next_held() {
+                    Ok(item) => {
+                        let _ = reply.send(item);
+                    }
+                    Err(error) => {
+                        self.warn(format!("reading a held line for its reader: {error:#}"));
+                    }
                 }
                 return;
             }
@@ -647,16 +757,55 @@ impl Session {
     }
 
     /// Clears what the session kept of a group it is no longer in, its lines in the log too.
-    fn forget(&mut self, gid: &Bytes) -> Result<()> {
-        self.db.execute("DELETE FROM taken WHERE gid = ?", [&gid.0])?;
+    ///
+    /// Persists a `pending_forget` record before deleting anything so partial failures (e.g. full disk during `prune`)
+    /// are retried on startup and periodic ticks until all local artifacts are removed.
+    pub(crate) fn forget(&mut self, gid: &Bytes) -> Result<()> {
+        if self.node.groups().contains(gid) {
+            self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
+            return Ok(());
+        }
+        self.db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&gid.0])?;
         let group = json!(gid);
         self.out.retain(|(item, _)| item["group"] != group || item["type"] == "removed");
+        self.complete_forget(gid)
+    }
+
+    fn complete_forget(&self, gid: &Bytes) -> Result<()> {
+        if self.node.groups().contains(gid) {
+            self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
+            return Ok(());
+        }
+        self.db.execute("DELETE FROM taken WHERE gid = ?", [&gid.0])?;
         self.prune(Some(gid))?;
         let attachments = self.attachments_dir(gid);
-        if attachments.exists() {
-            std::fs::remove_dir_all(attachments)?;
+        match std::fs::remove_dir_all(&attachments) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
         self.node.scrub()
+    }
+
+    fn retry_pending_forgets(&self) -> Result<()> {
+        let pending: Vec<Vec<u8>> = self
+            .db
+            .prepare("SELECT gid FROM pending_forget")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut first_err: Option<anyhow::Error> = None;
+        for gid in pending {
+            if let Err(error) = self.complete_forget(&Bytes(gid))
+                && first_err.is_none()
+            {
+                first_err = Some(error);
+            }
+        }
+        match first_err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     // Messages.
@@ -730,8 +879,9 @@ impl Session {
     }
 
     /// Forgets the messages taken in more than the group's H ago, with the copies of their attachments and their lines in
-    /// the log: no member can send them again by then.
+    /// the log: no member can send them again by then. Also retries any previously incomplete group cleanups.
     fn forget_old(&self) -> Result<()> {
+        self.retry_pending_forgets()?;
         self.prune(None)?;
         let node = &self.node;
         for gid in node.groups() {
@@ -851,6 +1001,7 @@ impl Session {
     }
 
     pub async fn shutdown(&self) {
+        let _ = self.closed.send(true);
         if let Some(channel) = &self.channel {
             channel.abort();
         }
@@ -1018,7 +1169,6 @@ fn listed_members(node: &Node, gid: &Bytes, all: bool) -> Result<Value> {
 
 /// Appends `bytes` to a file only this user can read, and syncs it.
 fn append(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
     #[cfg(unix)]

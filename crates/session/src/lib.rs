@@ -23,7 +23,6 @@ use n0_future::boxed::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -360,23 +359,37 @@ pub fn device(dir: &Path) -> Result<SigningKey> {
         secret: Bytes,
     }
     cli::private_dir(dir)?;
-    let path = dir.join("device.json");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
+    let lock_path = dir.join("device.lock");
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.create(true).truncate(false).write(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut lock_opts, 0o600);
+    let held = lock_opts.open(&lock_path)?;
     // Sessions that start at once make one key between them.
-    file.lock()?;
-    let mut kept = String::new();
-    file.read_to_string(&mut kept)?;
-    if kept.is_empty() {
-        let made = Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) };
-        kept = serde_json::to_string(&made)?;
-        file.write_all(kept.as_bytes())?;
-        file.sync_all()?;
-    }
-    let Kept { secret } = serde_json::from_str(&kept).with_context(|| format!("reading the device key {}", path.display()))?;
+    held.lock()?;
+
+    let path = dir.join("device.json");
+    let kept = match std::fs::read(&path) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            // Existing 0-byte file (e.g. left by an interrupted older version): generate and replace atomically.
+            #[cfg(windows)]
+            let _ = std::fs::remove_file(&path);
+            let made = Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) };
+            let bytes = serde_json::to_vec(&made)?;
+            cli::private_file(&path, &bytes)?;
+            bytes
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let made = Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) };
+            let bytes = serde_json::to_vec(&made)?;
+            cli::private_file(&path, &bytes)?;
+            bytes
+        }
+        Err(error) => return Err(error).with_context(|| format!("reading the device key {}", path.display())),
+    };
+    drop(held);
+    let Kept { secret } = serde_json::from_slice(&kept).with_context(|| format!("reading the device key {}", path.display()))?;
     Ok(SigningKey::from_bytes(secret.0.as_slice().try_into().context("a device key is 32 bytes")?))
 }
 
@@ -419,7 +432,68 @@ fn keep_leave(dir: &Path, leave: &lmk_node::Leave) -> Result<()> {
 /// When a session last ran: when the last of its files changed, or its directory if it has none. One that runs moves its
 /// lock's time each hour.
 fn last_ran(dir: &Path) -> Option<SystemTime> {
-    std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.metadata().ok()?.modified().ok()).max().or_else(|| dir.metadata().ok()?.modified().ok())
+    last_ran_excluding(dir, None)
+}
+
+fn last_ran_excluding(dir: &Path, skip: Option<&str>) -> Option<SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| skip.is_none_or(|name| entry.file_name().to_string_lossy() != name))
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .max()
+        .or_else(|| dir.metadata().ok()?.modified().ok())
+}
+
+enum MetadataRead<T> {
+    Present(T),
+    Missing,
+    Invalid,
+}
+
+fn read_json_list(path: &Path) -> MetadataRead<Vec<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<String>>(&bytes) {
+            Ok(list) => MetadataRead::Present(list),
+            Err(_) => MetadataRead::Invalid,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MetadataRead::Missing,
+        Err(_) => MetadataRead::Invalid,
+    }
+}
+
+struct OtherSession {
+    name: String,
+    ran: SystemTime,
+    groups: Vec<String>,
+}
+
+/// Scans existing local sessions (excluding `own`, `.gone-*`, and `exclude_name`) on disk, returning the newest
+/// `last_ran` among them and the list of sessions with readable membership metadata that can cover groups.
+fn scan_other_sessions(sessions: &Path, own: &Path, exclude_name: Option<&str>) -> Result<(Option<SystemTime>, Vec<OtherSession>)> {
+    let mut newest: Option<SystemTime> = None;
+    let mut covering = Vec::new();
+    for entry in std::fs::read_dir(sessions)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path() == own || name.starts_with(".gone-") || exclude_name == Some(name.as_str()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Some(ran) = last_ran(&dir) else {
+            continue;
+        };
+        newest = Some(newest.map_or(ran, |prev| prev.max(ran)));
+        let MetadataRead::Present(mut groups) = read_json_list(&dir.join("groups.json")) else {
+            continue;
+        };
+        match read_json_list(&dir.join("subgroups.json")) {
+            MetadataRead::Present(subgroups) => groups.retain(|g| !subgroups.contains(g)),
+            MetadataRead::Missing => {}
+            MetadataRead::Invalid => continue,
+        }
+        covering.push(OtherSession { name, ran, groups });
+    }
+    Ok((newest, covering))
 }
 
 /// How long before the newest other session of its machine a stopped session last ran, at which it is deleted.
@@ -428,7 +502,7 @@ const BEHIND: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Deletes the home's stopped sessions, each under its lock. Those in no group, as each would have as it stopped, by its
 /// database: those that found, started again to invite a new session, that they were removed while stopped. And those
 /// that last ran `BEHIND` or more before the newest other session last ran, `own`, the one starting, aside: but the one
-/// that ran last of a group its `groups.json` names, through which the machine's new sessions join that group. Each is
+/// that ran last of a group its database names, through which the machine's new sessions join that group. Each is
 /// renamed aside, so that it cannot run again; then its leave of each group it is in goes to the machine's leaves, by
 /// which the machine's sessions in the group remove it, and its directory goes. One a crash left aside is finished so.
 /// Answers what it warns of: one not deleted, as when Windows finds a file of it open, is tried again as the next session
@@ -436,38 +510,100 @@ const BEHIND: Duration = Duration::from_secs(7 * 24 * 3600);
 async fn delete_stopped(home: PathBuf, own: PathBuf) -> Result<Vec<String>> {
     let (sessions, mut warnings) = (home.join("sessions"), Vec::new());
     let aside = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with(".gone-");
-    let others: Vec<(String, SystemTime, Vec<String>)> = std::fs::read_dir(&sessions)?
+    let candidates: Vec<String> = std::fs::read_dir(&sessions)?
         .flatten()
         .filter(|entry| entry.path() != own && !aside(entry))
-        .filter_map(|entry| {
-            let dir = entry.path();
-            let mut groups: Vec<String> = std::fs::read(dir.join("groups.json")).ok().and_then(|groups| serde_json::from_slice(&groups).ok()).unwrap_or_default();
-            let subgroups: Vec<String> = std::fs::read(dir.join("subgroups.json")).ok().and_then(|sub| serde_json::from_slice(&sub).ok()).unwrap_or_default();
-            groups.retain(|g| !subgroups.contains(g));
-            Some((entry.file_name().to_string_lossy().into_owned(), last_ran(&dir)?, groups))
-        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    for (name, ran, groups) in &others {
-        let rest = || others.iter().filter(|(other, ..)| other != name);
-        let last = groups.iter().any(|group| rest().all(|(_, other, theirs)| !theirs.contains(group) || other <= ran));
-        let behind = !last && rest().any(|(_, other, _)| *ran + BEHIND <= *other);
+    for name in &candidates {
         let dir = sessions.join(name);
         let deleted = || -> Result<()> {
-            // One without groups.json may be starting.
-            if !behind && !dir.join("groups.json").exists() {
+            let pre_groups = read_json_list(&dir.join("groups.json"));
+            let pre_subgroups = read_json_list(&dir.join("subgroups.json"));
+            if matches!(pre_groups, MetadataRead::Invalid) || matches!(pre_subgroups, MetadataRead::Invalid) {
                 return Ok(());
             }
-            let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("session.lock"))?;
+            if matches!(pre_groups, MetadataRead::Missing) {
+                // One without `groups.json` may still be starting; leave it untouched until it is behind.
+                let Some(pre_ran) = last_ran(&dir) else {
+                    return Ok(());
+                };
+                let (newest_other, _) = scan_other_sessions(&sessions, &own, Some(name))?;
+                if newest_other.is_none_or(|other| pre_ran + BEHIND > other) {
+                    return Ok(());
+                }
+            }
+            let lock_path = dir.join("session.lock");
+            let (held, created_lock) = match std::fs::OpenOptions::new().write(true).open(&lock_path) {
+                Ok(file) => (file, false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)?;
+                    (file, true)
+                }
+                Err(error) => return Err(error.into()),
+            };
             if held.try_lock().is_err() {
                 return Ok(());
             }
-            if !behind {
-                // Reading recovers a WAL that a killed session left into its database: it did not run for that.
-                let in_some = !lmk_node::groups(&SqliteProvider::open(&dir.join("session.db"))?)?.is_empty();
-                std::fs::File::options().write(true).open(dir.join("session.db"))?.set_modified(*ran)?;
-                if in_some {
-                    return Ok(());
+            let Some(actual_ran) = last_ran_excluding(&dir, created_lock.then_some("session.lock")) else {
+                return Ok(());
+            };
+            let restore_lock = |held: &std::fs::File| {
+                if created_lock {
+                    let _ = held.set_modified(actual_ran);
                 }
+            };
+            let groups_meta = read_json_list(&dir.join("groups.json"));
+            let subgroups_meta = read_json_list(&dir.join("subgroups.json"));
+            if matches!(groups_meta, MetadataRead::Invalid) || matches!(subgroups_meta, MetadataRead::Invalid) {
+                restore_lock(&held);
+                return Ok(());
+            }
+            let db_path = dir.join("session.db");
+            let actual_groups: Vec<String> = if db_path.exists() {
+                let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok());
+                // Reading recovers a WAL that a killed session left into its database: it did not run for that.
+                let groups = {
+                    let provider = SqliteProvider::open(&db_path)?;
+                    lmk_node::groups(&provider)?
+                        .into_iter()
+                        .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
+                        .collect()
+                };
+                std::fs::File::options().write(true).open(&db_path)?.set_modified(db_mtime.unwrap_or(actual_ran))?;
+                groups
+            } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
+                Vec::new()
+            } else {
+                restore_lock(&held);
+                return Ok(());
+            };
+            let (newest_other_ran, covering_others) = scan_other_sessions(&sessions, &own, Some(name))?;
+            let is_behind = newest_other_ran.is_some_and(|other| actual_ran + BEHIND <= other);
+            let eligible = if actual_groups.is_empty() {
+                match groups_meta {
+                    MetadataRead::Present(_) => true,
+                    MetadataRead::Missing => is_behind,
+                    MetadataRead::Invalid => false,
+                }
+            } else if !matches!(groups_meta, MetadataRead::Present(_)) || !is_behind {
+                false
+            } else {
+                let subgroups = match subgroups_meta {
+                    MetadataRead::Present(sub) => sub,
+                    MetadataRead::Missing => Vec::new(),
+                    MetadataRead::Invalid => unreachable!("invalid subgroups rejected above"),
+                };
+                actual_groups.iter().filter(|group| !subgroups.contains(group)).all(|group| {
+                    covering_others.iter().any(|other| {
+                        other.groups.contains(group)
+                            && (other.ran > actual_ran || (other.ran == actual_ran && other.name.as_str() > name.as_str()))
+                    })
+                })
+            };
+            if !eligible {
+                restore_lock(&held);
+                return Ok(());
             }
             // Windows renames no directory with a file in it open: a session that started meanwhile keeps its own in place.
             #[cfg(windows)]

@@ -1658,16 +1658,19 @@ fn a_detached_session_keeps_lines_queued_for_a_reader_that_goes_away() {
         alice.stop().await;
         let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
         let db = crate::store::open(&world.config("alice", "alice").dir.join("session.db")).unwrap();
-        let (reader, queued) = mpsc::unbounded_channel();
-        session.handle(crate::session::Inbound::Attach(reader));
-        drop(queued);
-        assert_eq!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap(), 1, "queuing is not writing");
-        let (reader, mut queued) = mpsc::unbounded_channel();
-        session.handle(crate::session::Inbound::Attach(reader));
-        assert!(queued.try_recv().is_ok(), "ready");
-        let (seq, line) = queued.try_recv().expect("the next reader gets the unprinted line");
+        let (reply, attached) = oneshot::channel();
+        session.handle(crate::session::Inbound::Attach(reply));
+        let reader = attached.await.unwrap().unwrap();
+        drop(reader);
+        assert_eq!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap(), 1, "attaching is not writing");
+        let (reply, attached) = oneshot::channel();
+        session.handle(crate::session::Inbound::Attach(reply));
+        let _reader = attached.await.unwrap().unwrap();
+        let (tx, rx) = oneshot::channel();
+        session.handle(crate::session::Inbound::NextHeld(tx));
+        let (seq, line) = rx.await.unwrap().expect("the next reader gets the unprinted line");
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["content"], "wake me");
-        session.handle(crate::session::Inbound::Printed(seq.unwrap()));
+        session.handle(crate::session::Inbound::Printed(seq));
         assert_eq!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap(), 0, "writing releases the line");
         session.shutdown().await;
     });
@@ -1682,9 +1685,10 @@ fn a_detached_readers_late_acknowledgment_does_not_release_a_newer_line() {
         let config = Config { detached: true, ..world.config("alice", "alice") };
         let (mut session, mut events) = world.open_session(config).await;
         let db = crate::store::open(&world.config("alice", "alice").dir.join("session.db")).unwrap();
-        let (reader, mut queued) = mpsc::unbounded_channel();
-        session.handle(crate::session::Inbound::Attach(reader));
-        assert_eq!(queued.try_recv().unwrap().0, None, "ready has no held line");
+        let (reply, attached) = oneshot::channel();
+        session.handle(crate::session::Inbound::Attach(reply));
+        let reader = attached.await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&reader.ready).unwrap()["type"], "ready");
         let mut seqs = Vec::new();
         for text in ["old", "new"] {
             bob.cmd(&["send", "--to", &alice.fp, text]).await.unwrap();
@@ -1697,9 +1701,11 @@ fn a_detached_readers_late_acknowledgment_does_not_release_a_newer_line() {
                 }
             }
             session.emit(&mut |_| Ok(())).unwrap();
-            let (seq, line) = queued.try_recv().unwrap();
+            let (tx, rx) = oneshot::channel();
+            session.handle(crate::session::Inbound::NextHeld(tx));
+            let (seq, line) = rx.await.unwrap().unwrap();
             assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["content"], text);
-            seqs.push(seq.unwrap());
+            seqs.push(seq);
             assert_eq!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap(), 1, "live lines are held until printed too");
             if text == "old" {
                 db.execute("DELETE FROM held", []).unwrap();
@@ -2391,5 +2397,419 @@ fn prune_cleans_held_and_scrubs_sqlite_when_log_is_missing() {
 
         session.shutdown().await;
     });
+}
+
+#[tokio::test]
+async fn delete_stopped_refuses_unreadable_metadata_rechecks_db_and_keeps_last_cover() {
+    let home = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let ago = |days: u64| now - Duration::from_secs(days * 24 * 3600);
+    let make_session = |name: &str, days: u64, groups_json: Option<&str>, subgroups_json: Option<&str>, in_db: &str| {
+        let dir = home.path().join("sessions").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
+        lmk_node::create(&db).unwrap();
+        db.put(b"node/groups", in_db.as_bytes()).unwrap();
+        drop(db);
+        std::fs::write(dir.join("session.lock"), "").unwrap();
+        if let Some(groups) = groups_json {
+            std::fs::write(dir.join("groups.json"), groups).unwrap();
+        }
+        if let Some(subgroups) = subgroups_json {
+            std::fs::write(dir.join("subgroups.json"), subgroups).unwrap();
+        }
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(ago(days)).unwrap();
+        }
+        dir
+    };
+    let make_real_group_session = |name: &str, days: u64| -> (PathBuf, String) {
+        let dir = home.path().join("sessions").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
+        lmk_node::create(&db).unwrap();
+        let session = lmk_core::group::Session::load(&db).unwrap();
+        let settings = lmk_proto::group::Settings {
+            protocol: lmk_proto::group::PROTOCOL,
+            carry: 7,
+            update: lmk_proto::group::UPDATE,
+            membership: crate::letmeknow_dev(),
+            carrier: Some(lmk_proto::group::Carrier::Directory),
+            admins: vec![],
+            admitted: vec![],
+            subgroup: None,
+        };
+        let mls = lmk_core::group::Group::create(&db, &session, &settings).unwrap();
+        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
+        let groups_str = serde_json::to_string(&vec![gid_b64.clone()]).unwrap();
+        db.put(b"node/groups", groups_str.as_bytes()).unwrap();
+        drop(db);
+        std::fs::write(dir.join("session.lock"), "").unwrap();
+        std::fs::write(dir.join("groups.json"), &groups_str).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(ago(days)).unwrap();
+        }
+        (dir, gid_b64)
+    };
+
+    // Control: genuinely behind session with a real MLS group whose group is covered by `newest` IS deleted.
+    let (covered_old, gid_a) = make_real_group_session("covered-old", 10);
+    let gid_a_json = serde_json::to_string(&vec![gid_a.clone()]).unwrap();
+    // Newest session covers gid_a only.
+    let newest = make_session("newest", 1, Some(&gid_a_json), None, &gid_a_json);
+    // Missing groups.json with non-empty DB groups must not be deleted even when behind and covered.
+    let missing_meta = make_session("missing-meta", 10, None, None, &gid_a_json);
+    // Corrupt groups.json must not be deleted even if DB is empty or behind.
+    let corrupt_groups = make_session("corrupt-groups", 10, Some("{not-json"), None, "[]");
+    // Corrupt subgroups.json must not be deleted.
+    let corrupt_subgroups = make_session("corrupt-subgroups", 10, Some(&gid_a_json), Some("{bad"), &gid_a_json);
+    // Stale groups.json omits BBBB which is live in session.db; behind=true must still open session.db and keep it.
+    let db_with_b = serde_json::to_string(&vec![gid_a.clone(), "BBBB".to_owned()]).unwrap();
+    let db_only_group = make_session("db-only-group", 10, Some(&gid_a_json), None, &db_with_b);
+    // Corrupt newer session cannot count as covering CCCC for an older session.
+    let corrupt_cover = make_session("corrupt-cover", 2, Some("{corrupt"), None, r#"["CCCC"]"#);
+    let needs_cover = make_session("needs-cover", 10, Some(r#"["CCCC"]"#), None, r#"["CCCC"]"#);
+    // Two behind sessions with identical timestamps covering gid_d: deterministic tie-break deletes tie-a and keeps tie-b.
+    let (tie_a, gid_d) = make_real_group_session("tie-a", 10);
+    let gid_d_json = serde_json::to_string(&vec![gid_d]).unwrap();
+    let tie_b = make_session("tie-b", 10, Some(&gid_d_json), None, &gid_d_json);
+    let tie_time = ago(10);
+    for dir in [&tie_a, &tie_b] {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(tie_time).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    let unreadable = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = make_session("unreadable-groups", 10, Some(&gid_a_json), None, &gid_a_json);
+        std::fs::set_permissions(dir.join("groups.json"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        dir
+    };
+
+    let own = session_dir(home.path(), "own").unwrap();
+    assert_eq!(crate::delete_stopped(home.path().to_owned(), own).await.unwrap(), Vec::<String>::new());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = unreadable.join("groups.json");
+        let kept = unreadable.exists();
+        if path.exists() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        // Only assert if the process is not root (root ignores mode 000).
+        let is_root = std::env::var("USER").as_deref() == Ok("root");
+        if !is_root {
+            assert!(kept, "unreadable groups.json must not be deleted");
+        }
+    }
+
+    assert!(newest.exists());
+    assert!(missing_meta.exists(), "missing groups.json with live DB groups must be kept");
+    assert!(corrupt_groups.exists(), "corrupt groups.json must be kept");
+    assert!(corrupt_subgroups.exists(), "corrupt subgroups.json must be kept");
+    assert!(db_only_group.exists(), "session.db group not in groups.json must prevent deletion even when behind");
+    assert!(corrupt_cover.exists(), "corrupt cover session must be kept");
+    assert!(needs_cover.exists(), "corrupt session must not count as covering another session's group");
+    assert!(!tie_a.exists(), "lower-id tied behind session can be deleted when higher-id sibling covers its group");
+    assert!(tie_b.exists(), "higher-id tied behind session must survive as the last local cover for DDDD");
+    assert!(!covered_old.exists(), "genuinely covered behind session should be deleted");
+}
+
+#[test]
+fn forget_persists_pending_cleanup_and_retries_on_open_and_tick() {
+    local(async {
+        let world = world("pending-forget").await;
+        let (mut alice, _bob, active_group) = pair(&world).await;
+        alice.stop().await;
+
+        let config = Config { detached: true, ..world.config("alice", "alice") };
+        let dir = config.dir.clone();
+        let db = crate::store::open(&dir.join("session.db")).unwrap();
+
+        let seed_group_artifacts = |gid: &lmk_proto::Bytes, secret: &str| {
+            let gid_b64 = serde_json::to_value(gid).unwrap().as_str().unwrap().to_owned();
+            let now_iso = crate::short::iso(lmk_proto::clock::now());
+            let line = json!({ "type": "message", "group": gid_b64, "at": now_iso, "content": secret }).to_string();
+            let att_dir = dir.join("attachments").join(hex::encode(&gid.0));
+            std::fs::create_dir_all(&att_dir).unwrap();
+            let att_file = att_dir.join("secret.txt");
+            std::fs::write(&att_file, secret).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)",
+                rusqlite::params![&gid.0[..], &gid.0[..], lmk_proto::clock::now(), att_file.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            db.execute("INSERT INTO held (line) VALUES (?)", [&line]).unwrap();
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl")).unwrap();
+            std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes()).unwrap();
+            att_dir
+        };
+
+        // Case 1: `forget` fails inside `prune`; retry succeeds on subsequent `Session::open`.
+        let gone1 = lmk_proto::Bytes(vec![0x11; 16]);
+        let secret1 = "pending-forget-open-secret";
+        let att_dir1 = seed_group_artifacts(&gone1, secret1);
+
+        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
+        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END").unwrap();
+        assert!(session.forget(&gone1).is_err(), "simulated prune failure must surface an error");
+        assert!(att_dir1.exists(), "attachment dir was not removed because prune failed");
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone1.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 1, "pending_forget must stay recorded until all cleanup steps succeed");
+        session.shutdown().await;
+        drop(session);
+
+        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
+        // Reopening retries pending_forget even though `gone1` is not in `groups.json`.
+        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone1.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 0, "Session::open must finish and clear pending_forget");
+        assert!(!att_dir1.exists(), "attachment dir must be removed on startup retry");
+        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret1));
+
+        // Case 2: `forget` fails inside `prune`; retry succeeds on `Session::tick`.
+        let gone2 = lmk_proto::Bytes(vec![0x22; 16]);
+        let secret2 = "pending-forget-tick-secret";
+        let att_dir2 = seed_group_artifacts(&gone2, secret2);
+        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END").unwrap();
+        assert!(session.forget(&gone2).is_err());
+        assert!(att_dir2.exists());
+        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
+        session.tick();
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone2.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 0, "tick must finish and clear pending_forget");
+        assert!(!att_dir2.exists(), "attachment dir must be removed on tick retry");
+        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret2));
+
+        // Case 3: A live group present in pending_forget is skipped and cleared without deleting its files.
+        let active_gid: lmk_proto::Bytes = serde_json::from_value(json!(active_group)).unwrap();
+        let active_att_dir = dir.join("attachments").join(hex::encode(&active_gid.0));
+        std::fs::create_dir_all(&active_att_dir).unwrap();
+        let active_file = active_att_dir.join("keep.txt");
+        std::fs::write(&active_file, "keep-me").unwrap();
+        db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&active_gid.0]).unwrap();
+        session.tick();
+        let pending_count: i64 = db
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&active_gid.0], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending_count, 0, "live group pending_forget entry must be cleared");
+        assert!(active_file.exists(), "live group attachments must never be deleted");
+
+        session.shutdown().await;
+    });
+}
+
+#[test]
+fn prune_streams_log_and_batches_held_rows_over_500() {
+    local(async {
+        let world = world("prune-stream-batch").await;
+        let (mut alice, _bob, _) = pair(&world).await;
+        alice.stop().await;
+
+        let config = Config { detached: true, ..world.config("alice", "alice") };
+        let dir = config.dir.clone();
+        let (session, _events) = world.open_session(config).await;
+        let db = crate::store::open(&dir.join("session.db")).unwrap();
+
+        let gone_gid = lmk_proto::Bytes(vec![0xbb; 16]);
+        let gone_b64 = serde_json::to_value(&gone_gid).unwrap().as_str().unwrap().to_owned();
+        let now_iso = crate::short::iso(lmk_proto::clock::now());
+
+        let log_path = dir.join("log.jsonl");
+        let kept_fresh = json!({ "type": "message", "at": now_iso, "content": "fresh-keep" }).to_string();
+        let kept_removed = json!({ "type": "removed", "group": gone_b64, "at": now_iso }).to_string();
+        let drop_gone = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": "gone-drop" }).to_string();
+        let drop_expired = json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": "expired-drop" }).to_string();
+
+        let mut raw_log = Vec::new();
+        for line in [&drop_expired, &kept_fresh, &drop_gone, &kept_removed] {
+            raw_log.extend_from_slice(line.as_bytes());
+            raw_log.push(b'\n');
+        }
+        // Truncated trailing line (no newline, invalid UTF-8 tail) must be discarded cleanly.
+        raw_log.extend_from_slice(b"{\"type\":\"message\",\"content\":\"cut-\xff");
+        std::fs::write(&log_path, &raw_log).unwrap();
+
+        // Populate 1,250 held rows (>2 batches of 500) mixing kept, expired, and gone-group rows.
+        db.execute("DELETE FROM held", []).unwrap();
+        let mut expected_kept_seqs = Vec::new();
+        {
+            let mut stmt = db.prepare("INSERT INTO held (seq, line) VALUES (?, ?)").unwrap();
+            for seq in 1..=1250i64 {
+                let line = match seq % 3 {
+                    0 => {
+                        expected_kept_seqs.push(seq);
+                        json!({ "type": "message", "at": now_iso, "content": format!("keep-{seq}") }).to_string()
+                    }
+                    1 => json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": format!("gone-{seq}") }).to_string(),
+                    _ => json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": format!("old-{seq}") }).to_string(),
+                };
+                stmt.execute(rusqlite::params![seq, line]).unwrap();
+            }
+        }
+
+        session.prune(Some(&gone_gid)).unwrap();
+
+        let rewritten = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = rewritten.lines().collect();
+        assert_eq!(lines, vec![kept_fresh.as_str(), kept_removed.as_str()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pruned log.jsonl must stay 0600");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".new-"))
+            .collect();
+        assert!(leftovers.is_empty(), "prune must not leave temp files behind");
+
+        let remaining_seqs: Vec<i64> = db
+            .prepare("SELECT seq FROM held ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining_seqs, expected_kept_seqs);
+
+        session.shutdown().await;
+    });
+}
+
+#[test]
+fn stalled_detached_reader_fetches_on_ack_and_skips_pruned_group_rows() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    local(async {
+        let world = world("stalled-attach-prune").await;
+        let (mut alice, bob, g1) = pair(&world).await;
+
+        // Create a second group g2 shared by Alice and Bob.
+        let inv2 = bob.cmd(&["invite"]).await.unwrap();
+        let g2 = inv2["group"].as_str().unwrap().to_owned();
+        alice.cmd(&["join", inv2["link"].as_str().unwrap()]).await.unwrap();
+        alice.stop().await;
+
+        let detached = Config { detached: true, ..world.config("alice", "alice") };
+        let alice_dir = detached.dir.clone();
+        let mut alice = world.launch(detached, usize::MAX).await;
+
+        // Attach a raw reader over the command channel so we control exact ack timing.
+        let (stream, token) = crate::cli::connect(&alice_dir.join("endpoint")).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write
+            .write_all(format!("{}\n", json!({ "token": token, "attach": {} })).as_bytes())
+            .await
+            .unwrap();
+
+        // Receive and ack `ready`.
+        let ready: Value = serde_json::from_str(&tokio::time::timeout(WAIT, lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(ready["type"], "ready");
+        write.write_all(b"\n").await.unwrap();
+
+        // Send first message in g1; reader receives it and stalls (does NOT ack yet).
+        bob.cmd(&["send", "--group", &g1, "--to", &alice.fp, "first-g1"]).await.unwrap();
+        let first: Value = serde_json::from_str(&tokio::time::timeout(WAIT, lines.next_line()).await.unwrap().unwrap().unwrap()).unwrap();
+        assert_eq!(first["content"], "first-g1");
+
+        // While reader is stalled, two messages arrive in g2.
+        bob.cmd(&["send", "--group", &g2, "--to", &alice.fp, "pruned-g2-one"]).await.unwrap();
+        bob.cmd(&["send", "--group", &g2, "--to", &alice.fp, "pruned-g2-two"]).await.unwrap();
+        let db = rusqlite::Connection::open(alice_dir.join("session.db")).unwrap();
+        until(|| async { json!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap()) }, |n| *n == json!(3)).await;
+
+        // Server must NOT push a second line while the first is unacknowledged.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), lines.next_line()).await.is_err(),
+            "stalled reader must not receive next held line before acknowledging the current one"
+        );
+
+        // Leave g2 while the reader is still stalled: Session::forget prunes g2's held messages (keeping `removed`).
+        alice.cmd(&["leave", "--group", &g2]).await.unwrap();
+        alice.told(&["removed"]).await;
+
+        // Send another message in g1 so we know delivery continues after g2 is pruned.
+        bob.cmd(&["send", "--group", &g1, "--to", &alice.fp, "after-g1"]).await.unwrap();
+        until(|| async { json!(alice.log().iter().any(|l| l.contains("after-g1"))) }, |ok| *ok == json!(true)).await;
+
+        // Now ack `first-g1` and drain subsequent lines; g2's pruned messages must never arrive.
+        write.write_all(b"\n").await.unwrap();
+        let mut received = Vec::new();
+        loop {
+            let line = tokio::time::timeout(WAIT, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let ev: Value = serde_json::from_str(&line).unwrap();
+            write.write_all(b"\n").await.unwrap();
+            let done = ev["content"] == "after-g1";
+            received.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            received.iter().all(|e| e["content"] != "pruned-g2-one" && e["content"] != "pruned-g2-two"),
+            "pruned group rows must never be delivered to a resumed reader: {received:?}"
+        );
+        assert!(received.iter().any(|e| e["type"] == "removed" && e["group"] == g2), "removed event should still be delivered: {received:?}");
+        assert!(received.iter().any(|e| e["content"] == "after-g1"));
+        until(|| async { json!(db.query_row("SELECT count(*) FROM held", [], |row| row.get::<_, i64>(0)).unwrap()) }, |n| *n == json!(0)).await;
+
+        drop(write);
+        drop(lines);
+        alice.stop().await;
+    });
+}
+
+#[test]
+fn device_initializes_atomically_via_lock_handles_zero_byte_and_preserves_corrupt() {
+    // 1. Fresh dir creates device.lock + device.json atomically and concurrent callers agree on one key.
+    let dir = tempfile::tempdir().unwrap();
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let path = dir.path().to_owned();
+            std::thread::spawn(move || crate::device(&path).unwrap().to_bytes())
+        })
+        .collect();
+    let keys: Vec<[u8; 32]> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(keys.windows(2).all(|w| w[0] == w[1]), "concurrent device() calls must share one key");
+    assert!(dir.path().join("device.lock").exists());
+    assert!(dir.path().join("device.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("device.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "device.json must be 0600");
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".new-"))
+        .collect();
+    assert!(leftovers.is_empty(), "device() must not leave temp files behind");
+
+    // 2. Existing 0-byte device.json is replaced cleanly with a valid generated key.
+    let zero_dir = tempfile::tempdir().unwrap();
+    std::fs::write(zero_dir.path().join("device.json"), b"").unwrap();
+    let generated = crate::device(zero_dir.path()).unwrap();
+    assert_eq!(crate::device(zero_dir.path()).unwrap().to_bytes(), generated.to_bytes());
+
+    // 3. Existing non-empty corrupt device.json returns an error and is preserved untouched.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    let corrupt_bytes = br#"{"secret":"#;
+    std::fs::write(corrupt_dir.path().join("device.json"), corrupt_bytes).unwrap();
+    assert!(crate::device(corrupt_dir.path()).is_err(), "corrupt device.json must fail");
+    assert_eq!(std::fs::read(corrupt_dir.path().join("device.json")).unwrap(), corrupt_bytes, "corrupt device.json must be preserved untouched");
 }
 

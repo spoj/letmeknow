@@ -580,31 +580,77 @@ async fn answer(
             answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
         }
         Ok(Call { ask: Ask::Attach {}, .. }) => {
-            let (reader, mut lines) = mpsc::unbounded_channel();
-            let _ = inbound.send(Inbound::Attach(reader));
+            let (reply, attached) = oneshot::channel();
+            if inbound.send(Inbound::Attach(reply)).is_err() {
+                return;
+            }
+            let mut reader = match attached.await {
+                Ok(Ok(reader)) => reader,
+                Ok(Err(error)) => {
+                    let _ = write.write_all(format!("{}\n", json!({ "error": error })).as_bytes()).await;
+                    return;
+                }
+                Err(_) => return,
+            };
             // A line goes out once the reader has printed the one before it, and says so with an empty line. Anything else
             // from the reader, or its end closing, ends the attachment.
             let mut acks = read.into_inner().lines();
-            let mut printing: Option<Option<i64>> = None;
+            let wake = Arc::clone(&reader.wake);
+            let ready_line = format!("{}\n", reader.ready);
+            tokio::select! {
+                res = write.write_all(ready_line.as_bytes()) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                _ = reader.closed() => return,
+            }
+            tokio::select! {
+                ack = acks.next_line() => match ack {
+                    Ok(Some(ack)) if ack.is_empty() => {}
+                    _ => return,
+                },
+                _ = reader.closed() => return,
+            }
             loop {
-                tokio::select! {
-                    line = lines.recv(), if printing.is_none() => match line {
-                        Some((seq, line)) => {
-                            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                                return;
-                            }
-                            printing = Some(seq);
-                        }
-                        None => return,
+                let (tx, rx) = oneshot::channel();
+                if inbound.send(Inbound::NextHeld(tx)).is_err() {
+                    return;
+                }
+                let next = tokio::select! {
+                    res = rx => match res {
+                        Ok(item) => item,
+                        Err(_) => return,
                     },
+                    _ = acks.next_line() => return,
+                    _ = reader.closed() => return,
+                };
+                let Some((seq, line)) = next else {
+                    tokio::select! {
+                        _ = wake.notified() => continue,
+                        _ = acks.next_line() => return,
+                        _ = reader.closed() => return,
+                    }
+                };
+                let out_line = format!("{line}\n");
+                tokio::select! {
+                    res = write.write_all(out_line.as_bytes()) => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                    _ = reader.closed() => return,
+                }
+                tokio::select! {
                     ack = acks.next_line() => match ack {
                         Ok(Some(ack)) if ack.is_empty() => {
-                            if let Some(seq) = printing.take().flatten() {
-                                let _ = inbound.send(Inbound::Printed(seq));
+                            if inbound.send(Inbound::Printed(seq)).is_err() {
+                                return;
                             }
                         }
                         _ => return,
                     },
+                    _ = reader.closed() => return,
                 }
             }
         }
@@ -750,15 +796,22 @@ pub fn private_file(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&new);
         return Err(err.into());
     }
-    #[cfg(unix)]
+    sync_parent_dir(path);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &Path) {
     if let Some(parent) = path.parent() {
         let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
         if let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
     }
-    Ok(())
 }
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent_dir(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
