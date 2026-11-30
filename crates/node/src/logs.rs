@@ -708,7 +708,8 @@ impl Inner {
             theirs.length,
             hex(&theirs.hash)
         );
-        self.warn(st.logs.get(log).map(|l| l.group.0.as_slice()), text);
+        let group = st.logs.get(log).map(|l| l.group.0.clone());
+        st.warn(group.as_deref(), text);
     }
 
     /// Shared unbatched `/heads` check matching `logs.rs::refresh`: enforces frontier & `seen_heads` contradiction

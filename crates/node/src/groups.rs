@@ -9,7 +9,7 @@ use lmk_proto::Bytes;
 use crate::admission::admitting_prefix;
 use crate::carrier::{CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix};
 use crate::held::unopened_prefix;
-use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key};
+use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
 
@@ -169,8 +169,12 @@ impl Inner {
             .map(|id| Bytes(id.clone()))
             .collect();
 
-        st.provider.savepoint()?;
-        let mut removed_g = None;
+        let sp = st.provider.begin_savepoint()?;
+        let (mls, reattach) = st
+            .groups
+            .remove(gid)
+            .context("this session is not in that group")?
+            .take_mls();
         let db_res = (|| -> Result<()> {
             for log_id in &logs {
                 if let Some(log) = st.logs.get(log_id) {
@@ -197,26 +201,22 @@ impl Inner {
                 st.provider.delete(&crate::admission::joining_key(hash))?;
             }
             st.provider.delete(&rec_key(gid))?;
-            let g = st.groups.remove(gid).context("this session is not in that group")?;
-            removed_g = Some(g.rec);
-            g.mls.delete(&st.provider)?;
+            mls.delete(&st.provider)?;
             crate::put(&st.provider, b"node/groups", &remaining_groups)?;
             Ok(())
         })();
 
-        if let Err(err) = db_res {
-            let _ = st.provider.rollback_to();
-            if let Some(rec) = removed_g
-                && let Ok(mls) = lmk_core::group::Group::load(&st.provider, gid)
-            {
-                st.groups.insert(gid.to_vec(), G::new(mls, rec));
-                let _ = st.load_epoch_keys(gid);
-                let _ = st.load_summaries(gid);
-                let _ = st.load_unopened_meta(gid);
-            }
+        if let Err(err) = resolve_savepoint(sp, "forgetting a group", db_res) {
+            reload_or_abort(
+                "reloading group state after forget rollback",
+                (|| -> Result<()> {
+                    let reloaded = lmk_core::group::Group::load(&st.provider, gid)?;
+                    st.groups.insert(gid.to_vec(), reattach(reloaded));
+                    Ok(())
+                })(),
+            );
             return Err(err);
         }
-        st.provider.release()?;
 
         for log_id in &logs {
             st.logs.remove(log_id);
@@ -251,7 +251,7 @@ impl Inner {
         };
         let not_kept = match st.not_kept(gid) {
             Ok(not_kept) => not_kept,
-            Err(error) => return self.warn(Some(gid), format!("{error:#}")),
+            Err(error) => return st.warn(Some(gid), format!("{error:#}")),
         };
         let children: Vec<Vec<u8>> = st
             .groups
@@ -266,7 +266,7 @@ impl Inner {
                     self.work.send(Work::Duties(child)).ok();
                 }
             }
-            Err(error) => self.warn(Some(gid), format!("{error:#}")),
+            Err(error) => st.warn(Some(gid), format!("{error:#}")),
         }
     }
 }
@@ -304,12 +304,29 @@ mod tests {
 
         {
             let mut st = node.inner.lock();
+            // Seed non-persisted runtime state on `G` (evict, retry lanes, sweep_gen, timers) to prove
+            // `forget()` rollback preserves the full `G` rather than rebuilding a blank `G::new(...)`.
+            {
+                let g = st.group_mut(&gid.0).unwrap();
+                g.evict.mark_drained(0);
+                g.summary.mark_dirty(12_345);
+                g.intro.mark_dirty();
+                g.sweep_gen = 7;
+                g.next_heads_check_at = 99_999;
+                while g.sending.take(0, 1.0, 1_000) {}
+            }
             let err = node.inner.forget(&mut st, &gid.0).unwrap_err();
             assert!(
                 format!("{err:#}").contains("injected forget failure"),
                 "expected injected SQLite failure, got: {err:#}"
             );
-            assert!(st.groups.contains_key(&gid.0), "in-memory group must be restored on savepoint rollback");
+            let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
+            assert!(g.evict.is_drained(0), "evict state must survive forget() rollback");
+            assert!(g.summary.is_dirty(), "summary retry lane must survive forget() rollback");
+            assert!(g.intro.is_dirty(), "intro retry lane must survive forget() rollback");
+            assert_eq!(g.sweep_gen, 7, "sweep_gen must survive forget() rollback");
+            assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");
+            assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket state must survive forget() rollback");
             assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "message record must survive rollback");
         }
 

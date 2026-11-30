@@ -87,7 +87,7 @@ impl Inner {
             let next = {
                 let mut st = self.lock();
                 if let Err(error) = self.poll(&mut st) {
-                    self.warn(None, format!("{error:#}"));
+                    st.warn(None, format!("{error:#}"));
                 }
                 st.quiet = true;
                 st.next_poll()

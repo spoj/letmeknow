@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Group, Session};
-use lmk_core::provider::SqliteProvider;
+use lmk_core::provider::{ReleaseError, Savepoint, SqliteProvider};
 use lmk_membership::client::{Post, Resolve};
 use lmk_proto::Bytes;
 use lmk_proto::group::Device;
@@ -396,6 +396,61 @@ impl G {
         let entry = self.rec.last_seen.entry(key).or_insert(0);
         *entry = (*entry).max(at);
     }
+
+    /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `summaries`, `buckets`, `evict`,
+    /// outbox lanes, etc.) so a savepoint rollback can reattach a reloaded `Group` without losing any in-memory state.
+    pub(crate) fn take_mls(self) -> (Group, impl FnOnce(Group) -> G) {
+        let G {
+            mls,
+            rec,
+            epochs,
+            summaries,
+            summary_verify_times,
+            intro_verify_times,
+            unopened_meta,
+            epoch_quotas,
+            buckets,
+            sending,
+            seen,
+            evict,
+            sweep_gen,
+            last_sweep_started_at,
+            active_healthy_servers,
+            carrier_degraded,
+            summary,
+            intro,
+            epoch_moved,
+            reupload,
+            last_recovery_reupload_at,
+            last_wipe_reupload_at,
+            next_heads_check_at,
+        } = self;
+        (mls, move |mls| G {
+            mls,
+            rec,
+            epochs,
+            summaries,
+            summary_verify_times,
+            intro_verify_times,
+            unopened_meta,
+            epoch_quotas,
+            buckets,
+            sending,
+            seen,
+            evict,
+            sweep_gen,
+            last_sweep_started_at,
+            active_healthy_servers,
+            carrier_degraded,
+            summary,
+            intro,
+            epoch_moved,
+            reupload,
+            last_recovery_reupload_at,
+            last_wipe_reupload_at,
+            next_heads_check_at,
+        })
+    }
 }
 
 pub(crate) struct State {
@@ -457,7 +512,7 @@ impl Drop for Step<'_> {
         if std::mem::take(&mut self.guard.scrub)
             && let Err(error) = self.guard.provider.scrub()
         {
-            self.inner.warn(None, format!("{error:#}"));
+            self.guard.warn(None, format!("{error:#}"));
         }
         let events = std::mem::take(&mut self.guard.events);
         let ops = std::mem::take(&mut self.guard.carrier_out);
@@ -588,6 +643,45 @@ impl State {
         self.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok(gid)
     }
+
+    /// Queues a warning event scoped to the current `Step`, published only after SQLite `COMMIT` in exact order with
+    /// the step's other events.
+    pub(crate) fn warn(&mut self, gid: Option<&[u8]>, message: String) {
+        self.events.push(Event::Warning { group: gid.map(|gid| Bytes(gid.to_vec())), text: message });
+    }
+}
+
+/// Fail-stop exit when SQLite and in-memory state diverge irreconcilably (matching `Step::drop`).
+pub(crate) fn fail_stop(context: &str, error: &dyn std::fmt::Display) -> ! {
+    tracing::error!("{context}: {error:#}; stopping");
+    std::process::abort();
+}
+
+/// Resolves a savepoint (`release` on `Ok`, `rollback` on `Err`), aborting fail-stop if SQLite rollback fails.
+///
+/// Returns `Ok(val)` when released cleanly, or `Err(err)` ONLY when SQLite has rolled back cleanly — the caller must
+/// then reload any mutated in-memory state from SQLite via [`reload_or_abort`].
+pub(crate) fn resolve_savepoint<T>(sp: Savepoint<'_>, context: &str, body_res: Result<T>) -> Result<T> {
+    match body_res {
+        Ok(val) => match sp.release() {
+            Ok(()) => Ok(val),
+            Err(ReleaseError::RolledBack { release }) => Err(release),
+            Err(err @ ReleaseError::RollbackFailed { .. }) => fail_stop(context, &err),
+        },
+        Err(err) => {
+            if let Err(rb_err) = sp.rollback() {
+                fail_stop(context, &format!("{err:#}; rollback failed ({rb_err:#})"));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Aborts fail-stop if post-rollback reload of in-memory MLS/group state fails so memory and SQLite can never diverge.
+pub(crate) fn reload_or_abort(context: &str, res: Result<()>) {
+    if let Err(err) = res {
+        fail_stop(context, &err);
+    }
 }
 
 impl Inner {
@@ -680,8 +774,15 @@ mod tests {
             let contradiction = error.downcast_ref::<Contradiction>().unwrap();
             assert_eq!((&contradiction.ours, contradiction.theirs.hash), (&ours, theirs.hash));
         }
-        alice.inner.contradicted(&mut alice.inner.lock(), &id, &Contradiction { ours: theirs.clone(), theirs: ours.clone() }, "a peer");
-        let Event::Warning { group, text } = events.try_recv().unwrap() else { panic!("a fork must warn") };
+        {
+            let mut st = alice.inner.lock();
+            alice.inner.contradicted(&mut st, &id, &Contradiction { ours: theirs.clone(), theirs: ours.clone() }, "a peer");
+        }
+        let Event::Warning { group, text } =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap()
+        else {
+            panic!("a fork must warn");
+        };
         assert_eq!(group, Some(gid));
         assert_eq!(text, format!(
             "the membership service showed this session another version of the group's log: length 1 with hash {} here, length 1 with hash {} there",
@@ -827,5 +928,24 @@ mod tests {
         // Next retry succeeds cleanly.
         assert!(alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap());
         alice.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn in_step_warnings_wait_for_step_drop_commit() {
+        let net = TestNet::new();
+        let (node, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let gid = node.create(net.settings()).unwrap();
+        {
+            let mut st = node.inner.lock();
+            st.warn(Some(&gid.0), "first warning".into());
+            st.warn(None, "second warning".into());
+            // While `Step` is still held (before SQLite COMMIT), nothing may be published on `events`.
+            assert!(events.try_recv().is_err(), "warning must not publish before Step::drop");
+        }
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        assert!(matches!(first, Event::Warning { group: Some(ref g), ref text } if *g == gid && text == "first warning"));
+        assert!(matches!(second, Event::Warning { group: None, ref text } if text == "second warning"));
+        node.shutdown().await.unwrap();
     }
 }

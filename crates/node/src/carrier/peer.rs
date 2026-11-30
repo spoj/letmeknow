@@ -2,11 +2,12 @@
 //! `SlidingWindowLimiter<K>`, and `Node` peering/presence helpers.
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::Hash;
 
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::SigningKey;
+use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Control, Service, type_of};
@@ -244,6 +245,92 @@ impl G {
     }
 }
 
+/// Resolves the live carrier URLs for `gid` from disjoint `(groups, dir_carriers)` borrows.
+pub(crate) fn resolve_group_carrier_urls_in(
+    groups: &BTreeMap<Vec<u8>, G>,
+    dir_carriers: &HashMap<String, Vec<String>>,
+    gid: &[u8],
+) -> Vec<String> {
+    let Some(g) = groups.get(gid) else {
+        return Vec::new();
+    };
+    let settings = g.mls.settings();
+    match &settings.carrier {
+        Some(Carrier::Mailbox { urls, .. }) => urls.clone(),
+        Some(Carrier::Directory) => {
+            if let Service::Serve { domain, .. } = &settings.membership {
+                if let Some(urls) = dir_carriers.get(domain)
+                    && !urls.is_empty()
+                {
+                    return urls.clone();
+                }
+                vec![directory::carrier_url(domain)]
+            } else {
+                Vec::new()
+            }
+        }
+        None => {
+            // Subgroup inherits parent's live carrier if present, else membership domain default.
+            if let Some(sub) = &settings.subgroup
+                && groups.contains_key(&sub.parent.0)
+            {
+                return resolve_group_carrier_urls_in(groups, dir_carriers, &sub.parent.0);
+            }
+            if let Service::Serve { domain, .. } = &settings.membership {
+                if let Some(urls) = dir_carriers.get(domain)
+                    && !urls.is_empty()
+                {
+                    return urls.clone();
+                }
+                vec![directory::carrier_url(domain)]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(Carrier::Newer(_)) => Vec::new(),
+    }
+}
+
+/// Derives and persists the current epoch's `CarrierKeys` + snapshotted `carrier_urls` using disjoint field borrows
+/// so callers holding an active `Savepoint<'_>` on `provider` can call this directly. Returns `(ec, did_evict)`.
+pub(crate) fn ensure_epoch_keys_in(
+    provider: &SqliteProvider,
+    groups: &mut BTreeMap<Vec<u8>, G>,
+    dir_carriers: &HashMap<String, Vec<String>>,
+    gid: &[u8],
+) -> Result<(EpochCarrier, bool)> {
+    let g = groups.get(gid).context("this session is not in that group")?;
+    let epoch = g.mls.epoch();
+    if let Some(existing) = g.epochs.get(&epoch).cloned() {
+        return Ok((existing, false));
+    }
+    let keys = g.mls.carrier_keys(provider)?;
+    let carrier_urls = resolve_group_carrier_urls_in(groups, dir_carriers, gid);
+    let ec = EpochCarrier { epoch, carrier_urls, keys };
+    put(provider, &epoch_key(gid, epoch), &ec.to_saved())?;
+
+    // Retain ONLY {e - 1, e}; evict & zeroize anything older.
+    let min_keep = epoch.saturating_sub(1);
+    let old_epochs: Vec<u64> = groups
+        .get(gid)
+        .context("this session is not in that group")?
+        .epochs
+        .keys()
+        .copied()
+        .filter(|&ep| ep < min_keep)
+        .collect();
+    for old_ep in &old_epochs {
+        groups.get_mut(gid).context("this session is not in that group")?.epochs.remove(old_ep);
+        provider.delete(&epoch_key(gid, *old_ep))?;
+        provider.delete_prefix(&cursor_epoch_prefix(gid, *old_ep))?;
+    }
+    let scrubbed = !old_epochs.is_empty();
+    let g = groups.get_mut(gid).context("this session is not in that group")?;
+    g.epoch_quotas.retain(|&(_, _, ep), _| ep >= min_keep);
+    g.epochs.insert(epoch, ec.clone());
+    Ok((ec, scrubbed))
+}
+
 impl State {
     /// Now, never before an earlier step's now.
     pub(crate) fn tick(&mut self) -> u64 {
@@ -258,44 +345,7 @@ impl State {
 
     /// Resolves the live carrier URLs for `gid` based on `Settings.carrier` and cached `Directory.carriers`.
     pub(crate) fn resolve_group_carrier_urls(&self, gid: &[u8]) -> Vec<String> {
-        let Some(g) = self.groups.get(gid) else {
-            return Vec::new();
-        };
-        let settings = g.mls.settings();
-        match &settings.carrier {
-            Some(Carrier::Mailbox { urls, .. }) => urls.clone(),
-            Some(Carrier::Directory) => {
-                if let Service::Serve { domain, .. } = &settings.membership {
-                    if let Some(urls) = self.dir_carriers.get(domain)
-                        && !urls.is_empty()
-                    {
-                        return urls.clone();
-                    }
-                    vec![directory::carrier_url(domain)]
-                } else {
-                    Vec::new()
-                }
-            }
-            None => {
-                // Subgroup inherits parent's live carrier if present, else membership domain default.
-                if let Some(sub) = &settings.subgroup
-                    && self.groups.contains_key(&sub.parent.0)
-                {
-                    return self.resolve_group_carrier_urls(&sub.parent.0);
-                }
-                if let Service::Serve { domain, .. } = &settings.membership {
-                    if let Some(urls) = self.dir_carriers.get(domain)
-                        && !urls.is_empty()
-                    {
-                        return urls.clone();
-                    }
-                    vec![directory::carrier_url(domain)]
-                } else {
-                    Vec::new()
-                }
-            }
-            Some(Carrier::Newer(_)) => Vec::new(),
-        }
+        resolve_group_carrier_urls_in(&self.groups, &self.dir_carriers, gid)
     }
 
     /// Loads persisted `node/carrier/epoch/<gid>/*` keys into `g.epochs` on startup.
@@ -315,35 +365,10 @@ impl State {
     /// Derives and persists the current epoch's `CarrierKeys` + snapshotted `carrier_urls` inside the active `Step`
     /// transaction, retaining ONLY `{e - 1, e}` and evicting/zeroizing older epoch keys & cursors.
     pub(crate) fn ensure_epoch_keys(&mut self, gid: &[u8]) -> Result<EpochCarrier> {
-        let epoch = self.group(gid)?.mls.epoch();
-        if let Some(existing) = self.group(gid)?.epochs.get(&epoch).cloned() {
-            return Ok(existing);
-        }
-        let keys = self.group(gid)?.mls.carrier_keys(&self.provider)?;
-        let carrier_urls = self.resolve_group_carrier_urls(gid);
-        let ec = EpochCarrier { epoch, carrier_urls, keys };
-        put(&self.provider, &epoch_key(gid, epoch), &ec.to_saved())?;
-
-        // Retain ONLY {e - 1, e}; evict & zeroize anything older.
-        let min_keep = epoch.saturating_sub(1);
-        let old_epochs: Vec<u64> = self
-            .group(gid)?
-            .epochs
-            .keys()
-            .copied()
-            .filter(|&ep| ep < min_keep)
-            .collect();
-        for old_ep in &old_epochs {
-            self.group_mut(gid)?.epochs.remove(old_ep);
-            self.provider.delete(&epoch_key(gid, *old_ep))?;
-            self.provider.delete_prefix(&cursor_epoch_prefix(gid, *old_ep))?;
-        }
-        if !old_epochs.is_empty() {
+        let (ec, scrubbed) = ensure_epoch_keys_in(&self.provider, &mut self.groups, &self.dir_carriers, gid)?;
+        if scrubbed {
             self.scrub = true;
         }
-        let g = self.group_mut(gid)?;
-        g.epoch_quotas.retain(|&(_, _, ep), _| ep >= min_keep);
-        g.epochs.insert(epoch, ec.clone());
         Ok(ec)
     }
 

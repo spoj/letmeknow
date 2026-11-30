@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::provider::{Cbor, SqliteProvider};
+use crate::provider::{Cbor, ReleaseError, SqliteProvider};
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 /// The largest message ciphertext taken, and sent.
@@ -625,7 +625,7 @@ impl Group {
         };
         let MlsMessageBodyIn::PrivateMessage(message) = parse::<MlsMessageIn>(&commit)?.extract() else { bail!("not a commit") };
         ensure!(message.content_type() == ContentType::Commit, "not a commit");
-        provider.savepoint()?;
+        let sp = provider.begin_savepoint()?;
         let result = (|| {
             bind(provider, ended)?;
             let builder = StagedWelcome::build_from_welcome(provider, &join_config(), welcome)?;
@@ -699,12 +699,16 @@ impl Group {
             group.save(provider)?;
             Ok(group)
         })();
-        if result.is_ok() {
-            provider.release()?;
-        } else {
-            provider.rollback_to()?;
+        match result {
+            Ok(group) => {
+                sp.release()?;
+                Ok(group)
+            }
+            Err(err) => {
+                sp.rollback()?;
+                Err(err)
+            }
         }
-        result
     }
 
     pub fn load(provider: &SqliteProvider, id: &[u8]) -> Result<Self> {
@@ -879,17 +883,27 @@ impl Group {
     fn guarded<T>(&mut self, provider: &SqliteProvider, keep: impl FnOnce(&Result<T>) -> bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let state = self.state.clone();
         let aad = self.mls.aad().to_vec();
-        provider.savepoint()?;
+        let sp = provider.begin_savepoint()?;
         let result = f(self);
         if keep(&result) {
-            provider.release()?;
-        } else {
-            provider.rollback_to()?;
-            let id = self.mls.group_id().clone();
-            self.mls = MlsGroup::load(provider.storage(), &id)?.context("the group is gone from storage")?;
-            self.mls.set_aad(aad);
-            self.state = state;
+            match sp.release() {
+                Ok(()) => return result,
+                Err(err) => {
+                    if matches!(err, ReleaseError::RolledBack { .. }) {
+                        let id = self.mls.group_id().clone();
+                        self.mls = MlsGroup::load(provider.storage(), &id)?.context("the group is gone from storage")?;
+                        self.mls.set_aad(aad);
+                        self.state = state;
+                    }
+                    return Err(err.into());
+                }
+            }
         }
+        sp.rollback()?;
+        let id = self.mls.group_id().clone();
+        self.mls = MlsGroup::load(provider.storage(), &id)?.context("the group is gone from storage")?;
+        self.mls.set_aad(aad);
+        self.state = state;
         result
     }
 

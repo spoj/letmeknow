@@ -143,8 +143,14 @@ impl SqliteProvider {
         Ok(self.db.execute_batch("COMMIT")?)
     }
 
+    /// Begins a nested SQLite savepoint guarded by an RAII [`Savepoint`] handle.
+    pub fn begin_savepoint(&self) -> Result<Savepoint<'_>> {
+        self.savepoint()?;
+        Ok(Savepoint { provider: self, active: true })
+    }
+
     /// A point within the step to roll back to; savepoints nest.
-    pub fn savepoint(&self) -> Result<()> {
+    fn savepoint(&self) -> Result<()> {
         let next = self.savepoints.get().checked_add(1).context("savepoint nesting overflow")?;
         self.db.execute_batch(&format!("SAVEPOINT s{next}"))?;
         self.savepoints.set(next);
@@ -152,7 +158,7 @@ impl SqliteProvider {
     }
 
     /// Undoes every write since the innermost savepoint, and drops it.
-    pub fn rollback_to(&self) -> Result<()> {
+    fn rollback_to(&self) -> Result<()> {
         let n = self.savepoints.get();
         let next = n.checked_sub(1).context("no active savepoint to roll back")?;
         self.db.execute_batch(&format!("ROLLBACK TO s{n}; RELEASE s{n}"))?;
@@ -161,7 +167,7 @@ impl SqliteProvider {
     }
 
     /// Drops the innermost savepoint, keeping what was written since.
-    pub fn release(&self) -> Result<()> {
+    fn release(&self) -> Result<()> {
         let n = self.savepoints.get();
         let next = n.checked_sub(1).context("no active savepoint to release")?;
         self.db.execute_batch(&format!("RELEASE s{n}"))?;
@@ -215,6 +221,76 @@ impl SqliteProvider {
             copy.db.execute(&insert, rusqlite::params_from_iter(values)).unwrap();
         }
         copy
+    }
+}
+
+/// Error returned by [`Savepoint::release`], distinguishing a clean rollback from an unrecoverable SQLite failure.
+#[derive(Debug)]
+pub enum ReleaseError {
+    /// `RELEASE` failed, and the savepoint was rolled back cleanly (no half-applied writes remain).
+    RolledBack { release: anyhow::Error },
+    /// `RELEASE` failed AND the subsequent `ROLLBACK TO` also failed; SQLite state is unrecoverable.
+    RollbackFailed { release: anyhow::Error, rollback: anyhow::Error },
+}
+
+impl std::fmt::Display for ReleaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReleaseError::RolledBack { release } => {
+                write!(f, "releasing savepoint failed (rolled back cleanly): {release:#}")
+            }
+            ReleaseError::RollbackFailed { release, rollback } => {
+                write!(f, "releasing savepoint failed ({release:#}) and rollback also failed ({rollback:#})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReleaseError {}
+
+/// RAII guard for a SQLite savepoint created by [`SqliteProvider::begin_savepoint`].
+///
+/// Rolls back automatically on [`Drop`] unless [`Self::release`] or [`Self::rollback`] has been called.
+/// A failed [`Self::release`] immediately rolls back so half-applied writes can never leak into an enclosing step.
+#[must_use = "a savepoint rolls back immediately if dropped without calling release() or rollback()"]
+pub struct Savepoint<'a> {
+    provider: &'a SqliteProvider,
+    active: bool,
+}
+
+impl Savepoint<'_> {
+    /// Releases the savepoint, keeping its writes in the enclosing transaction.
+    ///
+    /// On SQLite `RELEASE` failure, immediately rolls back the savepoint so no half-applied writes remain.
+    pub fn release(mut self) -> std::result::Result<(), ReleaseError> {
+        match self.provider.release() {
+            Ok(()) => {
+                self.active = false;
+                Ok(())
+            }
+            Err(release) => {
+                self.active = false;
+                match self.provider.rollback_to() {
+                    Ok(()) => Err(ReleaseError::RolledBack { release }),
+                    Err(rollback) => Err(ReleaseError::RollbackFailed { release, rollback }),
+                }
+            }
+        }
+    }
+
+    /// Explicitly rolls back every write since the savepoint and drops it.
+    pub fn rollback(mut self) -> Result<()> {
+        self.active = false;
+        self.provider.rollback_to()
+    }
+}
+
+impl Drop for Savepoint<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = self.provider.rollback_to();
+        }
     }
 }
 
@@ -372,6 +448,68 @@ mod tests {
         assert!(provider.release().is_err());
         assert_eq!(provider.savepoints.get(), 1);
         assert!(provider.rollback_to().is_err());
+        assert_eq!(provider.savepoints.get(), 1);
+    }
+
+    #[test]
+    fn savepoint_guard_release_drop_and_release_failure_rollback() {
+        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+
+        // 1. release() commits writes to the enclosing scope and resets the counter.
+        {
+            let sp = provider.begin_savepoint().unwrap();
+            assert_eq!(provider.savepoints.get(), 1);
+            provider.put(b"kept", b"yes").unwrap();
+            sp.release().unwrap();
+        }
+        assert_eq!(provider.savepoints.get(), 0);
+        assert_eq!(provider.get(b"kept").unwrap(), Some(b"yes".to_vec()));
+
+        // 2. Drop rolls back writes on early return without an explicit rollback() call.
+        let early: Result<()> = (|| {
+            let _sp = provider.begin_savepoint()?;
+            assert_eq!(provider.savepoints.get(), 1);
+            provider.put(b"aborted", b"nope")?;
+            anyhow::bail!("early exit");
+        })();
+        assert!(early.is_err());
+        assert_eq!(provider.savepoints.get(), 0);
+        assert_eq!(provider.get(b"aborted").unwrap(), None);
+        assert_eq!(provider.get(b"kept").unwrap(), Some(b"yes".to_vec()));
+
+        // 3. A failed RELEASE rolls back all writes made under the savepoint and returns ReleaseError::RolledBack.
+        provider
+            .db
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE parent_fk (id INTEGER PRIMARY KEY);
+                 CREATE TABLE child_fk (pid INTEGER REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED);",
+            )
+            .unwrap();
+        let sp = provider.begin_savepoint().unwrap();
+        provider.put(b"half_applied", b"must_not_survive").unwrap();
+        provider.db.execute("INSERT INTO child_fk (pid) VALUES (999)", []).unwrap();
+        let err = sp.release().unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::RolledBack { .. }),
+            "expected clean rollback on deferred FK RELEASE failure, got: {err:?}"
+        );
+        assert_eq!(provider.savepoints.get(), 0);
+        assert_eq!(
+            provider.get(b"half_applied").unwrap(),
+            None,
+            "failed RELEASE must roll back writes so enclosing Step cannot commit them"
+        );
+
+        // 4. If both RELEASE and ROLLBACK TO fail, ReleaseError::RollbackFailed is reported and Drop does not double-rollback.
+        let sp = provider.begin_savepoint().unwrap();
+        assert_eq!(provider.savepoints.get(), 1);
+        provider.db.execute_batch("RELEASE s1").unwrap();
+        let err = sp.release().unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::RollbackFailed { .. }),
+            "expected RollbackFailed when savepoint was externally invalidated, got: {err:?}"
+        );
         assert_eq!(provider.savepoints.get(), 1);
     }
 }

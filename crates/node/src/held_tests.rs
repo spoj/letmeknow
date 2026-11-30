@@ -66,15 +66,16 @@ async fn two_messages_as_one_seq_warn_and_keep_the_first() {
     let (alice, bob, gid, mut events) = members().await;
     let (first, ciphertext) = seal(&alice, &gid, 1, None, "first");
     let (other, equivocation) = seal(&alice, &gid, 1, None, "other");
+    let text = format!("{} sent two held messages as its seq 1: this session keeps the first", crate::fp(&alice.key().0));
     {
         let mut st = bob.inner.lock();
         assert!(bob.inner.open_one(&mut st, &gid.0, ciphertext).unwrap().is_some());
         assert!(bob.inner.open_one(&mut st, &gid.0, equivocation).unwrap().is_none());
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 1).unwrap(), Some(first));
         assert!(st.record(&gid.0, &other.0).unwrap().is_none());
+        assert!(st.events.iter().any(|e| matches!(e, Event::Warning { group: Some(group), text: warning } if *group == gid && *warning == text)));
+        assert!(events.try_recv().is_err(), "step-scoped warning must not publish before Step::drop");
     }
-    let text = format!("{} sent two held messages as its seq 1: this session keeps the first", crate::fp(&alice.key().0));
-    assert!(matches!(events.try_recv().unwrap(), Event::Warning { group: Some(group), text: warning } if group == gid && warning == text));
     for node in [alice, bob] {
         node.shutdown().await.unwrap();
     }
@@ -86,6 +87,7 @@ async fn a_prev_other_than_the_preceding_seq_warns_and_is_not_kept() {
     let (first, ciphertext) = seal(&alice, &gid, 1, None, "first");
     let (bad, equivocation) = seal(&alice, &gid, 2, Some((Bytes(vec![0; 32]), 2)), "wrong prev");
     let (second, valid) = seal(&alice, &gid, 2, Some((first.clone(), 2)), "right prev");
+    let text = format!("{} sent a held message whose prev is not its seq 1: this session keeps the first", crate::fp(&alice.key().0));
     {
         let mut st = bob.inner.lock();
         assert!(bob.inner.open_one(&mut st, &gid.0, ciphertext).unwrap().is_some());
@@ -95,9 +97,9 @@ async fn a_prev_other_than_the_preceding_seq_warns_and_is_not_kept() {
         assert!(bob.inner.open_one(&mut st, &gid.0, valid).unwrap().is_some());
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 1).unwrap(), Some(first));
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 2).unwrap(), Some(second));
+        assert!(st.events.iter().any(|e| matches!(e, Event::Warning { group: Some(group), text: warning } if *group == gid && *warning == text)));
+        assert!(events.try_recv().is_err(), "step-scoped warning must not publish before Step::drop");
     }
-    let text = format!("{} sent a held message whose prev is not its seq 1: this session keeps the first", crate::fp(&alice.key().0));
-    assert!(matches!(events.try_recv().unwrap(), Event::Warning { group: Some(group), text: warning } if group == gid && warning == text));
     for node in [alice, bob] {
         node.shutdown().await.unwrap();
     }

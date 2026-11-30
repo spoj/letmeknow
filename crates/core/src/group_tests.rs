@@ -547,10 +547,10 @@ fn a_step_commits_or_rolls_back_with_openmls() {
 
     // A step that opens a message and records it, rolled back to its savepoint: openmls's state is as before.
     a.provider.begin().unwrap();
-    a.provider.savepoint().unwrap();
-    assert_eq!(text(&a.open(&one).unwrap()), "one");
+    let sp = a.provider.begin_savepoint().unwrap();
+    assert_eq!(text(&a.group.as_mut().unwrap().open(&a.provider, &one).unwrap()), "one");
     a.provider.put(b"opened", b"one").unwrap();
-    a.provider.rollback_to().unwrap();
+    sp.rollback().unwrap();
     let reloaded = MlsGroup::load(a.provider.storage(), &GroupId::from_slice(&id)).unwrap().unwrap();
     a.g().mls = reloaded;
     assert_eq!(a.provider.get(b"opened").unwrap(), None);
