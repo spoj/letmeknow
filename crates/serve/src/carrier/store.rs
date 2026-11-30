@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use lmk_proto::sf::{SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS};
+use lmk_proto::sf::{SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, is_valid_bucket};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
 /// Schema format version stored in `meta.format`.
@@ -164,6 +164,15 @@ impl From<anyhow::Error> for PutError {
     fn from(err: anyhow::Error) -> Self {
         PutError::Db(err)
     }
+}
+
+/// Outcome of a single-buffer encoded `/sf/1/pull` query bounded by caller in-flight headroom.
+#[derive(Debug)]
+pub enum PullEncoded {
+    /// Complete wire-encoded binary `/sf/1/pull` response ready to stream.
+    Ready(Vec<u8>),
+    /// Caller lacks in-flight headroom for even the header or first item; no blob payload was read.
+    NoHeadroom,
 }
 
 /// One bounded `/sf/1/pull` page fetched from [`MailboxStore`].
@@ -1018,6 +1027,41 @@ impl MailboxStore {
         }
     }
 
+    /// Bounded read-only pull encoded directly into a single binary `/sf/1/pull` response buffer.
+    ///
+    /// Inspects each row's `size` before reading its `wire` blob so requests lacking in-flight
+    /// headroom (`max_bytes`) fail fast with [`PullEncoded::NoHeadroom`] without reading large
+    /// blobs from SQLite or double-buffering `32 MiB`.
+    pub fn pull_encoded(
+        &self,
+        tag: &[u8; 32],
+        after: u64,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<PullEncoded> {
+        if max_bytes < 9 {
+            return Ok(PullEncoded::NoHeadroom);
+        }
+        let limit = limit.clamp(1, SF_PULL_MAX_LIMIT) as usize;
+        if let Some(pool) = &self.readers {
+            let mut conn = pool.checkout();
+            pull_encoded_with_conn(conn.conn_mut(), tag, after, limit, max_bytes)
+        } else {
+            let mut state = self.writer.lock().unwrap();
+            pull_encoded_with_conn(&mut state.conn, tag, after, limit, max_bytes)
+        }
+    }
+
+    /// Runs a final truncating WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) on disk DBs.
+    pub fn checkpoint(&self) -> Result<()> {
+        if self.config.ram_only {
+            return Ok(());
+        }
+        let state = self.writer.lock().unwrap();
+        state.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        Ok(())
+    }
+
     /// Single batched read-only head lookup for `WatchHub` (`1..=64` tags).
     /// Drops the RO connection before returning.
     pub fn heads(&self, tags: &[[u8; 32]]) -> Result<Vec<([u8; 32], u64)>> {
@@ -1225,6 +1269,85 @@ fn pull_with_conn(
         has_more,
         items,
     })
+}
+
+fn pull_encoded_with_conn(
+    conn: &mut Connection,
+    tag: &[u8; 32],
+    after: u64,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<PullEncoded> {
+    let page_cap = SF_PULL_MAX_BYTES.min(max_bytes);
+    if page_cap < 9 {
+        return Ok(PullEncoded::NoHeadroom);
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let tag_head: u64 = tx
+        .prepare_cached(SQL_TAG_HEAD)?
+        .query_row([tag.as_slice()], |r| r.get::<_, i64>(0))
+        .optional()?
+        .map_or(0, |v| v.max(0) as u64);
+
+    let mut buf = Vec::with_capacity(9);
+    buf.extend_from_slice(&[0u8; 9]);
+
+    let Ok(after_i64) = i64::try_from(after) else {
+        let next_seq = after.max(tag_head);
+        buf[..8].copy_from_slice(&next_seq.to_be_bytes());
+        buf[8] = 0;
+        return Ok(PullEncoded::Ready(buf));
+    };
+
+    let mut stmt = tx.prepare_cached(SQL_PULL_ITEMS)?;
+    let mut rows = stmt.query(params![tag.as_slice(), after_i64, (limit + 1) as i64])?;
+
+    let mut item_count = 0usize;
+    let mut last_seq = None;
+    let mut has_more = false;
+
+    while let Some(row) = rows.next()? {
+        if item_count == limit {
+            has_more = true;
+            break;
+        }
+        let seq = row.get::<_, i64>(0)? as u64;
+        let size = usize::try_from(row.get::<_, i64>(1)?)
+            .context("stored carrier item has negative size")?;
+        ensure!(
+            is_valid_bucket(size),
+            "stored carrier item size {size} is not a valid S&F bucket"
+        );
+        let item_frame = size
+            .checked_add(12)
+            .context("pull response item length overflow")?;
+        if buf.len().saturating_add(item_frame) > page_cap {
+            if item_count == 0 {
+                return Ok(PullEncoded::NoHeadroom);
+            }
+            has_more = true;
+            break;
+        }
+        let wire = row.get_ref(2)?.as_blob()?;
+        ensure!(
+            wire.len() == size && is_valid_bucket(wire.len()),
+            "stored carrier item length mismatch ({} != {size})",
+            wire.len()
+        );
+        let len = u32::try_from(wire.len()).context("pull item length exceeds u32")?;
+        buf.reserve(item_frame);
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(wire);
+        item_count += 1;
+        last_seq = Some(seq);
+    }
+
+    let next_seq = last_seq.unwrap_or_else(|| after.max(tag_head));
+    buf[..8].copy_from_slice(&next_seq.to_be_bytes());
+    buf[8] = u8::from(has_more);
+    Ok(PullEncoded::Ready(buf))
 }
 
 fn heads_with_conn(conn: &Connection, tags: &[[u8; 32]]) -> Result<Vec<([u8; 32], u64)>> {

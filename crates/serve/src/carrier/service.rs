@@ -23,9 +23,9 @@ use lmk_proto::{
     clock::now,
     sf::{
         HEADER_PK, HEADER_SIG, HEADER_STORE_EPOCH, HEADER_TAG, PutResponse, SF_BUCKETS,
-        SF_PULL_MAX_LIMIT, SF_TTL_SECS, SF_WATCH_MAX_TAGS, SF_WATCH_MAX_TIMEOUT_MS, WatchReady,
-        WatchRequest, WatchResponse, encode_pull_response, is_valid_bucket, tag_from_pk,
-        verify_put,
+        SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, SF_WATCH_MAX_TAGS,
+        SF_WATCH_MAX_TIMEOUT_MS, WatchReady, WatchRequest, WatchResponse, is_valid_bucket,
+        tag_from_pk, verify_put,
     },
 };
 use serde::Deserialize;
@@ -37,10 +37,11 @@ use tokio::{
 };
 
 use crate::{
-    BoxBody, StreamBody, full_body,
+    BoxBody, StreamBody, bounded_body, full_body,
     carrier::{
         store::{
-            MailboxStore, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SpaceProbe, StoreConfig,
+            MailboxStore, PullEncoded, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SpaceProbe,
+            StoreConfig,
         },
         watch::WatchHub,
     },
@@ -75,8 +76,8 @@ pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 const DB_WAIT: Duration = Duration::from_secs(2);
 const MAINTAIN_INTERVAL: Duration = Duration::from_secs(10);
 const VERIFY_OFFLOAD_THRESHOLD: usize = 64 << 10;
-/// Cap day-window quota tracked sources to bound worst-case RAM on 1 GB VPS hosts.
-const DAY_QUOTA_MAX_SOURCES: usize = 65_536;
+/// Cap long-window (1h / 24h) quota tracked sources to bound worst-case RAM on 1 GB VPS hosts.
+const LONG_WINDOW_MAX_SOURCES: usize = 65_536;
 
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 3_600_000;
@@ -233,12 +234,12 @@ struct CarrierBudgets {
 
 impl CarrierBudgets {
     fn new(policy: &CarrierPolicy) -> Self {
-        let day_sources = policy.sources.min(DAY_QUOTA_MAX_SOURCES);
+        let long_sources = policy.sources.min(LONG_WINDOW_MAX_SOURCES);
         Self {
             puts: Quota::new(MINUTE_MS, policy.puts_per_minute.into(), policy.sources),
-            put_bytes_hour: Quota::new(HOUR_MS, policy.put_bytes_per_hour, policy.sources),
-            put_bytes_day: Quota::new(DAY_MS, policy.put_bytes_per_day, day_sources),
-            new_tags: Quota::new(DAY_MS, policy.new_tags_per_day, day_sources),
+            put_bytes_hour: Quota::new(HOUR_MS, policy.put_bytes_per_hour, long_sources),
+            put_bytes_day: Quota::new(DAY_MS, policy.put_bytes_per_day, long_sources),
+            new_tags: Quota::new(DAY_MS, policy.new_tags_per_day, long_sources),
             pulls: Quota::new(MINUTE_MS, policy.pulls_per_minute.into(), policy.sources),
             pull_bytes: Quota::new(MINUTE_MS, policy.pull_bytes_per_minute, policy.sources),
             watches: Quota::new(MINUTE_MS, policy.watches_per_minute.into(), policy.sources),
@@ -372,6 +373,17 @@ impl CarrierService {
         self.0.watch_gate.in_flight_requests()
     }
 
+    /// Aborts the background maintenance task and runs a final truncating SQLite WAL checkpoint.
+    pub async fn shutdown(&self) {
+        self.0._maintainer.lock().unwrap().take();
+        let store = self.0.store.clone();
+        match tokio::task::spawn_blocking(move || store.checkpoint()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!("carrier shutdown checkpoint failed: {err}"),
+            Err(err) => tracing::warn!("carrier shutdown checkpoint panicked: {err}"),
+        }
+    }
+
     fn base_response(&self, status: StatusCode) -> http::response::Builder {
         Response::builder()
             .status(status)
@@ -393,11 +405,14 @@ impl CarrierService {
             .body(full_body(""))
     }
 
-    fn storage_full_response(&self) -> http::Result<Response<BoxBody>> {
+    fn storage_full_response(
+        &self,
+        deadline_tx: watch::Sender<Option<Instant>>,
+    ) -> http::Result<Response<BoxBody>> {
         self.base_response(StatusCode::INSUFFICIENT_STORAGE)
             .header(header::RETRY_AFTER, "60")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(full_body(r#"{"error":"storage_full"}"#))
+            .body(bounded_body(r#"{"error":"storage_full"}"#, deadline_tx))
     }
 
     /// Dispatches a request under `/sf/1/*`.
@@ -418,7 +433,7 @@ impl CarrierService {
             _ => {
                 return self
                     .base_response(StatusCode::NOT_FOUND)
-                    .body(full_body("not found"));
+                    .body(bounded_body("not found", deadline_tx));
             }
         };
         if req.method() != Method::POST {
@@ -566,7 +581,7 @@ impl CarrierService {
                 let retry_after = self.0.budgets.lock().unwrap().new_tags.retry_after_secs(at);
                 return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
             }
-            Ok(Err(PutError::StorageFull)) => return self.storage_full_response(),
+            Ok(Err(PutError::StorageFull)) => return self.storage_full_response(deadline_tx),
             Ok(Err(PutError::TooLarge)) => return self.empty_response(StatusCode::BAD_REQUEST),
             Ok(Err(PutError::Db(_))) | Err(_) => {
                 return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -631,7 +646,18 @@ impl CarrierService {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
 
-        // Bounded RO query: immediately drops RO conn and `read_work` permit before streaming.
+        // Check in-flight byte headroom BEFORE touching SQLite or reading large blob payloads.
+        let headroom = self
+            .0
+            .in_flight
+            .available_bytes(peer, req_admission.bytes())
+            .min(SF_PULL_MAX_BYTES as u64) as usize;
+        if headroom < 9 {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        }
+
+        // Bounded RO query: encodes directly into a single buffer and skips blob reads when
+        // in-flight headroom cannot fit the first item; immediately drops RO conn and `read_work`.
         let Ok(Ok(permit)) = timeout(DB_WAIT, self.0.read_work.clone().acquire_owned()).await
         else {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
@@ -639,37 +665,33 @@ impl CarrierService {
         let store = self.0.store.clone();
         let after = pull_req.after;
         let limit = pull_req.limit;
-        let page = match tokio::task::spawn_blocking(move || {
+        let encoded = match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            store.pull(&tag, after, limit)
+            store.pull_encoded(&tag, after, limit, headroom)
         })
         .await
         {
-            Ok(Ok(page)) => page,
+            Ok(Ok(PullEncoded::Ready(encoded))) => encoded,
+            Ok(Ok(PullEncoded::NoHeadroom)) => {
+                return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+            }
             Ok(Err(_)) | Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
         };
 
-        let item_refs: Vec<(u64, &[u8])> = page
-            .items
-            .iter()
-            .map(|(seq, wire)| (*seq, wire.as_slice()))
-            .collect();
-        let Ok(encoded) = encode_pull_response(page.next_seq, page.has_more, &item_refs) else {
-            return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
-        };
-
-        // Release the 4 KiB request admission and acquire exact encoded response admission.
-        drop(req_admission);
-        let Some(resp_admission) = self.0.in_flight.admit(peer, encoded.len() as u64) else {
-            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
-        };
-
+        // Charge `pull_bytes` as soon as SQLite bytes are read (before response admission can
+        // return 503 under concurrent races) so SQLite reads are never uncharged.
         self.0
             .budgets
             .lock()
             .unwrap()
             .pull_bytes
             .charge(at, &sources, encoded.len() as u64);
+
+        // Release the 4 KiB request admission and acquire exact encoded response admission.
+        drop(req_admission);
+        let Some(resp_admission) = self.0.in_flight.admit(peer, encoded.len() as u64) else {
+            return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
+        };
 
         self.base_response(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -931,4 +953,32 @@ fn decode_strict_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
 fn parse_hex_header<const N: usize>(headers: &HeaderMap, name: &str) -> Option<[u8; N]> {
     let val = headers.get(name)?.to_str().ok()?;
     decode_strict_hex::<N>(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carrier_long_window_quotas_are_capped_at_65536() {
+        let budgets = CarrierBudgets::new(&CarrierPolicy {
+            sources: 1 << 20,
+            ..CarrierPolicy::default()
+        });
+        assert_eq!(budgets.puts.max_sources(), 1 << 20);
+        assert_eq!(budgets.pulls.max_sources(), 1 << 20);
+        assert_eq!(budgets.pull_bytes.max_sources(), 1 << 20);
+        assert_eq!(budgets.watches.max_sources(), 1 << 20);
+        assert_eq!(budgets.put_bytes_hour.max_sources(), LONG_WINDOW_MAX_SOURCES);
+        assert_eq!(budgets.put_bytes_day.max_sources(), LONG_WINDOW_MAX_SOURCES);
+        assert_eq!(budgets.new_tags.max_sources(), LONG_WINDOW_MAX_SOURCES);
+
+        let small = CarrierBudgets::new(&CarrierPolicy {
+            sources: 1_000,
+            ..CarrierPolicy::default()
+        });
+        assert_eq!(small.put_bytes_hour.max_sources(), 1_000);
+        assert_eq!(small.put_bytes_day.max_sources(), 1_000);
+        assert_eq!(small.new_tags.max_sources(), 1_000);
+    }
 }

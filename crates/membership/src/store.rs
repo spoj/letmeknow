@@ -236,6 +236,13 @@ impl Store {
         Ok(tip(db, log)?.unwrap_or((0, head::start(self.key.verifying_key().as_bytes(), &log.reference))))
     }
 
+    /// Runs a final truncating WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`).
+    pub fn checkpoint(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        Ok(())
+    }
+
     /// One bounded pass of expiry, then a truncating checkpoint of the WAL. A log whose first entry was before `before`
     /// goes, and keeps only its reference and when it went; `EXPIRED_DAYS` after, once its entries are deleted, the
     /// reference goes too. Returns whether more is left for another pass.

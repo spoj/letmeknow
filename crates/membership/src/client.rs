@@ -2,7 +2,10 @@
 //! a route answers is checked here against the service's key: pages, heads, refusals and expiries count only when it
 //! signed them, and a reply it did not sign is `WrongDirectory`.
 
-use std::{sync::{Arc, OnceLock}, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -79,6 +82,10 @@ pub async fn directory(resolve: &Resolve, service: &Service) -> Result<Directory
 /// source by default, past which it answers at once with a 503.
 const IN_FLIGHT: usize = 3;
 
+/// How long an HTTP 404 (`Unsupported`) suppresses requests before re-probing, so a transient proxy
+/// or CDN 404 does not permanently disable Plane 1 until restart.
+pub const UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Clone)]
 pub struct ServeClient {
     inner: Arc<Inner>,
@@ -91,8 +98,21 @@ struct Inner {
     key: VerifyingKey,
     sets_clock: bool,
     slots: Semaphore,
-    /// Once a route answered 404, the client stops: the service runs another minor, and asking again answers the same.
-    stopped: OnceLock<Unsupported>,
+    /// When a route answered 404, suppress further requests until this deadline before re-probing.
+    stopped: Mutex<Option<(tokio::time::Instant, Unsupported)>>,
+}
+
+impl Inner {
+    fn check_stopped(&self) -> Result<()> {
+        let mut guard = self.stopped.lock().unwrap();
+        if let Some((until, unsupported)) = guard.as_ref() {
+            if tokio::time::Instant::now() < *until {
+                return Err(unsupported.clone().into());
+            }
+            *guard = None;
+        }
+        Ok(())
+    }
 }
 
 impl ServeClient {
@@ -100,7 +120,7 @@ impl ServeClient {
         let Service::Serve { key, domain, .. } = service else { bail!("unsupported membership service") };
         let key = VerifyingKey::from_bytes(key.0.as_slice().try_into().context("a service key is 32 bytes")?).context("a service key")?;
         Ok(Self {
-            inner: Arc::new(Inner { post, domain: domain.clone(), key, sets_clock, slots: Semaphore::new(IN_FLIGHT), stopped: OnceLock::new() }),
+            inner: Arc::new(Inner { post, domain: domain.clone(), key, sets_clock, slots: Semaphore::new(IN_FLIGHT), stopped: Mutex::new(None) }),
             timeout: None,
         })
     }
@@ -113,26 +133,27 @@ impl ServeClient {
     /// Posts a body to a route and answers its reply. A refusal or an expiry must be signed, and an expiry is of the one
     /// log the request is for: `heads` names many logs, and its expiries come in its answer.
     async fn request<T: DeserializeOwned>(&self, route: &'static str, body: Vec<u8>, log_ref: Option<[u8; 32]>) -> Result<T> {
-        if let Some(stopped) = self.inner.stopped.get() {
-            return Err(stopped.clone().into());
-        }
-        let _slot = self.inner.slots.acquire().await?;
-        let post = (self.inner.post)(self.inner.domain.clone(), route, body.clone());
-        let res = match self.timeout {
-            Some(limit) => match tokio::time::timeout(limit, post).await {
-                Ok(res) => res,
+        self.inner.check_stopped()?;
+        let exec = async {
+            let _slot = self.inner.slots.acquire().await?;
+            self.inner.check_stopped()?;
+            let res = (self.inner.post)(self.inner.domain.clone(), route, body.clone()).await;
+            if let Err(ref error) = res
+                && let Some(unsupported) = error.downcast_ref::<Unsupported>()
+            {
+                *self.inner.stopped.lock().unwrap() = Some((
+                    tokio::time::Instant::now() + UNSUPPORTED_BACKOFF,
+                    unsupported.clone(),
+                ));
+            }
+            res
+        };
+        let reply = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, exec).await {
+                Ok(res) => res?,
                 Err(_) => bail!("the membership service at {} timed out", self.inner.domain),
             },
-            None => post.await,
-        };
-        let reply = match res {
-            Ok(reply) => reply,
-            Err(error) => {
-                if let Some(unsupported) = error.downcast_ref::<Unsupported>() {
-                    _ = self.inner.stopped.set(unsupported.clone());
-                }
-                return Err(error);
-            }
+            None => exec.await?,
         };
         match serde_json::from_slice::<Answer<T>>(&reply).map_err(|_| anyhow!("an invalid membership reply"))? {
             Answer::Ok(value) => Ok(value),

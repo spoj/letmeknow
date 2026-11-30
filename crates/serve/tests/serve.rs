@@ -19,7 +19,7 @@ use lmk_proto::{
         WatchRequest, WatchTag, seal_v1, sign_put,
     },
 };
-use lmk_serve::{Certificate, ServeConfig, serve};
+use lmk_serve::{Certificate, ServeConfig, serve, serve_with_shutdown};
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -752,4 +752,203 @@ async fn the_journal_holds_no_addresses_keys_or_capabilities() {
             );
         }
     }
+}
+
+/// F04 + F45(a): Port 80 enforces per-source & global connection caps and times out stalled 301
+/// responses within `HANDSHAKE` (10s).
+#[tokio::test(flavor = "multi_thread")]
+async fn port_80_enforces_caps_and_times_out_stalled_301() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (mut config, _) = configure(&state);
+    config.max_connections = 3;
+    config.max_connections_per_ip = 2;
+    let (https, http) = (config.https_port, config.http_port.unwrap());
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    // 1. Per-source cap (2): 2 idle sockets from 127.0.0.1 fill its cap; 3rd from 127.0.0.1 is
+    //    dropped immediately without a 301 while ::1 still succeeds.
+    let h1 = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
+    let h2 = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut blocked = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
+    let _ = blocked
+        .write_all(b"GET /cap HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut blocked_resp = Vec::new();
+    let _ = timeout(Duration::from_secs(2), blocked.read_to_end(&mut blocked_resp))
+        .await
+        .expect("3rd port-80 connection from same IP should close immediately");
+    assert!(
+        blocked_resp.is_empty(),
+        "expected empty drop on per-source cap, got: {}",
+        String::from_utf8_lossy(&blocked_resp)
+    );
+
+    // Distinct source (::1) takes the 3rd global slot and gets 301.
+    let mut v6_ok = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, http))
+        .await
+        .unwrap();
+    v6_ok
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut v6_resp = String::new();
+    v6_ok.read_to_string(&mut v6_resp).await.unwrap();
+    assert!(v6_resp.starts_with("HTTP/1.1 301"), "{v6_resp}");
+
+    // 2. Global cap (3): hold 2 from 127.0.0.1 + 1 from ::1 -> 2nd from ::1 is dropped globally.
+    let h3 = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, http))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut global_blocked = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, http))
+        .await
+        .unwrap();
+    let _ = global_blocked
+        .write_all(b"GET /global HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut global_resp = Vec::new();
+    let _ = timeout(
+        Duration::from_secs(2),
+        global_blocked.read_to_end(&mut global_resp),
+    )
+    .await
+    .expect("4th port-80 connection should be dropped by global cap");
+    assert!(
+        global_resp.is_empty(),
+        "expected empty drop on global cap, got: {}",
+        String::from_utf8_lossy(&global_resp)
+    );
+
+    drop((h1, h2, h3));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Stalled 301 response drain timeout: send a large URI path with a tiny TCP receive buffer
+    //    and stop reading so the 301 response cannot drain; server must time out `serve_connection`
+    //    within HANDSHAKE (10s) and close the connection.
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.set_recv_buffer_size(4 << 10).unwrap();
+    sock.connect(&std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, http)).into())
+        .unwrap();
+    sock.set_nonblocking(true).unwrap();
+    let mut writer = TcpStream::from_std(sock.into()).unwrap();
+    let long_path = "a".repeat(300 << 10);
+    let req = format!("GET /{long_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    // Write asynchronously while holding reads stalled until HANDSHAKE + margin elapses.
+    let write_res = timeout(Duration::from_secs(14), async {
+        // Send request; once the server responds and stalls on our unread buffer, wait past 10s
+        // then verify EOF/reset arrives cleanly.
+        let _ = writer.write_all(req.as_bytes()).await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let mut buf = Vec::new();
+        let _ = writer.read_to_end(&mut buf).await;
+        buf
+    })
+    .await
+    .expect("stalled port-80 301 response was not closed within HANDSHAKE timeout");
+    assert!(
+        write_res.len() < req.len(),
+        "expected server to abort stalled 301 before full {}B drained, got {}B",
+        req.len(),
+        write_res.len()
+    );
+
+    // Port 80 remains healthy after stalled connection closes.
+    let after = http_get(
+        http,
+        "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(after.starts_with("HTTP/1.1 301"), "{after}");
+
+    server.abort();
+}
+
+/// F50: `serve_with_shutdown` gracefully drains active connections, aborts maintainers, and runs
+/// final truncating SQLite WAL checkpoints on both `membership.db` and `carrier.db`.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_with_shutdown_drains_connections_and_checkpoints_wals() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (config, cert) = configure(&state);
+    let https = config.https_port;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_shutdown(config, async move {
+        let _ = rx.await;
+    }));
+    wait_for_https(https).await;
+
+    // Write to both Plane 1 (membership.db) and Plane 2 (carrier.db) over HTTP/2.
+    let tls = client_tls_config(&cert, &[b"h2"]);
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let base = format!("https://localhost:{https}");
+
+    let app = http
+        .post(format!("{base}/membership/6/append"))
+        .body(append_json(9, b"checkpoint-entry"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(app.status(), 200);
+    let _ = app.bytes().await.unwrap();
+
+    let keys = CarrierKeys::from_ikm(&[0x99; 32]);
+    let wire = seal_v1(
+        &keys.tag,
+        &keys.outer_aead_key,
+        &keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        b"checkpoint-carrier-payload",
+    )
+    .unwrap();
+    let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
+    let put = http
+        .post(format!("{base}/sf/1/put"))
+        .header(HEADER_TAG, hex::encode(keys.tag))
+        .header(HEADER_PK, hex::encode(keys.write_pk))
+        .header(HEADER_SIG, hex::encode(sig))
+        .body(wire)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+    let _ = put.bytes().await.unwrap();
+
+    // Keep the pooled H2 client alive while triggering shutdown to exercise GOAWAY graceful drain.
+    tx.send(()).unwrap();
+    timeout(Duration::from_secs(8), server)
+        .await
+        .expect("serve_with_shutdown did not exit within bounded drain window")
+        .unwrap()
+        .unwrap();
+    drop(http);
+
+    // Both WAL files must be truncated to 0 bytes (or removed) after final WAL checkpoint.
+    for wal in ["membership.db-wal", "carrier.db-wal"] {
+        let path = state.join(wal);
+        if path.exists() {
+            let len = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(len, 0, "{wal} was not truncated on shutdown (len={len})");
+        }
+    }
+
+    // Reopen both stores and verify committed data survived cleanly.
+    let m_store = lmk_membership::store::Store::open(&state).unwrap();
+    let page = m_store.read(&m_store.log(&[9; 32]), 0).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].0, b"checkpoint-entry");
+
+    let c_store =
+        lmk_serve::carrier::store::MailboxStore::open(Some(state.clone()), Default::default())
+            .unwrap();
+    let c_page = c_store.pull(&keys.tag, 0, 10).unwrap();
+    assert_eq!(c_page.items.len(), 1);
 }

@@ -3,7 +3,7 @@ use std::{net::IpAddr, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time
 use ed25519_dalek::{Signer, SigningKey};
 use lmk_membership::{
     Expired, Frontier, InvalidProof, Refused, Unsupported, WrongDirectory,
-    client::{Post, ServeClient, answered},
+    client::{Post, ServeClient, UNSUPPORTED_BACKOFF, answered},
     service::{Policy, Route, Service},
     store::Store,
 };
@@ -310,4 +310,144 @@ async fn per_request_timeout_bounds_hanging_posts() {
     let fast = membership.client().with_timeout(Duration::from_secs(5));
     let moved = fast.heads(&[log(1)]).await.unwrap();
     assert_eq!(moved.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_404_backoff_expires_and_recovers() {
+    let membership = Membership::new();
+    let real_post = membership.post();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let post: Post = {
+        let calls = calls.clone();
+        Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> BoxFuture<anyhow::Result<Vec<u8>>> {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let real_post = real_post.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    answered(&domain, 404, b"transient proxy 404".to_vec())
+                } else {
+                    real_post(domain, route, body).await
+                }
+            })
+        })
+    };
+    let client = ServeClient::for_service(post, &membership.wire("membership.example"), false).unwrap();
+
+    // First call hits 404 -> suppressed during UNSUPPORTED_BACKOFF.
+    assert!(client.heads(&[log(1)]).await.unwrap_err().is::<Unsupported>());
+    assert!(client.heads(&[log(1)]).await.unwrap_err().is::<Unsupported>());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Advance past UNSUPPORTED_BACKOFF -> client re-probes and recovers cleanly.
+    tokio::time::advance(UNSUPPORTED_BACKOFF + Duration::from_secs(1)).await;
+    let moved = client.heads(&[log(1)]).await.unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn per_request_timeout_bounds_waiting_for_in_flight_slot() {
+    let membership = Membership::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_count = Arc::new(AtomicUsize::new(0));
+    let post: Post = {
+        let (started, release, started_count) = (started.clone(), release.clone(), started_count.clone());
+        Arc::new(move |_: String, _: &'static str, _: Vec<u8>| -> BoxFuture<anyhow::Result<Vec<u8>>> {
+            let (started, release, started_count) = (started.clone(), release.clone(), started_count.clone());
+            Box::pin(async move {
+                if started_count.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                    started.notify_one();
+                }
+                release.notified().await;
+                Ok(Vec::new())
+            })
+        })
+    };
+    let client = ServeClient::for_service(post, &membership.wire("membership.example"), false).unwrap();
+
+    // Occupy all 3 in-flight slots.
+    let holders: Vec<_> = (0..3)
+        .map(|i| {
+            let c = client.clone();
+            tokio::spawn(async move { let _ = c.heads(&[log(i)]).await; })
+        })
+        .collect();
+    if started_count.load(Ordering::SeqCst) < 3 {
+        started.notified().await;
+    }
+
+    // 4th call with 50ms timeout must time out while waiting for a slot instead of hanging.
+    let timed = client.with_timeout(Duration::from_millis(50));
+    let err = tokio::time::timeout(Duration::from_secs(1), timed.heads(&[log(9)]))
+        .await
+        .expect("timed call hung waiting for slot")
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+
+    release.notify_waiters();
+    for h in holders {
+        let _ = h.await;
+    }
+}
+
+#[tokio::test]
+async fn queued_call_rechecks_404_after_acquiring_slot() {
+    let membership = Membership::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release_404 = Arc::new(tokio::sync::Notify::new());
+    let release_others = Arc::new(tokio::sync::Notify::new());
+    let post: Post = {
+        let (calls, started, release_404, release_others) = (
+            calls.clone(),
+            started.clone(),
+            release_404.clone(),
+            release_others.clone(),
+        );
+        Arc::new(move |domain: String, _: &'static str, _: Vec<u8>| -> BoxFuture<anyhow::Result<Vec<u8>>> {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let (started, release_404, release_others) =
+                (started.clone(), release_404.clone(), release_others.clone());
+            Box::pin(async move {
+                if n + 1 == 3 {
+                    started.notify_one();
+                }
+                if n == 0 {
+                    release_404.notified().await;
+                    answered(&domain, 404, Vec::new())
+                } else {
+                    release_others.notified().await;
+                    answered(&domain, 503, Vec::new())
+                }
+            })
+        })
+    };
+    let client = ServeClient::for_service(post, &membership.wire("membership.example"), false).unwrap();
+
+    // Fill all 3 slots deterministically before queueing the 4th waiter.
+    let mut holders = Vec::new();
+    for i in 0..3 {
+        let c = client.clone();
+        holders.push(tokio::spawn(async move { c.heads(&[log(i)]).await }));
+    }
+    if calls.load(Ordering::SeqCst) < 3 {
+        started.notified().await;
+    }
+
+    let waiter = tokio::spawn({
+        let c = client.clone();
+        async move { c.heads(&[log(9)]).await }
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release_404.notify_one();
+
+    let waiter_err = waiter.await.unwrap().unwrap_err();
+    assert!(waiter_err.is::<Unsupported>(), "{waiter_err}");
+    release_others.notify_waiters();
+    for h in holders {
+        let _ = h.await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "queued waiter must not invoke post after 404");
 }

@@ -8,18 +8,27 @@ User=letmeknow
 ExecStart=/usr/local/bin/letmeknow serve \
   --domain @DOMAIN@ --state /var/lib/letmeknow \
   --membership=true --carrier=true \
-  --disk 2048 --mib-at-once-in-all 64 \
+  --disk 2048 --mib-at-once-in-all 64 --sources 32768 --max-connections 1024 \
   --sf-disk 2048 --sf-min-free 1024 \
   --sf-mib-at-once 48 --sf-mib-at-once-in-all 128 --sf-watches-total 2048
+UMask=0077
+MemoryHigh=700M
+MemoryMax=850M
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-Environment=RUST_LOG=info
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Environment=RUST_LOG=off,letmeknow=info,lmk_serve=info,lmk_membership=info
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
-NoNewPrivileges=true
-PrivateTmp=true
+NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 ReadWritePaths=/var/lib/letmeknow
 
 [Install]

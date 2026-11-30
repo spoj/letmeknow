@@ -20,6 +20,8 @@ use crate::{
 /// refusal tells the client the work was not done.
 const DB_WAIT: Duration = Duration::from_secs(2);
 const MINUTE: u64 = 60_000;
+/// Cap long-window (24h) quota tracked sources to bound worst-case RAM on 1 GB VPS hosts.
+const LONG_WINDOW_MAX_SOURCES: usize = 65_536;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -100,12 +102,13 @@ struct Budgets {
 
 impl Budgets {
     fn new(policy: &Policy) -> Self {
+        let long_sources = policy.sources.min(LONG_WINDOW_MAX_SOURCES);
         Self {
             appends: Quota::new(MINUTE, policy.appends_per_minute.into(), policy.sources),
-            append_bytes: Quota::new(DAY_MS, policy.append_bytes_per_day, policy.sources),
+            append_bytes: Quota::new(DAY_MS, policy.append_bytes_per_day, long_sources),
             reads: Quota::new(MINUTE, policy.reads_per_minute.into(), policy.sources),
             read_bytes: Quota::new(MINUTE, policy.read_bytes_per_minute, policy.sources),
-            new_logs: Quota::new(DAY_MS, policy.new_logs_per_day, policy.sources),
+            new_logs: Quota::new(DAY_MS, policy.new_logs_per_day, long_sources),
         }
     }
 }
@@ -156,6 +159,17 @@ impl Service {
                 tracing::warn!("membership expiry deferred");
                 false
             }
+        }
+    }
+
+    /// Aborts the background expiry task and runs a final truncating SQLite WAL checkpoint.
+    pub async fn shutdown(&self) {
+        self.0.expiry.lock().unwrap().take();
+        let inner = self.0.clone();
+        match tokio::task::spawn_blocking(move || inner.store.checkpoint()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!("membership shutdown checkpoint failed: {err}"),
+            Err(err) => tracing::warn!("membership shutdown checkpoint panicked: {err}"),
         }
     }
 
@@ -429,5 +443,25 @@ mod tests {
         let all = service.0.work.acquire_many(Policy::default().db_work as u32).await.unwrap();
         drop(all);
         drop(service);
+    }
+
+    #[test]
+    fn long_window_quotas_are_capped_at_65536() {
+        let budgets = Budgets::new(&Policy {
+            sources: 1 << 20,
+            ..Policy::default()
+        });
+        assert_eq!(budgets.appends.max_sources(), 1 << 20);
+        assert_eq!(budgets.reads.max_sources(), 1 << 20);
+        assert_eq!(budgets.read_bytes.max_sources(), 1 << 20);
+        assert_eq!(budgets.append_bytes.max_sources(), LONG_WINDOW_MAX_SOURCES);
+        assert_eq!(budgets.new_logs.max_sources(), LONG_WINDOW_MAX_SOURCES);
+
+        let small = Budgets::new(&Policy {
+            sources: 1_000,
+            ..Policy::default()
+        });
+        assert_eq!(small.append_bytes.max_sources(), 1_000);
+        assert_eq!(small.new_logs.max_sources(), 1_000);
     }
 }
