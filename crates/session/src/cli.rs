@@ -478,10 +478,7 @@ pub async fn running(home: &Path) -> Vec<String> {
         if name.starts_with('.') {
             continue;
         }
-        if entry.path().join("endpoint").exists()
-            && let Ok(held) = std::fs::File::open(entry.path().join("session.lock"))
-            && matches!(held.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
-        {
+        if crate::lock::is_running(&entry.path()) {
             running.push(name);
         }
     }
@@ -500,9 +497,7 @@ pub async fn running_session(home: &Path) -> Result<String> {
 
 pub async fn connect(endpoint: &Path) -> Result<(TcpStream, String)> {
     ensure!(
-        endpoint.exists()
-            && std::fs::File::open(endpoint.with_file_name("session.lock"))
-                .is_ok_and(|held| matches!(held.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))),
+        endpoint.parent().is_some_and(crate::lock::is_running),
         "the session lock is not held"
     );
     let endpoint: Endpoint = serde_json::from_slice(&std::fs::read(endpoint)?)?;

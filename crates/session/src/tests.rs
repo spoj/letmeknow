@@ -98,7 +98,7 @@ impl World {
             device: crate::device(&config.device).unwrap(),
         };
         let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
-        let held = Arc::new(std::fs::OpenOptions::new().write(true).open(config.dir.join("session.lock")).unwrap());
+        let held = Arc::new(crate::lock::SessionLock::try_acquire(&config.dir).unwrap());
         let membership = lmk_proto::group::Service::Serve { key: lmk_proto::Bytes(hex::decode(&self.key).unwrap()), domain: self.domain.clone(), rest: Default::default() };
         (crate::session::Session::open(config, db, node, held, membership).await.unwrap(), events)
     }
@@ -2248,9 +2248,8 @@ fn listen_keeps_session_lock_held_across_empty_session_removal() {
         // Ignoring ErrorKind::NotFound if the directory was already removed externally.
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("already-gone");
-        let lock_file = Arc::new(std::fs::File::create(tmp.path().join("dummy.lock")).unwrap());
-        lock_file.try_lock().unwrap();
-        crate::remove_empty_session(&missing, lock_file).unwrap();
+        let lock = Arc::new(crate::lock::SessionLock::try_acquire(tmp.path()).unwrap());
+        crate::remove_empty_session(&missing, lock).unwrap();
     });
 }
 

@@ -1,0 +1,435 @@
+//! Garbage collection of stopped local sessions (`delete_stopped`).
+//!
+//! Stopped-session deletion runs in two named phases:
+//! 1. `mark_aside`: prechecks each candidate, acquires its lock and authoritative post-lock
+//!    evidence via [`LockedCandidate`], rescans other sessions on disk per candidate (so a
+//!    session renamed aside earlier in the pass immediately stops counting as cover), evaluates
+//!    the pure [`is_eligible`] predicate, and renames eligible directories to `.gone-<name>`.
+//! 2. `finish_aside`: for each `.gone-*` directory (including any left by a prior crash),
+//!    acquires its lock, persists its leaves to `<home>/leaves`, and removes the directory.
+
+use anyhow::Result;
+use lmk_core::provider::SqliteProvider;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::lock::SessionLock;
+
+/// How long before the newest other session of its machine a stopped session last ran, at which
+/// it is deleted.
+const BEHIND: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// When a session last ran: when the last of its files changed, or its directory if it has none.
+/// One that runs moves its lock's time each hour.
+pub(crate) fn last_ran(dir: &Path) -> Option<SystemTime> {
+    last_ran_excluding(dir, None)
+}
+
+fn last_ran_excluding(dir: &Path, skip: Option<&str>) -> Option<SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| skip.is_none_or(|name| entry.file_name().to_string_lossy() != name))
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .max()
+        .or_else(|| dir.metadata().ok()?.modified().ok())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetadataRead<T> {
+    Present(T),
+    Missing,
+    Invalid,
+}
+
+fn read_json_list(path: &Path) -> MetadataRead<Vec<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<String>>(&bytes) {
+            Ok(list) => MetadataRead::Present(list),
+            Err(_) => MetadataRead::Invalid,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MetadataRead::Missing,
+        Err(_) => MetadataRead::Invalid,
+    }
+}
+
+struct OtherSession {
+    name: String,
+    ran: SystemTime,
+    groups: Vec<String>,
+}
+
+/// Scans existing local sessions (excluding `own`, `.gone-*`, and `exclude_name`) on disk,
+/// returning the newest `last_ran` among them and the list of sessions with readable membership
+/// metadata that can cover groups.
+fn scan_other_sessions(sessions: &Path, own: &Path, exclude_name: Option<&str>) -> Result<(Option<SystemTime>, Vec<OtherSession>)> {
+    let mut newest: Option<SystemTime> = None;
+    let mut covering = Vec::new();
+    for entry in std::fs::read_dir(sessions)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path() == own || name.starts_with(".gone-") || exclude_name == Some(name.as_str()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Some(ran) = last_ran(&dir) else {
+            continue;
+        };
+        newest = Some(newest.map_or(ran, |prev| prev.max(ran)));
+        let MetadataRead::Present(mut groups) = read_json_list(&dir.join("groups.json")) else {
+            continue;
+        };
+        match read_json_list(&dir.join("subgroups.json")) {
+            MetadataRead::Present(subgroups) => groups.retain(|g| !subgroups.contains(g)),
+            MetadataRead::Missing => {}
+            MetadataRead::Invalid => continue,
+        }
+        covering.push(OtherSession { name, ran, groups });
+    }
+    Ok((newest, covering))
+}
+
+/// Authoritative post-lock observations about a stopped-session candidate.
+struct CandidateEvidence {
+    name: String,
+    actual_ran: SystemTime,
+    groups_meta: MetadataRead<Vec<String>>,
+    subgroups_meta: MetadataRead<Vec<String>>,
+    actual_groups: Vec<String>,
+}
+
+/// Owns the exclusive lock on a stopped-session candidate together with its post-lock evidence.
+struct LockedCandidate {
+    lock: SessionLock,
+    dir: PathBuf,
+    created_lock: bool,
+    evidence: CandidateEvidence,
+}
+
+impl LockedCandidate {
+    /// Acquires `dir/session.lock` (tracking whether this call created it) and collects
+    /// authoritative post-lock observations (`actual_ran`, metadata files, and `session.db`
+    /// groups). Returns `Ok(None)` when the candidate is running, lacks readable metadata, or
+    /// cannot be proved empty without a database.
+    fn acquire(name: &str, dir: PathBuf) -> Result<Option<Self>> {
+        let Some((lock, created_lock)) = SessionLock::try_acquire_existing_or_create(&dir)? else {
+            return Ok(None);
+        };
+        let Some(actual_ran) = last_ran_excluding(&dir, created_lock.then_some("session.lock")) else {
+            return Ok(None);
+        };
+        let restore_lock = |lock: &SessionLock| {
+            if created_lock {
+                let _ = lock.set_modified(actual_ran);
+            }
+        };
+        let groups_meta = read_json_list(&dir.join("groups.json"));
+        let subgroups_meta = read_json_list(&dir.join("subgroups.json"));
+        if matches!(groups_meta, MetadataRead::Invalid) || matches!(subgroups_meta, MetadataRead::Invalid) {
+            restore_lock(&lock);
+            return Ok(None);
+        }
+        let db_path = dir.join("session.db");
+        let actual_groups: Vec<String> = if db_path.exists() {
+            let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok());
+            // Reading recovers a WAL that a killed session left into its database: it did not run for that.
+            let groups = {
+                let provider = SqliteProvider::open(&db_path)?;
+                lmk_node::groups(&provider)?
+                    .into_iter()
+                    .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
+                    .collect()
+            };
+            std::fs::File::options().write(true).open(&db_path)?.set_modified(db_mtime.unwrap_or(actual_ran))?;
+            groups
+        } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
+            Vec::new()
+        } else {
+            restore_lock(&lock);
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            lock,
+            dir,
+            created_lock,
+            evidence: CandidateEvidence {
+                name: name.to_owned(),
+                actual_ran,
+                groups_meta,
+                subgroups_meta,
+                actual_groups,
+            },
+        }))
+    }
+
+    fn evidence(&self) -> &CandidateEvidence {
+        &self.evidence
+    }
+
+    fn restore_lock_mtime(&self) {
+        if self.created_lock {
+            let _ = self.lock.set_modified(self.evidence.actual_ran);
+        }
+    }
+
+    /// Consumes the locked candidate and renames its directory aside using platform-correct lock
+    /// ordering.
+    fn rename_aside(self, dest: &Path) -> Result<()> {
+        self.lock.rename_dir(&self.dir, dest)
+    }
+}
+
+/// Pure eligibility predicate for whether a locked stopped-session candidate may be renamed aside.
+fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, covering_others: &[OtherSession]) -> bool {
+    if matches!(candidate.groups_meta, MetadataRead::Invalid) || matches!(candidate.subgroups_meta, MetadataRead::Invalid) {
+        return false;
+    }
+    let is_behind = newest_other.is_some_and(|other| candidate.actual_ran + BEHIND <= other);
+    if candidate.actual_groups.is_empty() {
+        match candidate.groups_meta {
+            MetadataRead::Present(_) => true,
+            MetadataRead::Missing => is_behind,
+            MetadataRead::Invalid => false,
+        }
+    } else if !matches!(candidate.groups_meta, MetadataRead::Present(_)) || !is_behind {
+        false
+    } else {
+        let subgroups: &[String] = match &candidate.subgroups_meta {
+            MetadataRead::Present(sub) => sub,
+            MetadataRead::Missing => &[],
+            MetadataRead::Invalid => return false,
+        };
+        candidate.actual_groups.iter().filter(|group| !subgroups.contains(group)).all(|group| {
+            covering_others.iter().any(|other| {
+                other.groups.contains(group)
+                    && (other.ran > candidate.actual_ran || (other.ran == candidate.actual_ran && other.name.as_str() > candidate.name.as_str()))
+            })
+        })
+    }
+}
+
+fn is_aside(entry: &std::fs::DirEntry) -> bool {
+    entry.file_name().to_string_lossy().starts_with(".gone-")
+}
+
+/// Inexpensive unlocked precheck filter: rejects candidates with unreadable metadata or missing
+/// `groups.json` that are not yet `BEHIND` the newest other session (so a starting session is
+/// left untouched without creating `session.lock`).
+fn precheck_candidate(sessions: &Path, own: &Path, name: &str, dir: &Path) -> Result<bool> {
+    let pre_groups = read_json_list(&dir.join("groups.json"));
+    let pre_subgroups = read_json_list(&dir.join("subgroups.json"));
+    if matches!(pre_groups, MetadataRead::Invalid) || matches!(pre_subgroups, MetadataRead::Invalid) {
+        return Ok(false);
+    }
+    if matches!(pre_groups, MetadataRead::Missing) {
+        // One without `groups.json` may still be starting; leave it untouched until it is behind.
+        let Some(pre_ran) = last_ran(dir) else {
+            return Ok(false);
+        };
+        let (newest_other, _) = scan_other_sessions(sessions, own, Some(name))?;
+        if newest_other.is_none_or(|other| pre_ran + BEHIND > other) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Phase 1: prechecks each candidate, locks it to gather authoritative post-lock evidence,
+/// rescans other sessions on disk per candidate, and renames eligible sessions to `.gone-<name>`.
+fn mark_aside(sessions: &Path, own: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    let candidates: Vec<String> = std::fs::read_dir(sessions)?
+        .flatten()
+        .filter(|entry| entry.path() != own && !is_aside(entry))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    for name in &candidates {
+        let dir = sessions.join(name);
+        let marked = || -> Result<()> {
+            if !precheck_candidate(sessions, own, name, &dir)? {
+                return Ok(());
+            }
+            let Some(candidate) = LockedCandidate::acquire(name, dir)? else {
+                return Ok(());
+            };
+            // Rescan per candidate so a session renamed aside earlier stops counting as cover.
+            let (newest_other_ran, covering_others) = scan_other_sessions(sessions, own, Some(name))?;
+            if !is_eligible(candidate.evidence(), newest_other_ran, &covering_others) {
+                candidate.restore_lock_mtime();
+                return Ok(());
+            }
+            candidate.rename_aside(&sessions.join(format!(".gone-{name}")))
+        };
+        if let Err(error) = marked() {
+            warnings.push(format!("deleting the stopped session {name}: {error:#}"));
+        }
+    }
+    Ok(())
+}
+
+/// Phase 2: finishes every `.gone-*` directory (whether just renamed or left by a prior crash)
+/// by saving its leaves to `<home>/leaves` and removing the directory.
+fn finish_aside(home: &Path, sessions: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    for entry in std::fs::read_dir(sessions)?.flatten().filter(is_aside) {
+        let dir = entry.path();
+        let finished = || -> Result<()> {
+            // Another session that starts finishes it.
+            let Some(lock) = SessionLock::try_acquire_if_unlocked(&dir)? else {
+                return Ok(());
+            };
+            for leave in lmk_node::leaves(&SqliteProvider::open(&dir.join("session.db"))?)? {
+                crate::keep_leave(&home.join("leaves"), &leave)?;
+            }
+            drop(lock);
+            std::fs::remove_dir_all(&dir)?;
+            Ok(())
+        };
+        if let Err(error) = finished() {
+            warnings.push(format!("deleting the stopped session {}: {error:#}", entry.file_name().to_string_lossy()));
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the home's stopped sessions, each under its lock. Those in no group, as each would have as it stopped, by its
+/// database: those that found, started again to invite a new session, that they were removed while stopped. And those
+/// that last ran `BEHIND` or more before the newest other session last ran, `own`, the one starting, aside: but the one
+/// that ran last of a group its database names, through which the machine's new sessions join that group. Each is
+/// renamed aside, so that it cannot run again; then its leave of each group it is in goes to the machine's leaves, by
+/// which the machine's sessions in the group remove it, and its directory goes. One a crash left aside is finished so.
+/// Answers what it warns of: one not deleted, as when Windows finds a file of it open, is tried again as the next session
+/// starts.
+pub(crate) async fn delete_stopped(home: PathBuf, own: PathBuf) -> Result<Vec<String>> {
+    let sessions = home.join("sessions");
+    let mut warnings = Vec::new();
+    mark_aside(&sessions, &own, &mut warnings)?;
+    finish_aside(&home, &sessions, &mut warnings)?;
+    Ok(warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn other(name: &str, ran_secs: u64, groups: &[&str]) -> OtherSession {
+        OtherSession {
+            name: name.to_owned(),
+            ran: ts(ran_secs),
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        }
+    }
+
+    fn candidate(
+        name: &str,
+        ran_secs: u64,
+        groups_meta: MetadataRead<Vec<String>>,
+        subgroups_meta: MetadataRead<Vec<String>>,
+        actual_groups: &[&str],
+    ) -> CandidateEvidence {
+        CandidateEvidence {
+            name: name.to_owned(),
+            actual_ran: ts(ran_secs),
+            groups_meta,
+            subgroups_meta,
+            actual_groups: actual_groups.iter().map(|g| (*g).to_owned()).collect(),
+        }
+    }
+
+    fn present(items: &[&str]) -> MetadataRead<Vec<String>> {
+        MetadataRead::Present(items.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    const DAY: u64 = 24 * 3600;
+    const BASE: u64 = 100 * DAY;
+
+    #[test]
+    fn empty_actual_groups_eligibility() {
+        // Present groups.json => eligible even when not behind and no other session exists.
+        let c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
+        assert!(is_eligible(&c, None, &[]));
+        assert!(is_eligible(&c, Some(ts(BASE)), &[]));
+
+        // Missing groups.json => eligible iff at least BEHIND behind newest_other.
+        let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &[]);
+        assert!(!is_eligible(&missing, None, &[]));
+        assert!(!is_eligible(&missing, Some(ts(BASE + 7 * DAY - 1)), &[]));
+        assert!(is_eligible(&missing, Some(ts(BASE + 7 * DAY)), &[]));
+
+        // Invalid groups.json or subgroups.json => never eligible, even if empty and behind.
+        let invalid_g = candidate("a", BASE, MetadataRead::Invalid, MetadataRead::Missing, &[]);
+        assert!(!is_eligible(&invalid_g, Some(ts(BASE + 10 * DAY)), &[]));
+        let invalid_sub = candidate("a", BASE, present(&[]), MetadataRead::Invalid, &[]);
+        assert!(!is_eligible(&invalid_sub, Some(ts(BASE + 10 * DAY)), &[]));
+    }
+
+    #[test]
+    fn non_empty_requires_present_metadata_and_behind() {
+        let cover = [other("b", BASE + 10 * DAY, &["g1"])];
+
+        // Missing groups.json => ineligible even when behind and covered.
+        let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &["g1"]);
+        assert!(!is_eligible(&missing, Some(ts(BASE + 10 * DAY)), &cover));
+
+        // Not yet BEHIND (1 second short) => ineligible even when covered.
+        let c = candidate("a", BASE, present(&["g1"]), MetadataRead::Missing, &["g1"]);
+        assert!(!is_eligible(&c, Some(ts(BASE + 7 * DAY - 1)), &cover));
+
+        // Exactly BEHIND and covered => eligible.
+        assert!(is_eligible(&c, Some(ts(BASE + 7 * DAY)), &cover));
+    }
+
+    #[test]
+    fn non_empty_requires_every_top_level_group_covered() {
+        let c = candidate("a", BASE, present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]);
+        let newest = Some(ts(BASE + 10 * DAY));
+
+        // Only g1 covered => ineligible.
+        assert!(!is_eligible(&c, newest, &[other("b", BASE + 10 * DAY, &["g1"])]));
+
+        // g1 and g2 covered across two different sessions => eligible.
+        let covering = [other("b", BASE + 1, &["g1"]), other("c", BASE + 2, &["g2"])];
+        assert!(is_eligible(&c, newest, &covering));
+
+        // Older other session cannot cover.
+        let older = [other("b", BASE - 1, &["g1", "g2"])];
+        assert!(!is_eligible(&c, newest, &older));
+    }
+
+    #[test]
+    fn equal_timestamp_tie_breaker_uses_lexicographically_greater_name() {
+        let c = candidate("bbb", BASE, present(&["g1"]), MetadataRead::Missing, &["g1"]);
+        let newest = Some(ts(BASE + 10 * DAY));
+
+        // Equal timestamp, smaller name => candidate wins tie, not eligible.
+        assert!(!is_eligible(&c, newest, &[other("aaa", BASE, &["g1"])]));
+
+        // Equal timestamp, identical name => not strictly greater, not eligible.
+        assert!(!is_eligible(&c, newest, &[other("bbb", BASE, &["g1"])]));
+
+        // Equal timestamp, greater name => other covers candidate, eligible.
+        assert!(is_eligible(&c, newest, &[other("ccc", BASE, &["g1"])]));
+    }
+
+    #[test]
+    fn subgroups_are_exempt_from_cover_check() {
+        let newest = Some(ts(BASE + 10 * DAY));
+
+        // Top-level g1 covered, subgroup sub1 uncovered => eligible.
+        let mixed = candidate("a", BASE, present(&["g1", "sub1"]), present(&["sub1"]), &["g1", "sub1"]);
+        assert!(is_eligible(&mixed, newest, &[other("b", BASE + 1, &["g1"])]));
+
+        // Without subgroups.json marking sub1, sub1 requires cover => ineligible.
+        let unlabelled = candidate("a", BASE, present(&["g1", "sub1"]), MetadataRead::Missing, &["g1", "sub1"]);
+        assert!(!is_eligible(&unlabelled, newest, &[other("b", BASE + 1, &["g1"])]));
+
+        // Only subgroups => eligible when behind with no covering sessions.
+        let only_sub = candidate("a", BASE, present(&["sub1"]), present(&["sub1"]), &["sub1"]);
+        assert!(is_eligible(&only_sub, newest, &[]));
+
+        // Invalid subgroups.json => ineligible even when top-level group is covered.
+        let invalid_sub = candidate("a", BASE, present(&["g1"]), MetadataRead::Invalid, &["g1"]);
+        assert!(!is_eligible(&invalid_sub, newest, &[other("b", BASE + 1, &["g1"])]));
+    }
+}
