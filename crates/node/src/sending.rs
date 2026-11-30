@@ -66,10 +66,22 @@ impl State {
         Ok(self.peer_summaries(gid)?.into_iter().filter(holds).map(|s| s.member.clone()).collect())
     }
 
-    /// Other current members whose latest verified Summary (from any epoch, R1) confirms holding
-    /// `(author_key, author_joined, seq)` in `Summary.held`.
+    /// Other current members whose latest verified Summary confirms holding `(author_key, author_joined, seq)` in
+    /// `Summary.held` (any epoch, R1).
     pub(crate) fn holders_of_author(&self, gid: &[u8], author_key: &[u8], author_joined: u64, seq: u64) -> Result<Vec<Bytes>> {
         self.holders_of_author_mode(gid, author_key, author_joined, seq, false)
+    }
+
+    /// Returns `true` iff at least one other current member's latest verified Summary confirms holding
+    /// `(author_key, author_joined, seq)` in `Summary.held` (any epoch, R1).
+    pub(crate) fn has_any_peer_held_receipt(
+        &self,
+        gid: &[u8],
+        author_key: &[u8],
+        author_joined: u64,
+        seq: u64,
+    ) -> Result<bool> {
+        Ok(!self.holders_of_author(gid, author_key, author_joined, seq)?.is_empty())
     }
 
     /// Other current members whose latest verified Summary confirms holding this session's message `seq` (R1).
@@ -242,13 +254,13 @@ impl State {
             let ciphertext = g.mls.seal(&self.provider, &self.session, &plaintext.0)?;
             record.sealing = Some((epoch, Bytes(ciphertext.clone())));
             store_in(&self.provider, gid, &record)?;
+            g.sync_epoch_budgets(&me);
             g.author_mut(&me, joined).context("its own membership")?.sealed.insert(seq, epoch);
-            g.rec.sync_epoch_budgets(epoch);
             g.rec.epoch_seal_count = g.rec.epoch_seal_count.saturating_add(1);
+            g.rec.refresh_bytes = g.rec.refresh_bytes.saturating_add(ciphertext.len() as u64);
             if is_refresh {
                 g.rec.refresh = Some(seq);
                 g.rec.refresh_count = g.rec.refresh_count.saturating_add(1);
-                g.rec.refresh_bytes = g.rec.refresh_bytes.saturating_add(plaintext.0.len() as u64);
             }
             put(&self.provider, &rec_key(gid), &g.rec)?;
             let (ec, scrubbed) = ensure_epoch_keys_in(&self.provider, &mut self.groups, &self.dir_carriers, gid)?;
@@ -371,6 +383,18 @@ impl State {
         {
             return Ok(false);
         }
+        if removing.is_empty() {
+            let est_ct_len = tip_record.plaintext.as_ref().map_or(0, |p| (p.0.len() + FRAMING) as u64);
+            let g = self.group_mut(gid)?;
+            g.sync_epoch_budgets(&me);
+            if g.rec.epoch_seal_count >= REFRESH_MAX_EPOCH_SEALS
+                || g.rec.refresh_bytes >= REFRESH_MAX_BYTES_PER_EPOCH
+                || (g.rec.refresh_bytes > 0
+                    && g.rec.refresh_bytes.saturating_add(est_ct_len) > REFRESH_MAX_BYTES_PER_EPOCH)
+            {
+                return Ok(false);
+            }
+        }
         let resealed = self.reseal_one(gid, tip_record, false)?;
         if resealed {
             self.group_mut(gid)?.tip_uploaded = Some((epoch, tip_seq));
@@ -427,9 +451,54 @@ impl State {
         Ok(true)
     }
 
+    /// Given `min_seq` from a delayed old-epoch (`<= current_epoch - 2`) FIFO pop, returns the lowest own un-cut
+    /// record `>= min_seq` still sealed in `<= current_epoch - 2` with ZERO peer receipts yet (catching a delayed PUT
+    /// that popped right before `E -> E+2` without ever matching peer-held backlog or healthy offline sends).
+    pub(crate) fn min_unreceipted_stale_seq_from(
+        &self,
+        gid: &[u8],
+        min_seq: u64,
+        current_epoch: u64,
+    ) -> Result<Option<u64>> {
+        if current_epoch < 2 {
+            return Ok(None);
+        }
+        let g = self.group(gid)?;
+        if !g.mls.active() || g.mls.members().len() <= 1 {
+            return Ok(None);
+        }
+        let me = self.me();
+        let Some(mine) = g.current(me) else {
+            return Ok(None);
+        };
+        let cutoff = current_epoch - 2;
+        let (first, last) = (mine.cut.saturating_add(1).max(min_seq), mine.last());
+        if first > last {
+            return Ok(None);
+        }
+        for seq in first..=last {
+            let Some(&sealed) = mine.sealed.get(&seq) else {
+                continue;
+            };
+            if sealed > cutoff {
+                continue;
+            }
+            let Some(rec) = self.record_at(gid, me, mine.joined, seq)? else {
+                continue;
+            };
+            if rec.plaintext.is_some()
+                && !self.has_any_peer_held_receipt(gid, me, mine.joined, seq)?
+                && self.unheld(gid, &rec, &[])?
+            {
+                return Ok(Some(seq));
+            }
+        }
+        Ok(None)
+    }
+
     /// On startup, returns the lowest own un-cut unheld `seq` after `Rec.refresh` (or any un-cut unheld `seq` if no
-    /// cursor is set) that was sealed in `epoch` (preferred) or `epoch - 1`, so recently sent messages lost in the
-    /// volatile FIFO across restart/crash recover first instead of waiting behind older backlog.
+    /// cursor is set) sealed in `epoch` (preferred) or `epoch - 1`, prioritizing records with zero peer receipts
+    /// first within each epoch so crash-lost fresh sends recover ahead of already-peer-held rows.
     pub(crate) fn startup_refresh_start_seq(&self, gid: &[u8]) -> Result<Option<u64>> {
         let g = self.group(gid)?;
         if !g.mls.active() {
@@ -450,7 +519,9 @@ impl State {
         };
         let epoch = g.mls.epoch();
         let prev_epoch = epoch.checked_sub(1);
-        let mut first_prev: Option<u64> = None;
+        let mut cur_any: Option<u64> = None;
+        let mut prev_zero: Option<u64> = None;
+        let mut prev_any: Option<u64> = None;
         for seq in scan_start..=last {
             let Some(&sealed) = mine.sealed.get(&seq) else {
                 continue;
@@ -464,14 +535,19 @@ impl State {
             if rec.plaintext.is_none() || !self.unheld(gid, &rec, &[])? {
                 continue;
             }
+            let zero_receipts = !self.has_any_peer_held_receipt(gid, me, mine.joined, seq)?;
             if sealed == epoch {
-                return Ok(Some(seq));
-            }
-            if first_prev.is_none() {
-                first_prev = Some(seq);
+                if zero_receipts {
+                    return Ok(Some(seq));
+                }
+                cur_any.get_or_insert(seq);
+            } else if zero_receipts {
+                prev_zero.get_or_insert(seq);
+            } else {
+                prev_any.get_or_insert(seq);
             }
         }
-        Ok(first_prev)
+        Ok(cur_any.or(prev_zero).or(prev_any))
     }
 
     /// Executes at most one paced refresh sealing (`<= 1 / 2 s`, `<= 500 / epoch`, `<= 16 MiB / epoch`, total own
@@ -492,10 +568,9 @@ impl State {
                 self.group_mut(gid)?.refresh_next_at = Some(now_ms.saturating_add(REFRESH_INTERVAL_MS));
                 return Ok(false);
             }
-            let epoch = g.mls.epoch();
             let me = self.me().to_vec();
             let g = self.group_mut(gid)?;
-            g.rec.sync_epoch_budgets(epoch);
+            g.sync_epoch_budgets(&me);
             if g.rec.refresh_count >= REFRESH_MAX_PER_EPOCH
                 || g.rec.epoch_seal_count >= REFRESH_MAX_EPOCH_SEALS
                 || g.rec.refresh_bytes >= REFRESH_MAX_BYTES_PER_EPOCH
@@ -545,9 +620,9 @@ impl State {
             self.finish_refresh_rotation(gid, now_ms)?;
             return Ok(false);
         };
-        let pt_len = record.plaintext.as_ref().map_or(0, |p| p.0.len() as u64);
+        let est_ct_len = record.plaintext.as_ref().map_or(0, |p| (p.0.len() + FRAMING) as u64);
         let used_bytes = self.group(gid)?.rec.refresh_bytes;
-        if used_bytes > 0 && used_bytes.saturating_add(pt_len) > REFRESH_MAX_BYTES_PER_EPOCH {
+        if used_bytes > 0 && used_bytes.saturating_add(est_ct_len) > REFRESH_MAX_BYTES_PER_EPOCH {
             self.group_mut(gid)?.refresh_next_at = None;
             return Ok(false);
         }
@@ -677,7 +752,7 @@ impl Inner {
         }
         let ciphertext = g.mls.seal(&st.provider, &st.session, &plaintext)?;
         let epoch = g.mls.epoch();
-        g.rec.sync_epoch_budgets(epoch);
+        g.sync_epoch_budgets(&me);
         g.rec.epoch_seal_count = g.rec.epoch_seal_count.saturating_add(1);
         g.tip_dirty = true;
         let sweep_gen = g.sweep_gen;

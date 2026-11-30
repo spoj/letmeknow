@@ -39,6 +39,8 @@ struct FaultCarrier {
     put_count: Arc<AtomicUsize>,
     pull_count: Arc<AtomicUsize>,
     watch_timeouts: Arc<Mutex<Vec<Duration>>>,
+    watch_hold_nonzero: Arc<AtomicBool>,
+    watch_release: Arc<Notify>,
     put_hook: Arc<Mutex<Option<PutHook>>>,
     put_log: PutLog,
 }
@@ -56,6 +58,8 @@ impl FaultCarrier {
             put_count: Arc::new(AtomicUsize::new(0)),
             pull_count: Arc::new(AtomicUsize::new(0)),
             watch_timeouts: Arc::new(Mutex::new(Vec::new())),
+            watch_hold_nonzero: Arc::new(AtomicBool::new(false)),
+            watch_release: Arc::new(Notify::new()),
             put_hook: Arc::new(Mutex::new(None)),
             put_log: Arc::new(Mutex::new(Vec::new())),
         }
@@ -133,6 +137,9 @@ impl EnvelopeCarrier for FaultCarrier {
     ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
         Box::pin(async move {
             self.watch_timeouts.lock().unwrap().push(timeout_dur);
+            if !timeout_dur.is_zero() && self.watch_hold_nonzero.load(Ordering::SeqCst) {
+                self.watch_release.notified().await;
+            }
             if Self::consume_fault(&self.fail_watches) {
                 return Err(self.error_kind.lock().unwrap().clone());
             }
@@ -345,17 +352,22 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
     let net = TestNet::new();
     let url = format!("https://{}", net.domain);
     let fault = FaultCarrier::new();
+    // Park non-zero long-poll watches deterministically so a pre-Open `watch()` cannot race back `Ok`
+    // and close the breaker before `sub_notify` cancels it and triggers the `Duration::ZERO` HalfOpen probe.
+    fault.watch_hold_nonzero.store(true, Ordering::SeqCst);
     let mut map = HashMap::new();
     map.insert(url.clone(), fault.clone());
     let carriers = Arc::new(Mutex::new(map));
     let cfg = Config { carriers: fault_factory(carriers), ..net.config(1) };
 
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
-    let _gid = alice.create(net.settings()).unwrap();
+    let gid = alice.create(net.settings()).unwrap();
 
-    // Wait until watcher has performed initial pull and entered watch at least once.
+    // Wait until initial Intro PUT finishes and watcher has performed initial pull and entered watch at least once.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fault.watch_timeouts.lock().unwrap().is_empty() {
+        while fault.watch_timeouts.lock().unwrap().is_empty()
+            || alice.inner.read_state().group(&gid.0).unwrap().intro.is_in_flight()
+        {
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -386,6 +398,8 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
         *fault.watch_timeouts.lock().unwrap()
     );
 
+    fault.watch_hold_nonzero.store(false, Ordering::SeqCst);
+    fault.watch_release.notify_waiters();
     alice.shutdown().await.unwrap();
 }
 
@@ -3730,6 +3744,157 @@ async fn opus_m3_startup_recovers_newest_unsent_messages_before_older_backlog() 
         let mut expected = vec![new1, new2];
         expected.extend((old_base + 1)..=(old_base + 6));
         assert_eq!(order, expected, "Opus M3: startup rotation must recover newest records first, then wrap to older backlog");
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Astra Pass 2 polish deltas:
+/// 1. `UploadTerminal` drains ALL epochs for `gid` in ascending epoch order before `Control::Leave`, and local
+///    `AdmissionWait` does not consume `TERMINAL_UPLOAD_ATTEMPTS`.
+/// 2. `min_unreceipted_stale_seq` catches an unreceipted `E0` record even if its FIFO already popped before `E0 -> E2`,
+///    while ignoring peer-held records.
+/// 3. `reseal_tip_for` (when `removing.is_empty()`) enforces the 900-seal and 16 MiB ciphertext budgets, and
+///    `sync_epoch_budgets` initializes `epoch_seal_count` from existing current-epoch seals on a `0.27.7 -> 0.27.8`
+///    mid-epoch upgrade (`refresh_epoch == 0 && epoch > 0`).
+/// 4. `startup_refresh_start_seq` prioritizes zero-receipt records ahead of peer-held records in the same epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_pass2_deltas_verified() {
+    // 1. Multi-epoch `UploadTerminal` drain in ascending epoch order + AdmissionWait does not burn RPC attempts.
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let fault = FaultCarrier::new();
+    let mut map = HashMap::new();
+    map.insert(url.clone(), fault.clone());
+    let carriers = Arc::new(Mutex::new(map));
+    let cfg = |seed| Config { carriers: fault_factory(carriers.clone()), ..net.config(seed) };
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap().0;
+    let keys = sf::CarrierKeys::from_ikm(&[121; 32]);
+    let w_ep1 = sf::seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, 1, b"ep1-pred").unwrap();
+    let w_ep2 = sf::seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, 1, b"ep2-pred").unwrap();
+    let w_leave = sf::seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, 1, b"ep2-leave").unwrap();
+    // Hold the URL in local breaker Open for 700 ms (multiple AdmissionWait ticks) BEFORE dispatching UploadTerminal!
+    alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Open { trips: 1, probe_at: now() + 700 });
+    fault.put_log.lock().unwrap().clear();
+    let term_gid = b"multi-ep-term".to_vec();
+    // Enqueue epoch 2 BEFORE epoch 1 to verify ascending epoch sort!
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadHeld {
+            gid: term_gid.clone(),
+            epoch: 2,
+            seq: 2,
+            upload: Upload { tag: keys.tag, write_sk: keys.write_sk.clone(), wire: w_ep2.clone(), carrier_urls: vec![url.clone()] },
+        },
+    );
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadHeld {
+            gid: term_gid.clone(),
+            epoch: 1,
+            seq: 1,
+            upload: Upload { tag: keys.tag, write_sk: keys.write_sk.clone(), wire: w_ep1.clone(), carrier_urls: vec![url.clone()] },
+        },
+    );
+    alice.inner.carrier.dispatch(
+        &alice.inner,
+        CarrierOp::UploadTerminal {
+            gid: term_gid.clone(),
+            epoch: 2,
+            upload: Upload { tag: keys.tag, write_sk: keys.write_sk.clone(), wire: w_leave.clone(), carrier_urls: vec![url.clone()] },
+        },
+    );
+    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::ForgetGroup(term_gid));
+    timeout(Duration::from_secs(5), async {
+        while fault.put_log.lock().unwrap().len() < 3 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("UploadTerminal must survive AdmissionWait and upload all drained epochs + Leave");
+    let wires: Vec<Vec<u8>> = fault.put_log.lock().unwrap().iter().map(|(_, w)| w.clone()).collect();
+    assert_eq!(wires, vec![w_ep1, w_ep2, w_leave], "must drain all epochs in ascending epoch order before Leave");
+    alice.shutdown().await.unwrap();
+
+    // 2, 3, 4 on a 3-member group (Alice, Bob online, Carol offline).
+    let net2 = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net2.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net2.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net2.config(3)).await.unwrap().0;
+    let alice_key = alice.key();
+    let bob_key = bob.key();
+    let gid = alice.create(net2.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+    stop_node_tasks(&alice).await;
+    carol.shutdown().await.unwrap();
+
+    let e0 = alice.epoch(&gid.0).unwrap();
+    let base = seed_uncut_records(&alice, Some(&bob), &gid, 2); // s1 (peer-held by Bob), s2 (unreceipted!)
+    let (s1, s2) = (base + 1, base + 2);
+    let alice_joined = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+    let bob_joined = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let bob_sum_s1 = {
+        let st = bob.inner.read_state();
+        let s = Summary {
+            group: gid.clone(),
+            member: bob_key.clone(),
+            joined: bob_joined,
+            version: 1,
+            time: now(),
+            epoch: e0,
+            held: vec![Seqs {
+                key: alice_key.clone(),
+                joined: alice_joined,
+                seqs: lmk_proto::ranges::Ranges::range(1, s1),
+            }],
+            sealed: Vec::new(),
+        };
+        let body = serde_json::to_vec(&s).unwrap();
+        let sig = st.session.sign(&[SUMMARY, &body].concat());
+        Signed { body: Bytes(body), sig: Bytes(sig) }
+    };
+    bob.shutdown().await.unwrap();
+
+    {
+        let mut st = alice.inner.lock();
+        assert!(st.ingest_summary(&gid.0, e0, bob_sum_s1).unwrap());
+        // Delta 4: within `e0`, `s1` has a Bob receipt while `s2` has ZERO peer receipts -> startup picks `s2` FIRST!
+        assert_eq!(st.startup_refresh_start_seq(&gid.0).unwrap(), Some(s2));
+
+        // Delta 3 (mid-epoch 0.27.7 -> 0.27.8 upgrade init): simulate `refresh_epoch == 0` while `e0 > 0` with
+        // existing seals in `e0` -> `sync_epoch_budgets` initializes `epoch_seal_count` from own un-cut `e0` seals!
+        let existing_e0_seals = st
+            .group(&gid.0)
+            .unwrap()
+            .current(&alice_key.0)
+            .unwrap()
+            .sealed
+            .iter()
+            .filter(|&(&seq, &ep)| seq > 0 && ep == e0)
+            .count() as u32;
+        assert!(existing_e0_seals >= 2);
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            g.rec.refresh_epoch = 0;
+            g.rec.epoch_seal_count = 0;
+            g.sync_epoch_budgets(&alice_key.0);
+            assert_eq!(g.rec.refresh_epoch, e0);
+            assert_eq!(g.rec.epoch_seal_count, existing_e0_seals);
+        }
+
+        // Delta 2: after `e0 -> e0+2` with a delayed pop starting at `s1`, `min_unreceipted_stale_seq_from` skips
+        // peer-held `s1` and returns unreceipted `s2`!
+        assert_eq!(st.min_unreceipted_stale_seq_from(&gid.0, s1, e0 + 2).unwrap(), Some(s2));
+
+        // Delta 3 (`reseal_tip_for` with `removing = &[]` respects 900-seal budget):
+        let g = st.group_mut(&gid.0).unwrap();
+        g.rec.epoch_seal_count = REFRESH_MAX_EPOCH_SEALS;
+        assert!(!st.reseal_tip_for(&gid.0, &[]).unwrap(), "reseal_tip_for must pause at REFRESH_MAX_EPOCH_SEALS");
     }
 
     alice.shutdown().await.unwrap();

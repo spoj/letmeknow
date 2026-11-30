@@ -302,12 +302,15 @@ struct Rec {
 
 impl Rec {
     /// Resets durable per-epoch own sealing and refresh counters whenever the group moves to a new epoch.
-    pub(crate) fn sync_epoch_budgets(&mut self, epoch: u64) {
+    /// On a mid-epoch upgrade from `0.27.7` (`refresh_epoch == 0` while `epoch > 0`), seeds `epoch_seal_count`
+    /// with `own_epoch_seals` so the 900-seal budget accounts for seals already produced in `epoch`.
+    pub(crate) fn sync_epoch_budgets(&mut self, epoch: u64, own_epoch_seals: u32) {
         if self.refresh_epoch != epoch {
+            let upgrade_init = self.refresh_epoch == 0 && epoch > 0;
             self.refresh_epoch = epoch;
             self.refresh_count = 0;
             self.refresh_bytes = 0;
-            self.epoch_seal_count = 0;
+            self.epoch_seal_count = if upgrade_init { own_epoch_seals } else { 0 };
         }
     }
 }
@@ -508,6 +511,21 @@ impl G {
             last_wipe_reupload_at,
             next_heads_check_at,
         })
+    }
+    /// Syncs durable per-epoch own sealing and refresh budgets with `self.mls.epoch()`, initializing
+    /// `epoch_seal_count` from own un-cut records already sealed in `epoch` on a mid-epoch `0.27.7 -> 0.27.8` upgrade.
+    pub(crate) fn sync_epoch_budgets(&mut self, me: &[u8]) {
+        let epoch = self.mls.epoch();
+        if self.rec.refresh_epoch != epoch {
+            let own_epoch_seals = if self.rec.refresh_epoch == 0 && epoch > 0 {
+                self.current(me)
+                    .map(|a| a.sealed.iter().filter(|&(&s, &e)| s > a.cut && e == epoch).count() as u32)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            self.rec.sync_epoch_budgets(epoch, own_epoch_seals);
+        }
     }
 }
 

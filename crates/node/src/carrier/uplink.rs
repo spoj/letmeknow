@@ -23,6 +23,7 @@ use crate::{Inner, now};
 const HELD_RETRY_MIN_MS: u64 = 250;
 const HELD_RETRY_MAX_MS: u64 = 60_000;
 const TERMINAL_UPLOAD_ATTEMPTS: u32 = 8;
+const TERMINAL_UPLOAD_MAX_WAIT: Duration = Duration::from_secs(900);
 
 static NEXT_HELD_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -31,7 +32,9 @@ static NEXT_HELD_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) enum PutOutcome {
     /// At least one attempted URL accepted the upload.
     Ok,
-    /// Transient failure, backoff/breaker skip, or shutdown: caller must keep the item and retry.
+    /// Every URL was skipped by local breaker/rate-limit admission (no RPC attempted).
+    AdmissionWait,
+    /// Transient RPC failure or shutdown: caller must keep the item and retry.
     Retry,
     /// `urls` is empty or every attempted URL returned a non-retryable 4xx: drop item.
     Permanent,
@@ -430,6 +433,7 @@ pub(crate) enum CarrierOp {
 
 pub(super) struct HeldUpload {
     pub(super) seq: u64,
+    pub(super) enqueued_at: u64,
     pub(super) upload: Upload,
 }
 
@@ -437,6 +441,9 @@ pub(super) struct HeldUpload {
 pub(super) struct HeldQueueState {
     pub(super) queue: VecDeque<Arc<HeldUpload>>,
     pub(super) worker_id: Option<u64>,
+    /// Lowest `seq` popped from this `(gid, epoch)` FIFO after retry/backoff or slow PUT (`>= 500 ms`), consumed
+    /// once `epoch <= current_epoch - 2` so a delayed PUT that popped right before `E -> E+2` still triggers refresh.
+    pub(super) delayed_min_seq: Option<u64>,
 }
 
 impl CarrierManager {
@@ -468,7 +475,7 @@ impl CarrierManager {
         }
         match op {
             CarrierOp::UploadHeld { gid, epoch, seq, upload } => {
-                self.enqueue_held(inner, gid, epoch, HeldUpload { seq, upload });
+                self.enqueue_held(inner, gid, epoch, HeldUpload { seq, enqueued_at: now(), upload });
             }
             CarrierOp::UploadTerminal { gid, epoch, upload } => {
                 self.spawn_terminal_upload(inner, gid, epoch, upload);
@@ -555,25 +562,33 @@ impl CarrierManager {
         }
     }
 
-    /// Drains any queued `(gid, epoch)` FIFO predecessors in order and uploads them followed by `upload` (`Control::Leave`)
-    /// in a single node-scoped task that survives `ForgetGroup`, retrying each sequentially up to
-    /// [`TERMINAL_UPLOAD_ATTEMPTS`] times and stopping if a predecessor exhausts retries.
+    /// Drains all queued `(gid, ep)` FIFO predecessors in ascending epoch order and uploads them followed by `upload`
+    /// (`Control::Leave`) in a single node-scoped task that survives `ForgetGroup`, retrying each sequentially up to
+    /// [`TERMINAL_UPLOAD_ATTEMPTS`] real RPC failures (and within [`TERMINAL_UPLOAD_MAX_WAIT`]) and stopping if a
+    /// predecessor exhausts retries.
     fn spawn_terminal_upload(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64, upload: Upload) {
-        let mut items: Vec<Upload> = {
+        let mut items: Vec<(u64, Upload)> = {
             let mut queues = self.held_queues.lock().unwrap();
             if self.is_shutdown() {
                 return;
             }
-            queues
-                .remove(&(gid, epoch))
-                .map(|entry| entry.queue.into_iter().map(|h| h.upload.clone()).collect())
-                .unwrap_or_default()
+            let mut keys: Vec<(Vec<u8>, u64)> =
+                queues.keys().filter(|(g, _)| g.as_slice() == gid.as_slice()).cloned().collect();
+            keys.sort_by_key(|(_, ep)| *ep);
+            let mut drained = Vec::new();
+            for k in keys {
+                if let Some(entry) = queues.remove(&k) {
+                    drained.extend(entry.queue.into_iter().map(|h| (k.1, h.upload.clone())));
+                }
+            }
+            drained
         };
-        items.push(upload);
+        items.push((epoch, upload));
         let mgr = self.clone();
         let inner = inner.clone();
         self.spawn_task(async move {
-            for (idx, item) in items.into_iter().enumerate() {
+            let started = std::time::Instant::now();
+            for (idx, (item_ep, item)) in items.into_iter().enumerate() {
                 let mut attempt = 0u32;
                 let mut ok = false;
                 loop {
@@ -588,12 +603,22 @@ impl CarrierManager {
                             ok = true;
                             break;
                         }
-                        PutOutcome::Retry => {
-                            attempt = attempt.saturating_add(1);
-                            if attempt >= TERMINAL_UPLOAD_ATTEMPTS || mgr.is_shutdown() {
+                        PutOutcome::AdmissionWait => {
+                            if started.elapsed() >= TERMINAL_UPLOAD_MAX_WAIT || mgr.is_shutdown() {
                                 break;
                             }
-                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, epoch, idx as u64, attempt - 1);
+                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, item_ep, idx as u64, attempt);
+                            sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                        PutOutcome::Retry => {
+                            attempt = attempt.saturating_add(1);
+                            if attempt >= TERMINAL_UPLOAD_ATTEMPTS
+                                || started.elapsed() >= TERMINAL_UPLOAD_MAX_WAIT
+                                || mgr.is_shutdown()
+                            {
+                                break;
+                            }
+                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, item_ep, idx as u64, attempt - 1);
                             sleep(Duration::from_millis(wait_ms)).await;
                         }
                     }
@@ -612,20 +637,30 @@ impl CarrierManager {
         queues.get(&(gid.to_vec(), epoch)).is_none_or(|e| e.queue.is_empty())
     }
 
-    /// Returns the smallest `seq` still queued in `held_queues` for `gid` on an epoch `<= current_epoch - 2`
-    /// (past `PAST_EPOCHS = 1`, so at-head peers can no longer open its old-epoch ciphertext).
+    /// Returns `(still_queued_min_seq, delayed_popped_min_seq)` for `gid` across all epochs `<= current_epoch - 2`
+    /// (past `PAST_EPOCHS = 1`), consuming any `delayed_min_seq` markers for those stale epochs so each fires once.
     /// Acquires only the `held_queues` leaf lock.
-    pub(crate) fn min_stale_held_seq(&self, gid: &[u8], current_epoch: u64) -> Option<u64> {
+    pub(crate) fn take_stale_held_seq(&self, gid: &[u8], current_epoch: u64) -> (Option<u64>, Option<u64>) {
         if current_epoch < 2 {
-            return None;
+            return (None, None);
         }
         let cutoff = current_epoch - 2;
-        let queues = self.held_queues.lock().unwrap();
-        queues
-            .iter()
-            .filter(|((g, ep), entry)| g.as_slice() == gid && *ep <= cutoff && !entry.queue.is_empty())
-            .flat_map(|(_, entry)| entry.queue.iter().map(|u| u.seq))
-            .min()
+        let mut queues = self.held_queues.lock().unwrap();
+        let mut still_queued: Option<u64> = None;
+        let mut delayed_popped: Option<u64> = None;
+        for ((g, ep), entry) in queues.iter_mut() {
+            if g.as_slice() != gid || *ep > cutoff {
+                continue;
+            }
+            if let Some(min_q) = entry.queue.iter().map(|u| u.seq).min() {
+                still_queued = Some(still_queued.map_or(min_q, |cur| cur.min(min_q)));
+            }
+            if let Some(d) = entry.delayed_min_seq.take() {
+                delayed_popped = Some(delayed_popped.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        queues.retain(|_, e| !e.queue.is_empty() || e.worker_id.is_some() || e.delayed_min_seq.is_some());
+        (still_queued, delayed_popped)
     }
 
     /// Serializes own `HeldInline` uploads strictly in FIFO order per `(gid, epoch)` (I1: FIFO order == MLS seal
@@ -666,7 +701,7 @@ impl CarrierManager {
                         && entry.worker_id == Some(self.worker_id)
                     {
                         entry.worker_id = None;
-                        if entry.queue.is_empty() {
+                        if entry.queue.is_empty() && entry.delayed_min_seq.is_none() {
                             queues.remove(&self.key);
                         }
                     }
@@ -674,6 +709,7 @@ impl CarrierManager {
             }
             let _guard = HeldWorkerGuard { mgr: mgr.clone(), key: key.clone(), worker_id };
             let mut attempt: u32 = 0;
+            let mut was_delayed = false;
             loop {
                 if mgr.is_shutdown() {
                     break;
@@ -688,7 +724,9 @@ impl CarrierManager {
                         None => {
                             if entry.worker_id == Some(worker_id) {
                                 entry.worker_id = None;
-                                queues.remove(&key);
+                                if entry.delayed_min_seq.is_none() {
+                                    queues.remove(&key);
+                                }
                             }
                             break;
                         }
@@ -705,18 +743,33 @@ impl CarrierManager {
                     .await
                 {
                     PutOutcome::Ok | PutOutcome::Permanent => {
+                        let slow_or_retried = was_delayed || now().saturating_sub(next.enqueued_at) >= 500;
                         let mut queues = mgr.held_queues.lock().unwrap();
                         if let Some(entry) = queues.get_mut(&key)
                             && entry.queue.front().is_some_and(|head| Arc::ptr_eq(head, &next))
                         {
                             entry.queue.pop_front();
+                            if slow_or_retried {
+                                entry.delayed_min_seq =
+                                    Some(entry.delayed_min_seq.map_or(next.seq, |cur| cur.min(next.seq)));
+                            }
                         }
                         attempt = 0;
+                        was_delayed = false;
+                    }
+                    PutOutcome::AdmissionWait => {
+                        if mgr.is_shutdown() {
+                            break;
+                        }
+                        was_delayed = true;
+                        let wait_ms = mgr.held_retry_wait_ms(&next.upload.carrier_urls, epoch, next.seq, attempt);
+                        sleep(Duration::from_millis(wait_ms)).await;
                     }
                     PutOutcome::Retry => {
                         if mgr.is_shutdown() {
                             break;
                         }
+                        was_delayed = true;
                         let wait_ms = mgr.held_retry_wait_ms(&next.upload.carrier_urls, epoch, next.seq, attempt);
                         attempt = attempt.saturating_add(1);
                         sleep(Duration::from_millis(wait_ms)).await;
@@ -784,7 +837,7 @@ impl CarrierManager {
             .filter_map(|u| self.try_acquire_attempt(u, now_ms).map(|guard| (u.clone(), guard)))
             .collect();
         if targets.is_empty() {
-            return PutOutcome::Retry;
+            return PutOutcome::AdmissionWait;
         }
         let mut set = JoinSet::new();
         for (url, attempt) in targets {
@@ -826,7 +879,7 @@ impl CarrierManager {
             match res {
                 Ok(PutOutcome::Ok) => any_ok = true,
                 Ok(PutOutcome::Permanent) => {}
-                Ok(PutOutcome::Retry) | Err(_) => all_permanent = false,
+                Ok(PutOutcome::AdmissionWait | PutOutcome::Retry) | Err(_) => all_permanent = false,
             }
         }
         if any_ok {

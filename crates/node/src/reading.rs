@@ -225,7 +225,16 @@ impl Inner {
                 if did_advance && st.group(gid)?.mls.active() {
                     st.reseal_tip(gid)?;
                     let epoch = st.group(gid)?.mls.epoch();
-                    if let Some(stale_seq) = self.carrier.min_stale_held_seq(gid, epoch) {
+                    let (stale_fifo, delayed_stale) = self.carrier.take_stale_held_seq(gid, epoch);
+                    let stale_unreceipted = match delayed_stale {
+                        Some(min_seq) => st.min_unreceipted_stale_seq_from(gid, min_seq, epoch)?,
+                        None => None,
+                    };
+                    let trigger_seq = match (stale_fifo, stale_unreceipted) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some(stale_seq) = trigger_seq {
                         let now_ms = st.tick();
                         st.start_refresh_rotation_from(gid, now_ms, Some(stale_seq))?;
                     }
@@ -455,18 +464,18 @@ impl Inner {
             }
         }
 
+        let me = st.me().to_vec();
         let g = st.groups.get_mut(gid).unwrap();
         // Rule 3: apply() NEVER sets g.summary_dirty.
         g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
-        g.rec.sync_epoch_budgets(current);
+        g.sync_epoch_budgets(&me);
         g.tip_dirty = true;
         if g.refresh_active && g.refresh_next_at.is_none() {
             g.refresh_next_at = Some(now);
         }
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
-        let me = st.me().to_vec();
         st.group_mut(gid)?.note_seen(&me, &by.key.0, now);
 
         let g = st.group_mut(gid)?;
