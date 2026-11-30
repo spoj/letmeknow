@@ -2199,34 +2199,42 @@ fn listen_keeps_session_lock_held_across_empty_session_removal() {
         let world = world("lock-held-exit").await;
         let mut alice = world.start("alice").await;
         let dir = session_dir(&alice.home, "alice").unwrap();
-        let probe = std::fs::OpenOptions::new().write(true).open(dir.join("session.lock")).unwrap();
-        assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        #[cfg(unix)]
+        let (stop_monitor, monitor) = {
+            let probe = std::fs::OpenOptions::new().write(true).open(dir.join("session.lock")).unwrap();
+            assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
 
-        // Monitor in a background OS thread during shutdown: at no instant may `probe.try_lock()`
-        // succeed while `dir` still exists on disk.
-        let stop_monitor = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = stop_monitor.clone();
-        let dir_clone = dir.clone();
-        let monitor = std::thread::spawn(move || {
-            let mut saw_unlocked_while_existing = false;
-            while !stop_flag.load(Ordering::Relaxed) {
-                if probe.try_lock().is_ok() {
-                    let exists = dir_clone.exists();
-                    let _ = probe.unlock();
-                    if exists {
-                        saw_unlocked_while_existing = true;
-                        break;
+            // Monitor in a background OS thread during shutdown: at no instant may `probe.try_lock()`
+            // succeed while `dir` still exists on disk. (On Windows, open handles inside `dir` block
+            // `remove_dir_all`, so `remove_empty_session` drops `session.lock` right before removal.)
+            let stop_monitor = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop_monitor.clone();
+            let dir_clone = dir.clone();
+            let monitor = std::thread::spawn(move || {
+                let mut saw_unlocked_while_existing = false;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if probe.try_lock().is_ok() {
+                        let exists = dir_clone.exists();
+                        let _ = probe.unlock();
+                        if exists {
+                            saw_unlocked_while_existing = true;
+                            break;
+                        }
                     }
+                    std::thread::yield_now();
                 }
-                std::thread::yield_now();
-            }
-            saw_unlocked_while_existing
-        });
+                saw_unlocked_while_existing
+            });
+            (stop_monitor, monitor)
+        };
 
         alice.stop().await;
-        stop_monitor.store(true, Ordering::Relaxed);
-        let raced = monitor.join().unwrap();
-        assert!(!raced, "session.lock was released before remove_dir_all completed");
+        #[cfg(unix)]
+        {
+            stop_monitor.store(true, Ordering::Relaxed);
+            let raced = monitor.join().unwrap();
+            assert!(!raced, "session.lock was released before remove_dir_all completed");
+        }
         assert!(!dir.exists(), "empty session directory should be removed on clean exit");
 
         // Ignoring ErrorKind::NotFound if the directory was already removed externally.
