@@ -729,4 +729,78 @@ mod tests {
         heard(t, t, t);
         alice.shutdown().await.unwrap();
     }
+
+    /// Path B Gate 7 (B7): Subgroup `local_exit` MUST propagate `send_with_mode(..., UploadMode::Terminal)` errors
+    /// instead of forgetting the subgroup without emitting `Control::Leave`, and succeed cleanly on retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn path_b_gate7_terminal_leave_does_not_forget_on_send_error() {
+        use crate::held::Bucket;
+        use crate::{INVITE_VALID, Node, SendError};
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::group::{Settings, Subgroup};
+
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+        let parent_gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&parent_gid.0).await.unwrap();
+        bob.caught_up(&parent_gid.0).await.unwrap();
+
+        let mut members = vec![alice.key(), bob.key()];
+        members.sort();
+        let sub_settings = Settings {
+            carrier: None,
+            subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
+            ..net.settings()
+        };
+        let sub_gid = alice.create(sub_settings).unwrap();
+        let sub_inv = tokio::time::timeout(Duration::from_secs(5), alice.invite(&sub_gid.0, INVITE_VALID, None))
+            .await
+            .expect("subgroup invite")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), bob.join(&sub_inv, None))
+            .await
+            .expect("bob subgroup join")
+            .unwrap();
+        alice.caught_up(&sub_gid.0).await.unwrap();
+        bob.caught_up(&sub_gid.0).await.unwrap();
+
+        // Remove parent group directly via `forget()` (without triggering `gone()`/`Work::Duties`) so we can drive
+        // `alice.inner.pass(&sub_gid)` deterministically while keeping `send_out` and carrier alive!
+        {
+            let mut st = alice.inner.lock();
+            alice.inner.forget(&mut st, &parent_gid.0).unwrap();
+            let g = st.group_mut(&sub_gid.0).unwrap();
+            while g.sending.take(0, 1.0, u64::MAX) {}
+        }
+
+        // Attempt 1: sending bucket exhausted -> `send_with_mode` fails with `SendError::Rate`, subgroup NOT forgotten!
+        let err = alice.inner.pass(&sub_gid.0).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Rate)), "expected SendError::Rate, got {err:#}");
+        assert!(alice.groups().contains(&sub_gid), "subgroup must NOT be forgotten when terminal Leave send fails");
+
+        // Attempt 2: refill sending bucket -> `pass` emits terminal `Control::Leave`, forgets subgroup, and Bob sees it!
+        {
+            let mut st = alice.inner.lock();
+            st.group_mut(&sub_gid.0).unwrap().sending = Bucket::default();
+        }
+        alice.inner.pass(&sub_gid.0).await.unwrap();
+        assert!(!alice.groups().contains(&sub_gid), "subgroup must be forgotten once terminal Leave succeeds");
+
+        // Bob either still has Alice marked left or already processed Alice's terminal Leave and removed Alice!
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !bob.left(&sub_gid.0, &alice.key().0).unwrap_or(false)
+                && bob.members(&sub_gid.0).unwrap().iter().any(|m| m.key == alice.key())
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Bob must receive Alice's terminal Control::Leave after retry");
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
 }
