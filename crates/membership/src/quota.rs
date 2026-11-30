@@ -74,6 +74,8 @@ pub struct Quota {
     spent: HashMap<Source, u64>,
     /// The /64s each /48 tracks in `spent`.
     nets: HashMap<u64, u64>,
+    /// Bounded shared overflow bucket for sources arriving after `spent` reaches `sources` capacity.
+    overflow: u64,
 }
 
 impl fmt::Debug for Quota {
@@ -85,6 +87,7 @@ impl fmt::Debug for Quota {
             .field("window", &self.window)
             .field("tracked_sources", &self.spent.len())
             .field("tracked_nets", &self.nets.len())
+            .field("overflow", &self.overflow)
             .finish()
     }
 }
@@ -104,6 +107,7 @@ impl Quota {
             window: 0,
             spent: HashMap::new(),
             nets: HashMap::new(),
+            overflow: 0,
         }
     }
 
@@ -159,18 +163,27 @@ impl Quota {
                 return false;
             }
         }
-        self.spent.len().saturating_add(needed) <= self.sources
+        if self.spent.len().saturating_add(needed) > self.sources {
+            return self
+                .overflow
+                .checked_add(amount)
+                .is_some_and(|total| total <= self.limit.saturating_mul(WIDE));
+        }
+        true
     }
 
-    /// Charges `amount` to `keys` at timestamp `at` (ms), skipping untracked keys when at capacity.
+    /// Charges `amount` to `keys` at timestamp `at` (ms), charging any source that cannot fit into
+    /// `spent` to the shared overflow bucket once per call while keeping `spent.len() <= sources`.
     pub fn charge(&mut self, at: u64, keys: &[(Source, u64)], amount: u64) {
         self.roll(at);
+        let mut overflowed = false;
         for (key, _) in keys {
             if !self.tracks(key) {
                 continue;
             }
             let present = self.spent.contains_key(key);
             if !present && self.spent.len() >= self.sources {
+                overflowed = true;
                 continue;
             }
             if !present && let Some(net) = key.net48() {
@@ -178,6 +191,9 @@ impl Quota {
             }
             let entry = self.spent.entry(*key).or_default();
             *entry = entry.saturating_add(amount);
+        }
+        if overflowed {
+            self.overflow = self.overflow.saturating_add(amount);
         }
     }
 
@@ -197,6 +213,7 @@ impl Quota {
             self.spent.shrink_to(1024);
             self.nets.clear();
             self.nets.shrink_to(256);
+            self.overflow = 0;
         }
     }
 
@@ -208,6 +225,11 @@ impl Quota {
     #[cfg(test)]
     pub(crate) fn nets(&self) -> &HashMap<u64, u64> {
         &self.nets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow(&self) -> u64 {
+        self.overflow
     }
 }
 
@@ -463,17 +485,39 @@ mod tests {
     const MINUTE: u64 = 60_000;
 
     #[test]
-    fn a_quota_refuses_new_keys_past_its_capacity() {
+    fn a_quota_routes_new_keys_past_capacity_through_bounded_overflow() {
         let mut quota = Quota::new(MINUTE, 2, 100);
         let v4 = |key: usize| Source::V4(Ipv4Addr::from(key as u32));
         for key in 0..100 {
             quota.charge(0, &[(v4(key), 1)], 1);
         }
-        quota.charge(0, &[(v4(100), 1)], 1);
+        assert_eq!(quota.spent.len(), 100);
+        assert_eq!(quota.overflow(), 0);
+
+        // New sources past `sources` succeed via the shared overflow bucket up to `limit * WIDE`
+        // without ever growing `spent` past `sources`.
+        let cap = 2 * WIDE;
+        for step in 0..cap {
+            let fresh = [(v4(100 + step as usize), 1)];
+            assert!(
+                quota.take(0, &fresh, 1),
+                "overflow step {step}/{cap} should succeed"
+            );
+            assert_eq!(quota.spent.len(), 100);
+        }
+        assert_eq!(quota.overflow(), cap);
+
+        // Once overflow is full, new sources are refused while already-tracked sources still fit.
+        assert!(!quota.fits(0, &[(v4(10_000), 1)], 1));
+        assert!(!quota.take(0, &[(v4(10_000), 1)], 1));
         assert_eq!(quota.spent.len(), 100);
         assert!(quota.fits(0, &[(v4(0), 1)], 1));
-        assert!(!quota.fits(0, &[(v4(100), 1)], 1));
-        assert!(quota.fits(MINUTE, &[(v4(100), 1)], 1));
+
+        // Rolling to the next window clears `spent` and resets `overflow` to 0.
+        assert!(quota.fits(MINUTE, &[(v4(10_000), 1)], 1));
+        assert_eq!(quota.overflow(), 0);
+        assert!(quota.take(MINUTE, &[(v4(10_000), 1)], 1));
+        assert_eq!(quota.spent.len(), 1);
     }
 
     /// A request whose time is from the window before (taken before it waited for the database) must not reset the
@@ -737,27 +781,37 @@ mod tests {
 
     #[test]
     fn ipv6_at_sources_minus_one_never_exceeds_capacity() {
-        // Fill spent to `sources - 1` (2 of 3) with IPv4 keys, then try a brand-new IPv6
-        // address whose [Net64, Net48] pair would require 2 new entries.
+        // Fill spent to `sources - 1` (2 of 3) with IPv4 keys, then admit a brand-new IPv6
+        // address whose [Net64, Net48] pair requires 2 new entries: it must succeed via the
+        // shared overflow bucket without ever pushing `spent.len()` past `sources`.
         let mut quota = Quota::new(MINUTE, 10, 3);
         quota.charge(0, &[(Source::V4(Ipv4Addr::new(192, 0, 2, 1)), 1)], 1);
         quota.charge(0, &[(Source::V4(Ipv4Addr::new(192, 0, 2, 2)), 1)], 1);
         assert_eq!(quota.spent.len(), 2);
 
         let v6_a = sources("2001:db8:1:1::1".parse().unwrap());
-        assert!(
-            !quota.fits(0, &v6_a, 1),
-            "fits must reject IPv6 pair requiring 2 new keys when only 1 slot remains"
-        );
-        assert!(!quota.take(0, &v6_a, 1));
-        assert_eq!(quota.spent.len(), 2);
-
-        // Even an unconditional charge must never push `spent.len()` past `sources`.
-        quota.charge(0, &v6_a, 1);
+        assert!(quota.fits(0, &v6_a, 1));
+        assert!(quota.take(0, &v6_a, 1));
         assert_eq!(quota.spent.len(), 3);
+        assert_eq!(quota.overflow(), 1);
 
-        // Conversely, when the /48 is ALREADY tracked at `sources - 1`, a second /64 in that /48
-        // only needs 1 new entry and must succeed without exceeding `sources`.
+        // Another IPv6 address charges overflow ONCE per call (not twice for Net64 + Net48)
+        // and never exceeds `sources`.
+        let v6_other = sources("2001:db8:2:1::1".parse().unwrap());
+        assert!(quota.take(0, &v6_other, 5));
+        assert_eq!(quota.spent.len(), 3);
+        assert_eq!(quota.overflow(), 6);
+
+        // Unconditional charge past capacity also caps `spent.len()` at `sources`.
+        quota.charge(0, &v6_other, 10 * WIDE);
+        assert_eq!(quota.spent.len(), 3);
+        assert!(!quota.fits(0, &v6_other, 1));
+        assert!(quota.fits(MINUTE, &v6_other, 1));
+        assert_eq!(quota.overflow(), 0);
+
+        // When the /48 is ALREADY tracked at `sources - 1`, a second /64 in that /48 fits
+        // directly in `spent` without touching overflow, and a third /64 uses overflow while
+        // still enforcing the tracked /48's own cap.
         let mut quota2 = Quota::new(MINUTE, 10, 3);
         assert!(quota2.take(0, &v6_a, 1));
         assert_eq!(quota2.spent.len(), 2);
@@ -765,9 +819,10 @@ mod tests {
         assert!(quota2.fits(0, &v6_b, 1));
         assert!(quota2.take(0, &v6_b, 1));
         assert_eq!(quota2.spent.len(), 3);
+        assert_eq!(quota2.overflow(), 0);
         let v6_c = sources("2001:db8:1:3::1".parse().unwrap());
-        assert!(!quota2.fits(0, &v6_c, 1));
-        quota2.charge(0, &v6_c, 1);
+        assert!(quota2.take(0, &v6_c, 1));
         assert_eq!(quota2.spent.len(), 3);
+        assert_eq!(quota2.overflow(), 1);
     }
 }

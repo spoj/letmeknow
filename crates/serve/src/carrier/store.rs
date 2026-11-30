@@ -624,8 +624,9 @@ impl MailboxStore {
 
     /// Inserts `(tag, sha256, wire)` idempotently with freelist-aware disk guard and
     /// fair-share-prioritized eviction. `allow_new_tag` is invoked ONLY when `tag` has no
-    /// existing `tag_meta` row and BEFORE any eviction runs so rate-limited callers cannot
-    /// trigger evictions.
+    /// existing `tag_meta` row, AFTER hard capacity / OS disk-floor checks, and BEFORE any
+    /// eviction runs so rate-limited callers cannot trigger evictions and `StorageFull` never
+    /// consumes new-tag quota.
     pub fn put(
         &self,
         tag: &[u8; 32],
@@ -686,7 +687,12 @@ impl MailboxStore {
         let fs_info = if let Some(dir) = &self.dir {
             let (free, total) = measure_fs_for(dir, self.config.space_probe.as_ref())?;
             let (soft, hard) = floors(self.config.sf_min_free, total);
-            Some((free, soft, hard))
+            // Hard floor: refuse immediately with 507 BEFORE consuming `allow_new_tag`
+            // or wiping carrier.db.
+            if free.saturating_sub(incoming) < hard {
+                return Err(PutError::StorageFull);
+            }
+            Some((free, soft))
         } else {
             None
         };
@@ -720,7 +726,7 @@ impl MailboxStore {
 
         // Freelist-aware OS free-space guard inside the write transaction (Opus #7).
         let mut need_soft = 0u64;
-        if let Some((fs_free, soft_floor, hard_floor)) = fs_info {
+        if let Some((fs_free, soft_floor)) = fs_info {
             let (freelist_count, page_size): (i64, i64) = tx.query_row(
                 "SELECT (SELECT freelist_count FROM pragma_freelist_count),
                         (SELECT page_size FROM pragma_page_size)",
@@ -730,11 +736,6 @@ impl MailboxStore {
             let freelist_bytes =
                 (freelist_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
             let effective_free = fs_free.saturating_add(freelist_bytes);
-
-            // Hard floor: refuse immediately with 507 WITHOUT wiping carrier.db.
-            if fs_free.saturating_sub(incoming) < hard_floor {
-                return Err(PutError::StorageFull);
-            }
 
             // Soft floor: account for reclaimable freelist before evicting live items.
             if fs_free.saturating_sub(incoming) < soft_floor && freelist_bytes > 0 {

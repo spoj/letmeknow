@@ -547,9 +547,17 @@ async fn an_idle_connection_is_kept_after_a_membership_answer_drained() {
     ))
     .unwrap()
     .replace("Connection: close\r\n", "");
+    let ping = b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
     tls.write_all(heads.as_bytes()).await.unwrap();
     assert!(response(&mut tls).await.starts_with("HTTP/1.1 200"));
-    tokio::time::sleep(Duration::from_secs(32)).await;
+    // Stay within the 20 s HTTP/1.1 HEADERS idle timeout using `/ping` (which uses `full_body`
+    // and never touches `h1_deadline`) while crossing the 30 s `DRAIN` horizon of the first answer.
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        tls.write_all(ping).await.unwrap();
+        assert!(response(&mut tls).await.starts_with("HTTP/1.1 200"));
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
     tls.write_all(heads.as_bytes()).await.unwrap();
     assert!(response(&mut tls).await.starts_with("HTTP/1.1 200"));
     server.abort();

@@ -785,7 +785,7 @@ async fn h2_zero_window_full_body_health_and_404_timeout_and_fire_idle_timeout()
 /// IPv4-mapped IPv6 addresses share their IPv4 cap.
 #[test]
 fn ipv6_same_64_shares_connection_cap_and_48_scales_16x() {
-    let limiter = IpConnLimiter::new(2);
+    let limiter = IpConnLimiter::new(2, 256);
 
     // Two distinct /128s in the same /64 share one cap of 2.
     let g1 = limiter
@@ -838,6 +838,51 @@ fn ipv6_same_64_shares_connection_cap_and_48_scales_16x() {
 
     drop((g1, g2, wide, other_48, v4_1, v4_2));
     assert_eq!(limiter.tracked_sources(), 0);
+}
+
+/// H1: A single IPv6 `/48` is capped at `max_total / 8` (128 on deployed `max_total = 1024`,
+/// not `32 * 16 = 512`), while at `max_total = 4096` it still reaches `512 = 32 * 16`.
+#[test]
+fn ipv6_48_connection_cap_is_bounded_by_one_eighth_of_max_total() {
+    let deployed = IpConnLimiter::new(32, 1_024);
+    let mut guards = Vec::new();
+    for subnet in 0u16..4 {
+        for host in 1u16..=32 {
+            let ip: std::net::IpAddr = format!("2001:db8:1:{subnet:x}::{host}").parse().unwrap();
+            guards.push(deployed.try_acquire(ip).expect("within 1024 / 8 = 128 cap"));
+        }
+    }
+    assert_eq!(guards.len(), 128);
+    assert!(
+        deployed
+            .try_acquire("2001:db8:1:4::1".parse().unwrap())
+            .is_none(),
+        "129th connection in same /48 must be refused when max_total = 1024"
+    );
+    let other_48 = deployed
+        .try_acquire("2001:db8:2:0::1".parse().unwrap())
+        .expect("different /48 must still acquire");
+    drop((guards, other_48));
+    assert_eq!(deployed.tracked_sources(), 0);
+
+    // At default max_total = 4096, max_total / 8 == 512 == 32 * 16.
+    let default_cap = IpConnLimiter::new(32, 4_096);
+    let mut wide = Vec::new();
+    for subnet in 0u16..16 {
+        for host in 1u16..=32 {
+            let ip: std::net::IpAddr = format!("2001:db8:a:{subnet:x}::{host}").parse().unwrap();
+            wide.push(default_cap.try_acquire(ip).expect("within 512 cap"));
+        }
+    }
+    assert_eq!(wide.len(), 512);
+    assert!(
+        default_cap
+            .try_acquire("2001:db8:a:10::1".parse().unwrap())
+            .is_none(),
+        "513th connection in same /48 must be refused"
+    );
+    drop(wide);
+    assert_eq!(default_cap.tracked_sources(), 0);
 }
 
 /// F29 + F45(d): `/sf/1/pull` encodes in a single buffer, refuses with `503` BEFORE reading large
@@ -1040,6 +1085,214 @@ async fn pull_503_refuses_without_uncharged_sqlite_read_amplification() {
     let throttled = client
         .post(format!("{base}/sf/1/pull"))
         .body(big_pull_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+
+    server.abort();
+}
+
+fn client_tls_h1(cert: &CertificateDer<'static>) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls
+}
+
+/// M1 (server watch): Stalled `/sf/1/watch` bodies never occupy a `watch_gate` slot, burn watch
+/// rate quota up front, and abort with `408` after `SF_WATCH_BODY_TIMEOUT` (2 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_watch_body_never_occupies_watch_gate_and_burns_rate_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (config, cert) = configure_with(
+        &state,
+        CarrierPolicy {
+            watches_per_source: 1,
+            watches_total: 1,
+            watches_per_minute: 3,
+            ..CarrierPolicy::default()
+        },
+    );
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let h1_connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h1(&cert)));
+
+    // Open 2 stalled `/sf/1/watch` requests (headers sent with Content-Length > 0, no body bytes).
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+        let mut tls = h1_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(
+            b"POST /sf/1/watch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        stalled.push(tls);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // While both stalled watches are in flight, a real watch MUST still get the single
+    // `watches_total = 1` / `watches_per_source = 1` slot (200 OK).
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{https}/sf/1/watch");
+    let watch_bytes = serde_json::to_vec(&WatchRequest {
+        tags: vec![WatchTag {
+            tag: hex::encode([0x55u8; 32]),
+            after: 0,
+        }],
+        timeout_ms: 0,
+    })
+    .unwrap();
+    let ok_resp = client.post(&url).body(watch_bytes.clone()).send().await.unwrap();
+    assert_eq!(
+        ok_resp.status(),
+        200,
+        "stalled watch bodies must not occupy watch_gate slots"
+    );
+
+    // Quota was 3/min (2 stalled + 1 valid = 3 spent): the 4th watch MUST hit 429 immediately.
+    let throttled = client.post(&url).body(watch_bytes).send().await.unwrap();
+    assert_eq!(
+        throttled.status(),
+        429,
+        "stalled watch bodies must burn watch rate quota up front"
+    );
+
+    // Both stalled connections must time out with 408 well within 5 s (2 s watch body deadline).
+    for mut tls in stalled {
+        let mut buf = Vec::new();
+        let _ = timeout(Duration::from_secs(5), tls.read_to_end(&mut buf))
+            .await
+            .expect("stalled watch body did not time out within 5 s");
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 408"),
+            "expected 408 on stalled watch body, got: {resp}"
+        );
+    }
+
+    server.abort();
+}
+
+/// M1 (server PUT): A slow-trickle `/sf/1/put` body aborts well before 120 s with `408` and still
+/// burns PUT quota, while a normal upload succeeds cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_trickle_put_body_aborts_quickly_with_408_and_charges_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (config, cert) = configure_with(
+        &state,
+        CarrierPolicy {
+            puts_per_minute: 2,
+            ..CarrierPolicy::default()
+        },
+    );
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let keys = CarrierKeys::from_ikm(&[0x91; 32]);
+    let wire = seal_v1(
+        &keys.tag,
+        &keys.outer_aead_key,
+        &keys.nonce_key,
+        SF_KIND_HELD_INLINE,
+        &vec![0xab; 512 << 10],
+    )
+    .unwrap();
+    assert_eq!(wire.len(), SF_BUCKETS[4]); // 1 MiB bucket
+    let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
+
+    let h1_connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h1(&cert)));
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let tls = h1_connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut reader, mut writer) = tokio::io::split(tls);
+
+    let headers = format!(
+        "POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        hex::encode(keys.tag),
+        hex::encode(keys.write_pk),
+        hex::encode(sig),
+        wire.len(),
+    );
+    let started = std::time::Instant::now();
+    writer.write_all(headers.as_bytes()).await.unwrap();
+
+    // Trickle 1 byte every 250 ms (4 B/s << 64 KiB/s) while reading for the server's 408 response.
+    let trickle = tokio::spawn(async move {
+        for _ in 0..40 {
+            if writer.write_all(&[0u8]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+
+    let mut resp_buf = Vec::new();
+    let _ = timeout(Duration::from_secs(12), reader.read_to_end(&mut resp_buf))
+        .await
+        .expect("slow-trickle PUT was not aborted quickly (expected ~5 s, well before 120 s)");
+    let elapsed = started.elapsed();
+    trickle.abort();
+
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 408"),
+        "expected 408 on slow-trickle PUT, got: {resp_str}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "slow-trickle PUT took too long to abort: {elapsed:?}"
+    );
+
+    // A normal upload passes cleanly (2nd of 2 puts_per_minute).
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
+    let put_url = format!("https://localhost:{https}/sf/1/put");
+    let ok_resp = client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(keys.tag))
+        .header(HEADER_PK, hex::encode(keys.write_pk))
+        .header(HEADER_SIG, hex::encode(sig))
+        .body(wire.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+
+    // 3rd PUT hits 429 because the 408 slow-trickle PUT was still charged unconditionally.
+    let throttled = client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(keys.tag))
+        .header(HEADER_PK, hex::encode(keys.write_pk))
+        .header(HEADER_SIG, hex::encode(sig))
+        .body(wire)
         .send()
         .await
         .unwrap();
