@@ -26,8 +26,9 @@ pub(crate) const NOT_FOLLOWED: &str = "this session does not follow that log";
 /// Membership-service log-lapse grace period (120 s).
 pub(crate) const LAPSE_WAIT: u64 = 120_000;
 
-/// How long a send waits for the service: chat works while it is down.
-const SEND_WAIT: Duration = Duration::from_secs(5);
+/// Outer safety bound for `refresh` `/heads` checks (strictly above `PROXIED_TIMEOUT = 15 s` so Tor circuits
+/// honor the transport's own `p1_timeout` instead of being cut off prematurely).
+const SEND_WAIT: Duration = Duration::from_secs(30);
 /// How long an in-memory service verification of a group's current log stays reusable for ordinary sends.
 pub(crate) const REFRESH_TTL: Duration = Duration::from_secs(5 * 60);
 

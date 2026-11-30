@@ -37,6 +37,16 @@ use crate::{G, Inner, Node, Rec, Rule, State, get, now, put};
 const JOIN_WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Default retention of a joiner's `PendingJoin` record when the link carries no explicit expiry (24 hours).
 const JOIN_PENDING_TTL_MS: u64 = 24 * 3600 * 1000;
+/// Short grace period after `rule.expires` during which the inviter keeps `invite_sk` subscribed so late-arriving
+/// joiners receive an immediate inviter-authenticated `unknown, used or expired` refusal instead of timing out,
+/// after which `sweep_expired_invite_sks()` scrubs `node/invite_sk/*` at runtime.
+const INVITE_SK_REFUSAL_GRACE_MS: u64 = 60_000;
+/// Maximum inbound join requests handled per minute per `(gid, invite_hash)`.
+const MAX_JOIN_REQUESTS_PER_MIN: usize = 20;
+/// Maximum outbound `Answer::Refused` PUTs per minute per `(gid, invite_hash)`.
+const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
+/// Bounded in-process retry schedule when `admit_sf_join` hits a transient error (ms).
+const ADMIT_TRANSIENT_RETRY_MS: [u64; 3] = [2_000, 5_000, 10_000];
 
 /// The answer to a secret no rule admits by: whether it is unknown, used or expired is not told.
 const UNKNOWN: &str = "unknown, used or expired invite";
@@ -145,6 +155,33 @@ impl Node {
     /// Persists `(invite_sk, invite_pk)` locally in `node/invite_sk/<gid>/<hash>` and starts watching `join_req_tag`.
     /// When `to` is `None`, records `Control::Invite { hash, expires }` in the group (without `invite_sk`).
     pub async fn invite(&self, gid: &[u8], valid: u64, to: Option<&[u8]>) -> Result<Invite> {
+        // Resolve `Directory.carriers` before snapshotting `SavedInviteSk.carrier_urls` so fresh split-host
+        // `Carrier::Directory` inviters watch and advertise the real external carriers instead of a 404 fallback.
+        let dir_target = {
+            let mut st = self.inner.lock();
+            st.quiet = true;
+            let g = st.group(gid)?;
+            let settings = g.mls.settings();
+            let effective_carrier = match settings.carrier {
+                Some(c) => Some(c),
+                None => settings
+                    .subgroup
+                    .and_then(|sub| st.groups.get(&sub.parent.0))
+                    .and_then(|parent| parent.mls.settings().carrier),
+            };
+            if matches!(effective_carrier, Some(Carrier::Directory) | None)
+                && let Service::Serve { domain, key, .. } = settings.membership
+                && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
+            {
+                Some((domain, key_arr))
+            } else {
+                None
+            }
+        };
+        if let Some((domain, key_arr)) = dir_target {
+            let _ = self.inner.resolve_directory_urls(&domain, &key_arr).await;
+        }
+
         let secret: [u8; 16] = lmk_core::random();
         let by = self.key();
         let expires = corrected() + valid;
@@ -175,7 +212,7 @@ impl Node {
                 sk: *invite_sk,
                 pk: invite_pk,
                 carrier_urls: active_urls.clone(),
-                expires,
+                expires: expires.saturating_add(INVITE_SK_REFUSAL_GRACE_MS),
             };
             put(&st.provider, &invite_sk_key(gid, &hash_arr), &sk_rec)?;
             st.invite_sks.insert((gid.to_vec(), hash_arr), sk_rec);
@@ -260,6 +297,7 @@ impl State {
 
     /// Deletes a `PendingJoin`, deletes its unused `KeyPackage` from OpenMLS storage, and scrubs SQLite.
     pub(crate) fn cancel_pending_join(&mut self, secret_hash: &[u8; 32]) -> Result<()> {
+        self.joining_retry.remove(secret_hash);
         if let Some(pending) = self.pending_joins.remove(secret_hash) {
             let _ = delete_key_package(&self.provider, &pending.key_package.0);
             self.provider.delete(&joining_key(secret_hash))?;
@@ -269,8 +307,43 @@ impl State {
         Ok(())
     }
 
+    /// Sweeps expired `node/joining/*` records at runtime and scrubs their `KeyPackage`s.
+    pub(crate) fn sweep_expired_joins(&mut self) -> Result<()> {
+        let now_corrected = corrected();
+        let expired: Vec<[u8; 32]> = self
+            .pending_joins
+            .iter()
+            .filter(|(_, p)| now_corrected >= p.expires)
+            .map(|(h, _)| *h)
+            .collect();
+        for hash in expired {
+            self.cancel_pending_join(&hash)?;
+        }
+        Ok(())
+    }
+
+    /// Sweeps expired inviter-only `node/invite_sk/*` records at runtime.
+    pub(crate) fn sweep_expired_invite_sks(&mut self) -> Result<()> {
+        let now_corrected = corrected();
+        let expired: Vec<(Vec<u8>, [u8; 32])> = self
+            .invite_sks
+            .iter()
+            .filter(|(_, sk)| now_corrected >= sk.expires)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !expired.is_empty() {
+            for (gid, hash) in expired {
+                self.invite_sks.remove(&(gid.clone(), hash));
+                self.provider.delete(&invite_sk_key(&gid, &hash))?;
+            }
+            self.scrub = true;
+            self.carrier_out.push(CarrierOp::SyncSubscriptions);
+        }
+        Ok(())
+    }
+
     /// Re-enqueues `UploadJoinRequest` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs
-    /// expired ones.
+    /// expired ones. Logs and continues per entry so one invalid record never starves subsequent joins.
     pub(crate) fn resume_pending_joins(&mut self) -> Result<()> {
         let now_corrected = corrected();
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
@@ -278,6 +351,7 @@ impl State {
             let pending = self.pending_joins[&secret_hash].clone();
             if self.groups.contains_key(pending.group.as_slice()) {
                 self.pending_joins.remove(&secret_hash);
+                self.joining_retry.remove(&secret_hash);
                 self.provider.delete(&joining_key(&secret_hash))?;
                 self.scrub = true;
                 continue;
@@ -286,38 +360,18 @@ impl State {
                 self.cancel_pending_join(&secret_hash)?;
                 continue;
             }
-            self.enqueue_join_request(secret_hash, &pending)?;
+            if let Err(err) = self.enqueue_join_request(secret_hash, &pending) {
+                tracing::warn!("skipping invalid persisted pending join: {err:#}");
+            }
         }
         Ok(())
     }
 
     /// Seals and enqueues `SfJoinRequest` for a persisted `PendingJoin`.
-    pub(crate) fn enqueue_join_request(&mut self, _secret_hash: [u8; 32], pending: &PendingJoin) -> Result<()> {
-        let invited = Invited::new(Bytes(pending.by.to_vec()), pending.joined, &pending.secret);
-        let hash_arr: [u8; 32] = invited.hash(&pending.group).0.as_slice().try_into()?;
-        let req_ch = sf::join_req_keys(&pending.group, &hash_arr);
-        let join = Join {
-            group: Bytes(pending.group.to_vec()),
-            by: Bytes(pending.by.to_vec()),
-            joined: pending.joined,
-            secret: Bytes(pending.secret.to_vec()),
-            key_package: pending.key_package.clone(),
-            leave: pending.leave.clone(),
-        };
-        let inner = serde_json::to_vec(&join)?;
-        let wire = sf::seal_v2_with_key(
-            &req_ch.tag,
-            &pending.invite_pk,
-            &pending.joiner_eph_sk,
-            sf::SF_KIND_JOIN_REQUEST,
-            &inner,
-        )?;
-        self.carrier_out.push(CarrierOp::UploadJoinRequest {
-            tag: req_ch.tag,
-            write_sk: req_ch.write_sk,
-            wire,
-            carrier_urls: pending.carrier_urls.clone(),
-        });
+    pub(crate) fn enqueue_join_request(&mut self, secret_hash: [u8; 32], pending: &PendingJoin) -> Result<()> {
+        let op = seal_join_request(secret_hash, pending)?;
+        self.joining_retry.entry(secret_hash).or_default().in_flight = true;
+        self.carrier_out.push(op);
         Ok(())
     }
 
@@ -338,6 +392,7 @@ impl State {
             .any(|a| a.epoch == ending + 1 && a.key_package_ref == pending.key_package_ref);
         if !matches_add {
             self.provider.delete(&key)?;
+            self.admitting_retry.remove(&(gid.to_vec(), ending));
             self.scrub = true;
             return Ok(());
         }
@@ -359,6 +414,7 @@ impl State {
             sf::SF_KIND_JOIN_RESPONSE,
             &inner,
         )?;
+        self.admitting_retry.entry((gid.to_vec(), pending.epoch)).or_default().in_flight = true;
         self.carrier_out.push(CarrierOp::UploadJoinResponse {
             gid: gid.to_vec(),
             admitting_epoch: Some(pending.epoch),
@@ -371,7 +427,8 @@ impl State {
     }
 
     /// Scans `node/admitting/*` on startup `resume()`: re-enqueues `UploadJoinResponse` for any `committed == true`
-    /// record whose HTTP upload was interrupted by a crash, and scrubs expired records.
+    /// record whose HTTP upload was interrupted by a crash, and scrubs expired records only once no commit is posted
+    /// and the group has moved past `pending.epoch`.
     pub(crate) fn resume_committed_admissions(&mut self) -> Result<()> {
         let now_corrected = corrected();
         let rows = self.provider.list_prefix(b"node/admitting/")?;
@@ -379,14 +436,6 @@ impl State {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else {
                 continue;
             };
-            if now_corrected >= pending.expires {
-                self.provider.delete(&key)?;
-                self.scrub = true;
-                continue;
-            }
-            if !pending.committed {
-                continue;
-            }
             // Key format: `node/admitting/<gid>/<epoch_be(8)>`
             let Some(rest) = key.strip_prefix(b"node/admitting/") else { continue };
             if rest.len() < 10 {
@@ -397,12 +446,144 @@ impl State {
                 continue;
             }
             let gid = rest[..sep].to_vec();
+            let still_in_flight = self
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.mls.posted().is_some() || g.mls.epoch() <= pending.epoch);
+            if now_corrected >= pending.expires {
+                if !still_in_flight {
+                    self.provider.delete(&key)?;
+                    self.admitting_retry.remove(&(gid, pending.epoch));
+                    self.scrub = true;
+                }
+                continue;
+            }
+            if !pending.committed {
+                continue;
+            }
             let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
                 self.provider.delete(&key)?;
+                self.admitting_retry.remove(&(gid, pending.epoch));
                 self.scrub = true;
                 continue;
             };
             self.enqueue_committed_admission(&gid, &pending, &admitted)?;
+        }
+        Ok(())
+    }
+
+    /// Drives bounded in-process retries for committed `node/admitting/*` and unexpired `pending_joins` from `poll()`.
+    pub(crate) fn poll_admission_outbox(&mut self, now_ms: u64) -> Result<()> {
+        let now_corrected = corrected();
+        let due_admissions: Vec<(Vec<u8>, u64)> = self
+            .admitting_retry
+            .iter()
+            .filter(|(_, r)| !r.in_flight && now_ms >= r.next_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (gid, epoch) in due_admissions {
+            let key = admitting_key(&gid, epoch);
+            let Some(pending) = get::<PendingAdmission>(&self.provider, &key)? else {
+                self.admitting_retry.remove(&(gid, epoch));
+                continue;
+            };
+            let still_in_flight = self
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.mls.posted().is_some() || g.mls.epoch() <= pending.epoch);
+            if now_corrected >= pending.expires {
+                if !still_in_flight {
+                    self.provider.delete(&key)?;
+                    self.admitting_retry.remove(&(gid, epoch));
+                    self.scrub = true;
+                }
+                continue;
+            }
+            if !pending.committed {
+                self.admitting_retry.remove(&(gid, epoch));
+                continue;
+            }
+            let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
+                self.provider.delete(&key)?;
+                self.admitting_retry.remove(&(gid, epoch));
+                self.scrub = true;
+                continue;
+            };
+            self.enqueue_committed_admission(&gid, &pending, &admitted)?;
+        }
+
+        let due_joins: Vec<[u8; 32]> = self
+            .joining_retry
+            .iter()
+            .filter(|(_, r)| !r.in_flight && now_ms >= r.next_at)
+            .map(|(h, _)| *h)
+            .collect();
+        for secret_hash in due_joins {
+            let Some(pending) = self.pending_joins.get(&secret_hash).cloned() else {
+                self.joining_retry.remove(&secret_hash);
+                continue;
+            };
+            if now_corrected >= pending.expires {
+                self.cancel_pending_join(&secret_hash)?;
+                continue;
+            }
+            if let Err(err) = self.enqueue_join_request(secret_hash, &pending) {
+                tracing::warn!("retrying pending join failed: {err:#}");
+                self.joining_retry.remove(&secret_hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Immediately re-enqueues any committed `node/admitting/*` and unexpired `pending_joins` targeting `url`
+    /// (called on `on_url_recovered()` and `on_store_epoch_changed()`).
+    pub(crate) fn reenqueue_admission_outbox_for_url(&mut self, url: &str) -> Result<()> {
+        let now_corrected = corrected();
+        let rows = self.provider.list_prefix(b"node/admitting/")?;
+        for (key, value) in rows {
+            let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else { continue };
+            if !pending.committed || now_corrected >= pending.expires || !pending.carrier_urls.iter().any(|u| u == url) {
+                continue;
+            }
+            let Some(rest) = key.strip_prefix(b"node/admitting/") else { continue };
+            if rest.len() < 10 {
+                continue;
+            }
+            let sep = rest.len() - 9;
+            if rest[sep] != b'/' {
+                continue;
+            }
+            let gid = rest[..sep].to_vec();
+            if self.admitting_retry.get(&(gid.clone(), pending.epoch)).is_some_and(|r| r.in_flight) {
+                continue;
+            }
+            let Some(admitted) = get::<Admitted>(&self.provider, &commit_key(&gid, pending.epoch))? else {
+                continue;
+            };
+            let entry = self.admitting_retry.entry((gid.clone(), pending.epoch)).or_default();
+            entry.step = 0;
+            entry.next_at = 0;
+            self.enqueue_committed_admission(&gid, &pending, &admitted)?;
+        }
+
+        let join_keys: Vec<[u8; 32]> = self
+            .pending_joins
+            .iter()
+            .filter(|(h, p)| {
+                now_corrected < p.expires
+                    && p.carrier_urls.iter().any(|u| u == url)
+                    && !self.joining_retry.get(*h).is_some_and(|r| r.in_flight)
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for secret_hash in join_keys {
+            let pending = self.pending_joins[&secret_hash].clone();
+            let entry = self.joining_retry.entry(secret_hash).or_default();
+            entry.step = 0;
+            entry.next_at = 0;
+            if let Err(err) = self.enqueue_join_request(secret_hash, &pending) {
+                tracing::warn!("re-enqueueing pending join for {url} failed: {err:#}");
+            }
         }
         Ok(())
     }
@@ -423,6 +604,35 @@ impl State {
     }
 }
 
+fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<CarrierOp> {
+    let invited = Invited::new(Bytes(pending.by.to_vec()), pending.joined, &pending.secret);
+    let hash_arr: [u8; 32] = invited.hash(&pending.group).0.as_slice().try_into()?;
+    let req_ch = sf::join_req_keys(&pending.group, &hash_arr);
+    let join = Join {
+        group: Bytes(pending.group.to_vec()),
+        by: Bytes(pending.by.to_vec()),
+        joined: pending.joined,
+        secret: Bytes(pending.secret.to_vec()),
+        key_package: pending.key_package.clone(),
+        leave: pending.leave.clone(),
+    };
+    let inner = serde_json::to_vec(&join)?;
+    let wire = sf::seal_v2_with_key(
+        &req_ch.tag,
+        &pending.invite_pk,
+        &pending.joiner_eph_sk,
+        sf::SF_KIND_JOIN_REQUEST,
+        &inner,
+    )?;
+    Ok(CarrierOp::UploadJoinRequest {
+        secret_hash,
+        tag: req_ch.tag,
+        write_sk: req_ch.write_sk,
+        wire,
+        carrier_urls: pending.carrier_urls.clone(),
+    })
+}
+
 impl Inner {
     async fn join_link(self: &Arc<Self>, link: &Invite, leave: Option<Bytes>, limit: Duration) -> Result<Bytes> {
         let carrier_urls = if !link.carriers.is_empty() {
@@ -438,16 +648,24 @@ impl Inner {
             let mut st = self.lock();
             ensure!(!st.groups.contains_key(link.group.as_slice()), "this session is in that group already");
             self.join_refusals.lock().unwrap().remove(&secret_hash);
-            let pending = match st.pending_joins.get(&secret_hash).cloned() {
+            let now_corrected = corrected();
+            let reusable = match st.pending_joins.get(&secret_hash).cloned() {
+                Some(existing) if now_corrected < existing.expires => Some(existing),
+                Some(_) => {
+                    // Expired PendingJoin: delete old KeyPackage and recreate fresh below.
+                    st.cancel_pending_join(&secret_hash)?;
+                    None
+                }
+                None => None,
+            };
+            let (pending, created_new) = match reusable {
                 Some(mut existing) => {
                     // Refresh resolved carrier URLs if updated.
                     existing.carrier_urls = carrier_urls;
                     if leave.is_some() {
                         existing.leave = leave;
                     }
-                    put(&st.provider, &joining_key(&secret_hash), &existing)?;
-                    st.pending_joins.insert(secret_hash, existing.clone());
-                    existing
+                    (existing, false)
                 }
                 None => {
                     let key_package_bytes = st.session.key_package(&st.provider)?;
@@ -471,15 +689,28 @@ impl Inner {
                         join_req_tag: req_ch.tag,
                         join_resp_tag: resp_ch.tag,
                         leave,
-                        expires: corrected() + JOIN_PENDING_TTL_MS,
+                        expires: now_corrected + JOIN_PENDING_TTL_MS,
                     };
-                    // Persist PendingJoin BEFORE uploading SfJoinRequest!
-                    put(&st.provider, &joining_key(&secret_hash), &pending)?;
-                    st.pending_joins.insert(secret_hash, pending.clone());
-                    pending
+                    (pending, true)
                 }
             };
-            st.enqueue_join_request(secret_hash, &pending)?;
+            // Seal JoinRequest BEFORE persisting PendingJoin so invalid/low-order invite_pk never poisons SQLite!
+            let op = match seal_join_request(secret_hash, &pending) {
+                Ok(op) => op,
+                Err(err) => {
+                    if created_new {
+                        let _ = delete_key_package(&st.provider, &pending.key_package.0);
+                    }
+                    return Err(err);
+                }
+            };
+            put(&st.provider, &joining_key(&secret_hash), &pending)?;
+            st.pending_joins.insert(secret_hash, pending);
+            let retry = st.joining_retry.entry(secret_hash).or_default();
+            retry.in_flight = true;
+            retry.step = 0;
+            retry.next_at = 0;
+            st.carrier_out.push(op);
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
 
@@ -543,10 +774,21 @@ impl Inner {
     /// Joins the group a `PendingJoin` names from an `Admitted` response, deletes `node/joining/<secret_hash>`, reads
     /// the group's log, and commits `merge()`.
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
+        // Ensure `st.dir_carriers` is populated before `add_group()` / `merge()` snapshot carrier URLs
+        // (crucial after a restart on split-host `Carrier::Directory` deployments).
+        let needs_dir = {
+            let mut st = self.lock();
+            st.quiet = true;
+            !st.dir_carriers.contains_key(&pending.domain)
+        };
+        if needs_dir {
+            let _ = self.resolve_directory_urls(&pending.domain, &pending.service_key).await;
+        }
         let gid = {
             let mut st = self.lock();
             if st.groups.contains_key(pending.group.as_slice()) {
                 st.pending_joins.remove(&secret_hash);
+                st.joining_retry.remove(&secret_hash);
                 st.provider.delete(&joining_key(&secret_hash))?;
                 st.scrub = true;
                 return Ok(Bytes(pending.group.to_vec()));
@@ -568,6 +810,7 @@ impl Inner {
             )?;
             let gid = st.add_group(mls, Rec { stirred: true, created: now(), ..Rec::default() })?;
             st.pending_joins.remove(&secret_hash);
+            st.joining_retry.remove(&secret_hash);
             st.provider.delete(&joining_key(&secret_hash))?;
             st.scrub = true;
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
@@ -591,12 +834,64 @@ impl Inner {
         joiner_eph_pk: [u8; 32],
         join: Join,
     ) {
+        let rate_key = (gid.clone(), invite_hash);
+        {
+            let now_ms = now();
+            let mut req_times = self.join_req_times.lock().unwrap();
+            let times = req_times.entry(rate_key.clone()).or_default();
+            while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
+                times.pop_front();
+            }
+            if times.len() >= MAX_JOIN_REQUESTS_PER_MIN {
+                tracing::debug!("rate-limiting inbound join requests for {}", crate::hex(&gid));
+                return;
+            }
+            times.push_back(now_ms);
+        }
+
         let inflight_key = (gid.clone(), invite_hash, joiner_eph_pk);
         if !self.admitting_inflight.lock().unwrap().insert(inflight_key.clone()) {
             return;
         }
-        let result = self.admit_sf_join(&gid, invite_hash, invite_sk, joiner_eph_pk, join).await;
-        self.admitting_inflight.lock().unwrap().remove(&inflight_key);
+        struct InflightGuard {
+            inner: Arc<Inner>,
+            key: crate::AdmittingInflightKey,
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                if let Ok(mut set) = self.inner.admitting_inflight.lock() {
+                    set.remove(&self.key);
+                }
+            }
+        }
+        let _inflight = InflightGuard { inner: self.clone(), key: inflight_key };
+
+        let mut attempt = 0usize;
+        let result = loop {
+            match self.admit_sf_join(&gid, invite_hash, invite_sk, joiner_eph_pk, join.clone()).await {
+                Err(AdmitError::Transient(error)) if attempt < ADMIT_TRANSIENT_RETRY_MS.len() => {
+                    let wait_ms = ADMIT_TRANSIENT_RETRY_MS[attempt];
+                    attempt += 1;
+                    tracing::debug!(
+                        "transient error handling join request for {} (retry {attempt}): {error:#}",
+                        crate::hex(&gid)
+                    );
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    if self.carrier.is_shutdown() {
+                        return;
+                    }
+                    let still_active = {
+                        let mut st = self.lock();
+                        st.quiet = true;
+                        st.groups.contains_key(&gid) && st.invite_sks.contains_key(&(gid.clone(), invite_hash))
+                    };
+                    if !still_active {
+                        return;
+                    }
+                }
+                other => break other,
+            }
+        };
 
         match result {
             Ok(()) => {}
@@ -609,6 +904,20 @@ impl Inner {
                     tracing::debug!("refused a join: {refused}");
                 } else {
                     self.warn(Some(&gid), format!("refused a join: {refused}"));
+                }
+                // Rate-limit outbound `Answer::Refused` PUTs per `(gid, invite_hash)`.
+                {
+                    let now_ms = now();
+                    let mut ref_times = self.join_refusal_times.lock().unwrap();
+                    let times = ref_times.entry(rate_key).or_default();
+                    while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= 60_000) {
+                        times.pop_front();
+                    }
+                    if times.len() >= MAX_JOIN_REFUSALS_PER_MIN {
+                        tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
+                        return;
+                    }
+                    times.push_back(now_ms);
                 }
                 // Send inviter-authenticated Refused ONLY when no commit is still staged/in-flight for `gid`.
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
@@ -736,7 +1045,7 @@ impl Inner {
         let rule_for_change = rule.clone();
         let joiner_for_change = joiner.clone();
         let urls_for_hook = carrier_urls.clone();
-        let expires = rule.expires;
+        let expires = rule.expires.max(corrected()).saturating_add(JOIN_PENDING_TTL_MS);
 
         let gid_for_hook = gid.clone();
         // Stage PendingAdmission atomically inside the SAME Step transaction as `g.mls.commit()` BEFORE `append()`.

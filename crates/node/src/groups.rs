@@ -146,42 +146,93 @@ impl Inner {
         }
     }
 
-    /// Leaves a group behind in ONE atomic SQLite transaction: all MLS, log, record, carrier, admitting, invite_sk,
+    /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, carrier, admitting, invite_sk,
     /// and matching joining keys are purged via prefix deletes, `scrub` is set, and `CarrierManager` aborts/zeroizes
-    /// all tasks for `gid`.
+    /// all non-terminal tasks for `gid`. On any SQLite error, rolls back the savepoint and preserves in-memory state.
     pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        for log in st.group_logs(gid) {
-            st.drop_log(&log)?;
-        }
-        // Atomic prefix purge of all message/seq/delivered/commit/carrier/admitting/invite_sk state for `gid`.
-        st.provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
-        st.provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
-        st.provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
-        st.provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
-        st.provider.delete_prefix(&epoch_prefix(gid))?;
-        st.provider.delete_prefix(&cursor_prefix(gid))?;
-        st.provider.delete_prefix(&summary_prefix(gid))?;
-        st.provider.delete_prefix(&unopened_prefix(gid))?;
-        st.provider.delete_prefix(&admitting_prefix(gid))?;
-        st.provider.delete_prefix(&invite_sk_prefix(gid))?;
-        st.invite_sks.retain(|(g, _), _| g != gid);
-        // Also cancel & scrub any `node/joining/*` entries matching `gid`.
-        let matching_joins: Vec<[u8; 32]> = st
+        ensure!(st.groups.contains_key(gid), "this session is not in that group");
+        let logs = st.group_logs(gid);
+        let matching_joins: Vec<([u8; 32], Vec<u8>)> = st
             .pending_joins
             .iter()
             .filter(|(_, p)| p.group.as_slice() == gid)
-            .map(|(h, _)| *h)
+            .map(|(h, p)| (*h, p.key_package.0.clone()))
             .collect();
-        for hash in matching_joins {
-            st.cancel_pending_join(&hash)?;
-        }
+        let remaining_logs: Vec<Bytes> = st
+            .logs
+            .keys()
+            .filter(|id| !logs.contains(id))
+            .map(|id| Bytes(id.clone()))
+            .collect();
+        let remaining_groups: Vec<Bytes> = st
+            .groups
+            .keys()
+            .filter(|id| id.as_slice() != gid)
+            .map(|id| Bytes(id.clone()))
+            .collect();
 
-        let g = st.groups.remove(gid).context("this session is not in that group")?;
-        st.provider.delete(&rec_key(gid))?;
+        st.provider.savepoint()?;
+        let mut removed_g = None;
+        let db_res = (|| -> Result<()> {
+            for log_id in &logs {
+                if let Some(log) = st.logs.get(log_id) {
+                    for position in 1..=log.length() {
+                        st.provider.delete(&crate::logs::entry_key(log_id, position))?;
+                    }
+                    st.provider.delete(&crate::logs::log_key(log_id))?;
+                }
+            }
+            crate::put(&st.provider, b"node/logs", &remaining_logs)?;
+            // Atomic prefix purge of all message/seq/delivered/commit/carrier/admitting/invite_sk state for `gid`.
+            st.provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
+            st.provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
+            st.provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
+            st.provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
+            st.provider.delete_prefix(&epoch_prefix(gid))?;
+            st.provider.delete_prefix(&cursor_prefix(gid))?;
+            st.provider.delete_prefix(&summary_prefix(gid))?;
+            st.provider.delete_prefix(&unopened_prefix(gid))?;
+            st.provider.delete_prefix(&admitting_prefix(gid))?;
+            st.provider.delete_prefix(&invite_sk_prefix(gid))?;
+            for (hash, kp) in &matching_joins {
+                let _ = lmk_core::group::delete_key_package(&st.provider, kp);
+                st.provider.delete(&crate::admission::joining_key(hash))?;
+            }
+            st.provider.delete(&rec_key(gid))?;
+            let g = st.groups.remove(gid).context("this session is not in that group")?;
+            removed_g = Some(g.rec);
+            g.mls.delete(&st.provider)?;
+            crate::put(&st.provider, b"node/groups", &remaining_groups)?;
+            Ok(())
+        })();
+
+        if let Err(err) = db_res {
+            let _ = st.provider.rollback_to();
+            if let Some(rec) = removed_g
+                && let Ok(mls) = lmk_core::group::Group::load(&st.provider, gid)
+            {
+                st.groups.insert(gid.to_vec(), G::new(mls, rec));
+                let _ = st.load_epoch_keys(gid);
+                let _ = st.load_summaries(gid);
+                let _ = st.load_unopened_meta(gid);
+            }
+            return Err(err);
+        }
+        st.provider.release()?;
+
+        for log_id in &logs {
+            st.logs.remove(log_id);
+        }
+        st.invite_sks.retain(|(g, _), _| g != gid);
+        st.admitting_retry.retain(|(g, _), _| g != gid);
+        for (hash, _) in &matching_joins {
+            st.pending_joins.remove(hash);
+            st.joining_retry.remove(hash);
+        }
         self.committing.lock().unwrap().remove(gid);
         self.timers.lock().unwrap().remove(gid);
-        g.mls.delete(&st.provider)?;
-        st.save_groups()?;
+        self.join_req_times.lock().unwrap().retain(|(g, _), _| g != gid);
+        self.join_refusal_times.lock().unwrap().retain(|(g, _), _| g != gid);
         st.scrub = true;
         st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
         self.advanced.notify_waiters();

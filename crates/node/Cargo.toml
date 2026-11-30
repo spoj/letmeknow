@@ -22,6 +22,7 @@ tracing = "0.1"
 zeroize = "1.8"
 
 [dev-dependencies]
+lmk-testing.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }

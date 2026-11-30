@@ -204,3 +204,46 @@ async fn evict_pull_bounds_offline_wait_and_skips_stale_epochs() {
         node.shutdown().await.unwrap();
     }
 }
+
+/// F36: When all target carrier URLs are already `Open`, multi-epoch offline catch-up shares a single bounded
+/// `evict_catchup_wait_since` instead of stalling `EVICT_WAIT_NORMAL_MS` on every historical epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_when_carrier_open() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    for node in [&alice, &bob] {
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+    let url = format!("https://{}", net.domain);
+    // Trip carrier breaker to Open.
+    alice.inner.carrier.set_breaker_open_for_test(&url);
+
+    let mut st = alice.inner.lock();
+    st.time = crate::now() + 60_000;
+    let pos = st.group(&gid.0).unwrap().rec.position + 1;
+    // Epoch 1 catch-up starts the shared catchup wait bound.
+    assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false).unwrap());
+    st.time += EVICT_WAIT_NORMAL_MS;
+    assert!(alice.inner.cleared(&mut st, &gid.0, pos, false, false).unwrap(), "first commit clears at 60 s");
+    // Second commit in the same offline catch-up pass (evict_wait_since cleared, evict_catchup_wait_since preserved)
+    // MUST clear immediately without waiting another 60 s!
+    assert!(
+        alice.inner.cleared(&mut st, &gid.0, pos + 1, false, false).unwrap(),
+        "subsequent commit in same Open-carrier catch-up pass must not stall another 60 s"
+    );
+    drop(st);
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}

@@ -75,6 +75,7 @@ impl Node {
 
     /// A new group with this session its only member.
     pub fn create(&self, settings: Settings) -> Result<Bytes> {
+        let uses_directory = matches!(settings.carrier, Some(lmk_proto::group::Carrier::Directory) | None);
         let gid = {
             let mut st = self.inner.lock();
             let st = &mut *st;
@@ -82,6 +83,12 @@ impl Node {
             let now = now();
             st.add_group(mls, Rec { updated: now, created: now, ..Rec::default() })?
         };
+        if uses_directory {
+            let inner = self.inner.clone();
+            self.inner.spawn(async move {
+                inner.refresh_directories().await;
+            });
+        }
         Ok(Bytes(gid))
     }
 

@@ -80,10 +80,12 @@ impl State {
     /// Rule 3: NEVER sets `g.summary_dirty`.
     fn expire(&mut self, gid: &[u8]) -> Result<()> {
         let now_corrected = corrected();
-        let before = now().saturating_sub(days(self.group(gid)?.mls.settings().carry));
-        self.drop_earlier(gid, before)?;
+        let carry_ms = days(self.group(gid)?.mls.settings().carry);
+        let before = now().saturating_sub(carry_ms);
+        let before_corrected = now_corrected.saturating_sub(carry_ms);
+        self.drop_earlier(gid, before_corrected)?;
         let g = self.group_mut(gid)?;
-        g.rec.invites.retain(|rule| rule.expires >= before);
+        g.rec.invites.retain(|rule| rule.expires >= before_corrected);
 
         // Scrub expired inviter-only `node/invite_sk/<gid>/<hash>` entries.
         let expired_sks: Vec<[u8; 32]> = self
@@ -101,13 +103,21 @@ impl State {
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
 
-        // Scrub expired `node/admitting/<gid>/*` entries.
+        // Scrub expired `node/admitting/<gid>/*` entries, never while a commit is posted or the group
+        // has not yet advanced past `pending.epoch`.
+        let (cur_epoch, has_posted) = {
+            let g = self.group(gid)?;
+            (g.mls.epoch(), g.mls.posted().is_some())
+        };
         let adm_prefix = admitting_prefix(gid);
         for (key, val) in self.provider.list_prefix(&adm_prefix)? {
             if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
                 && now_corrected >= pending.expires
+                && !has_posted
+                && cur_epoch > pending.epoch
             {
                 self.provider.delete(&key)?;
+                self.admitting_retry.remove(&(gid.to_vec(), pending.epoch));
                 self.scrub = true;
             }
         }
@@ -142,11 +152,15 @@ impl State {
                     first = first.min(index);
                     break;
                 }
-                if record.plaintext.is_some() {
+                let h = &record.header;
+                let uncut = self
+                    .group(gid)?
+                    .author(&h.author.0, h.joined)
+                    .is_some_and(|a| !a.ended && h.seq > a.cut);
+                if record.plaintext.is_some() || uncut {
                     first = first.min(index);
                     continue;
                 }
-                let h = &record.header;
                 let g = self.group_mut(gid)?;
                 if let Some(author) = g.author_mut(&h.author.0, h.joined) {
                     author.servable.remove(h.seq);
@@ -285,12 +299,25 @@ impl Inner {
                         && let Ok(leave) = serde_json::to_value(Control::Leave { sig })
                     {
                         let _ = self.send(&mut st, gid, &leave, None, None);
+                        // Move terminal Leave upload outside `held_queues` so the immediately following
+                        // `ForgetGroup` does not erase it before upload runs.
+                        for op in &mut st.carrier_out {
+                            if let CarrierOp::UploadHeld { gid: g_id, tag, write_sk, wire, carrier_urls, .. } = op
+                                && g_id.as_slice() == gid
+                            {
+                                *op = CarrierOp::UploadTerminal {
+                                    tag: *tag,
+                                    write_sk: write_sk.clone(),
+                                    wire: std::mem::take(wire),
+                                    carrier_urls: std::mem::take(carrier_urls),
+                                };
+                            }
+                        }
                     }
                     self.gone(&mut st, gid, None);
                     return Ok(());
                 }
             }
-            st.expire(gid)?;
             let tick = st.tick();
             let g = st.group(gid)?;
             if !g.rec.lost.is_empty() {
@@ -322,11 +349,26 @@ impl Inner {
                 }
                 sole_expire = at;
             }
+            let now_local = now();
+            let now_corr = corrected();
+            let invite_sk_expire = st
+                .invite_sks
+                .iter()
+                .filter(|((g_id, _), _)| g_id.as_slice() == gid)
+                .map(|(_, sk)| now_local.saturating_add(sk.expires.saturating_sub(now_corr)))
+                .min()
+                .unwrap_or(u64::MAX);
             let g = st.group(gid)?;
             let present = if g.rec.present < g.mls.epoch() { g.rec.presented + PRESENT } else { u64::MAX };
-            let next_at = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }.min(present).min(sole_expire);
+            let next_at = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }
+                .min(present)
+                .min(sole_expire)
+                .min(invite_sk_expire);
             let pending = due(&st, g)?;
             let commit_kind = pending.map(|change| !change.remove.is_empty());
+            if commit_kind.is_none() {
+                st.expire(gid)?;
+            }
             (commit_kind, next_at)
         };
         self.time(gid, next_at);
@@ -338,6 +380,12 @@ impl Inner {
             self.carrier.pull_current(self, gid, UPDATE_PULL_TIMEOUT).await;
         }
         self.commit(gid, due).await?;
+        {
+            let mut st = self.lock();
+            if st.groups.get(gid).is_some_and(|g| g.mls.active() && !g.waiting) && st.at_head(gid) {
+                st.expire(gid)?;
+            }
+        }
         Ok(())
     }
 
@@ -421,10 +469,20 @@ mod tests {
             }
             assert!(st.record(&gid.0, &own.0).unwrap().unwrap().plaintext.is_some());
             let recent_index = st.message(&gid.0, &recent.0).unwrap().unwrap().index;
-            let old_seq = st.record(&gid.0, &old.0).unwrap().unwrap().header.seq;
+            let old_rec = st.record(&gid.0, &old.0).unwrap().unwrap();
+            let (old_seq, bob_joined) = (old_rec.header.seq, old_rec.header.joined);
+            let own_rec = st.record(&gid.0, &own.0).unwrap().unwrap();
+            let (own_seq, alice_joined) = (own_rec.header.seq, own_rec.header.joined);
+            let recent_seq = st.record(&gid.0, &recent.0).unwrap().unwrap().header.seq;
             st.group_mut(&gid.0).unwrap().summary_dirty = false;
+            // F01: un-cut peer messages MUST NOT expire past carry while seq > author.cut.
             st.expire(&gid.0).unwrap();
-            assert!(st.record(&gid.0, &old.0).unwrap().is_none(), "an unkept message holds up no later expiry");
+            assert!(st.record(&gid.0, &old.0).unwrap().is_some(), "un-cut peer message must not expire");
+            assert!(st.group(&gid.0).unwrap().current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
+            // Once Bob's cut covers `old_seq`, `old` expires while un-cut `own` is skipped and `first` stays at `own`.
+            st.group_mut(&gid.0).unwrap().author_mut(&bob.key().0, bob_joined).unwrap().cut = old_seq;
+            st.expire(&gid.0).unwrap();
+            assert!(st.record(&gid.0, &old.0).unwrap().is_none(), "a cut expired message is dropped past own unkept");
             let g = st.group(&gid.0).unwrap();
             // Rule 3: expire() NEVER sets summary_dirty.
             assert!(!g.summary_dirty && !g.current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
@@ -436,12 +494,15 @@ mod tests {
                 record.plaintext = None;
                 st.store(&gid.0, &record).unwrap();
             }
+            let me = st.me().to_vec();
+            st.group_mut(&gid.0).unwrap().author_mut(&me, alice_joined).unwrap().cut = own_seq;
             st.expire(&gid.0).unwrap();
             assert_eq!(st.group(&gid.0).unwrap().rec.first, recent_index);
             assert_eq!(st.messages(&gid.0).unwrap().iter().map(|m| &m.id).collect::<Vec<_>>(), [&recent]);
             let mut record = st.record(&gid.0, &recent.0).unwrap().unwrap();
             record.delivered.as_mut().unwrap().at = now() - days(8);
             st.store(&gid.0, &record).unwrap();
+            st.group_mut(&gid.0).unwrap().author_mut(&bob.key().0, bob_joined).unwrap().cut = recent_seq;
             st.expire(&gid.0).unwrap();
             assert_eq!(st.group(&gid.0).unwrap().rec.first, recent_index + 1);
             assert!(st.messages(&gid.0).unwrap().is_empty());
@@ -533,5 +594,147 @@ mod tests {
             assert!(next > updated && next <= updated + day, "{updated}: {next}");
             assert_eq!(next % day, a % day, "on the member's slot");
         }
+    }
+
+    /// F01: 3-member >7d offline `Cut` + `State::expire()` -> reseal -> `Cut` advances cleanly once the offline
+    /// 3rd member is removed (or exempt past `carry`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn f01_three_member_over_carry_expire_reseal_cut_advances_cleanly() {
+        use crate::{INVITE_VALID, Node};
+        use lmk_core::provider::SqliteProvider;
+        use serde_json::json;
+
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+        carol.caught_up(&gid.0).await.unwrap();
+
+        // Carol goes offline.
+        carol.shutdown().await.unwrap();
+
+        // Alice sends a message; Bob delivers it.
+        let msg_id = alice.send(&gid.0, &json!({ "type": "message", "content": "uncut-7d" }), None).await.unwrap();
+        let msg_seq = alice.message(&gid.0, &msg_id.0).unwrap().unwrap().seq;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while bob.message(&gid.0, &msg_id.0).unwrap().is_none() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Backdate Bob's delivered record past `carry` (8 days ago) and invoke `st.expire()` on Bob!
+        {
+            let mut st = bob.inner.lock();
+            let mut rec = st.record(&gid.0, &msg_id.0).unwrap().unwrap();
+            assert_eq!(rec.header.seq, msg_seq);
+            rec.delivered.as_mut().unwrap().at = now() - days(8);
+            st.store(&gid.0, &rec).unwrap();
+            st.expire(&gid.0).unwrap();
+            // F01: Bob MUST NOT delete un-cut msg_seq or clear author.sealed[msg_seq]!
+            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "un-cut peer record must survive expire()");
+            assert!(
+                st.group(&gid.0).unwrap().current(&alice.key().0).unwrap().sealed.contains_key(&msg_seq),
+                "author.sealed[seq] must survive expire() while seq > cut"
+            );
+        }
+
+        // Advance epoch (Carol still offline within carry so cut stays below msg_seq); Alice reseals in new epoch!
+        let d = Bytes(ed25519_dalek::SigningKey::from_bytes(&[55; 32]).verifying_key().to_bytes().to_vec());
+        alice.change_settings(&gid.0, |s| s.admitted.push(d.clone())).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Wait for Bob to ingest Alice's reseal and publish Summary at the new epoch.
+        let alice_key = alice.key();
+        let bob_key = bob.key();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let confirmed = {
+                    let st = alice.inner.lock();
+                    let g = st.group(&gid.0).unwrap();
+                    let ep = g.mls.epoch();
+                    let bob_joined = g.mls.joined(&bob_key.0).unwrap();
+                    let alice_joined = g.mls.joined(&alice_key.0).unwrap();
+                    g.summaries.get(&(bob_key.clone(), bob_joined)).is_some_and(|cs| {
+                        cs.summary.epoch == ep
+                            && cs.summary.sealed.iter().any(|s| s.key == alice_key && s.joined == alice_joined && s.seqs.contains(msg_seq))
+                    })
+                };
+                if confirmed {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Remove offline Carol -> Cut MUST now advance cleanly past Alice's msg_seq!
+        let carol_key = {
+            let st = alice.inner.lock();
+            st.members(&gid.0)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.key != alice_key && m.key != bob_key)
+                .unwrap()
+                .key
+        };
+        alice.remove(&gid.0, &[carol_key]).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        {
+            let st = bob.inner.lock();
+            let alice_cut = st.group(&gid.0).unwrap().current(&alice_key.0).unwrap().cut;
+            assert!(alice_cut >= msg_seq, "Cut must advance past Alice's msg_seq {msg_seq} (got {alice_cut})");
+        }
+        assert!(alice.only_here(&gid.0).unwrap().is_empty(), "Alice's only_here must clear after Cut advances");
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// F48: `expire()` compares service-clock `rule.expires` against `corrected() - carry`, not local `now() - carry`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn f48_expire_uses_corrected_clock_for_service_clock_rules() {
+        use crate::Node;
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::clock::heard;
+
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        for task in alice.inner.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        let gid = alice.create(net.settings()).unwrap();
+        // Simulate local clock running 2 days ahead of service clock (`corrected() == now() - 2d`).
+        let local_now = now();
+        heard(local_now, local_now, local_now - days(2));
+        let rule_exp = corrected().saturating_sub(days(6)); // 6d old by service clock (< 7d carry), 8d old by local clock (> 7d)!
+        {
+            let mut st = alice.inner.lock();
+            let me = Bytes(st.me().to_vec());
+            st.group_mut(&gid.0).unwrap().rec.invites.push(crate::Rule {
+                hash: Bytes(vec![0x42; 32]),
+                expires: rule_exp,
+                by: me,
+                joined: 0,
+                to: None,
+            });
+            st.expire(&gid.0).unwrap();
+            assert!(
+                st.group(&gid.0).unwrap().rec.invites.iter().any(|r| r.hash.0 == vec![0x42; 32]),
+                "rule within carry by service clock must not expire early when local clock is ahead"
+            );
+        }
+        // Reset clock offset back to 0 so sibling tests aren't affected.
+        let t = now();
+        heard(t, t, t);
+        alice.shutdown().await.unwrap();
     }
 }

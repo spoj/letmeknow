@@ -23,8 +23,13 @@ use crate::{Event, G, Inner, Lost, LostOf, Member, Message, Rule, State, Work, g
 /// 1,000 behind the newest it opened of a sender.
 const WINDOW: u64 = 500;
 /// Per-author isolated caps for SQLite-persisted unopened ciphertexts (anti-cursor-stall).
+/// Sized to `2 * MAX_MESSAGE` (`32 MiB`) so large attachments arriving past the receive bucket still buffer cleanly.
 pub(crate) const MAX_UNOPENED_PER_AUTHOR_ITEMS: usize = 500;
-pub(crate) const MAX_UNOPENED_PER_AUTHOR_BYTES: usize = 4 << 20;
+pub(crate) const MAX_UNOPENED_PER_AUTHOR_BYTES: usize = 2 * MAX_MESSAGE;
+/// Maximum accepted future lifetime for a `Control::Invite` rule (`30 days`).
+pub(crate) const MAX_INVITE_VALID: u64 = 30 * 24 * 3600 * 1000;
+/// Maximum retained `Control::Invite` rules per `(author, joined)` to bound `Rec` JSON size.
+const MAX_INVITES_PER_AUTHOR: usize = 64;
 /// Per-`(author, joined, epoch)` hard caps for non-`keep` messages (insider flood isolation, charged ONLY after
 /// signature verification so forged AADs can never burn an honest member's quota).
 pub(crate) const MAX_AUTHOR_EPOCH_MSGS: u32 = 2_000;
@@ -448,45 +453,75 @@ impl State {
 #[path = "held_tests.rs"]
 mod tests;
 
+#[derive(Debug)]
+enum TakeResult {
+    Opened(#[allow(dead_code)] Option<(Vec<u8>, u64)>),
+    /// Valid in-window message could neither be opened (receive bucket exhausted) nor buffered (`put_unopened` full);
+    /// caller must NOT advance `durable_cursor` past this item.
+    Backpressure,
+}
+
 impl Inner {
     /// Takes held ciphertexts pulled from an S&F dropbox: opens what is in order, buffers out-of-window blobs in SQLite
     /// under per-author caps, and delivers what is ready.
+    #[allow(dead_code)]
     pub(crate) fn take(&self, st: &mut State, gid: &[u8], ciphertexts: Vec<Vec<u8>>) -> Result<()> {
         for ciphertext in ciphertexts {
-            self.take_one(st, gid, ciphertext)?;
+            let _ = self.take_one_checked(st, gid, ciphertext)?;
         }
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
         Ok(())
     }
 
+    /// Takes a single held ciphertext pulled from a carrier page; returns `Ok(true)` iff local receive-bucket
+    /// backpressure prevented buffering a valid in-window message (so `durable_cursor` must not advance past it).
+    pub(crate) fn take_from_carrier(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<bool> {
+        let backpressure = matches!(self.take_one_checked(st, gid, ciphertext)?, TakeResult::Backpressure);
+        self.open_unopened(st, gid)?;
+        self.deliver_ready(st, gid)?;
+        Ok(backpressure)
+    }
+
+    #[cfg(test)]
+    fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
+        match self.take_one_checked(st, gid, ciphertext)? {
+            TakeResult::Opened(v) => Ok(v),
+            TakeResult::Backpressure => Ok(None),
+        }
+    }
+
     /// Takes one ciphertext with O(1) pre-crypto filtering, per-`(author, joined, epoch)` quotas, post-send joiner
     /// entitlement guard, and Rule 2 wipe re-ack detection. Invalid payloads drop immediately with 0 ms cooldown.
-    fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
+    fn take_one_checked(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<TakeResult> {
         let now = st.tick();
         let me = st.me().to_vec();
         if ciphertext.len() > MAX_MESSAGE {
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         }
         let hash: [u8; 32] = Sha256::digest(&ciphertext).into();
         let already_seen = st.group(gid)?.seen.contains(&hash);
         // O(1) pre-crypto framing & AAD inspection BEFORE SHA-256 / Ed25519 signature verification.
         let Ok((unverified_ref, sealed_epoch)) = core::claim_unverified(&ciphertext) else {
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         };
         let (current, is_kept, reack_candidate, flood_capped) = {
             let g = st.group(gid)?;
             let current = g.mls.epoch();
             if sealed_epoch > current || sealed_epoch + 1 < current {
-                return Ok(None);
+                return Ok(TakeResult::Opened(None));
             }
             let Some(author) = g.author(&unverified_ref.key.0, unverified_ref.joined) else {
-                return Ok(None);
+                return Ok(TakeResult::Opened(None));
             };
             if unverified_ref.seq <= author.baseline || (author.ended && unverified_ref.seq > author.cut) {
-                return Ok(None);
+                return Ok(TakeResult::Opened(None));
             }
-            let newer = author.sealed.get(&unverified_ref.seq).is_some_and(|s| sealed_epoch > *s);
+            let newer = author.sealed.get(&unverified_ref.seq).is_some_and(|s| sealed_epoch > *s)
+                || (!author.ended
+                    && author.held.contains(unverified_ref.seq)
+                    && unverified_ref.seq > author.cut
+                    && !author.sealed.contains_key(&unverified_ref.seq));
             let wanted = !author.held.contains(unverified_ref.seq) && !author.lost.contains(unverified_ref.seq);
             // Rule 2 wipe/eviction re-ack: author re-uploaded an unheld message we already hold at current_epoch.
             let reack = unverified_ref.key.0 != me
@@ -497,11 +532,11 @@ impl Inner {
                 if reack && now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
                     (current, false, true, false)
                 } else {
-                    return Ok(None);
+                    return Ok(TakeResult::Opened(None));
                 }
             } else if !(newer || wanted) {
                 if !reack {
-                    return Ok(None);
+                    return Ok(TakeResult::Opened(None));
                 }
                 (current, false, true, false)
             } else {
@@ -518,13 +553,13 @@ impl Inner {
             }
         };
         if flood_capped {
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         }
 
         // Verify author Ed25519 SEALING signature (0 ms cooldown on invalid sig; NEVER charges per-author quota on
         // unverified AAD so forged blobs cannot burn an honest member's quota).
         let Ok(claim) = core::claim(gid, &ciphertext) else {
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         };
 
         if reack_candidate {
@@ -533,13 +568,13 @@ impl Inner {
             if now >= g.rec.summary_pub_at.saturating_add(SUMMARY_REACK_COOLDOWN_MS) {
                 st.mark_summary_reack(gid, now)?;
             }
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         }
 
         // Post-send joiner entitlement guard (verified signature): never display pre-join resealings.
         if claim.epoch < st.group(gid)?.rec.since {
             st.group_mut(gid)?.before(&claim.key.0, claim.joined, claim.seq);
-            return Ok(None);
+            return Ok(TakeResult::Opened(None));
         }
 
         let (lowest, waiting, newer) = {
@@ -553,25 +588,34 @@ impl Inner {
                 q.bytes = q.bytes.saturating_add(ciphertext.len());
             }
             let author = g.author(&claim.key.0, claim.joined).context("an author")?;
-            let newer = author.sealed.get(&claim.seq).is_some_and(|s| claim.sealed > *s);
+            let newer = author.sealed.get(&claim.seq).is_some_and(|s| claim.sealed > *s)
+                || (!author.ended
+                    && author.held.contains(claim.seq)
+                    && claim.seq > author.cut
+                    && !author.sealed.contains_key(&claim.seq));
             (author.lowest(), g.waiting, newer)
         };
 
         let _ = current;
         let membership = (claim.key.clone(), claim.joined);
+        let in_window = claim.seq < lowest + WINDOW;
         let taken = {
             let g = st.group_mut(gid)?;
-            claim.seq < lowest + WINDOW
+            in_window
                 && (waiting || newer || g.buckets.entry(membership).or_default().take(ciphertext.len(), 2.0, now))
         };
         if !taken {
             if st.put_unopened(gid, claim.key, claim.joined, claim.seq, claim.sealed, ciphertext)? {
                 remember(&mut st.group_mut(gid)?.seen, hash);
+                return Ok(TakeResult::Opened(None));
             }
-            return Ok(None);
+            if in_window {
+                return Ok(TakeResult::Backpressure);
+            }
+            return Ok(TakeResult::Opened(None));
         }
         remember(&mut st.group_mut(gid)?.seen, hash);
-        self.open_one(st, gid, ciphertext)
+        Ok(TakeResult::Opened(self.open_one(st, gid, ciphertext)?))
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts that are now in order within the window, each once its
@@ -704,7 +748,7 @@ impl Inner {
             self.warn(Some(gid), format!("{} sent a held message whose prev is not its seq {}: this session keeps the first", crate::fp(&h.author.0), h.seq - 1));
             return Ok(None);
         }
-        let (sweep_gen, mark_dirty) = {
+        let (sweep_gen, mark_dirty, already_delivered) = {
             let g = st.group_mut(gid)?;
             let own = g.mls.joined(&me).context("a member of its group")?;
             if let Some((_, sent)) = &h.prev
@@ -717,6 +761,7 @@ impl Inner {
                 g.learn(&dep.key.0, dep.joined, dep.seq);
             }
             let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
+            let already_delivered = author.delivered.contains(h.seq);
             author.held.insert(h.seq);
             author.known = author.known.max(h.seq);
             author.servable.insert(h.seq);
@@ -724,8 +769,15 @@ impl Inner {
             if above_cut {
                 author.sealed.insert(h.seq, opened.epoch);
             }
-            (g.sweep_gen, h.author.0 != me && above_cut && opened.epoch == current_epoch)
+            (g.sweep_gen, h.author.0 != me && above_cut && opened.epoch == current_epoch, already_delivered)
         };
+        let delivered = already_delivered.then(|| Delivered {
+            index: 0,
+            at: 0,
+            sender: st.member_by_key(gid, &h.author.0),
+            missing: Vec::new(),
+            late: false,
+        });
         let record = Record {
             id: Bytes(id.to_vec()),
             header: h,
@@ -734,13 +786,15 @@ impl Inner {
             opened: now,
             opened_sweep_gen: sweep_gen,
             released: false,
-            delivered: None,
+            delivered,
         };
         st.store(gid, &record)?;
         if mark_dirty {
             st.maybe_mark_summary_dirty(gid, now)?;
         }
-        self.control(st, gid, &record.header)?;
+        if !already_delivered {
+            self.control(st, gid, &record.header)?;
+        }
         Ok(Some((ciphertext, record.header.epoch)))
     }
 
@@ -751,16 +805,33 @@ impl Inner {
         }
         let Ok(control) = serde_json::from_value(h.payload.clone()) else { return Ok(()) };
         let me = st.me().to_vec();
-        let rec = &mut st.group_mut(gid)?.rec;
         match control {
             Control::Leave { sig } => {
-                rec.leaves.push((h.author.clone(), h.joined, h.seq, sig));
-                self.work.send(Work::Duties(gid.to_vec())).ok();
+                let g = st.group_mut(gid)?;
+                if sig.0.len() == 64 && g.mls.left(&h.author.0, &sig.0) {
+                    g.rec.leaves.retain(|(by, joined, _, _)| *by != h.author || *joined != h.joined);
+                    g.rec.leaves.push((h.author.clone(), h.joined, h.seq, sig));
+                    self.work.send(Work::Duties(gid.to_vec())).ok();
+                }
             }
             Control::Invite { hash, expires } => {
-                if !rec.invites.iter().any(|rule| rule.hash == hash && rule.by == h.author && rule.joined == h.joined) {
-                    rec.invites.push(Rule { hash, expires, by: h.author.clone(), joined: h.joined, to: None });
+                let max_expires = lmk_proto::clock::corrected().saturating_add(MAX_INVITE_VALID);
+                if hash.0.len() != 32 || expires > max_expires {
+                    return Ok(());
                 }
+                let rec = &mut st.group_mut(gid)?.rec;
+                if rec.invites.iter().any(|rule| rule.hash == hash && rule.by == h.author && rule.joined == h.joined) {
+                    return Ok(());
+                }
+                let author_rules = rec
+                    .invites
+                    .iter()
+                    .filter(|rule| rule.by == h.author && rule.joined == h.joined)
+                    .count();
+                if author_rules >= MAX_INVITES_PER_AUTHOR {
+                    return Ok(());
+                }
+                rec.invites.push(Rule { hash, expires, by: h.author.clone(), joined: h.joined, to: None });
             }
             Control::Lost { lost } if h.author.0 != me => {
                 let mut messages = Vec::new();
