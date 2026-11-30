@@ -309,6 +309,8 @@ pub(crate) struct G {
     pub(crate) summaries: BTreeMap<(Bytes, u64), CarrierSummary>,
     /// Per-(member, joined) recent Summary verification timestamps (60 s sliding window, capped at 20/min).
     pub(crate) summary_verify_times: HashMap<(Bytes, u64), VecDeque<u64>>,
+    /// Per-(member, joined) recent Intro verification timestamps (60 s sliding window, capped at 20/min).
+    pub(crate) intro_verify_times: HashMap<(Bytes, u64), VecDeque<u64>>,
     /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (sealed_epoch, len)`.
     pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, usize)>,
     /// Per-(author, joined, epoch) non-`keep` flood & bad-sig quotas.
@@ -320,12 +322,16 @@ pub(crate) struct G {
     pub(crate) seen: VecDeque<[u8; 32]>,
     /// Reading waits on an async `EvictPull` before applying a commit that deletes prior epoch keys.
     pub(crate) waiting: bool,
-    /// Epochs whose dropbox has already been drained by `EvictPull`.
+    /// Epochs whose dropbox has already been drained by `EvictPull` across all non-Open URLs.
     pub(crate) evict_pulled: HashSet<u64>,
+    /// Per-epoch carrier URLs already drained by `EvictPull` (skipped on retry of remaining failed URLs).
+    pub(crate) evict_pulled_urls: HashMap<u64, HashSet<String>>,
     /// Position for which an async `EvictPull` is currently in flight.
     pub(crate) evict_in_flight: Option<u64>,
     /// When waiting on an unreachable carrier during `EvictPull` began (for 30 s / 60 s bounded offline wait).
     pub(crate) evict_wait_since: Option<u64>,
+    /// Shared offline wait start across a multi-epoch catch-up pass when all target carriers are already `Open`.
+    pub(crate) evict_catchup_wait_since: Option<u64>,
     /// Active offline wait limit (ms) for the waiting `EvictPull`, used to arm the exact wakeup deadline.
     pub(crate) evict_wait_limit: u64,
     /// Full-pull sweep generation across all non-Open servers (`>= 1` healthy).
@@ -340,6 +346,20 @@ pub(crate) struct G {
     pub(crate) summary_dirty: bool,
     /// Timestamp when `summary_dirty` was first set (for 1-2 s debounce).
     pub(crate) summary_dirty_at: Option<u64>,
+    /// Whether an `UploadSummary` HTTP PUT is currently in flight (committed only on `put_multi == true`).
+    pub(crate) summary_in_flight: bool,
+    /// Backoff retry timestamp & step after a failed `UploadSummary`.
+    pub(crate) summary_retry_at: Option<u64>,
+    pub(crate) summary_retry_step: u32,
+    /// Retry state for own `UploadIntro` when a transient PUT fails.
+    pub(crate) intro_dirty: bool,
+    pub(crate) intro_in_flight: bool,
+    pub(crate) intro_retry_at: Option<u64>,
+    pub(crate) intro_retry_step: u32,
+    /// Retry state for `pending_epoch_moved` `UploadEpochMoved`.
+    pub(crate) epoch_moved_in_flight: bool,
+    pub(crate) epoch_moved_retry_at: Option<u64>,
+    pub(crate) epoch_moved_retry_step: u32,
     /// Own unheld re-upload backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
     pub(crate) reupload_step: u32,
     pub(crate) next_reupload_at: Option<u64>,
@@ -358,6 +378,7 @@ impl G {
             epochs: BTreeMap::new(),
             summaries: BTreeMap::new(),
             summary_verify_times: HashMap::new(),
+            intro_verify_times: HashMap::new(),
             unopened_meta: BTreeMap::new(),
             epoch_quotas: HashMap::new(),
             buckets: BTreeMap::new(),
@@ -365,8 +386,10 @@ impl G {
             seen: VecDeque::new(),
             waiting: false,
             evict_pulled: HashSet::new(),
+            evict_pulled_urls: HashMap::new(),
             evict_in_flight: None,
             evict_wait_since: None,
+            evict_catchup_wait_since: None,
             evict_wait_limit: 0,
             sweep_gen: 0,
             last_sweep_started_at: 0,
@@ -375,6 +398,16 @@ impl G {
             // Rule 3: State::open() and G::new() NEVER set summary_dirty.
             summary_dirty: false,
             summary_dirty_at: None,
+            summary_in_flight: false,
+            summary_retry_at: None,
+            summary_retry_step: 0,
+            intro_dirty: false,
+            intro_in_flight: false,
+            intro_retry_at: None,
+            intro_retry_step: 0,
+            epoch_moved_in_flight: false,
+            epoch_moved_retry_at: None,
+            epoch_moved_retry_step: 0,
             reupload_step: 0,
             next_reupload_at: None,
             last_recovery_reupload_at: HashMap::new(),
@@ -419,6 +452,10 @@ pub(crate) struct State {
     pub(crate) invite_sks: BTreeMap<(Vec<u8>, [u8; 32]), SavedInviteSk>,
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.
     pub(crate) pending_joins: BTreeMap<[u8; 32], admission::PendingJoin>,
+    /// In-process retry tracking for committed `node/admitting/<gid>/<epoch>` responses.
+    pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxRetry>,
+    /// In-process retry tracking for unexpired `node/joining/<secret_hash>` requests.
+    pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxRetry>,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
     /// The latest time a step saw, in milliseconds.
@@ -481,6 +518,8 @@ type Contradicted = (Vec<u8>, [(u64, Vec<u8>); 2]);
 
 /// In-flight join request dedup key: `(gid, invite_hash, joiner_eph_pk)`.
 pub(crate) type AdmittingInflightKey = (Vec<u8>, [u8; 32], [u8; 32]);
+/// Per-`(gid, invite_hash)` sliding-window timestamp buckets.
+pub(crate) type InviteRateMap = HashMap<(Vec<u8>, [u8; 32]), VecDeque<u64>>;
 
 pub(crate) struct Inner {
     pub(crate) state: Mutex<State>,
@@ -503,6 +542,10 @@ pub(crate) struct Inner {
     pub(crate) join_refusals: Mutex<HashMap<[u8; 32], String>>,
     /// In-flight join request dedup set `(gid, invite_hash, joiner_eph_pk)` on admitter side.
     pub(crate) admitting_inflight: Mutex<HashSet<AdmittingInflightKey>>,
+    /// Per-`(gid, invite_hash)` sliding-window timestamps for inbound join request throttling.
+    pub(crate) join_req_times: Mutex<InviteRateMap>,
+    /// Per-`(gid, invite_hash)` sliding-window timestamps for outbound `Answer::Refused` PUT throttling.
+    pub(crate) join_refusal_times: Mutex<InviteRateMap>,
     /// Woken at the end of each step but the poll's own, for the poll.
     pub(crate) poke: tokio::sync::Notify,
     /// The groups whose duties run, each with whether another pass is due once it ends.

@@ -39,6 +39,8 @@ impl Node {
             join_notify: tokio::sync::Notify::new(),
             join_refusals: Mutex::default(),
             admitting_inflight: Mutex::default(),
+            join_req_times: Mutex::default(),
+            join_refusal_times: Mutex::default(),
             poke: tokio::sync::Notify::new(),
             passing: Mutex::default(),
             timers: Mutex::default(),
@@ -104,6 +106,8 @@ impl State {
             dir_carriers: HashMap::new(),
             invite_sks: BTreeMap::new(),
             pending_joins: BTreeMap::new(),
+            admitting_retry: HashMap::new(),
+            joining_retry: HashMap::new(),
             quiet: false,
             time: now(),
         };

@@ -487,3 +487,139 @@ async fn unopened_ciphertexts_within_the_window_open_before_their_epochs_keys_go
         node.shutdown().await.unwrap();
     }
 }
+
+/// F01 legacy recovery: even if an older version unstored a delivered peer record and cleared `author.sealed[1]`
+/// while keeping `author.held`/`author.delivered`, `take_one` accepts the author's reseal as `newer = true` and
+/// `open_one` restores `Record` + `author.sealed[1]` without emitting a duplicate `Event::Message`.
+#[tokio::test(flavor = "multi_thread")]
+async fn f01_take_one_restores_uncut_expired_peer_record_without_redelivering() {
+    let (alice, bob, gid, _) = members().await;
+    let alice_key = alice.key();
+    let (id, plaintext, ct1) = {
+        let mut st = alice.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        let header = Header {
+            group: gid.clone(),
+            author: alice_key.clone(),
+            joined: 1,
+            seq: 1,
+            epoch: g.mls.epoch(),
+            prev: None,
+            deps: vec![],
+            reply_to: None,
+            payload: serde_json::json!({ "type": "message", "content": "hello-f01" }),
+        };
+        let plaintext = header.encode();
+        let State { provider, session, groups, .. } = &mut *st;
+        let ct1 = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &plaintext).unwrap();
+        (Bytes(lmk_proto::held::id(&plaintext).to_vec()), plaintext, ct1)
+    };
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![ct1]).unwrap();
+        assert!(st.record(&gid.0, &id.0).unwrap().is_some());
+        assert!(st.events.iter().any(|e| matches!(e, Event::Message(m) if m.id == id)));
+    }
+
+    // Simulate pre-fix `expire()` deleting Record & `author.sealed[1]` while leaving `author.held` & `author.delivered`.
+    {
+        let mut st = bob.inner.lock();
+        let rec = st.record(&gid.0, &id.0).unwrap().unwrap();
+        let author = st.group_mut(&gid.0).unwrap().author_mut(&alice_key.0, 1).unwrap();
+        author.servable.remove(1);
+        author.sealed.remove(&1);
+        st.unstore(&gid.0, &rec).unwrap();
+        st.group_mut(&gid.0).unwrap().seen.clear();
+    }
+
+    // Alice reseals the same plaintext (fresh MLS generation ciphertext) and Bob ingests it:
+    // MUST restore `Record` + `author.sealed[1]` and emit ZERO duplicate `Event::Message`!
+    let ct2 = {
+        let mut st = alice.inner.lock();
+        let State { provider, session, groups, .. } = &mut *st;
+        groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &plaintext).unwrap()
+    };
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![ct2]).unwrap();
+        assert!(st.record(&gid.0, &id.0).unwrap().is_some(), "record must be restored for cut_for()");
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.author(&alice_key.0, 1).unwrap().sealed.contains_key(&1), "author.sealed[1] must be restored");
+        assert!(
+            !st.events.iter().any(|e| matches!(e, Event::Message(_))),
+            "restored record must NOT be re-delivered as a duplicate Event::Message"
+        );
+    }
+
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// F37: `control()` validates `Control::Leave` signatures (preventing forged leave from shadowing a valid one) and
+/// rejects `Control::Invite` with `expires > corrected() + MAX_INVITE_VALID` or >64 rules per author.
+#[tokio::test(flavor = "multi_thread")]
+async fn f37_control_validates_leave_signatures_and_caps_invites() {
+    let (alice, bob, gid, _) = members().await;
+    let alice_key = alice.key();
+    let valid_sig = {
+        let st = alice.inner.lock();
+        st.group(&gid.0).unwrap().mls.leave(&st.session).unwrap()
+    };
+    let make_header = |seq: u64, payload: serde_json::Value| Header {
+        group: gid.clone(),
+        author: alice_key.clone(),
+        joined: 1,
+        seq,
+        epoch: 2,
+        prev: None,
+        deps: vec![],
+        reply_to: None,
+        payload,
+    };
+
+    let mut st = bob.inner.lock();
+    // 1. Forged Control::Leave (bad sig / bad length) MUST NOT enter rec.leaves!
+    let forged = serde_json::to_value(Control::Leave { sig: Bytes(vec![0xFF; 64]) }).unwrap();
+    bob.inner.control(&mut st, &gid.0, &make_header(1, forged)).unwrap();
+    assert!(st.group(&gid.0).unwrap().left(&alice_key.0).is_none(), "forged leave must be rejected");
+    let short = serde_json::to_value(Control::Leave { sig: Bytes(vec![0xFF; 10]) }).unwrap();
+    bob.inner.control(&mut st, &gid.0, &make_header(2, short)).unwrap();
+    assert!(st.group(&gid.0).unwrap().left(&alice_key.0).is_none(), "short leave sig must be rejected");
+
+    // 2. Valid Control::Leave is accepted and deduplicated per (author, joined).
+    let good = serde_json::to_value(Control::Leave { sig: valid_sig.clone() }).unwrap();
+    bob.inner.control(&mut st, &gid.0, &make_header(3, good.clone())).unwrap();
+    bob.inner.control(&mut st, &gid.0, &make_header(4, good)).unwrap();
+    let g = st.group(&gid.0).unwrap();
+    assert_eq!(g.left(&alice_key.0), Some((4, &valid_sig)));
+    assert_eq!(g.rec.leaves.iter().filter(|(k, j, _, _)| *k == alice_key && *j == 1).count(), 1);
+
+    // 3. Control::Invite with `expires = u64::MAX` or invalid hash length is rejected.
+    let bad_exp = serde_json::to_value(Control::Invite { hash: Bytes(vec![1; 32]), expires: u64::MAX }).unwrap();
+    bob.inner.control(&mut st, &gid.0, &make_header(5, bad_exp)).unwrap();
+    assert!(!st.group(&gid.0).unwrap().rec.invites.iter().any(|r| r.expires == u64::MAX));
+
+    // 4. Control::Invite rules per author are capped at MAX_INVITES_PER_AUTHOR (64).
+    let valid_exp = lmk_proto::clock::corrected() + 60_000;
+    for i in 0..80u8 {
+        let mut h = vec![0u8; 32];
+        h[0] = i;
+        let inv = serde_json::to_value(Control::Invite { hash: Bytes(h), expires: valid_exp }).unwrap();
+        bob.inner.control(&mut st, &gid.0, &make_header(10 + i as u64, inv)).unwrap();
+    }
+    let count = st
+        .group(&gid.0)
+        .unwrap()
+        .rec
+        .invites
+        .iter()
+        .filter(|r| r.by == alice_key && r.joined == 1)
+        .count();
+    assert_eq!(count, MAX_INVITES_PER_AUTHOR, "active invite rules per author must be capped");
+    drop(st);
+
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}

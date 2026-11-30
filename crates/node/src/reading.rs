@@ -52,6 +52,12 @@ impl Inner {
         if st.groups.contains_key(gid) {
             st.save(gid)?;
             if st.at_head(gid) {
+                if let Some(g) = st.groups.get_mut(gid)
+                    && !g.waiting
+                    && g.active_healthy_servers > 0
+                {
+                    g.evict_catchup_wait_since = None;
+                }
                 if did_advance && st.group(gid)?.mls.active() {
                     self.reseal(st, gid)?;
                     let _ = st.enqueue_unheld_uploads(gid);
@@ -135,11 +141,21 @@ impl Inner {
             if let Some(ec) = g.epochs.get(&ep)
                 && !ec.carrier_urls.is_empty()
             {
+                let pulled = g.evict_pulled_urls.get(&ep);
+                let remaining_urls: Vec<String> = ec
+                    .carrier_urls
+                    .iter()
+                    .filter(|u| !pulled.is_some_and(|set| set.contains(u.as_str())))
+                    .cloned()
+                    .collect();
+                if remaining_urls.is_empty() {
+                    continue;
+                }
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
                     outer_aead_key: ec.keys.outer_aead_key,
-                    carrier_urls: ec.carrier_urls.clone(),
+                    carrier_urls: remaining_urls,
                 });
             }
         }
@@ -157,12 +173,21 @@ impl Inner {
         } else {
             EVICT_WAIT_NORMAL_MS
         };
+        let all_targets_open = targets
+            .iter()
+            .all(|t| t.carrier_urls.iter().all(|u| self.carrier.is_open(u)));
         let g = st.group_mut(gid)?;
         let since = *g.evict_wait_since.get_or_insert(now);
+        let catchup_since = *g.evict_catchup_wait_since.get_or_insert(now);
         g.evict_wait_limit = limit;
-        if now.saturating_sub(since) >= limit {
+        let waited = if all_targets_open {
+            now.saturating_sub(catchup_since)
+        } else {
+            now.saturating_sub(since)
+        };
+        if waited >= limit {
             tracing::debug!(
-                "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}); proceeding"
+                "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}, all_open={all_targets_open}); proceeding"
             );
             g.waiting = false;
             g.evict_wait_since = None;
@@ -289,7 +314,8 @@ impl Inner {
         g.evict_wait_since = None;
         g.evict_wait_limit = 0;
         g.evict_pulled.retain(|&ep| ep >= ending);
-        g.rec.prev_epoch_ended_at = ending_head.as_ref().map_or_else(corrected, |h| h.time);
+        g.evict_pulled_urls.retain(|&ep, _| ep >= ending);
+        g.rec.prev_epoch_ended_at = corrected();
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
         let me = st.me().to_vec();
