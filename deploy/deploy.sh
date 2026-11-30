@@ -22,36 +22,75 @@ ssh "$host" 'set -eu
   id letmeknow >/dev/null
   test -s /var/lib/letmeknow/membership.ready
 '
+attempt=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
 scp -q "$tmp/letmeknow" "$host:/usr/local/bin/letmeknow.new"
 sed "s|@DOMAIN@|$domain|" "$tmp/letmeknow.service" > "$tmp/service"
 scp -q "$tmp/service" "$host:/etc/systemd/system/letmeknow.service.new"
 
-rollback() {
-  echo "deploy verification failed; restoring previous binary and unit" >&2
-  ssh "$host" 'set -eu
-    if [ -f /usr/local/bin/letmeknow.prev ]; then
-      mv -f /usr/local/bin/letmeknow.prev /usr/local/bin/letmeknow
-    fi
-    if [ -f /etc/systemd/system/letmeknow.service.prev ]; then
-      mv -f /etc/systemd/system/letmeknow.service.prev /etc/systemd/system/letmeknow.service
-    fi
-    rm -f /usr/local/bin/letmeknow.new /etc/systemd/system/letmeknow.service.new
-    systemctl daemon-reload
-    systemctl restart letmeknow
+cleanup_attempt() {
+  ssh "$host" "attempt='$attempt'"'
+    set -eu
+    bin=/usr/local/bin/letmeknow
+    unit=/etc/systemd/system/letmeknow.service
+    bin_bk="${bin}.prev.${attempt}"
+    unit_bk="${unit}.prev.${attempt}"
+    rm -f "${bin}.new" "${unit}.new" \
+      "$bin_bk" "${bin_bk}.tmp" "${bin_bk}.replaced" \
+      "$unit_bk" "${unit_bk}.tmp" "${unit_bk}.replaced"
   ' || true
 }
 
-if ! ssh "$host" 'set -eu
-  chmod 755 /usr/local/bin/letmeknow.new
-  chmod 644 /etc/systemd/system/letmeknow.service.new
-  if [ -f /usr/local/bin/letmeknow ]; then
-    cp -p /usr/local/bin/letmeknow /usr/local/bin/letmeknow.prev
+rollback() {
+  echo "deploy verification failed; restoring any replaced targets from attempt $attempt" >&2
+  ssh "$host" "attempt='$attempt'"'
+    set -eu
+    bin=/usr/local/bin/letmeknow
+    unit=/etc/systemd/system/letmeknow.service
+    bin_bk="${bin}.prev.${attempt}"
+    unit_bk="${unit}.prev.${attempt}"
+    restored=0
+    if [ -f "${bin_bk}.replaced" ] && [ -f "$bin_bk" ]; then
+      mv -f "$bin_bk" "$bin"
+      restored=1
+    fi
+    if [ -f "${unit_bk}.replaced" ] && [ -f "$unit_bk" ]; then
+      mv -f "$unit_bk" "$unit"
+      restored=1
+    fi
+    rm -f "${bin}.new" "${unit}.new" \
+      "$bin_bk" "${bin_bk}.tmp" "${bin_bk}.replaced" \
+      "$unit_bk" "${unit_bk}.tmp" "${unit_bk}.replaced"
+    if [ "$restored" -eq 1 ]; then
+      systemctl daemon-reload
+      systemctl restart letmeknow
+    fi
+  ' || true
+}
+
+if ! ssh "$host" "attempt='$attempt'"'
+  set -eu
+  bin=/usr/local/bin/letmeknow
+  unit=/etc/systemd/system/letmeknow.service
+  bin_bk="${bin}.prev.${attempt}"
+  unit_bk="${unit}.prev.${attempt}"
+  chmod 755 "${bin}.new"
+  chmod 644 "${unit}.new"
+  if [ -f "$bin" ]; then
+    cp -p "$bin" "${bin_bk}.tmp"
   fi
-  if [ -f /etc/systemd/system/letmeknow.service ]; then
-    cp -p /etc/systemd/system/letmeknow.service /etc/systemd/system/letmeknow.service.prev
+  if [ -f "$unit" ]; then
+    cp -p "$unit" "${unit_bk}.tmp"
   fi
-  mv -f /usr/local/bin/letmeknow.new /usr/local/bin/letmeknow
-  mv -f /etc/systemd/system/letmeknow.service.new /etc/systemd/system/letmeknow.service
+  if [ -f "${bin_bk}.tmp" ]; then
+    mv -f "${bin_bk}.tmp" "$bin_bk"
+  fi
+  if [ -f "${unit_bk}.tmp" ]; then
+    mv -f "${unit_bk}.tmp" "$unit_bk"
+  fi
+  mv -f "${bin}.new" "$bin"
+  : > "${bin_bk}.replaced"
+  mv -f "${unit}.new" "$unit"
+  : > "${unit_bk}.replaced"
   systemctl daemon-reload
   systemctl enable letmeknow
   systemctl restart letmeknow
@@ -65,3 +104,5 @@ if ! python3 deploy/check-backend.py "$tmp/backend.json" "$tag"; then
   rollback
   exit 1
 fi
+
+cleanup_attempt
