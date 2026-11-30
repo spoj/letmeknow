@@ -20,6 +20,7 @@ use crate::carrier::{CarrierOp, invite_sk_key};
 use crate::held::delivered_key;
 use crate::logs::LAPSE_WAIT;
 use crate::reading::commit_key;
+use crate::sending::UploadMode;
 use crate::{G, Inner, State, Work, days, get, hex, now};
 
 /// How soon a pass runs again after it failed, as while the service is down.
@@ -281,7 +282,7 @@ impl Inner {
         let (commit_kind, next_at) = {
             let mut st = self.lock();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
-            if !g.mls.active() || !st.at_head(gid) || g.waiting {
+            if !g.mls.active() || !st.at_head(gid) || g.evict.is_waiting() {
                 return Ok(());
             }
             if g.rec.leaving && g.mls.members().len() == 1 {
@@ -298,21 +299,9 @@ impl Inner {
                         && let Ok(sig) = g.mls.leave(&st.session)
                         && let Ok(leave) = serde_json::to_value(Control::Leave { sig })
                     {
-                        let _ = self.send(&mut st, gid, &leave, None, None);
-                        // Move terminal Leave upload outside `held_queues` so the immediately following
-                        // `ForgetGroup` does not erase it before upload runs.
-                        for op in &mut st.carrier_out {
-                            if let CarrierOp::UploadHeld { gid: g_id, tag, write_sk, wire, carrier_urls, .. } = op
-                                && g_id.as_slice() == gid
-                            {
-                                *op = CarrierOp::UploadTerminal {
-                                    tag: *tag,
-                                    write_sk: write_sk.clone(),
-                                    wire: std::mem::take(wire),
-                                    carrier_urls: std::mem::take(carrier_urls),
-                                };
-                            }
-                        }
+                        // Emit terminal Leave upload outside `held_queues` and `group_tasks` so the immediately
+                        // following `ForgetGroup` does not erase it before upload runs.
+                        let _ = self.send_with_mode(&mut st, gid, &leave, None, None, UploadMode::Terminal);
                     }
                     self.gone(&mut st, gid, None);
                     return Ok(());
@@ -382,7 +371,7 @@ impl Inner {
         self.commit(gid, due).await?;
         {
             let mut st = self.lock();
-            if st.groups.get(gid).is_some_and(|g| g.mls.active() && !g.waiting) && st.at_head(gid) {
+            if st.groups.get(gid).is_some_and(|g| g.mls.active() && !g.evict.is_waiting()) && st.at_head(gid) {
                 st.expire(gid)?;
             }
         }
@@ -474,7 +463,7 @@ mod tests {
             let own_rec = st.record(&gid.0, &own.0).unwrap().unwrap();
             let (own_seq, alice_joined) = (own_rec.header.seq, own_rec.header.joined);
             let recent_seq = st.record(&gid.0, &recent.0).unwrap().unwrap().header.seq;
-            st.group_mut(&gid.0).unwrap().summary_dirty = false;
+            st.group_mut(&gid.0).unwrap().summary.clear_dirty_and_reset();
             // F01: un-cut peer messages MUST NOT expire past carry while seq > author.cut.
             st.expire(&gid.0).unwrap();
             assert!(st.record(&gid.0, &old.0).unwrap().is_some(), "un-cut peer message must not expire");
@@ -485,7 +474,7 @@ mod tests {
             assert!(st.record(&gid.0, &old.0).unwrap().is_none(), "a cut expired message is dropped past own unkept");
             let g = st.group(&gid.0).unwrap();
             // Rule 3: expire() NEVER sets summary_dirty.
-            assert!(!g.summary_dirty && !g.current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
+            assert!(!g.summary.is_dirty() && !g.current(&bob.key().0).unwrap().sealed.contains_key(&old_seq));
             assert!(st.message(&gid.0, &own.0).unwrap().is_some());
             assert!(st.message(&gid.0, &recent.0).unwrap().is_some());
             assert_eq!(st.group(&gid.0).unwrap().rec.first, first);

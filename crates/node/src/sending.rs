@@ -11,9 +11,17 @@ use lmk_proto::peer::Summary;
 use lmk_proto::sf;
 use serde_json::Value;
 
-use crate::carrier::{CarrierOp, REUPLOAD_BACKOFF_MS, jitter_ms};
+use crate::carrier::{CarrierOp, REUPLOAD_BACKOFF_MS, Upload, UploadCompletion};
 use crate::held::Record;
 use crate::{Inner, SendError, State, days, now};
+
+/// Whether a held message upload enters the per-`(gid, epoch)` serialized queue (`Queued`) or runs as a
+/// standalone node-scoped upload that survives `ForgetGroup` (`Terminal`, used for terminal `Control::Leave`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadMode {
+    Queued,
+    Terminal,
+}
 
 impl State {
     /// Verified persisted summaries from other current members strictly for the group's CURRENT epoch.
@@ -123,8 +131,15 @@ impl State {
         Ok(ids)
     }
 
-    /// Enqueues one serialized `HeldInline` upload for `(gid, epoch, seq)` to the current epoch's carrier URLs.
-    pub(crate) fn enqueue_held_upload(&mut self, gid: &[u8], epoch: u64, seq: u64, ciphertext: &[u8]) -> Result<()> {
+    /// Enqueues one `HeldInline` upload for `(gid, epoch, seq)` to the current epoch's carrier URLs under `mode`.
+    pub(crate) fn enqueue_held_upload_with_mode(
+        &mut self,
+        gid: &[u8],
+        epoch: u64,
+        seq: u64,
+        ciphertext: &[u8],
+        mode: UploadMode,
+    ) -> Result<()> {
         let ec = self.ensure_epoch_keys(gid)?;
         if ec.epoch != epoch {
             return Ok(());
@@ -136,16 +151,23 @@ impl State {
             sf::SF_KIND_HELD_INLINE,
             ciphertext,
         )?;
-        self.carrier_out.push(CarrierOp::UploadHeld {
-            gid: gid.to_vec(),
-            epoch,
-            seq,
+        let upload = Upload {
             tag: ec.keys.tag,
             write_sk: ec.keys.write_sk.clone(),
             wire,
             carrier_urls: ec.carrier_urls,
-        });
+        };
+        let op = match mode {
+            UploadMode::Queued => CarrierOp::UploadHeld { gid: gid.to_vec(), epoch, seq, upload },
+            UploadMode::Terminal => CarrierOp::Upload { upload, then: UploadCompletion::Terminal },
+        };
+        self.carrier_out.push(op);
         Ok(())
+    }
+
+    /// Enqueues one serialized `HeldInline` upload for `(gid, epoch, seq)` to the current epoch's carrier URLs.
+    pub(crate) fn enqueue_held_upload(&mut self, gid: &[u8], epoch: u64, seq: u64, ciphertext: &[u8]) -> Result<()> {
+        self.enqueue_held_upload_with_mode(gid, epoch, seq, ciphertext, UploadMode::Queued)
     }
 
     /// Checks whether this session has any own un-cut message in `gid` with `unheld() == true` at the current epoch.
@@ -188,9 +210,7 @@ impl State {
             }
         }
         if to_upload.is_empty() {
-            let g = self.group_mut(gid)?;
-            g.next_reupload_at = None;
-            g.reupload_step = 0;
+            self.group_mut(gid)?.reupload.reset();
             return Ok(false);
         }
         for (seq, ct) in to_upload {
@@ -204,7 +224,21 @@ impl Inner {
     /// Sends a held payload in a step: seals it in the current epoch with this session's next seq (after resealing
     /// prior un-cut messages if needed), delivers it to this session, and enqueues its `HeldInline` S&F upload.
     pub(crate) fn send(&self, st: &mut State, gid: &[u8], payload: &Value, reply_to: Option<&[u8]>, pinned: Option<&[Bytes]>) -> Result<Bytes> {
-        self.reseal(st, gid)?;
+        self.send_with_mode(st, gid, payload, reply_to, pinned, UploadMode::Queued)
+    }
+
+    /// Like [`Self::send`], emitting held uploads under `mode` (`UploadMode::Terminal` escapes `held_queues` and
+    /// `group_tasks` so a terminal `Control::Leave` survives a same-step `ForgetGroup`).
+    pub(crate) fn send_with_mode(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        payload: &Value,
+        reply_to: Option<&[u8]>,
+        pinned: Option<&[Bytes]>,
+        mode: UploadMode,
+    ) -> Result<Bytes> {
+        self.reseal_with_mode(st, gid, mode)?;
         let now = st.tick();
         let me = st.me().to_vec();
         let g = st.group(gid)?;
@@ -298,12 +332,11 @@ impl Inner {
         st.present(gid)?;
         self.control(st, gid, &record.header)?;
         self.deliver(st, gid, record)?;
-        st.enqueue_held_upload(gid, epoch, seq, &ciphertext)?;
+        st.enqueue_held_upload_with_mode(gid, epoch, seq, &ciphertext, mode)?;
         if st.has_unheld(gid)? {
             let g = st.group_mut(gid)?;
-            if g.next_reupload_at.is_none() {
-                g.reupload_step = 0;
-                g.next_reupload_at = Some(now + jitter_ms(REUPLOAD_BACKOFF_MS[0], now ^ seq));
+            if g.reupload.next_at().is_none() {
+                g.reupload.arm_first_jittered(now, &REUPLOAD_BACKOFF_MS, now ^ seq);
             }
         }
         st.save(gid)?;
@@ -313,6 +346,10 @@ impl Inner {
     /// Seals this session's messages past its cut again in the current epoch, in ascending `seq` order, and queues
     /// serialized `UploadHeld` uploads once per epoch while at the head of its log.
     pub(crate) fn reseal(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        self.reseal_with_mode(st, gid, UploadMode::Queued)
+    }
+
+    fn reseal_with_mode(&self, st: &mut State, gid: &[u8], mode: UploadMode) -> Result<()> {
         let (epoch, me, mine) = {
             let g = st.group(gid)?;
             let epoch = g.mls.epoch();
@@ -341,12 +378,10 @@ impl Inner {
         if !items.is_empty() {
             st.present(gid)?;
             for (seq, ct) in items {
-                st.enqueue_held_upload(gid, epoch, seq, &ct)?;
+                st.enqueue_held_upload_with_mode(gid, epoch, seq, &ct, mode)?;
             }
             if st.has_unheld(gid)? {
-                let g = st.group_mut(gid)?;
-                g.reupload_step = 0;
-                g.next_reupload_at = Some(now + jitter_ms(REUPLOAD_BACKOFF_MS[0], now ^ epoch));
+                st.group_mut(gid)?.reupload.arm_first_jittered(now, &REUPLOAD_BACKOFF_MS, now ^ epoch);
             }
         }
         st.save(gid)
