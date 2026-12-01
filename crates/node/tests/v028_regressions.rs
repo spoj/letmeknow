@@ -21,6 +21,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
 use lmk_core::provider::SqliteProvider;
+use lmk_membership::client::ResolvedDirectory;
 use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
 use lmk_node::{Config, Event, INVITE_VALID, Node, has_pending_terminal_outbox};
@@ -194,7 +195,13 @@ impl World {
             resolve: Arc::new(move |d| {
                 let ok = d == domain;
                 let entry = dir.clone();
-                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown domain {d}") } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown domain {d}")
+                    }
+                })
             }),
             carriers: Arc::new(move |url: &str| {
                 carriers

@@ -2629,8 +2629,8 @@ async fn r1_opus_h1_neon_h6_set_carrier_directory_rotation_and_anti_flapping() {
         let st = alice.inner.lock();
         put(
             &st.provider,
-            &dir_carrier_key(&net.domain),
-            &serde_json::json!({ "url": url_a, "verified_at": 1u64 }),
+            &dir_carrier_key(&net.domain, &svc_key),
+            &serde_json::json!({ "url": url_a, "verified_at": 1u64, "service_key": svc_key }),
         )
         .unwrap();
     }
@@ -3692,7 +3692,6 @@ async fn r2_astra_m7_neon_m2_persistent_leave_reject_backoff_across_worker_exit(
 #[tokio::test(flavor = "multi_thread")]
 async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demoted() {
     use crate::directory::DirCarrier;
-    use lmk_proto::directory::Directory;
 
     let net = TestNet::new();
     let url_a = format!("https://{}", net.domain);
@@ -3718,9 +3717,9 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
             let base = base_resolve.clone();
             let adv_url = adv.lock().unwrap().clone();
             Box::pin(async move {
-                let mut dir: Directory = base(domain).await?;
-                dir.carriers = vec![adv_url];
-                Ok(dir)
+                let mut res = base(domain).await?;
+                res.dir.carriers = vec![adv_url];
+                Ok(res)
             })
         });
         cfg
@@ -3746,13 +3745,22 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
     assert!(alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap());
     assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
 
-    // 2. Astra M3: Inject stale `dir_carriers[domain] = A` (old `verified_at = 1`) and perform a carrier-neutral
-    //    `change_settings` -> MUST preserve `url_b` and NOT revert to stale cached `url_a`!
+    // 2. Astra M3: Inject stale `dir_carriers[(domain, key)] = A` (old `verified_at = 1`) and perform a
+    //    carrier-neutral `change_settings` -> MUST preserve `url_b` and NOT revert to stale cached `url_a`!
+    let svc_key = {
+        let lmk_proto::group::Service::Serve { key, .. } = &net.service else { panic!() };
+        <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
+    };
     {
         let mut st = alice.inner.lock();
         st.dir_carriers.insert(
-            net.domain.clone(),
-            DirCarrier { url: url_a.clone(), verified_at: 1, verified_in_process: false },
+            (net.domain.clone(), svc_key),
+            DirCarrier {
+                url: url_a.clone(),
+                verified_at: 1,
+                service_key: Some(svc_key),
+                verified_in_process: false,
+            },
         );
     }
     let dev = Bytes(SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
@@ -3763,8 +3771,9 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
         "Astra M3: carrier-neutral change_settings must NOT revert to stale cached dir_carriers URL"
     );
 
-    // 3. Opus L-N6: Directory rolls back to `A` with fresh `verified_at > retired_at` -> `desired_carrier_for_adoption`
-    //    MUST allow rollback `B -> A` cleanly!
+    // 3. Opus L-N6: Directory rolls back to `A` with a genuinely newer live fetch (`verified_at > retired_at`) ->
+    //    `desired_carrier_for_adoption` MUST allow rollback `B -> A` cleanly!
+    sleep(Duration::from_millis(5)).await;
     *advertised.lock().unwrap() = url_a.clone();
     alice.inner.refresh_directories().await;
     {

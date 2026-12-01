@@ -102,10 +102,13 @@ impl Node {
                 match &settings.carrier {
                     Some(Carrier::Mailbox { url, .. }) => url.clone(),
                     Some(Carrier::Directory) => {
-                        let Service::Serve { domain, .. } = &settings.membership else {
+                        let Service::Serve { domain, key, .. } = &settings.membership else {
                             bail!("unsupported membership service authority");
                         };
-                        if let Some(dc) = st.dir_carriers.get(domain) {
+                        let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
+                        if let Some(key_arr) = key_arr
+                            && let Some(dc) = st.dir_carriers.get(&(domain.clone(), key_arr))
+                        {
                             dc.url.clone()
                         } else if domain == lmk_proto::links::DOMAIN {
                             Directory::builtin().carrier(domain)

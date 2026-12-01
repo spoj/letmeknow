@@ -12,7 +12,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use lmk_carrier::{EnvelopeCarrier, MemoryCarrier};
 use lmk_core::provider::SqliteProvider;
-use lmk_membership::client::{Post, Resolve};
+use lmk_membership::client::{Post, Resolve, ResolvedDirectory};
 use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
 use lmk_node::{CarrierFactory, Config, Event, INVITE_VALID, Node, SendError};
@@ -90,7 +90,11 @@ impl World {
         let directories = self.directories.clone();
         Arc::new(move |domain| {
             let found = directories.lock().unwrap().get(&domain).cloned();
-            Box::pin(async move { found.ok_or_else(|| anyhow::anyhow!("no directory for {domain}")) })
+            Box::pin(async move {
+                found
+                    .map(ResolvedDirectory::live)
+                    .ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
+            })
         })
     }
 

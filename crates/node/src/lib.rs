@@ -482,8 +482,9 @@ pub(crate) struct State {
     pub(crate) groups: BTreeMap<Vec<u8>, G>,
     /// The logs this session follows, by id.
     pub(crate) logs: BTreeMap<Vec<u8>, logs::Log>,
-    /// Persisted verified single carrier URL + freshness timestamp per membership domain (`node/dir_carrier/<domain>`).
-    pub(crate) dir_carriers: HashMap<String, directory::DirCarrier>,
+    /// Persisted verified single carrier URL + freshness timestamp per `(domain, service_key)`
+    /// (`node/dir_carrier/<domain>/<service_key_hex>`).
+    pub(crate) dir_carriers: HashMap<(String, [u8; 32]), directory::DirCarrier>,
     /// Inviter-only local invite secret keys: `(gid, invite_hash) -> SavedInviteSk`.
     pub(crate) invite_sks: BTreeMap<(Vec<u8>, [u8; 32]), SavedInviteSk>,
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.

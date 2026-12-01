@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use lmk_carrier::{EgressPolicy, parse_proxy_url, root_store_from_pem};
+use lmk_membership::client::ResolvedDirectory;
 use lmk_proto::directory::Directory;
 use lmk_testing::{TestBackend, free_port};
 use n0_future::boxed::BoxFuture;
@@ -1125,7 +1126,7 @@ fn sessions_starting_at_once_in_one_home_read_whole_files() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let network = crate::Network {
-        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32], carriers: vec![] }) })),
+        resolve: Arc::new(|_| Box::pin(async { Ok(ResolvedDirectory::live(Directory { key: [1; 32], carriers: vec![] })) })),
         post: Arc::new(|_, _, _| Box::pin(async { unreachable!() })),
         carriers: Arc::new(|_| unreachable!()),
     };
@@ -1157,31 +1158,44 @@ async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() 
     let calls = Arc::new(AtomicU32::new(0));
     let fetch: lmk_membership::client::Resolve = {
         let (served, calls) = (served.clone(), calls.clone());
-        Arc::new(move |domain: String| -> BoxFuture<anyhow::Result<Directory>> {
+        Arc::new(move |domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
             let (served, calls) = (served.clone(), calls.clone());
             Box::pin(async move {
-                if calls.fetch_add(1, Ordering::Relaxed) == 0 { Ok(served) } else { anyhow::bail!("{domain} is down") }
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Ok(ResolvedDirectory::live(served))
+                } else {
+                    anyhow::bail!("{domain} is down")
+                }
             })
         })
     };
     let cache = dir.path().join("directories");
     let resolve = crate::cached(cache.clone(), fetch);
-    assert_eq!(resolve("localhost:8443".into()).await.unwrap(), served);
-    assert_eq!(resolve("localhost:8443".into()).await.unwrap(), served);
+    let first = resolve("localhost:8443".into()).await.unwrap();
+    assert_eq!(first.dir, served);
+    assert!(first.live, "first resolution must be a live fetch");
+    let second = resolve("localhost:8443".into()).await.unwrap();
+    assert_eq!(second.dir, served);
+    assert!(!second.live, "a fresh disk copy must report live = false");
     assert_eq!(calls.load(Ordering::Relaxed), 1, "a fresh copy answers without a fetch");
     let file = std::fs::File::options().write(true).open(cache.join("localhost_8443.json")).unwrap();
     file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
-    assert_eq!(resolve("localhost:8443".into()).await.unwrap(), served, "a failed fetch answers the copy");
+    let stale_fallback = resolve("localhost:8443".into()).await.unwrap();
+    assert_eq!(stale_fallback.dir, served, "a failed fetch answers the copy");
+    assert!(!stale_fallback.live, "stale offline fallback must report live = false");
     assert!(resolve("localhost:9443".into()).await.unwrap_err().to_string().contains("is down"));
     let fetches = calls.load(Ordering::Relaxed);
     assert!(resolve("localhost:9443".into()).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), fetches, "a failed fetch is not repeated for a minute");
     assert_eq!(calls.load(Ordering::Relaxed), 3);
-    let down: lmk_membership::client::Resolve = Arc::new(|domain: String| -> BoxFuture<anyhow::Result<Directory>> {
+    let down: lmk_membership::client::Resolve = Arc::new(|domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
         Box::pin(async move { anyhow::bail!("{domain} is down") })
     });
     let resolve = crate::cached(dir.path().join("empty"), down);
-    assert_eq!(resolve(lmk_proto::links::DOMAIN.into()).await.unwrap(), Directory::builtin());
+    let builtin = resolve(lmk_proto::links::DOMAIN.into()).await.unwrap();
+    assert_eq!(builtin.dir, Directory::builtin());
+    assert!(!builtin.live, "builtin fallback must report live = false");
+    assert_eq!(builtin.verified_at, 0);
     assert!(resolve("localhost:9443".into()).await.is_err());
 }
 
@@ -1193,7 +1207,7 @@ async fn lookups_during_a_fetch_do_not_start_another() {
     let calls = Arc::new(AtomicU32::new(0));
     let fetch: lmk_membership::client::Resolve = {
         let calls = calls.clone();
-        Arc::new(move |domain: String| -> BoxFuture<anyhow::Result<Directory>> {
+        Arc::new(move |domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
             let calls = calls.clone();
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -1906,7 +1920,7 @@ fn sessions_starting_at_once_on_different_services_each_pin_their_key() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let network = crate::Network {
-        resolve: Arc::new(|_| Box::pin(async { Ok(Directory { key: [1; 32], carriers: vec![] }) })),
+        resolve: Arc::new(|_| Box::pin(async { Ok(ResolvedDirectory::live(Directory { key: [1; 32], carriers: vec![] })) })),
         post: Arc::new(|_, _, _| Box::pin(async { unreachable!() })),
         carriers: Arc::new(|_| unreachable!()),
     };
@@ -2364,12 +2378,12 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
     let key_byte = Arc::new(AtomicU32::new(1));
     let fetch: lmk_membership::client::Resolve = {
         let (calls, key_byte) = (calls.clone(), key_byte.clone());
-        Arc::new(move |_domain: String| -> BoxFuture<anyhow::Result<Directory>> {
+        Arc::new(move |_domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
             let (calls, key_byte) = (calls.clone(), key_byte.clone());
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::Relaxed);
                 let b = key_byte.load(Ordering::Relaxed) as u8;
-                Ok(Directory { key: [b; 32], carriers: vec![] })
+                Ok(ResolvedDirectory::live(Directory { key: [b; 32], carriers: vec![] }))
             })
         })
     };
@@ -2382,7 +2396,8 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
     assert!(!cache.exists(), "invalid domains must not create cache directory");
 
     let first = resolve("relay.example.com".into()).await.unwrap();
-    assert_eq!(first.key, [1; 32]);
+    assert_eq!(first.dir.key, [1; 32]);
+    assert!(first.live);
     let file = cache.join("relay.example.com.json");
     assert!(file.exists());
     // No temp files left behind by atomic private_file write.
@@ -2411,7 +2426,8 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
         .unwrap();
     key_byte.store(2, Ordering::Relaxed);
     let second = resolve("relay.example.com".into()).await.unwrap();
-    assert_eq!(second.key, [2; 32]);
+    assert_eq!(second.dir.key, [2; 32]);
+    assert!(second.live);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3516,6 +3532,214 @@ fn r2_astra_low2_session_renders_1e9_lost_as_single_compact_interval() {
             "Astra Low #2: session lost JSONL must render 10^9 gap as single compact interval: {lost_line}"
         );
         session.shutdown().await;
+    });
+}
+
+/// Round 3 Neon H1 + Astra M3: Real `session::cached()` end-to-end regression verifying that neither
+/// a `< FRESH` disk cache of `A` (multi-admin migration ping-pong after `A -> B`), a fetch-failure fallback to
+/// `stored(&file)` of `A`, nor a fetch-failure fallback to `Directory::builtin()` (`https://relay.letmeknow.dev`)
+/// can ever revert a migrated `Carrier::Directory` group `B -> A`, while a genuinely fresh live network fetch
+/// (`live = true`) after the migration DOES permit an intentional operator rollback `B -> A`.
+#[test]
+fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() {
+    local(async {
+        let root = tempfile::Builder::new().prefix("lmk-r3-dir-").tempdir().unwrap();
+        let backend_a = TestBackend::start().await;
+        let backend_b = TestBackend::start().await;
+        let domain = backend_a.domain().to_owned();
+        let svc_key = backend_a.directory().unwrap().key;
+        let url_a = format!("https://{}", backend_a.domain());
+        let url_b = format!("https://{}", backend_b.domain());
+
+        let combined_ca = format!("{}\n{}", backend_a.ca_pem(), backend_b.ca_pem());
+        let roots = root_store_from_pem(Some(combined_ca.as_bytes())).unwrap();
+        let base_net = crate::Network::with_roots(root.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
+
+        let live_dir: Arc<std::sync::Mutex<Result<Directory, String>>> = Arc::new(std::sync::Mutex::new(Ok(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+        )));
+        let make_cached_network = |cache_name: &str, live: Arc<std::sync::Mutex<Result<Directory, String>>>| {
+            let cache_dir = root.path().join(cache_name);
+            let fetch: lmk_membership::client::Resolve = Arc::new(move |_d: String| {
+                let res = live.lock().unwrap().clone();
+                Box::pin(async move {
+                    res.map(ResolvedDirectory::live)
+                        .map_err(|msg| anyhow::anyhow!("{msg}"))
+                })
+            });
+            crate::Network {
+                resolve: crate::cached(cache_dir, fetch),
+                post: base_net.post.clone(),
+                carriers: base_net.carriers.clone(),
+            }
+        };
+
+        let mut world = World {
+            _backend: backend_a,
+            network: make_cached_network("alice-dirs", live_dir.clone()),
+            root: tempfile::Builder::new().prefix("lmk-r3-alice-").tempdir().unwrap(),
+            domain: domain.clone(),
+            key: hex::encode(svc_key),
+        };
+        let mut alice = world.start("alice").await;
+
+        let bob_cache_dir = root.path().join("bob-dirs");
+        world.network = make_cached_network("bob-dirs", live_dir.clone());
+        let mut bob = world.start("bob").await;
+
+        // Create group on `url_a`, admit Bob, promote Bob to admin so Bob would auto-adopt if vulnerable.
+        let invite = alice.cmd(&["invite"]).await.unwrap();
+        bob.cmd(&["join", invite["link"].as_str().unwrap()]).await.unwrap();
+        alice.told(&["joined"]).await;
+        alice.cmd(&["admins", "add", &bob.fp]).await.unwrap();
+        let _ = until(
+            || async { bob.cmd(&["admins"]).await.unwrap() },
+            |v| v["admins"].as_array().is_some_and(|a| a.contains(&json!({ "fp": bob.fp, "you": true }))),
+        )
+        .await;
+
+        assert_eq!(alice.cmd(&["carrier"]).await.unwrap()["carrier"], url_a);
+        assert_eq!(bob.cmd(&["carrier"]).await.unwrap()["carrier"], url_a);
+
+        // Verify Bob's disk cache file now contains `url_a` and is `< FRESH`.
+        let bob_cache_file = bob_cache_dir.join(format!("{}.json", domain.replace(':', "_")));
+        assert!(bob_cache_file.exists(), "Bob's startup own_directory must populate disk cache");
+        let cached_bob = (world.network.resolve)(domain.clone()).await.unwrap();
+        assert_eq!(cached_bob.dir.carriers, vec![url_a.clone()]);
+        assert!(!cached_bob.live, "< FRESH disk cache hit must report live = false");
+
+        // 1. Operator switches live directory `A -> B`. Expire Alice's disk cache so Alice fetches live `B`
+        //    and migrates the group `A -> B` (`retired_carriers["A"] = t1`).
+        *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_b.clone()] });
+        let alice_cache_file = root.path().join("alice-dirs").join(format!("{}.json", domain.replace(':', "_")));
+        std::fs::File::options()
+            .write(true)
+            .open(&alice_cache_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(
+            alice.cmd(&["carrier", "directory"]).await.unwrap()["carrier"],
+            url_b,
+            "Alice must migrate A -> B from live directory"
+        );
+        let _ = until(|| async { bob.cmd(&["carrier"]).await.unwrap() }, |v| v["carrier"] == url_b).await;
+
+        // 2. Scenario A (Neon H1): Restart Bob while Bob's disk cache STILL has `< FRESH` `url_a`!
+        bob.stop().await;
+        world.network = make_cached_network("bob-dirs", live_dir.clone());
+        let mut bob = world.start("bob").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            bob.cmd(&["carrier"]).await.unwrap()["carrier"],
+            url_b,
+            "Neon H1 Scenario A: < FRESH disk cache of A must NEVER revert migrated group B -> A on restart"
+        );
+        assert_eq!(alice.cmd(&["carrier"]).await.unwrap()["carrier"], url_b);
+
+        // 3. Scenario B (Neon H1): Expire Bob's disk cache (still holding `url_a`) AND fail the live fetch so
+        //    `session::cached()` falls back to `stored(&file)` (`live = false`). Restart Bob -> MUST stay on `B`!
+        bob.stop().await;
+        *live_dir.lock().unwrap() = Err("simulated .well-known outage".into());
+        std::fs::File::options()
+            .write(true)
+            .open(&bob_cache_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let fallback_net = make_cached_network("bob-dirs", live_dir.clone());
+        let fallback_check = (fallback_net.resolve)(domain.clone()).await.unwrap();
+        assert_eq!(fallback_check.dir.carriers, vec![url_a.clone()]);
+        assert!(!fallback_check.live, "stored(&file) offline fallback must report live = false");
+        world.network = make_cached_network("bob-dirs", live_dir.clone());
+        let mut bob = world.start("bob").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            bob.cmd(&["carrier"]).await.unwrap()["carrier"],
+            url_b,
+            "Neon H1 Scenario B: fetch-failure fallback to stored(&file) must NEVER revert migrated group B -> A"
+        );
+        assert_eq!(alice.cmd(&["carrier"]).await.unwrap()["carrier"], url_b);
+
+        // 4. Scenario C (Neon H1): Fetch-failure fallback to `Directory::builtin()` for `relay.letmeknow.dev`!
+        let empty_cache = root.path().join("builtin-empty-cache");
+        let failing_fetch: lmk_membership::client::Resolve = Arc::new(|d: String| {
+            Box::pin(async move { anyhow::bail!("{d} unreachable") })
+        });
+        let builtin_resolve = crate::cached(empty_cache, failing_fetch);
+        let builtin_res = builtin_resolve(lmk_proto::links::DOMAIN.into()).await.unwrap();
+        assert_eq!(builtin_res.dir, Directory::builtin());
+        assert!(!builtin_res.live, "Directory::builtin() fallback must report live = false");
+        assert_eq!(builtin_res.verified_at, 0);
+
+        // Drive an actual `lmk_node::Node` with `builtin_resolve` (`session::cached()` falling back to
+        // `Directory::builtin()`) on a `Carrier::Directory` group whose active carrier is `url_b`:
+        // neither startup refresh nor `note_live_directory` may revert `url_b -> https://relay.letmeknow.dev`.
+        {
+            let prov = lmk_core::provider::SqliteProvider::open(":memory:".as_ref()).unwrap();
+            let builtin_node_cfg = lmk_node::Config {
+                home: lmk_proto::links::DOMAIN.to_owned(),
+                post: base_net.post.clone(),
+                resolve: builtin_resolve.clone(),
+                carriers: base_net.carriers.clone(),
+                device: ed25519_dalek::SigningKey::from_bytes(&[77; 32]),
+            };
+            let (node, _ev) = lmk_node::Node::start(prov, builtin_node_cfg).await.unwrap();
+            // Seed a live directory for `relay.letmeknow.dev` pointing to `url_b` so `create()` starts on `url_b`.
+            let seeded = ResolvedDirectory::live(Directory {
+                key: Directory::builtin().key,
+                carriers: vec![url_b.clone()],
+            });
+            node.note_live_directory(lmk_proto::links::DOMAIN, &seeded);
+            let gid_b = node
+                .create(lmk_proto::group::Settings {
+                    protocol: lmk_proto::group::PROTOCOL,
+                    carry: 7,
+                    update: lmk_proto::group::UPDATE,
+                    membership: crate::letmeknow_dev(),
+                    carrier: Some(lmk_proto::group::Carrier::Directory),
+                    admins: vec![],
+                    admitted: vec![],
+                    subgroup: None,
+                })
+                .unwrap();
+            assert_eq!(node.carrier(&gid_b.0).unwrap(), url_b);
+            // `create()` spawns `refresh_directories()` which hits `builtin_resolve` -> `Directory::builtin()`
+            // (`live = false`), AND calling `note_live_directory` with it must be a strict no-op!
+            node.note_live_directory(lmk_proto::links::DOMAIN, &builtin_res);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                node.carrier(&gid_b.0).unwrap(),
+                url_b,
+                "Neon H1 Scenario C: Directory::builtin() offline fallback must NEVER revert migrated group"
+            );
+            node.shutdown().await.unwrap();
+        }
+
+        // 5. Sanity control: Genuine live fetch of `A` AFTER migration (`live = true`, expired cache) DOES allow
+        //    intentional operator rollback `B -> A`!
+        bob.stop().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_a.clone()] });
+        std::fs::File::options()
+            .write(true)
+            .open(&bob_cache_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        world.network = make_cached_network("bob-dirs", live_dir.clone());
+        let mut bob = world.start("bob").await;
+        let rolled_back = until(
+            || async { bob.cmd(&["carrier"]).await.unwrap() },
+            |v| v["carrier"] == url_a,
+        )
+        .await;
+        assert_eq!(rolled_back["carrier"], url_a, "genuine live fetch of A after migration must allow rollback B -> A");
+        let _ = until(|| async { alice.cmd(&["carrier"]).await.unwrap() }, |v| v["carrier"] == url_a).await;
+
+        alice.stop().await;
+        bob.stop().await;
+        drop(backend_b);
     });
 }
 

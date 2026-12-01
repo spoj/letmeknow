@@ -17,7 +17,7 @@ use lmk_carrier::{
     parse_proxy_url, resolve_proxy_from_env, root_store_from_pem_path,
 };
 use lmk_core::provider::SqliteProvider;
-use lmk_membership::client::{DIRECT_TIMEOUT, PROXIED_TIMEOUT, Post, Resolve, https_with_timeout};
+use lmk_membership::client::{DIRECT_TIMEOUT, PROXIED_TIMEOUT, Post, Resolve, ResolvedDirectory, https_with_timeout};
 use lmk_node::Node;
 use lmk_proto::Bytes;
 use lmk_proto::directory::{Directory, MAX_BYTES, carrier_url, check_domain};
@@ -188,9 +188,9 @@ fn guarded_post(post: Post, egress: EgressPolicy) -> Post {
 }
 
 /// Fetches a domain's directory over https with an explicit per-request timeout and egress guard,
-/// reading no more than a directory may be.
+/// reading no more than a directory may be. Returns `live = true` with the network observation timestamp.
 fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Resolve {
-    Arc::new(move |domain: String| -> BoxFuture<Result<Directory>> {
+    Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
         let http = http.clone();
         Box::pin(async move {
             check_carrier_url_egress(&carrier_url(&domain), egress)?;
@@ -202,24 +202,25 @@ fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Reso
                     break;
                 }
             }
-            Directory::parse(&body)
+            Directory::parse(&body).map(ResolvedDirectory::live)
         })
     })
 }
 
-/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH`. Otherwise fetches it with
-/// `fetch`, stores it and answers it; where the fetch fails, answers the copy, else letmeknow.dev's built-in directory,
-/// else the failure. A fetch is not repeated for `RETRY` after one that failed or started, so lookups during a fetch
-/// do not start another.
+/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`live = false`, file mtime).
+/// Otherwise fetches it with `fetch`, stores it and answers it (`live = true`, network observation time); where the
+/// fetch fails, answers the copy (`live = false`, file mtime), else letmeknow.dev's built-in directory (`live = false`,
+/// `verified_at = 0`), else the failure. A fetch is not repeated for `RETRY` after one that failed or started, so
+/// lookups during a fetch do not start another.
 fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
     let failed: Arc<Mutex<BTreeMap<String, Instant>>> = Default::default();
-    Arc::new(move |domain: String| -> BoxFuture<Result<Directory>> {
+    Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
         let (dir, fetch, failed) = (dir.clone(), fetch.clone(), failed.clone());
         Box::pin(async move {
             check_domain(&domain)?;
             let file = dir.join(format!("{}.json", domain.replace(':', "_")));
             if age(&file).is_some_and(|age| age < FRESH) && let Some(directory) = stored(&file) {
-                return Ok(directory);
+                return Ok(ResolvedDirectory::cached(directory, modified_ms(&file)));
             }
             let recent = {
                 let mut failed = failed.lock().unwrap();
@@ -239,15 +240,15 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
                 fetched
             };
             match fetched {
-                Ok(directory) => {
+                Ok(resolved) => {
                     cli::private_dir(&dir)?;
-                    let bytes = serde_json::to_vec(&directory)?;
+                    let bytes = serde_json::to_vec(&resolved.dir)?;
                     cli::private_file(&file, &bytes)?;
-                    Ok(directory)
+                    Ok(resolved)
                 }
                 Err(error) => match stored(&file) {
-                    Some(directory) => Ok(directory),
-                    None if domain == DOMAIN => Ok(Directory::builtin()),
+                    Some(directory) => Ok(ResolvedDirectory::cached(directory, modified_ms(&file))),
+                    None if domain == DOMAIN => Ok(ResolvedDirectory::cached(Directory::builtin(), 0)),
                     None => Err(error),
                 },
             }
@@ -263,12 +264,21 @@ fn age(file: &Path) -> Option<Duration> {
     std::fs::metadata(file).ok()?.modified().ok()?.elapsed().ok()
 }
 
+fn modified_ms(file: &Path) -> u64 {
+    std::fs::metadata(file)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// The directory of the own membership service at `domain`. Its key is pinned in `home` at the first directory that names
 /// one; a later directory naming another key is refused, and letmeknow.dev's must name the built-in key.
-async fn own_directory(home: &Path, network: &Network, domain: &str) -> Result<Directory> {
+async fn own_directory(home: &Path, network: &Network, domain: &str) -> Result<ResolvedDirectory> {
     check_domain(domain)?;
-    let directory = (network.resolve)(domain.to_owned()).await.with_context(|| format!("the membership service {domain} has no directory"))?;
-    let key = hex::encode(directory.key);
+    let resolved = (network.resolve)(domain.to_owned()).await.with_context(|| format!("the membership service {domain} has no directory"))?;
+    let key = hex::encode(resolved.dir.key);
     ensure!(domain != DOMAIN || key == MEMBERSHIP_KEY, "{DOMAIN}'s directory names key {key}, not letmeknow's {MEMBERSHIP_KEY}");
     let pins = home.join("membership.json");
     // Sessions that start at once each add their pin.
@@ -282,7 +292,7 @@ async fn own_directory(home: &Path, network: &Network, domain: &str) -> Result<D
             cli::private_file(&pins, &serde_json::to_vec(&pinned)?)?;
         }
     }
-    Ok(directory)
+    Ok(resolved)
 }
 
 /// Runs a session process until `shutdown`: opens its command channel and its node. A session that stops in no group is
@@ -297,8 +307,8 @@ pub async fn listen(
     own_format(home)?;
     cli::private_dir(&config.dir)?;
     let device = device(&config.device)?;
-    let directory = own_directory(home, &network, &config.membership).await?;
-    let membership = Service::Serve { key: Bytes(directory.key.to_vec()), domain: config.membership.clone(), rest: Default::default() };
+    let resolved_dir = own_directory(home, &network, &config.membership).await?;
+    let membership = Service::Serve { key: Bytes(resolved_dir.dir.key.to_vec()), domain: config.membership.clone(), rest: Default::default() };
     // One process runs a session, even when two start at once.
     let held = Arc::new(lock::SessionLock::try_acquire(&config.dir)?);
     let (inbound, queue) = tokio::sync::mpsc::unbounded_channel();
@@ -313,6 +323,7 @@ pub async fn listen(
         device,
     };
     let (node, events) = Node::start(provider, node_config).await?;
+    node.note_live_directory(&config.membership, &resolved_dir);
     let dir = config.dir.clone();
     let mut session = session::Session::open(config, db, node, Arc::clone(&held), membership).await?;
     session.set_channel(channel);

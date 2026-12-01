@@ -71,8 +71,9 @@ impl State {
         match &settings.carrier {
             Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
             Some(Carrier::Directory) => {
-                if let Service::Serve { domain, .. } = &settings.membership
-                    && let Some(dc) = self.dir_carriers.get(domain)
+                if let Service::Serve { domain, key, .. } = &settings.membership
+                    && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
+                    && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
                     && dc.verified_in_process
                     && dc.verified_at > g.rec.prev_epoch_ended_at
                     && g.rec
@@ -109,10 +110,13 @@ impl State {
         match &next.carrier {
             Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
             Some(Carrier::Directory) => {
-                let Service::Serve { domain, .. } = &next.membership else {
+                let Service::Serve { domain, key, .. } = &next.membership else {
                     bail!("unsupported membership service authority");
                 };
-                if let Some(dc) = self.dir_carriers.get(domain) {
+                let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
+                if let Some(key_arr) = key_arr
+                    && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
+                {
                     Ok(dc.url.clone())
                 } else if matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
                     Ok(g.mls.carrier().to_owned())

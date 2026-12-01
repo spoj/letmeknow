@@ -21,8 +21,20 @@ pub(crate) fn dir_carrier_prefix() -> &'static [u8] {
     b"node/dir_carrier/"
 }
 
-pub(crate) fn dir_carrier_key(domain: &str) -> Vec<u8> {
-    [dir_carrier_prefix(), domain.as_bytes()].concat()
+pub(crate) fn dir_carrier_key(domain: &str, service_key: &[u8; 32]) -> Vec<u8> {
+    [dir_carrier_prefix(), domain.as_bytes(), b"/", hex::encode(service_key).as_bytes()].concat()
+}
+
+pub(crate) fn parse_dir_carrier_key(raw_key: &[u8]) -> Option<(String, [u8; 32])> {
+    let rest = raw_key.strip_prefix(dir_carrier_prefix())?;
+    let rest_str = std::str::from_utf8(rest).ok()?;
+    let (domain, key_hex) = rest_str.split_once('/')?;
+    if key_hex.len() != 64 {
+        return None;
+    }
+    let decoded = hex::decode(key_hex).ok()?;
+    let service_key: [u8; 32] = decoded.try_into().ok()?;
+    Some((domain.to_owned(), service_key))
 }
 
 pub(crate) fn epoch_prefix(gid: &[u8]) -> Vec<u8> {
@@ -227,5 +239,12 @@ mod tests {
         let tk = terminal_outbox_key(&tid);
         assert_eq!(parse_terminal_outbox_key(&tk), Some(tid.to_vec()));
         assert_eq!(parse_terminal_outbox_key(b"node/terminal_outbox/"), None);
+
+        let svc_key = [0x42u8; 32];
+        let dk = dir_carrier_key("relay.example.com:8443", &svc_key);
+        assert_eq!(parse_dir_carrier_key(&dk), Some(("relay.example.com:8443".to_owned(), svc_key)));
+        // Legacy domain-only keys without a 64-hex service key must be rejected.
+        assert_eq!(parse_dir_carrier_key(b"node/dir_carrier/relay.example.com"), None);
+        assert_eq!(parse_dir_carrier_key(b"node/dir_carrier/relay.example.com/short"), None);
     }
 }

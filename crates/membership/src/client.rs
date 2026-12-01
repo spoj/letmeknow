@@ -19,8 +19,30 @@ use tokio::sync::Semaphore;
 
 use crate::{Expired, Frontier, Refused, Unsupported, WrongDirectory, WrongLog};
 
-/// Resolves a domain to the directory its service publishes.
-pub type Resolve = Arc<dyn Fn(String) -> BoxFuture<Result<Directory>> + Send + Sync>;
+/// A resolved directory along with its observation provenance and freshness timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDirectory {
+    pub dir: Directory,
+    /// When `dir` was observed from the network (ms since Unix epoch), or `0` for built-in/unknown age.
+    pub verified_at: u64,
+    /// `true` iff `dir` was fetched live over the network on this call (not served from disk cache or fallback).
+    pub live: bool,
+}
+
+impl ResolvedDirectory {
+    /// Marks a directory freshly fetched from the live network.
+    pub fn live(dir: Directory) -> Self {
+        Self { dir, verified_at: clock::corrected().max(1), live: true }
+    }
+
+    /// Marks a directory served from disk cache or offline fallback (not a fresh live network observation).
+    pub fn cached(dir: Directory, verified_at: u64) -> Self {
+        Self { dir, verified_at, live: false }
+    }
+}
+
+/// Resolves a domain to the directory its service publishes, with explicit freshness/provenance metadata.
+pub type Resolve = Arc<dyn Fn(String) -> BoxFuture<Result<ResolvedDirectory>> + Send + Sync>;
 
 /// Posts a body to a route of the membership service at a domain, and answers the reply, as `answered` reads it.
 pub type Post = Arc<dyn Fn(String, &'static str, Vec<u8>) -> BoxFuture<Result<Vec<u8>>> + Send + Sync>;
@@ -71,11 +93,11 @@ pub fn https_with_timeout(http: reqwest::Client, timeout: Duration) -> Post {
 /// The directory of a service: what its domain publishes, which must name the service's key.
 pub async fn directory(resolve: &Resolve, service: &Service) -> Result<Directory> {
     let Service::Serve { key, domain, .. } = service else { bail!("unsupported membership service") };
-    let directory = resolve(domain.clone()).await?;
-    if directory.key.as_slice() != key.0.as_slice() {
+    let resolved = resolve(domain.clone()).await?;
+    if resolved.dir.key.as_slice() != key.0.as_slice() {
         return Err(WrongDirectory(domain.clone()).into());
     }
-    Ok(directory)
+    Ok(resolved.dir)
 }
 
 /// Requests in flight to one service: three pages and their requests fit the 16 MiB a service takes in flight from one

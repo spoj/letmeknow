@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use lmk_carrier::{EgressPolicy, HttpMailboxCarrier, build_http_client, build_tls_config};
 use lmk_membership::{
-    client::{Post, Resolve, https},
+    client::{Post, Resolve, ResolvedDirectory, https},
     service::Policy,
     store::{DAY_MS, Store},
 };
@@ -90,10 +90,12 @@ pub fn withdraw(domain: &str) {
 /// Resolves domains from the in-memory table populated by [`publish`] and [`TestBackend`].
 pub fn resolve() -> Resolve {
     Arc::new(
-        |domain: String| -> Pin<Box<dyn Future<Output = Result<Directory>> + Send>> {
+        |domain: String| -> Pin<Box<dyn Future<Output = Result<ResolvedDirectory>> + Send>> {
             let found = DIRECTORIES.lock().unwrap().get(&domain).cloned();
             Box::pin(async move {
-                found.ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
+                found
+                    .map(ResolvedDirectory::live)
+                    .ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
             })
         },
     )
@@ -638,7 +640,9 @@ mod tests {
         let dir = Directory::parse(&dir_bytes).unwrap();
         assert_eq!(Some(dir.clone()), backend.directory());
         assert_eq!(dir.carriers, vec![backend.carrier_url().to_owned()]);
-        assert_eq!(resolve()(backend.domain().to_owned()).await.unwrap(), dir);
+        let resolved = resolve()(backend.domain().to_owned()).await.unwrap();
+        assert_eq!(resolved.dir, dir);
+        assert!(resolved.live);
 
         // Plane 1 membership append + read over HTTPS.
         let svc = backend.service();
@@ -783,7 +787,7 @@ mod tests {
         let port = b.port();
         let domain = b.domain().to_owned();
         let original_dir = b.directory().unwrap();
-        assert_eq!(resolve()(domain.clone()).await.unwrap(), original_dir);
+        assert_eq!(resolve()(domain.clone()).await.unwrap().dir, original_dir);
 
         b.shutdown().await;
         assert!(resolve()(domain.clone()).await.is_err());
@@ -792,7 +796,7 @@ mod tests {
         b = TestBackend::builder().port(port).start().await.unwrap();
         let restarted_dir = b.directory().unwrap();
         assert_ne!(restarted_dir.key, original_dir.key);
-        assert_eq!(resolve()(domain.clone()).await.unwrap(), restarted_dir);
+        assert_eq!(resolve()(domain.clone()).await.unwrap().dir, restarted_dir);
 
         b.shutdown().await;
         assert!(resolve()(domain).await.is_err());

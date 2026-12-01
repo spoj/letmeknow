@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use lmk_carrier::{BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
 use lmk_core::provider::SqliteProvider;
 use lmk_membership::Refused;
-use lmk_membership::client::{Post, Resolve};
+use lmk_membership::client::{Post, Resolve, ResolvedDirectory};
 use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
 use lmk_node::{CarrierFactory, Config, Event, INVITE_VALID, Node, http_carriers};
@@ -196,7 +196,13 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
             Arc::new(move |d| {
                 let ok = d == dom;
                 let entry = dir_entry.clone();
-                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown domain {d}") } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown domain {d}")
+                    }
+                })
             })
         }
     };
@@ -329,7 +335,13 @@ async fn f25_and_f35_low_order_invite_and_expired_pending_join_recovery() {
             resolve: Arc::new(move |d| {
                 let ok = d == dom;
                 let entry = dir_entry.clone();
-                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown") } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown")
+                    }
+                })
             }),
             carriers: Arc::new(move |url: &str| {
                 if url == u {
@@ -505,7 +517,13 @@ async fn f16_single_carrier_transient_evict_pull_failure_retries_no_false_lost()
             resolve: Arc::new(move |d| {
                 let ok = d == dom;
                 let entry = dir_entry.clone();
-                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown") } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown")
+                    }
+                })
             }),
             carriers: Arc::new(move |url: &str| {
                 carriers
@@ -637,7 +655,13 @@ async fn f23_refused_commit_appended_later_merges_and_admits_without_copied_warn
             resolve: Arc::new(move |d| {
                 let ok = d == dom;
                 let entry = dir_entry.clone();
-                Box::pin(async move { if ok { Ok(entry) } else { anyhow::bail!("unknown") } })
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown")
+                    }
+                })
             }),
             carriers: Arc::new(move |u: &str| {
                 if u == url {
