@@ -2332,7 +2332,11 @@ mod tests {
 
         let net = TestNet::new();
         let url = format!("https://{}", net.domain);
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        // Block Plane 1 on Alice so background `heads_safety_loop` cannot race and sync `clock::READING` before the
+        // unsynced cold-start sweep assertions run.
+        let mut alice_cfg = net.config(1);
+        alice_cfg.post = Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("simulated unsynced cold start") }));
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
         let gid = alice.create(net.settings()).unwrap();
         let t_local = now();
 

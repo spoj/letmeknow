@@ -215,7 +215,8 @@ impl RetentionPolicy {
         let cutoff = |days: u64| short::iso(now.saturating_sub(days * 24 * 3600 * 1000));
         let mut cutoffs = std::collections::HashMap::new();
         for gid in node.groups() {
-            cutoffs.insert(b64(&gid.0), cutoff(node.settings(&gid.0)?.carry as u64));
+            let Ok(settings) = node.settings(&gid.0) else { continue };
+            cutoffs.insert(b64(&gid.0), cutoff(settings.carry as u64));
         }
         Ok(Self {
             cutoffs,
@@ -283,8 +284,13 @@ impl Session {
         let me = session.node.key();
         for gid in session.node.groups() {
             // What was delivered and not shown, as when the session stopped before logging it or could not save its file.
-            for message in session.node.messages(&gid.0)? {
-                if message.payload["type"] == "message" && message.sender.key != me && !session.node.shown(&gid.0, &message.id.0)? {
+            // A group concurrently forgotten during startup has its unshown finals carried in `Event::Removed`.
+            let Ok(messages) = session.node.messages(&gid.0) else { continue };
+            for message in messages {
+                if message.payload["type"] == "message"
+                    && message.sender.key != me
+                    && !session.node.shown(&gid.0, &message.id.0).unwrap_or(true)
+                {
                     session.received(&message)?;
                 }
             }
@@ -1336,9 +1342,10 @@ impl Session {
         let mut active_gids = HashSet::with_capacity(active_groups.len());
         let mut active_hex_dirs = HashSet::with_capacity(active_groups.len());
         for gid in &active_groups {
+            let Ok(settings) = node.settings(&gid.0) else { continue };
             active_gids.insert(gid.0.clone());
             active_hex_dirs.insert(hex::encode(&gid.0));
-            let before = now_ms.saturating_sub(node.settings(&gid.0)?.carry as u64 * 24 * 3600 * 1000);
+            let before = now_ms.saturating_sub(settings.carry as u64 * 24 * 3600 * 1000);
             let old = "SELECT attachment FROM taken WHERE gid = ?1 AND at < ?2 AND attachment IS NOT NULL";
             let paths: Vec<String> = self.db.prepare(old)?.query_map(params![gid.0, before], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
             for path in paths {
