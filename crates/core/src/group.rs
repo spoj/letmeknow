@@ -1561,6 +1561,17 @@ pub fn verify(key: &[u8], context: &[u8], bytes: &[u8], sig: &[u8]) -> bool {
     ed25519_dalek::VerifyingKey::from_bytes(&key).is_ok_and(|key| key.verify_strict(&[context, bytes].concat(), &sig).is_ok())
 }
 
+/// Returns `true` if `err` represents an underlying SQLite / OpenMLS storage failure rather than an invalid wire
+/// message or cryptographic verification failure.
+pub fn is_storage_error(err: &anyhow::Error) -> bool {
+    type StorageErr = <<SqliteProvider as openmls_traits::OpenMlsProvider>::StorageProvider as openmls_traits::storage::StorageProvider<1>>::Error;
+    matches!(
+        err.downcast_ref::<ProcessMessageError<StorageErr>>(),
+        Some(ProcessMessageError::StorageError(_))
+    ) || err.downcast_ref::<StorageErr>().is_some()
+        || err.downcast_ref::<rusqlite::Error>().is_some()
+}
+
 #[cfg(test)]
 #[path = "group_tests.rs"]
 pub(crate) mod tests;
