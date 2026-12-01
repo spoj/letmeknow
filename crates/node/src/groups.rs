@@ -1,13 +1,17 @@
-//! Changing a group: commits built on its current epoch, retried until one wins (`commit`), and leaving the group
-//! behind with an atomic SQLite prefix scrub.
+//! Changing a group: commits built on its current epoch with consensus-bound single carrier URL and per-removed-member
+//! `final_seqs`, retried until one wins (`commit`), and leaving the group behind with an atomic SQLite prefix scrub.
 
 use anyhow::{Context, Result, bail, ensure};
 use lmk_core::group::Change;
 use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
+use lmk_proto::directory::{self, Directory};
+use lmk_proto::group::{Carrier, Service, Settings};
 
 use crate::admission::admitting_prefix;
-use crate::carrier::{CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, summary_prefix};
+use crate::carrier::{
+    CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, outbox_meta_prefix, outbox_wire_prefix,
+};
 use crate::held::unopened_prefix;
 use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
@@ -30,10 +34,94 @@ impl std::error::Error for CommitRejected {
     }
 }
 
+impl State {
+    /// Desired consensus-bound single carrier URL for `gid`'s next commit:
+    /// - Subgroup: active parent's `mls.carrier()`, else `g.mls.carrier()`.
+    /// - `Carrier::Mailbox { url }`: `url`.
+    /// - `Carrier::Directory`: verified `dir_carriers[domain]`, else `g.mls.carrier()`.
+    pub(crate) fn desired_carrier(&self, gid: &[u8]) -> Result<String> {
+        let g = self.group(gid)?;
+        let settings = g.mls.settings();
+        if let Some(sub) = &settings.subgroup {
+            return Ok(self
+                .groups
+                .get(&sub.parent.0)
+                .filter(|p| p.mls.active())
+                .map(|p| p.mls.carrier().to_owned())
+                .unwrap_or_else(|| g.mls.carrier().to_owned()));
+        }
+        match &settings.carrier {
+            Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
+            Some(Carrier::Directory) => {
+                if let Service::Serve { domain, .. } = &settings.membership
+                    && let Some(url) = self.dir_carriers.get(domain)
+                {
+                    return Ok(url.clone());
+                }
+                Ok(g.mls.carrier().to_owned())
+            }
+            _ => Ok(g.mls.carrier().to_owned()),
+        }
+    }
+
+    /// Resolves `Change.carrier` for a commit on `gid`, accounting for an optional `Settings` change.
+    pub(crate) fn commit_carrier(&self, gid: &[u8], next_settings: Option<&Settings>) -> Result<String> {
+        let g = self.group(gid)?;
+        let Some(next) = next_settings else {
+            return self.desired_carrier(gid);
+        };
+        if next.subgroup.is_some() {
+            return self.desired_carrier(gid);
+        }
+        match &next.carrier {
+            Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
+            Some(Carrier::Directory) => {
+                let Service::Serve { domain, .. } = &next.membership else {
+                    bail!("unsupported membership service authority");
+                };
+                if let Some(url) = self.dir_carriers.get(domain) {
+                    Ok(url.clone())
+                } else if matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
+                    Ok(g.mls.carrier().to_owned())
+                } else if domain == lmk_proto::links::DOMAIN {
+                    Ok(Directory::builtin().carrier(domain))
+                } else {
+                    Ok(directory::carrier_url(domain))
+                }
+            }
+            Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
+            None => bail!("a top-level group must set a carrier"),
+        }
+    }
+
+    /// Computes sorted, unique `(key, final_seq)` bounds for every leaf index in `removing`:
+    /// uses `Leave.seq` for leave-based removals (when `seq > 0`), otherwise `author.last()`.
+    pub(crate) fn final_seqs_for(&self, gid: &[u8], removing: &[u32]) -> Result<Vec<(Bytes, u64)>> {
+        if removing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let g = self.group(gid)?;
+        let members = g.mls.members();
+        let mut out: Vec<(Bytes, u64)> = Vec::with_capacity(removing.len());
+        for &leaf_idx in removing {
+            let Some(m) = members.iter().find(|m| m.index == leaf_idx) else { continue };
+            let final_seq = match g.left(&m.key) {
+                Some((seq, _)) if seq > 0 => seq,
+                _ => g.current(&m.key).map_or(0, |a| a.last()),
+            };
+            out.push((Bytes(m.key.clone()), final_seq));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        Ok(out)
+    }
+}
+
 impl Inner {
-    /// Commits a change built on the group's current epoch, with the cut this session can make, posts its entry to the
-    /// epoch's log, and reads the log until it is known whether it won its epoch; if another commit won, builds it
-    /// again. Returns the epoch it ended; none once the change has no effect (`None`), and it commits nothing.
+    /// Commits a change built on the group's current epoch, supplying the resolved consensus-bound carrier URL and
+    /// `final_seqs`, posts its entry to the epoch's log, and reads the log until it is known whether it won its epoch;
+    /// if another commit won, builds it again. Returns the epoch it ended; none once the change has no effect (`None`),
+    /// and it commits nothing.
     pub(crate) async fn commit(&self, gid: &[u8], change: impl Fn(&State, &G) -> Result<Option<Change>>) -> Result<Option<u64>> {
         self.commit_with(gid, change, None::<fn(&mut State, u64) -> Result<()>>).await
     }
@@ -62,8 +150,12 @@ impl Inner {
                     Some(posted) => (posted.to_vec(), true, service, capability, epoch),
                     None => {
                         let Some(mut change) = change(st, g)? else { return Ok(None) };
-                        st.reseal_tip_for(gid, &change.remove)?;
-                        change.cut = st.cut_for(gid, &change.remove)?;
+                        if change.carrier.is_empty() {
+                            change.carrier = st.commit_carrier(gid, change.settings.as_ref())?;
+                        }
+                        if change.final_seqs.is_empty() && !change.remove.is_empty() {
+                            change.final_seqs = st.final_seqs_for(gid, &change.remove)?;
+                        }
                         let g = st.groups.get_mut(gid).unwrap();
                         let commit = g.mls.commit(&st.provider, &st.session, change).map_err(CommitRejected)?;
                         if let Some(hook) = &on_staged
@@ -145,9 +237,10 @@ impl Inner {
         }
     }
 
-    /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, carrier, admitting, invite_sk,
-    /// and matching joining keys are purged via prefix deletes, `scrub` is set, and `CarrierManager` aborts/zeroizes
-    /// all non-terminal tasks for `gid`. On any SQLite error, rolls back the savepoint and preserves in-memory state.
+    /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, outbox, carrier, admitting,
+    /// invite_sk, and matching joining keys are purged via prefix deletes, `scrub` is set, and `CarrierManager`
+    /// aborts/zeroizes all non-terminal tasks for `gid`. On any SQLite error, rolls back the savepoint and preserves
+    /// in-memory state.
     pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         ensure!(st.groups.contains_key(gid), "this session is not in that group");
         let logs = st.group_logs(gid);
@@ -186,14 +279,15 @@ impl Inner {
                 }
             }
             crate::put(&st.provider, b"node/logs", &remaining_logs)?;
-            // Atomic prefix purge of all message/seq/delivered/commit/carrier/admitting/invite_sk state for `gid`.
+            // Atomic prefix purge of all message/seq/delivered/commit/outbox/carrier/admitting/invite_sk state.
             st.provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
             st.provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
             st.provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
             st.provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
+            st.provider.delete_prefix(&outbox_meta_prefix(gid))?;
+            st.provider.delete_prefix(&outbox_wire_prefix(gid))?;
             st.provider.delete_prefix(&epoch_prefix(gid))?;
             st.provider.delete_prefix(&cursor_prefix(gid))?;
-            st.provider.delete_prefix(&summary_prefix(gid))?;
             st.provider.delete_prefix(&unopened_prefix(gid))?;
             st.provider.delete_prefix(&admitting_prefix(gid))?;
             st.provider.delete_prefix(&invite_sk_prefix(gid))?;
@@ -229,6 +323,7 @@ impl Inner {
             st.joining_retry.remove(hash);
         }
         self.committing.lock().unwrap().remove(gid);
+        self.fast_commits.lock().unwrap().remove(gid);
         self.timers.lock().unwrap().remove(gid);
         self.join_req_times.lock().unwrap().retain(|(g, _), _| g != gid);
         self.join_refusal_times.lock().unwrap().retain(|(g, _), _| g != gid);
@@ -238,9 +333,10 @@ impl Inner {
         Ok(())
     }
 
-    /// Forgets a removed group and reports removal once that step is durable, with this session's chat messages that no cut
-    /// kept, which its records still show; and, where it leaves by itself as its log was let go, its leave.
-    pub(crate) fn gone(&self, st: &mut State, gid: &[u8], by: Option<Member>) {
+    /// Forgets a removed group and reports removal once that step is durable, with this session's non-control chat
+    /// messages still unconfirmed in the durable outbox (plus `failed_in_step` failed in the same step); and, where it
+    /// leaves by itself as its log was let go, its leave.
+    pub(crate) fn gone(&self, st: &mut State, gid: &[u8], by: Option<Member>, failed_in_step: &[Bytes]) {
         let Some(g) = st.groups.get(gid) else { return };
         let parent = g.mls.settings().subgroup.map(|s| s.parent);
         let leave = match g.mls.joined(st.me()) {
@@ -250,7 +346,7 @@ impl Inner {
             }
             _ => None,
         };
-        let not_kept = match st.not_kept(gid) {
+        let not_kept = match st.not_kept(gid, failed_in_step) {
             Ok(not_kept) => not_kept,
             Err(error) => return st.warn(Some(gid), format!("{error:#}")),
         };
@@ -305,14 +401,13 @@ mod tests {
 
         {
             let mut st = node.inner.lock();
-            // Seed non-persisted runtime state on `G` (evict, retry lanes, sweep_gen, timers) to prove
+            // Seed non-persisted runtime state on `G` (evict, retry lanes, pull timestamps, timers) to prove
             // `forget()` rollback preserves the full `G` rather than rebuilding a blank `G::new(...)`.
             {
                 let g = st.group_mut(&gid.0).unwrap();
                 g.evict.mark_drained(0);
-                g.summary.mark_dirty(12_345);
                 g.intro.mark_dirty();
-                g.sweep_gen = 7;
+                g.last_pull_started_at.insert(0, 77_777);
                 g.next_heads_check_at = 99_999;
                 while g.sending.take(0, 1.0, 1_000) {}
             }
@@ -323,9 +418,8 @@ mod tests {
             );
             let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
             assert!(g.evict.is_drained(0), "evict state must survive forget() rollback");
-            assert!(g.summary.is_dirty(), "summary retry lane must survive forget() rollback");
             assert!(g.intro.is_dirty(), "intro retry lane must survive forget() rollback");
-            assert_eq!(g.sweep_gen, 7, "sweep_gen must survive forget() rollback");
+            assert_eq!(g.last_pull_started_at.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
             assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");
             assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket state must survive forget() rollback");
             assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "message record must survive rollback");

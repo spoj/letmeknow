@@ -1,11 +1,14 @@
 //! Reading a group's logs of commits strictly in order, each epoch's from the commit that moved the group to it.
-//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a strictly non-blocking async `EvictPull`
-//! (with bounded offline wait: `<= 30 s` on carrier change or self-removal, `<= 60 s` otherwise; `0 ms` skip if the
-//! ending epoch is `> 8 d` old). Applying a commit moves cuts, derives and persists new-epoch carrier keys while
-//! evicting and zeroizing `e - 1`, publishes `EpochMoved` and `SfJoinResponse::Admitted` ONLY when `applied.own`, and
-//! suppresses background watch/reseal/summary/duties while `!st.at_head(gid)`.
+//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a strictly non-blocking single-URL
+//! `EvictPull` (and waits for own pending outbox rows of the evicting epoch within the same bound: `<= 30 s` on
+//! `has_removals || self_removed || carrier_changed || evicting_url != current_url || fast_commit_pending`, `<= 5 m`
+//! on normal commits with shared `catchup_since` across consecutive failing commits and backoff wakeups via
+//! `next_open_wait(url)`). Applying a commit runs deterministic `Lost` detection on `e_evicted = ending.checked_sub(1)`,
+//! updates memberships & consensus-bound single carrier keys, evicts stale outbox rows with `Event::SendFailed`, wakes
+//! child subgroups on removals or `carrier_changed`, and bumps `Intro.shown`/`Intro.version` at head so silent readers
+//! stay fresh in `last_seen`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
@@ -17,22 +20,25 @@ use lmk_proto::sf::SF_TTL_SECS;
 
 use crate::admission::{AdmittingKey, admitting_key};
 use crate::carrier::peer::ensure_epoch_keys_in;
-use crate::carrier::{CarrierOp, EvictTarget};
+use crate::carrier::{CarrierOp, EvictTarget, jitter_ms};
 use crate::held::Author;
 use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, reload_or_abort, resolve_savepoint};
 
 /// Extra margin beyond the dropbox's 7-day TTL before skipping `EvictPull` on stale offline runs (8 days total).
+/// Applies ONLY to `ep < current` (NEVER skips `current` on `has_removals`).
 const EVICT_TTL_SKIP_MS: u64 = (SF_TTL_SECS + 86_400) * 1000;
-/// Bounded offline wait when a commit mutates `Settings.carrier` or removes this session (`30 s`).
+/// Bounded offline wait when a commit removes members, changes carrier, evicts a different URL, or an explicit admin
+/// removal/failover commit is pending (`30 s`).
 pub(crate) const EVICT_WAIT_FAST_MS: u64 = 30_000;
-/// Bounded offline wait on normal commits (`60 s`).
-pub(crate) const EVICT_WAIT_NORMAL_MS: u64 = 60_000;
+/// Bounded offline wait on normal commits (`5 m`).
+pub(crate) const EVICT_WAIT_NORMAL_MS: u64 = 5 * 60 * 1000;
+/// Fallback retry ladder when `EvictPull` fails while breaker is not yet `Open` (`1s -> 2s -> 5s -> 15s -> 30s`).
+const EVICT_RETRY_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 5_000, 15_000, 30_000];
 
-/// Per-epoch outcome from one async `EvictPull` sweep.
+/// Per-epoch outcome from one async single-URL `EvictPull`.
 pub(crate) struct EvictOutcome {
     pub(crate) epoch: u64,
-    pub(crate) ok_urls: Vec<String>,
-    pub(crate) all_non_open_ok: bool,
+    pub(crate) ok: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +46,7 @@ pub(crate) enum ArmOutcome {
     TimedOut,
     Emit,
     AlreadyInFlight,
+    WaitingBackoff,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,21 +57,24 @@ enum EvictGate {
         since: u64,
         limit: u64,
         in_flight: Option<u64>,
+        retry_at: Option<u64>,
+        retry_step: u32,
     },
 }
 
-/// Group-scoped `EvictPull` state machine: tracks whether commit application is waiting on an async dropbox drain,
-/// which epochs/URLs have already drained, and the shared offline catch-up wait bound.
+/// Group-scoped single-URL `EvictPull` state machine: tracks whether commit application is waiting on an async
+/// dropbox drain or own evicting-epoch outbox rows, active `final_seqs` for pre-removal drain, which epochs have
+/// already drained, and the shared offline catch-up wait bound across consecutive failing commits.
 #[derive(Default)]
 pub(crate) struct Evict {
     gate: EvictGate,
-    /// Shared offline wait start across a multi-epoch catch-up pass when all target carriers are already `Open`.
-    /// Deliberately kept outside [`EvictGate`] so it spans commits and is NOT cleared on `apply`.
+    /// Shared offline wait start across consecutive failing commits regardless of failure kind (`Open`, `HalfOpen`,
+    /// `429`, `5xx`, transport). Factored into `deadline()` and `timed_out()`, and deliberately NOT cleared on `apply`.
     catchup_since: Option<u64>,
-    /// Epochs whose dropbox has already been drained by `EvictPull` across all non-Open URLs.
+    /// Epochs whose single-URL dropbox has already been drained by `EvictPull`.
     drained: HashSet<u64>,
-    /// Per-epoch carrier URLs already drained by `EvictPull` (skipped on retry of remaining failed URLs).
-    drained_urls: HashMap<u64, HashSet<String>>,
+    /// Per-removed-member `final_seq` bounds enforced during pre-removal drain for the currently waiting commit.
+    active_final_seqs: BTreeMap<Bytes, u64>,
 }
 
 impl Evict {
@@ -74,49 +84,69 @@ impl Evict {
 
     pub(crate) fn clear_gate(&mut self) {
         self.gate = EvictGate::Idle;
+        self.active_final_seqs.clear();
     }
 
     pub(crate) fn clear_catchup(&mut self) {
         self.catchup_since = None;
     }
 
+    pub(crate) fn clear_retry_backoff(&mut self) {
+        if let EvictGate::Waiting { retry_at, retry_step, .. } = &mut self.gate {
+            *retry_at = None;
+            *retry_step = 0;
+        }
+    }
+
+    pub(crate) fn set_final_seqs(&mut self, final_seqs: &[(Bytes, u64)]) {
+        self.active_final_seqs.clear();
+        for (k, s) in final_seqs {
+            self.active_final_seqs.insert(k.clone(), *s);
+        }
+    }
+
+    pub(crate) fn exceeds_final_seq(&self, author_key: &[u8], seq: u64) -> bool {
+        self.active_final_seqs
+            .get(&Bytes(author_key.to_vec()))
+            .is_some_and(|&max_seq| seq > max_seq)
+    }
+
     pub(crate) fn is_drained(&self, epoch: u64) -> bool {
         self.drained.contains(&epoch)
     }
 
-    pub(crate) fn remaining_urls(&self, epoch: u64, all_urls: &[String]) -> Vec<String> {
-        let pulled = self.drained_urls.get(&epoch);
-        all_urls
-            .iter()
-            .filter(|u| !pulled.is_some_and(|set| set.contains(u.as_str())))
-            .cloned()
-            .collect()
-    }
-
-    /// Arms or refreshes the `EvictPull` wait gate for `position`. Preserves any existing wait `since` timestamp on
-    /// re-entry while updating `limit` to the active commit's bound.
-    pub(crate) fn arm(&mut self, now: u64, limit: u64, position: u64, all_targets_open: bool) -> ArmOutcome {
-        let (since, prev_in_flight) = match self.gate {
-            EvictGate::Idle => (now, None),
-            EvictGate::Waiting { since, in_flight, .. } => (since, in_flight),
+    /// Arms or refreshes the `EvictPull` wait gate for `position`. Shares `catchup_since` across consecutive failing
+    /// commits regardless of failure kind and honors backoff `retry_at` to avoid 1 Hz polling storms.
+    pub(crate) fn arm(&mut self, now: u64, limit: u64, position: u64, has_pull_targets: bool) -> ArmOutcome {
+        let (since, prev_in_flight, retry_at, retry_step) = match self.gate {
+            EvictGate::Idle => (now, None, None, 0),
+            EvictGate::Waiting { since, in_flight, retry_at, retry_step, .. } => {
+                (since, in_flight, retry_at, retry_step)
+            }
         };
         let catchup_since = *self.catchup_since.get_or_insert(now);
-        let waited = if all_targets_open {
-            now.saturating_sub(catchup_since)
-        } else {
-            now.saturating_sub(since)
-        };
-        if waited >= limit {
+        let start = catchup_since.min(since);
+        if now.saturating_sub(start) >= limit {
             self.gate = EvictGate::Idle;
             return ArmOutcome::TimedOut;
         }
         if prev_in_flight == Some(position) {
-            self.gate = EvictGate::Waiting { since, limit, in_flight: prev_in_flight };
-            ArmOutcome::AlreadyInFlight
-        } else {
-            self.gate = EvictGate::Waiting { since, limit, in_flight: Some(position) };
-            ArmOutcome::Emit
+            self.gate = EvictGate::Waiting { since, limit, in_flight: prev_in_flight, retry_at, retry_step };
+            return ArmOutcome::AlreadyInFlight;
         }
+        if !has_pull_targets {
+            // Waiting solely for own pending outbox rows of the evicting epoch: wake on outbox retire or deadline.
+            self.gate = EvictGate::Waiting { since, limit, in_flight: None, retry_at: None, retry_step };
+            return ArmOutcome::WaitingBackoff;
+        }
+        if let Some(at) = retry_at
+            && now < at
+        {
+            self.gate = EvictGate::Waiting { since, limit, in_flight: None, retry_at: Some(at), retry_step };
+            return ArmOutcome::WaitingBackoff;
+        }
+        self.gate = EvictGate::Waiting { since, limit, in_flight: Some(position), retry_at: None, retry_step };
+        ArmOutcome::Emit
     }
 
     /// Clears `in_flight` if it matches `position`, leaving the gate waiting for retry or completion.
@@ -128,19 +158,31 @@ impl Evict {
         }
     }
 
-    /// Merges per-epoch URL outcomes from a completed `EvictPull` (even if the gate position has moved) and clears
-    /// `catchup_since` if any server responded successfully. Returns `true` iff at least one epoch became drained.
+    /// Arms the next retry timestamp using `next_open_wait(url)` when backed off or exponential backoff otherwise.
+    pub(crate) fn arm_retry_backoff(&mut self, now_ms: u64, breaker_wait_ms: Option<u64>) {
+        if let EvictGate::Waiting { retry_at, retry_step, .. } = &mut self.gate {
+            let wait_ms = if let Some(w) = breaker_wait_ms {
+                let extra = (now_ms % (w / 10).max(50)).max(25);
+                w.saturating_add(extra).clamp(250, 60_000)
+            } else {
+                let idx = (*retry_step as usize).min(EVICT_RETRY_BACKOFF_MS.len() - 1);
+                jitter_ms(EVICT_RETRY_BACKOFF_MS[idx], now_ms ^ u64::from(*retry_step))
+            };
+            *retry_step = retry_step.saturating_add(1);
+            *retry_at = Some(now_ms.saturating_add(wait_ms));
+        }
+    }
+
+    /// Merges per-epoch outcomes from a completed `EvictPull` and clears `catchup_since` if any pull succeeded.
+    /// Returns `true` iff at least one epoch became drained.
     pub(crate) fn merge_outcomes(&mut self, outcomes: Vec<EvictOutcome>, any_server_ok: bool) -> bool {
         if any_server_ok {
             self.catchup_since = None;
+            self.clear_retry_backoff();
         }
         let mut any_epoch_drained = false;
         for outcome in outcomes {
-            let set = self.drained_urls.entry(outcome.epoch).or_default();
-            let had_some = !set.is_empty();
-            let any_new = !outcome.ok_urls.is_empty();
-            set.extend(outcome.ok_urls);
-            if outcome.all_non_open_ok && (any_new || had_some) {
+            if outcome.ok {
                 self.drained.insert(outcome.epoch);
                 any_epoch_drained = true;
             }
@@ -149,43 +191,56 @@ impl Evict {
     }
 
     /// Resets the per-commit gate and retires drained history strictly older than `ending`.
-    /// Deliberately preserves `catchup_since` across commits (F36).
+    /// Deliberately preserves `catchup_since` across commits (shared across consecutive failing commits).
     pub(crate) fn on_epoch_applied(&mut self, ending: u64) {
         self.gate = EvictGate::Idle;
+        self.active_final_seqs.clear();
         self.drained.retain(|&ep| ep >= ending);
-        self.drained_urls.retain(|&ep, _| ep >= ending);
     }
 
+    /// Absolute wait deadline factoring in shared `catchup_since`.
     pub(crate) fn deadline(&self) -> Option<u64> {
         match self.gate {
-            EvictGate::Waiting { since, limit, .. } if limit > 0 => Some(since.saturating_add(limit)),
+            EvictGate::Waiting { since, limit, .. } if limit > 0 => {
+                let start = self.catchup_since.map_or(since, |c| c.min(since));
+                Some(start.saturating_add(limit))
+            }
             _ => None,
         }
     }
 
+    /// Returns `true` iff the shared catch-up / commit wait deadline has elapsed at `now_ms`.
     pub(crate) fn timed_out(&self, now_ms: u64) -> bool {
+        self.deadline().is_some_and(|d| now_ms >= d)
+    }
+
+    /// Next poll wakeup (strictly backoff/deadline driven — zero 1 Hz polling storm).
+    pub(crate) fn next_wakeup(&self) -> Option<u64> {
         match self.gate {
-            EvictGate::Waiting { since, limit, .. } if limit > 0 => now_ms.saturating_sub(since) >= limit,
-            _ => false,
+            EvictGate::Idle => None,
+            EvictGate::Waiting { in_flight: Some(_), .. } => self.deadline(),
+            EvictGate::Waiting { in_flight: None, retry_at, .. } => match (retry_at, self.deadline()) {
+                (Some(r), Some(d)) => Some(r.min(d)),
+                (Some(r), None) => Some(r),
+                (None, d) => d,
+            },
         }
     }
 
-    pub(crate) fn next_wakeup(&self, now_ms: u64) -> Option<u64> {
-        if !self.is_waiting() {
-            return None;
+    /// Whether `poll_group` should invoke `advance()` right now for this waiting gate.
+    pub(crate) fn should_poll_advance(&self, now_ms: u64) -> bool {
+        match self.gate {
+            EvictGate::Idle => false,
+            EvictGate::Waiting { in_flight: Some(_), .. } => self.timed_out(now_ms),
+            EvictGate::Waiting { in_flight: None, retry_at, .. } => {
+                self.timed_out(now_ms) || retry_at.is_some_and(|r| now_ms >= r)
+            }
         }
-        let poll_tick = now_ms + 1_000;
-        Some(self.deadline().map_or(poll_tick, |d| d.min(poll_tick)))
     }
 
     #[cfg(test)]
     pub(crate) fn mark_drained(&mut self, epoch: u64) {
         self.drained.insert(epoch);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drained_urls_for(&self, epoch: u64) -> Option<&HashSet<String>> {
-        self.drained_urls.get(&epoch)
     }
 }
 
@@ -218,27 +273,14 @@ impl Inner {
             if st.at_head(gid) {
                 if let Some(g) = st.groups.get_mut(gid)
                     && !g.evict.is_waiting()
-                    && g.active_healthy_servers > 0
+                    && g.carrier_healthy
                 {
                     g.evict.clear_catchup();
                 }
                 if did_advance && st.group(gid)?.mls.active() {
-                    st.reseal_tip(gid)?;
-                    let epoch = st.group(gid)?.mls.epoch();
-                    let (stale_fifo, delayed_stale) = self.carrier.take_stale_held_seq(gid, epoch);
-                    let stale_unreceipted = match delayed_stale {
-                        Some(min_seq) => st.min_unreceipted_stale_seq_from(gid, min_seq, epoch)?,
-                        None => None,
-                    };
-                    let trigger_seq = match (stale_fifo, stale_unreceipted) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    if let Some(stale_seq) = trigger_seq {
-                        let now_ms = st.tick();
-                        st.start_refresh_rotation_from(gid, now_ms, Some(stale_seq))?;
-                    }
-                    st.enqueue_own_intro(gid)?;
+                    // Silent-reader presence: bump `Intro.shown` + `Intro.version` on epoch advance so active silent
+                    // readers stay fresh in peers' `last_seen` / `members` / `groups.recent` without `Control::Present`.
+                    st.present(gid)?;
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
                 self.work.send(Work::Duties(gid.to_vec())).ok();
@@ -259,93 +301,120 @@ impl Inner {
                 self.work.send(Work::Gone(gid.to_vec())).ok();
                 return Ok(false);
             }
-            Verdict::Commit { removes, carrier_changed } => {
-                return self.apply(st, gid, position, entry, removes, carrier_changed);
+            Verdict::Commit { has_removals, self_removed, carrier_changed, final_seqs } => {
+                return self.apply(st, gid, position, entry, has_removals, self_removed, carrier_changed, final_seqs);
             }
         }
         st.group_mut(gid)?.rec.position = position;
         Ok(true)
     }
 
-    /// Strictly non-blocking `EvictPull` gate inside a synchronous `Step`.
+    /// Strictly non-blocking single-URL `EvictPull` + own-outbox gate inside a synchronous `Step`.
     ///
-    /// - Skips immediately (`Ok(true)`) if `e == 0 && !removes`, or `prev_epoch_ended_at` is `> 8 d` old, or
-    ///   `evict_pulled` already covers all target epochs (`{e-1}` normal; `{e-1, e}` on `removes`).
-    /// - Enforces bounded offline wait (`<= 30 s` on `carrier_changed || removes`; `<= 60 s` otherwise) so failover
-    ///   commits and security removals never deadlock.
-    /// - Otherwise emits `CarrierOp::EvictPull` (using each target epoch's snapshotted `carrier_urls`) and returns
-    ///   `Ok(false)` without blocking `MutexGuard<State>`.
+    /// - Skips immediately (`Ok(true)`) if `e == 0 && !has_removals`, or all candidate epochs are drained/TTL-skipped
+    ///   (8-day TTL skip applies ONLY to `ep < current`, NEVER skips `current` on `has_removals`) AND have no pending
+    ///   own outbox rows.
+    /// - Enforces `EVICT_WAIT_FAST_MS = 30 s` when `has_removals || self_removed || carrier_changed || evicting_url !=
+    ///   current_url || fast_commit_pending`, and `EVICT_WAIT_NORMAL_MS = 5 m` otherwise, sharing `catchup_since`
+    ///   across consecutive failing commits.
+    /// - Enforces `final_seqs` during pre-removal drain.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cleared(
         &self,
         st: &mut State,
         gid: &[u8],
         position: u64,
-        removes: bool,
+        has_removals: bool,
+        self_removed: bool,
         carrier_changed: bool,
+        final_seqs: &[(Bytes, u64)],
     ) -> Result<bool> {
         let now = st.tick();
+        if has_removals {
+            st.group_mut(gid)?.evict.set_final_seqs(final_seqs);
+        }
         let epoch = st.group(gid)?.mls.epoch();
-        if epoch == 0 && !removes {
+        if epoch == 0 && !has_removals {
             st.group_mut(gid)?.evict.clear_gate();
             return Ok(true);
         }
         let prior = epoch.saturating_sub(1);
-        // Open any already-buffered unopened ciphertexts within window before checking lacking/evict status.
+        // Open any already-buffered unopened ciphertexts within window before checking drain/evict status.
         self.open_all(st, gid, prior, false)?;
+        if has_removals {
+            self.open_all(st, gid, epoch, false)?;
+        }
         self.deliver_ready(st, gid)?;
 
-        let g = st.group(gid)?;
-        let candidate_epochs: Vec<u64> = if removes {
+        let candidate_epochs: Vec<u64> = if has_removals {
             if epoch == 0 { vec![0] } else { vec![epoch - 1, epoch] }
         } else {
             vec![epoch - 1]
         };
 
-        let stale_prior = g.rec.prev_epoch_ended_at > 0
-            && corrected().saturating_sub(g.rec.prev_epoch_ended_at) > EVICT_TTL_SKIP_MS;
+        let (current_url, stale_prior) = {
+            let g = st.group(gid)?;
+            let stale_prior = g.rec.prev_epoch_ended_at > 0
+                && corrected().saturating_sub(g.rec.prev_epoch_ended_at) > EVICT_TTL_SKIP_MS;
+            (g.mls.carrier().to_owned(), stale_prior)
+        };
 
         let mut targets = Vec::new();
-        for ep in candidate_epochs {
+        let mut own_outbox_urls: Vec<String> = Vec::new();
+        for &ep in &candidate_epochs {
+            // 8-day TTL skip applies ONLY to `ep < current` (never skips `current` on `has_removals`).
             if ep < epoch && stale_prior {
                 continue;
             }
-            if g.evict.is_drained(ep) {
-                continue;
-            }
-            if let Some(ec) = g.epochs.get(&ep)
-                && !ec.carrier_urls.is_empty()
+            if !st.group(gid)?.evict.is_drained(ep)
+                && let Some(ec) = st.group(gid)?.epochs.get(&ep)
             {
-                let remaining_urls = g.evict.remaining_urls(ep, &ec.carrier_urls);
-                if remaining_urls.is_empty() {
-                    continue;
-                }
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
                     outer_aead_key: ec.keys.outer_aead_key,
-                    carrier_urls: remaining_urls,
+                    carrier_url: ec.carrier_url.clone(),
                 });
+            }
+            // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
+            // unless we are being removed or still catching up on startup before verifying `/heads`.
+            if !self_removed && st.group(gid)?.initial_head_checked && st.has_outbox_for_epoch(gid, ep)? {
+                for u in st.outbox_urls_for_epoch(gid, ep)? {
+                    if !own_outbox_urls.contains(&u) {
+                        own_outbox_urls.push(u);
+                    }
+                }
             }
         }
 
-        if targets.is_empty() {
+        if targets.is_empty() && own_outbox_urls.is_empty() {
             st.group_mut(gid)?.evict.clear_gate();
             return Ok(true);
         }
 
-        let limit = if carrier_changed || removes {
+        let evicting_url_differs = targets.iter().any(|t| t.carrier_url != current_url)
+            || own_outbox_urls.iter().any(|u| u != &current_url);
+        let fast_commit = self.has_fast_commit_pending(gid);
+        let limit = if has_removals || self_removed || carrier_changed || evicting_url_differs || fast_commit {
             EVICT_WAIT_FAST_MS
         } else {
             EVICT_WAIT_NORMAL_MS
         };
-        let all_targets_open = targets
-            .iter()
-            .all(|t| t.carrier_urls.iter().all(|u| self.carrier.is_open(u)));
+
+        // Ensure outbox workers are active for any pending own outbox rows blocking eviction.
+        for u in &own_outbox_urls {
+            st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+                gid: gid.to_vec(),
+                carrier_url: u.clone(),
+            });
+        }
+
+        let has_pull_targets = !targets.is_empty();
         let g = st.group_mut(gid)?;
-        match g.evict.arm(now, limit, position, all_targets_open) {
+        match g.evict.arm(now, limit, position, has_pull_targets) {
             ArmOutcome::TimedOut => {
                 tracing::debug!(
-                    "EvictPull wait bound ({limit} ms) elapsed at position {position} (carrier_changed={carrier_changed}, removes={removes}, all_open={all_targets_open}); proceeding"
+                    "EvictPull wait bound ({limit} ms) elapsed at position {position} (has_removals={has_removals}, carrier_changed={carrier_changed}, url_differs={evicting_url_differs}, fast_commit={fast_commit}); proceeding"
                 );
                 Ok(true)
             }
@@ -357,21 +426,25 @@ impl Inner {
                 });
                 Ok(false)
             }
-            ArmOutcome::AlreadyInFlight => Ok(false),
+            ArmOutcome::AlreadyInFlight | ArmOutcome::WaitingBackoff => Ok(false),
         }
     }
 
-    /// Applies the commit at `position`, unless it waits on async `EvictPull`; false if it waits or removed this session.
+    /// Applies the commit at `position`, unless it waits on async `EvictPull` or own evicting-epoch outbox; false if
+    /// it waits or removed this session.
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &self,
         st: &mut State,
         gid: &[u8],
         position: u64,
         entry: &[u8],
-        removes: bool,
+        has_removals: bool,
+        self_removed: bool,
         carrier_changed: bool,
+        final_seqs: Vec<(Bytes, u64)>,
     ) -> Result<bool> {
-        if !self.cleared(st, gid, position, removes, carrier_changed)? {
+        if !self.cleared(st, gid, position, has_removals, self_removed, carrier_changed, &final_seqs)? {
             return Ok(false);
         }
         let now = st.tick();
@@ -379,28 +452,16 @@ impl Inner {
         let ending_log_id = st.group(gid)?.rec.log.0.clone();
         let ending_head = st.logs.get(&ending_log_id).and_then(|l| l.head.clone());
 
-        // Non-destructive pre-savepoint pass: open any in-window unopened items and deliver ready messages,
-        // and snapshot `lacking` / `Event::Lost` WITHOUT mutating `g.rec` or `st.events` or dropping rows yet.
-        self.open_all(st, gid, ending.saturating_sub(1), false)?;
-        if removes {
+        // Non-destructive pre-savepoint quiescence drain while evicted epoch's MLS keys are STILL alive:
+        // on `0 -> 1`, `ending.checked_sub(1)` is `None` (no epoch evicted).
+        if let Some(e_evicted) = ending.checked_sub(1) {
+            self.drain_evicting_epoch(st, gid, e_evicted)?;
+        }
+        if has_removals {
             self.open_all(st, gid, ending, false)?;
         }
         self.deliver_ready(st, gid)?;
         st.save(gid)?;
-        let lacking = st.group(gid)?.lacking();
-        let lost_event = (!lacking.is_empty()).then(|| {
-            let messages: Vec<LostOf> = lacking
-                .iter()
-                .map(|lost| LostOf {
-                    from: st.member_by_key(gid, &lost.key.0),
-                    joined: lost.joined,
-                    seqs: lost.seqs.iter().collect(),
-                    ids: Vec::new(),
-                })
-                .collect();
-            let member = st.member_by_key(gid, st.me());
-            Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages })
-        });
 
         // Wrap `mls.apply` + `ensure_epoch_keys` (and pruning `< e-1`) inside a SQLite savepoint so `Step::drop`
         // can NEVER commit a half-applied epoch if key derivation or storage fails.
@@ -413,7 +474,7 @@ impl Inner {
                 (inner, applied)
             };
             let scrubbed = if !applied.gone {
-                ensure_epoch_keys_in(&st.provider, &mut st.groups, &st.dir_carriers, gid)?.1
+                ensure_epoch_keys_in(&st.provider, &mut st.groups, gid)?.1
             } else {
                 false
             };
@@ -439,46 +500,28 @@ impl Inner {
         }
 
         let current = st.group(gid)?.mls.epoch();
-        // Destructive cleanup deferred until AFTER savepoint release: drop out-of-window unopened rows of evicted
-        // epochs (`sealed < current - 1`, or all on `gone`) and apply deferred `lose()` mutations.
+        // Destructive cleanup deferred until AFTER savepoint release: drop remaining unopened rows of evicted epochs
+        // (`ep < current - 1`, or all on `gone`).
         let evicted_claims: Vec<_> = st
             .group(gid)?
             .unopened_meta
             .iter()
-            .filter(|&(_, &(sealed, _))| applied.gone || sealed < current.saturating_sub(1))
+            .filter(|&(_, &(ep, _, _))| applied.gone || ep < current.saturating_sub(1))
             .map(|(claim, _)| claim.clone())
             .collect();
         for claim in evicted_claims {
             st.drop_unopened(gid, &claim)?;
         }
-        if !lacking.is_empty() {
-            let g = st.group_mut(gid)?;
-            for Seqs { key, joined, seqs } in &lacking {
-                let author = g.author_mut(&key.0, *joined).context("an author")?;
-                author.lost = author.lost.union(seqs);
-            }
-            // Rule 3: lose() NEVER sets g.summary_dirty.
-            g.rec.lost.extend(lacking);
-            if let Some(ev) = lost_event {
-                st.events.push(ev);
-            }
-        }
 
         let me = st.me().to_vec();
         let g = st.groups.get_mut(gid).unwrap();
-        // Rule 3: apply() NEVER sets g.summary_dirty.
         g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
-        g.sync_epoch_budgets(&me);
-        g.tip_dirty = true;
-        if g.refresh_active && g.refresh_next_at.is_none() {
-            g.refresh_next_at = Some(now);
-        }
+        g.known_head_epoch = g.known_head_epoch.max(current);
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
-        st.group_mut(gid)?.note_seen(&me, &by.key.0, now);
+        g.note_seen(&me, &by.key.0, now);
 
-        let g = st.group_mut(gid)?;
         if !applied.added.is_empty() || !applied.removed.is_empty() {
             g.rec.stirred = true;
         }
@@ -489,12 +532,17 @@ impl Inner {
             }
         }
 
-        // Durable crash-safe `#16.` admission: ONLY publish SfJoinResponse::Admitted when `applied.own && admission.is_some()`.
-        // Whenever `!applied.own` (lost race) or no admission, delete any orphaned `node/admitting/<gid>/<ending_be>`.
+        // Durable crash-safe `#17.` admission: ONLY publish SfJoinResponse::Admitted when `applied.own && admission.is_some()`.
         if applied.own
-            && let Some(core::Admission { welcome, cut, sig }) = applied.admission.take()
+            && let Some(core::Admission { welcome, memberships, carrier, sig }) = applied.admission.take()
         {
-            let admitted = Admitted { commit: Bytes(inner), welcome: Bytes(welcome), cut, sig: Bytes(sig) };
+            let admitted = Admitted {
+                commit: Bytes(inner),
+                welcome: Bytes(welcome),
+                memberships,
+                carrier,
+                sig: Bytes(sig),
+            };
             put(&st.provider, &commit_key(gid, ending), &admitted)?;
             st.group_mut(gid)?.rec.commits.push((ending, now));
             st.on_admission_applied(gid, ending, &admitted)?;
@@ -505,7 +553,7 @@ impl Inner {
             }
         }
 
-        // Verified `EpochMoved`: persisted & emitted using `ending`'s snapshotted carrier_urls (retained in `g.epochs`).
+        // Verified `EpochMoved`: persisted & emitted using `ending`'s consensus-bound carrier URL (retained in `g.epochs`).
         if applied.own
             && let Some(head) = ending_head
         {
@@ -513,11 +561,11 @@ impl Inner {
             st.enqueue_pending_epoch_moved(gid)?;
         }
 
-        self.cuts(st, gid, &applied, ending)?;
+        // Sync active memberships (`applied.memberships`), mark removed members ended, drop their buffered unopened
+        // entries, and run deterministic `Lost` detection on `e_evicted = ending.checked_sub(1)`.
+        self.sync_memberships_and_evict_lost(st, gid, &applied, ending)?;
+
         self.deliver_ready(st, gid)?;
-        if applied.own {
-            st.present(gid)?;
-        }
         st.scrub = true;
 
         let core::Applied { added, removed, gone, .. } = applied;
@@ -526,11 +574,17 @@ impl Inner {
         }
         st.group_mut(gid)?.rec.position = position;
         if gone {
-            self.gone(st, gid, Some(by));
+            self.gone(st, gid, Some(by), &[]);
             return Ok(false);
         }
 
+        // Switch to the new epoch's log BEFORE `evict_stale_outbox` so `known_head_epoch(gid)` reflects the applied
+        // epoch (`current`) and does not double-count the just-applied entry on the ending log!
         st.next_log(gid, position)?;
+
+        // Fail closed any durable outbox rows whose epoch aged past `PAST_EPOCHS = 1`.
+        let _failed_in_step = st.evict_stale_outbox(gid)?;
+        st.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
 
         let group = Bytes(gid.to_vec());
         for member in &added {
@@ -539,7 +593,7 @@ impl Inner {
         for member in &removed {
             st.events.push(Event::Left { group: group.clone(), member: Member::from(member), by: by.clone() });
         }
-        if !removed.is_empty() {
+        if !removed.is_empty() || carrier_changed {
             for (child, other) in &st.groups {
                 if other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid) {
                     self.work.send(Work::Duties(child.clone())).ok();
@@ -549,68 +603,201 @@ impl Inner {
         Ok(true)
     }
 
-    /// Moves the memberships as an applied commit says: each cut, what it kept above this session's baselines to hold
-    /// before the next commit, the kept sealings frozen, the memberships that ended and began.
-    fn cuts(&self, st: &mut State, gid: &[u8], applied: &core::Applied, ending: u64) -> Result<()> {
+    /// Synchronizes `g.rec.authors` with `applied.memberships`, marks removed memberships ended, and when
+    /// `e_evicted = ending.checked_sub(1)` exists (and `!applied.gone`), runs safe deterministic `Lost` detection:
+    /// - NEVER mutates target authors from third-party `dep`s.
+    /// - Marks prefix `<= base_seq(e')` ONLY when `prior_epoch(e') <= e_evicted`.
+    /// - Finalizes an unexact joiner floor ONLY when `e_evicted >= prior_epoch`.
+    /// - Sweeps `(base_seq(ep) + 1 ..= max_opened_in(ep)) \ (held ∪ lost)` (catching already-`given_up` holes too!)
+    ///   for all `ep <= e_evicted` before pruning `epoch_bases`/`epoch_opened`/`epoch_skipped` (never for `author.ended`).
+    /// - Releases dependent `Record`s whose `dep.epoch <= e_evicted` without mutating target authors.
+    fn sync_memberships_and_evict_lost(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        applied: &core::Applied,
+        ending: u64,
+    ) -> Result<()> {
         let now = st.tick();
         let me = st.me().to_vec();
-        let g = st.group_mut(gid)?;
-        let own = g.mls.joined(&me).or_else(|| applied.cut.iter().find(|r| r.key.0 == me).map(|r| r.joined));
-        let mut keep = Vec::new();
-        let mut kept_own = Ranges::default();
-        for r in &applied.cut {
-            if g.author(&r.key.0, r.joined).is_none() {
-                g.rec.authors.push(Author::new(r.key.clone(), r.joined, 0));
-            }
-            if own.is_some_and(|own| r.epoch < own) {
-                g.before(&r.key.0, r.joined, r.seq);
-            }
-            let author = g.author_mut(&r.key.0, r.joined).unwrap();
-            let kept = Ranges::range(author.cut.max(author.baseline) + 1, r.seq);
-            if r.key.0 == me && Some(r.joined) == own {
-                kept_own = kept.clone();
-            }
-            (author.cut, author.known) = (r.seq, author.known.max(r.seq));
-            for (seq, sealed) in author.sealed.range(..=r.seq) {
-                if *sealed != ending {
-                    author.servable.remove(*seq);
+        let active_memberships = &applied.memberships;
+
+        let ended_claims: Vec<(Bytes, u64, u64)> = {
+            let g = st.group_mut(gid)?;
+            let own = g.rec.since;
+            for m in active_memberships {
+                if g.author(&m.key.0, m.joined).is_none() {
+                    g.rec.authors.push(Author::new(m.key.clone(), m.joined, 0, m.joined >= own));
                 }
             }
-            author.sealed.retain(|seq, _| *seq > r.seq);
-            keep.extend(author.seqs(&kept));
-        }
-        g.rec.keep = keep;
-        let state = g.mls.cut().to_vec();
-        for r in &state {
-            if g.author(&r.key.0, r.joined).is_none() {
-                g.rec.authors.push(Author::new(r.key.clone(), r.joined, 0));
+            for author in g
+                .rec
+                .authors
+                .iter_mut()
+                .filter(|a| !a.ended && !active_memberships.iter().any(|m| m.key == a.key && m.joined == a.joined))
+            {
+                author.ended = true;
+                author.ended_at = now;
+                author.ended_epoch = Some(ending);
             }
+            g.rec.leaves.retain(|(key, joined, _, _)| {
+                active_memberships.iter().any(|m| m.key == *key && m.joined == *joined)
+            });
+            g.unopened_meta
+                .keys()
+                .filter(|(k, j, _)| g.author(&k.0, *j).is_none_or(|a| a.ended))
+                .cloned()
+                .collect()
+        };
+        for claim in ended_claims {
+            st.drop_unopened(gid, &claim)?;
         }
-        let mut dropped = Vec::new();
-        for author in g.rec.authors.iter_mut().filter(|a| !a.ended && !state.iter().any(|r| r.key == a.key && r.joined == a.joined)) {
-            (author.ended, author.ended_at) = (true, now);
-            let past = author.held.difference(&author.delivered).difference(&Ranges::range(1, author.cut));
-            for seq in past.iter() {
-                dropped.push((author.key.clone(), author.joined, seq));
+
+        if applied.gone {
+            return Ok(());
+        }
+
+        // Guard against underflow on `0 -> 1`: only `ending >= 1` actually evicts `e_evicted = ending - 1`.
+        let Some(e_evicted) = ending.checked_sub(1) else {
+            return Ok(());
+        };
+
+        let mut evicted_lost: Vec<Seqs> = Vec::new();
+        {
+            let g = st.group_mut(gid)?;
+            let own = g.rec.since;
+            g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(e_evicted, |prev| prev.max(e_evicted)));
+
+            for author in &mut g.rec.authors {
+                // Never emit `Lost` for ended memberships; still prune their stale epoch maps.
+                if author.ended {
+                    author.epoch_bases.retain(|&ep, _| ep > e_evicted);
+                    author.epoch_opened.retain(|&ep, _| ep > e_evicted);
+                    author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
+                    continue;
+                }
+
+                let mut newly_lost = Ranges::default();
+
+                // 1. Intra-epoch sweep for all `ep <= e_evicted` before pruning `epoch_bases[ep]`:
+                //    catches BOTH un-seen holes AND already-`given_up` holes because we subtract ONLY `held ∪ lost`!
+                for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= e_evicted) {
+                    let max_opened_es = author
+                        .epoch_opened
+                        .get(&ep)
+                        .and_then(|r| r.ranges().last())
+                        .map_or(0, |&(_, last)| last);
+                    if max_opened_es == 0 {
+                        continue;
+                    }
+                    let max_seq_in_ep = base_seq.saturating_add(max_opened_es);
+                    let floor = if author.baseline_exact {
+                        base_seq.max(author.baseline)
+                    } else {
+                        base_seq
+                    };
+                    if floor < max_seq_in_ep {
+                        let holes = Ranges::range(floor + 1, max_seq_in_ep)
+                            .difference(&author.held)
+                            .difference(&author.lost);
+                        newly_lost = newly_lost.union(&holes);
+                    }
+                }
+
+                // 2. Cross-epoch prefix loss from any `e' > e_evicted` whose `prior_epoch <= e_evicted`:
+                //    never touches retained `e_evicted + 1`!
+                let later_anchors: Vec<(u64, u64)> = author
+                    .epoch_bases
+                    .iter()
+                    .filter(|&(&e_prime, &(_, prior_ep))| e_prime > e_evicted && prior_ep <= e_evicted)
+                    .map(|(_, &(base_seq, prior_ep))| (base_seq, prior_ep))
+                    .collect();
+                for (base_seq, prior_ep) in later_anchors {
+                    if !author.baseline_exact {
+                        // Finalize unexact joiner floor ONLY now that all epochs `<= prior_ep` are evicted!
+                        // When `prior_ep >= own` and `base_seq >= 1`, `base_seq` itself is provably from `prior_ep >= own`,
+                        // while `1..=base_seq - 1` may have been pre-join.
+                        if prior_ep >= own && base_seq > 0 {
+                            author.baseline = author.baseline.max(base_seq - 1);
+                            author.baseline_exact = true;
+                        } else {
+                            author.baseline = author.baseline.max(base_seq);
+                            author.baseline_exact = true;
+                        }
+                    }
+                    if author.baseline_exact && base_seq > author.baseline {
+                        let missing_prefix = Ranges::range(author.baseline + 1, base_seq)
+                            .difference(&author.held)
+                            .difference(&author.lost);
+                        newly_lost = newly_lost.union(&missing_prefix);
+                    }
+                }
+
+                // 3. Prune evicted epoch maps.
+                author.epoch_bases.retain(|&ep, _| ep > e_evicted);
+                author.epoch_opened.retain(|&ep, _| ep > e_evicted);
+                author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
+
+                if !newly_lost.is_empty() {
+                    author.lost = author.lost.union(&newly_lost);
+                    if let Some(s) = author.seqs(&newly_lost) {
+                        evicted_lost.push(s);
+                    }
+                }
             }
-            author.held = author.held.difference(&past);
-            author.servable = author.servable.difference(&past);
-            author.sealed.clear();
-        }
-        g.rec.leaves.retain(|(key, joined, _, _)| state.iter().any(|r| r.key == *key && r.joined == *joined));
-        for (key, joined, seq) in dropped {
-            if let Some(record) = st.record_at(gid, &key.0, joined, seq)? {
-                st.unstore(gid, &record)?;
-            }
-        }
-        if let Some(joined) = own {
-            for seq in kept_own.iter() {
-                if let Some(mut record) = st.record_at(gid, &me, joined, seq)? {
-                    record.plaintext = None;
-                    st.store(gid, &record)?;
+
+            // Coalesce newly lost seqs into `g.rec.lost` for `Control::Lost` broadcast.
+            for item in &evicted_lost {
+                if let Some(existing) = g
+                    .rec
+                    .lost
+                    .iter_mut()
+                    .find(|l| l.key == item.key && l.joined == item.joined)
+                {
+                    existing.seqs = existing.seqs.union(&item.seqs);
+                } else {
+                    g.rec.lost.push(item.clone());
                 }
             }
         }
+
+        if !evicted_lost.is_empty() {
+            // Compact `Ranges` in `LostOf.seqs` (never `.iter().collect()`, O(1) anti-OOM!).
+            let messages: Vec<LostOf> = evicted_lost
+                .into_iter()
+                .map(|lost| LostOf {
+                    from: st.member_by_key(gid, &lost.key.0),
+                    joined: lost.joined,
+                    seqs: lost.seqs,
+                    ids: Vec::new(),
+                })
+                .collect();
+            let member = st.member_by_key(gid, &me);
+            st.events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages }));
+        }
+
+        // 4. Release any pending dependent `Record` whose `dep.epoch <= e_evicted` WITHOUT mutating target author's
+        //    `lost` or `known`.
+        let undelivered: Vec<(Bytes, u64, u64)> = {
+            let g = st.group(gid)?;
+            let mut list = Vec::new();
+            for author in &g.rec.authors {
+                for seq in author.held.difference(&author.delivered).iter() {
+                    list.push((author.key.clone(), author.joined, seq));
+                }
+            }
+            list
+        };
+        for (key, joined, seq) in undelivered {
+            if let Some(mut rec) = st.record_at(gid, &key.0, joined, seq)?
+                && !rec.released
+                && st.group(gid)?.deps(&rec.header).any(|dep| dep.epoch <= e_evicted)
+            {
+                rec.released = true;
+                st.store(gid, &rec)?;
+            }
+        }
+
         Ok(())
     }
 }

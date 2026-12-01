@@ -1,8 +1,9 @@
 //! Starting a session and its background tasks: what steps produced goes out in order (`send_out`), the work the
 //! group logic hands on runs one item at a time (`drive`), and the session catches up as it starts (`resume`) and runs
-//! each group's duties, S&F carrier watchers, directory refresh, and unbatched `/heads` safety timer.
+//! each group's duties, S&F carrier watchers, SQLite-authoritative outbox workers, directory refresh, and unbatched
+//! `/heads` safety timer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,11 +15,16 @@ use lmk_proto::group::{Device, Leaf};
 use tokio::sync::mpsc;
 
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
-use crate::carrier::{CarrierManager, CarrierOp, SlidingWindowLimiter};
+use crate::carrier::{
+    CarrierManager, CarrierOp, SlidingWindowLimiter, outbox_meta_all_prefix, parse_outbox_meta_key,
+    terminal_outbox_prefix,
+};
+use crate::sending::{OutboxMeta, TerminalOutboxMeta};
 use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
-    /// Opens the session in `provider`, creating it on first use, and starts its S&F carrier tasks.
+    /// Opens the session in `provider`, creating it on first use, synchronously seeds persisted directory carriers and
+    /// durable outbox workers, and starts its S&F carrier tasks.
     pub async fn start(provider: SqliteProvider, config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
         let state = State::open(provider, &config.device)?;
@@ -35,8 +41,8 @@ impl Node {
             work,
             outbox,
             committing: Mutex::default(),
+            fast_commits: Mutex::default(),
             advanced: tokio::sync::Notify::new(),
-            heard: tokio::sync::Notify::new(),
             join_notify: tokio::sync::Notify::new(),
             join_refusals: Mutex::default(),
             admitting_inflight: Mutex::default(),
@@ -77,9 +83,24 @@ pub fn leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
     Ok(leaves)
 }
 
+/// Returns `true` if `provider` still holds any unexpired `node/terminal_outbox/*` row (used by `lmk-session` GC to
+/// avoid deleting a stopped session whose terminal `Control::Leave` has not finished uploading).
+pub fn has_pending_terminal_outbox(provider: &SqliteProvider) -> Result<bool> {
+    let now_ms = now();
+    for (_, value) in provider.list_prefix(terminal_outbox_prefix())? {
+        if let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&value)
+            && now_ms < meta.expires_at
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl State {
     /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
-    /// persisted epoch carrier keys, verified summaries, unopened queue metadata, invite secrets, and pending joins.
+    /// persisted `dir_carrier` URLs, epoch carrier keys, unopened queue metadata, durable outbox workers, invite
+    /// secrets, and pending joins.
     fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey) -> Result<Self> {
         if provider.get(b"session")?.is_none() {
             create(&provider)?;
@@ -109,24 +130,41 @@ impl State {
             pending_joins: BTreeMap::new(),
             admitting_retry: HashMap::new(),
             joining_retry: HashMap::new(),
+            startup_outbox_workers: Vec::new(),
+            has_startup_terminal_outbox: false,
             quiet: false,
             time: now(),
         };
+        state.load_dir_carriers()?;
         let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
         for gid in gids {
             state.load_epoch_keys(&gid)?;
             state.ensure_epoch_keys(&gid)?;
-            state.load_summaries(&gid)?;
             state.load_unopened_meta(&gid)?;
         }
         state.load_invite_sks()?;
         state.load_pending_joins()?;
+        // Synchronously discover persisted `(gid, carrier_url)` outbox queues before `Node::start()` returns.
+        let mut seen_workers: HashSet<(Vec<u8>, String)> = HashSet::new();
+        for (raw_key, value) in state.provider.list_prefix(outbox_meta_all_prefix())? {
+            let Some((gid, _, _)) = parse_outbox_meta_key(&raw_key) else { continue };
+            if !state.groups.contains_key(&gid) {
+                continue;
+            }
+            if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&value)
+                && seen_workers.insert((gid.clone(), meta.carrier_url.clone()))
+            {
+                state.startup_outbox_workers.push((gid, meta.carrier_url));
+            }
+        }
+        state.has_startup_terminal_outbox = !state.provider.list_prefix(terminal_outbox_prefix())?.is_empty();
         Ok(state)
     }
 }
 
 impl Inner {
-    /// Starts the tasks, opens the logs, and picks up where the session stopped: its groups it was removed from told.
+    /// Starts the tasks, seeds persisted outbox workers synchronously, opens the logs, and picks up where the session
+    /// stopped: its groups it was removed from told.
     fn run(
         self: &Arc<Self>,
         work: mpsc::UnboundedReceiver<Work>,
@@ -134,12 +172,26 @@ impl Inner {
     ) {
         self.spawn(self.clone().drive(work));
         self.spawn(self.clone().send_out(outbox));
-        let st = self.read_state();
-        for (gid, g) in &st.groups {
-            let work = if g.mls.active() { Work::Duties(gid.clone()) } else { Work::Gone(gid.clone()) };
-            self.work.send(work).ok();
+        let (startup_workers, has_terminal, group_works) = {
+            let mut st = self.state.lock().unwrap();
+            let workers = std::mem::take(&mut st.startup_outbox_workers);
+            let terminal = std::mem::take(&mut st.has_startup_terminal_outbox);
+            let works: Vec<Work> = st
+                .groups
+                .iter()
+                .map(|(gid, g)| if g.mls.active() { Work::Duties(gid.clone()) } else { Work::Gone(gid.clone()) })
+                .collect();
+            (workers, terminal, works)
+        };
+        for work_item in group_works {
+            self.work.send(work_item).ok();
         }
-        drop(st);
+        for (gid, carrier_url) in startup_workers {
+            self.carrier.ensure_outbox_worker(self, gid, carrier_url);
+        }
+        if has_terminal {
+            self.carrier.drain_terminal_outbox(self);
+        }
         self.spawn(self.clone().resume());
         self.spawn(self.clone().polling());
         self.spawn(self.clone().directory_refresh_loop());
@@ -158,11 +210,11 @@ impl Inner {
         }
     }
 
-    /// Catches up as this session starts: resolves directories, applies stored logs, runs one unbatched `/heads` check
-    /// per active group (so commits missed while offline or after a dropbox wipe are discovered immediately), and
-    /// resumes tip reseal, paced refresh rotation, committed admissions, pending EpochMoved hints, and pending joins.
+    /// Catches up as this session starts: applies stored logs, runs one unbatched `/heads` check per active group
+    /// (verifying heads BEFORE startup-resumed outbox rows upload, so a node waking up 2+ epochs behind fails closed
+    /// with `Event::SendFailed` instead of uploading to an evicted tag), resumes pending EpochMoved hints, committed
+    /// admissions, pending joins, and durable terminal outbox rows, and kicks off background directory refresh.
     async fn resume(self: Arc<Self>) {
-        self.refresh_directories().await;
         let gids: Vec<Vec<u8>> = self.read_state().groups.keys().cloned().collect();
         for gid in &gids {
             if let Err(error) = self.advance(&mut self.lock(), gid) {
@@ -170,33 +222,23 @@ impl Inner {
             }
         }
         // One unbatched `/heads` check per active group on startup so offline nodes catch up even if `EpochMoved`
-        // was wiped or expired from the dropbox.
+        // was wiped or expired from the dropbox, and startup-resumed outbox workers see fresh `known_head_epoch`.
         for gid in &gids {
             self.check_group_head_once(gid).await;
         }
         // Scan durable state for startup recovery.
         {
             let mut st = self.lock();
-            let now_ms = st.tick();
             let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
             for gid in &gids {
                 if !st.groups.get(gid).is_some_and(|g| g.mls.active()) {
                     continue;
                 }
+                if let Err(error) = st.evict_stale_outbox(gid) {
+                    tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
+                }
                 if let Err(error) = st.enqueue_pending_epoch_moved(gid) {
                     tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
-                }
-                if st.at_head(gid) {
-                    if let Err(error) = st.reseal_tip(gid) {
-                        tracing::debug!("resuming tip reseal for {}: {error:#}", hex(gid));
-                    }
-                    let startup_start = st.startup_refresh_start_seq(gid).unwrap_or(None);
-                    if let Err(error) = st.start_refresh_rotation_from(gid, now_ms, startup_start) {
-                        tracing::debug!("resuming refresh rotation for {}: {error:#}", hex(gid));
-                    }
-                    if let Err(error) = st.maybe_mark_summary_dirty(gid, now_ms) {
-                        tracing::debug!("resuming pending summary for {}: {error:#}", hex(gid));
-                    }
                 }
             }
             if let Err(error) = st.resume_committed_admissions() {
@@ -205,11 +247,16 @@ impl Inner {
             if let Err(error) = st.resume_pending_joins() {
                 tracing::debug!("resuming pending joins: {error:#}");
             }
+            if st.provider.list_prefix(terminal_outbox_prefix()).is_ok_and(|rows| !rows.is_empty()) {
+                st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
+            }
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
+        // Refresh directories without stalling startup `/heads` & outbox recovery (`dir_carrier` is already persisted).
+        self.refresh_directories().await;
     }
 
-    /// Periodically refreshes `Directory.carriers` for domains used by `Carrier::Directory` groups.
+    /// Periodically refreshes `Directory` single-carrier URLs for domains used by `Carrier::Directory` groups.
     async fn directory_refresh_loop(self: Arc<Self>) {
         const DIR_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
         loop {
@@ -223,7 +270,7 @@ impl Inner {
         while let Some(item) = work.recv().await {
             match item {
                 Work::Duties(gid) => self.duties(&gid),
-                Work::Gone(group) => self.gone(&mut self.lock(), &group, None),
+                Work::Gone(group) => self.gone(&mut self.lock(), &group, None, &[]),
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Store-epoch wipe protocol (`StoreEpochGen`, `GenToken`, `ResetInFlight`), per-watcher cursor tracking
-//! (`WatchCursors`), combined post-success completion (`complete_carrier_success`), and unified per-URL re-arming
-//! (`State::rearm_for_url`).
+//! (`WatchCursors` with L1 empty-page skips), combined post-success completion (`complete_carrier_success`), and
+//! unified single-URL re-arming (`State::rearm_for_url`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,11 +10,11 @@ use super::breaker::{HydrationResult, StoreEpochAction};
 use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
-use super::{CarrierManager, RECOVERY_REUPLOAD_COOLDOWN_MS, WIPE_REUPLOAD_COOLDOWN_MS};
+use super::CarrierManager;
 use crate::{Inner, State, Step, get, now, put};
 
 /// High 32 bits of `StoreEpochGen`: count of store-epoch cursor resets currently in-flight between claiming the
-/// reset under `servers.lock()` and completing the cursor reset + `wire_dedup.clear()` inside `inner.lock()`.
+/// reset under `servers.lock()` and completing the cursor reset inside `inner.lock()`.
 /// Low 32 bits: monotonic count of completed resets.
 const STORE_EPOCH_IN_FLIGHT_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const STORE_EPOCH_IN_FLIGHT_STEP: u64 = 1u64 << 32;
@@ -183,16 +183,6 @@ pub(super) struct CallCompletion {
 }
 
 /// Why a carrier URL is being re-armed across active groups.
-///
-/// Intentional differences preserved verbatim:
-/// - Durable cursors: reset to 0 on `StoreEpochWipe`, untouched on `BreakerRecovered`.
-/// - `evict_catchup_wait_since` / `pull_current` cooldown: cleared on `BreakerRecovered`, untouched on `StoreEpochWipe`.
-/// - Waiting group (`g.waiting`): advances and skips rest on `BreakerRecovered`, continues normally on `StoreEpochWipe`.
-/// - `uses_current_url`: required for current-epoch repairs on `BreakerRecovered`, not checked on `StoreEpochWipe`.
-/// - Unheld re-upload cooldown: 30 s (`last_wipe_reupload_at`) on `StoreEpochWipe`, 5 min (`last_recovery_reupload_at`) on `BreakerRecovered`.
-/// - Intro: reset + enqueue unconditionally on `StoreEpochWipe`; only if `intro_dirty && !intro_in_flight` on `BreakerRecovered`.
-/// - Summary: `force_summary_reack` on `StoreEpochWipe`; `maybe_mark_summary_dirty` on `BreakerRecovered`.
-/// - `/heads` safety timer: forced to `now_ms` on `StoreEpochWipe`; untouched on `BreakerRecovered`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rearm {
     StoreEpochWipe,
@@ -207,7 +197,14 @@ pub(super) enum RearmOutcome {
 }
 
 impl State {
-    pub(super) fn rearm_for_url(&mut self, gid: &[u8], url: &str, why: Rearm, now_ms: u64) -> RearmOutcome {
+    pub(super) fn rearm_for_url(
+        &mut self,
+        gid: &[u8],
+        url: &str,
+        why: Rearm,
+        allow_expensive_reenqueue: bool,
+        now_ms: u64,
+    ) -> RearmOutcome {
         let Some(g) = self.groups.get(gid) else {
             return RearmOutcome::NotAffected;
         };
@@ -215,12 +212,13 @@ impl State {
             return RearmOutcome::NotAffected;
         }
         let current = g.mls.epoch();
-        let epochs: Vec<(u64, Vec<String>)> = g.epochs.iter().map(|(&ep, ec)| (ep, ec.carrier_urls.clone())).collect();
+        let epochs: Vec<(u64, String)> = g.epochs.iter().map(|(&ep, ec)| (ep, ec.carrier_url.clone())).collect();
         let mut uses_url = false;
-        for (ep, urls) in epochs {
-            if urls.iter().any(|u| u == url) {
+        for (ep, ep_url) in epochs {
+            if ep_url == url {
                 uses_url = true;
                 if why == Rearm::StoreEpochWipe {
+                    // Cursor reset itself is NEVER rate-limited.
                     let _ = put(&self.provider, &cursor_key(gid, ep, url), &0u64);
                 }
             }
@@ -233,9 +231,11 @@ impl State {
             && let Ok(g) = self.group_mut(gid)
         {
             g.evict.clear_catchup();
+            g.evict.clear_retry_backoff();
         }
 
-        if let Ok(g) = self.group_mut(gid)
+        if allow_expensive_reenqueue
+            && let Ok(g) = self.group_mut(gid)
             && g.rec.pending_epoch_moved.is_some()
             && !g.epoch_moved.is_in_flight()
         {
@@ -245,31 +245,15 @@ impl State {
 
         match why {
             Rearm::StoreEpochWipe => {
-                if !self.at_head(gid) {
-                    return RearmOutcome::Rearmed;
-                }
-                let can_reupload = self.group(gid).ok().is_some_and(|g| {
-                    g.last_wipe_reupload_at
-                        .get(url)
-                        .is_none_or(|&t| now_ms >= t.saturating_add(WIPE_REUPLOAD_COOLDOWN_MS))
-                });
-                if can_reupload {
-                    if let Ok(g) = self.group_mut(gid) {
-                        g.last_wipe_reupload_at.insert(url.to_owned(), now_ms);
-                    }
-                    let _ = self.start_refresh_rotation(gid, now_ms);
-                }
-                if let Ok(g) = self.group_mut(gid) {
-                    g.tip_uploaded = None;
-                    g.tip_dirty = true;
-                    g.intro.rearm();
-                    g.summary.rearm();
-                }
-                let _ = self.enqueue_own_intro(gid);
-                let _ = self.force_summary_reack(gid, now_ms);
                 if let Ok(g) = self.group_mut(gid) {
                     // Force prompt unbatched `/heads` check in case an `EpochMoved` hint was wiped.
                     g.next_heads_check_at = now_ms;
+                }
+                if allow_expensive_reenqueue && self.at_head(gid) {
+                    if let Ok(g) = self.group_mut(gid) {
+                        g.intro.rearm();
+                    }
+                    let _ = self.enqueue_own_intro(gid);
                 }
                 RearmOutcome::Rearmed
             }
@@ -278,35 +262,18 @@ impl State {
                     .groups
                     .get(gid)
                     .and_then(|g| g.epochs.get(&current))
-                    .is_some_and(|ec| ec.carrier_urls.iter().any(|u| u == url));
+                    .is_some_and(|ec| ec.carrier_url == url);
                 if self.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
                     return RearmOutcome::AdvanceWaiting;
                 }
                 if !uses_current_url || !self.at_head(gid) {
                     return RearmOutcome::Rearmed;
                 }
-                if let Ok(g) = self.group_mut(gid) {
-                    g.tip_uploaded = None;
-                    g.tip_dirty = true;
-                    g.summary.rearm();
-                }
-                let _ = self.maybe_mark_summary_dirty(gid, now_ms);
                 if self.groups.get(gid).is_some_and(|g| g.intro.is_dirty() && !g.intro.is_in_flight()) {
                     if let Ok(g) = self.group_mut(gid) {
                         g.intro.rearm();
                     }
                     let _ = self.enqueue_own_intro(gid);
-                }
-                let can_reupload = self.group(gid).ok().is_some_and(|g| {
-                    g.last_recovery_reupload_at
-                        .get(url)
-                        .is_none_or(|&t| now_ms >= t.saturating_add(RECOVERY_REUPLOAD_COOLDOWN_MS))
-                });
-                if can_reupload {
-                    if let Ok(g) = self.group_mut(gid) {
-                        g.last_recovery_reupload_at.insert(url.to_owned(), now_ms);
-                    }
-                    let _ = self.start_refresh_rotation(gid, now_ms);
                 }
                 RearmOutcome::Rearmed
             }
@@ -370,7 +337,7 @@ impl CarrierManager {
     }
 
     /// Runs post-success store-epoch and circuit-recovery transitions; returns `true` iff a store-epoch cursor reset
-    /// actually executed (respecting the 10-minute per-URL rate limit).
+    /// actually executed.
     pub(super) fn handle_post_call_transitions(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
@@ -391,60 +358,68 @@ impl CarrierManager {
         wiped
     }
 
-    /// Handles `X-Lmk-Store-Epoch` change (server wipe): rate-limited to at most 1 cursor reset per 10 minutes per
-    /// URL to prevent flapping/malicious server amplification. Raises the in-flight bit on `store_epoch_gen` while
-    /// holding `servers.lock()`, then resets all durable cursors + clears `wire_dedup` and finishes the generation
-    /// transition while holding `inner.lock()` (zero lock-order coupling with `servers`). Returns `true` iff a
-    /// reset executed.
-    fn on_store_epoch_changed(self: &Arc<Self>, inner: &Arc<Inner>, url: &str, new_epoch: &str) -> bool {
+    /// Handles `X-Lmk-Store-Epoch` change (server wipe): NEVER rate-limits cursor reset itself; rate-limits ONLY
+    /// expensive re-enqueue (`Intro`, `pending_epoch_moved`, `PendingAdmission`, `PendingJoin`, <= 1 per 10 min per
+    /// URL). Raises the in-flight bit on `store_epoch_gen` while holding `servers.lock()`, then resets all durable
+    /// cursors and finishes the generation transition while holding `inner.lock()`.
+    pub(super) fn on_store_epoch_changed(self: &Arc<Self>, inner: &Arc<Inner>, url: &str, new_epoch: &str) -> bool {
         if self.is_shutdown() {
             return false;
         }
         let now_check = now();
-        let Some(reset_guard) = self.registry.try_begin_store_epoch_reset(url, new_epoch, now_check) else {
-            tracing::debug!("rate-limiting store-epoch cursor reset for {url} (<= 1 per 10 min)");
+        let Some((reset_guard, allow_expensive_reenqueue)) =
+            self.registry.try_begin_store_epoch_reset(url, new_epoch, now_check)
+        else {
             return false;
         };
-        tracing::info!("carrier {url} rotated store epoch to {new_epoch}; resetting cursors and repairing unheld items");
-        let mut st = inner.lock();
-        let now_ms = st.tick();
-        let _ = put(&st.provider, &store_epoch_key(url), &new_epoch.to_owned());
-        let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
-        for gid in gids {
-            let _ = st.rearm_for_url(&gid, url, Rearm::StoreEpochWipe, now_ms);
+        tracing::info!(
+            "carrier {url} rotated store epoch to {new_epoch}; resetting cursors (reenqueue={allow_expensive_reenqueue})"
+        );
+        {
+            let mut st = inner.lock();
+            let now_ms = st.tick();
+            let _ = put(&st.provider, &store_epoch_key(url), &new_epoch.to_owned());
+            let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
+            for gid in gids {
+                let _ = st.rearm_for_url(&gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue, now_ms);
+            }
+            if allow_expensive_reenqueue {
+                let _ = st.reenqueue_admission_outbox_for_url(url);
+            }
+            reset_guard.finish(&mut st);
+            st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
-        let _ = st.reenqueue_admission_outbox_for_url(url);
-        // Clear `wire_dedup` (leaf lock) and complete the generation transition while still holding `inner.lock()`
-        // so concurrent `ingest_pull_page` calls serialize strictly before or after this reset without poisoning dedup.
-        self.wire_dedup.lock().unwrap().clear();
-        reset_guard.finish(&mut st);
-        st.carrier_out.push(CarrierOp::SyncSubscriptions);
+        self.notify_outbox_workers_for_url(url);
         true
     }
 
-    /// Handles `Open -> Closed` circuit breaker recovery: refreshes group carrier health, re-arms failed Summaries,
-    /// Intros, EpochMoved hints, committed admissions, and pending joins, runs unheld re-upload sweep (`>= 5m`
-    /// cooldown), and resumes any paused `EvictPull`s.
+    /// Handles `Open -> Closed` circuit breaker recovery for `url`: refreshes group carrier health, wakes outbox
+    /// workers, re-arms failed Intros, EpochMoved hints, committed admissions, and pending joins, and resumes any
+    /// paused `EvictPull`s.
     pub(super) fn on_url_recovered(self: &Arc<Self>, inner: &Arc<Inner>, url: &str) {
         if self.is_shutdown() {
             return;
         }
         self.update_group_health_from_breakers(inner);
-        let mut st = inner.lock();
-        let now_ms = st.tick();
-        let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
-        for gid in gids {
-            match st.rearm_for_url(&gid, url, Rearm::BreakerRecovered, now_ms) {
-                RearmOutcome::NotAffected => {}
-                RearmOutcome::Rearmed => {
-                    self.pull_current.lock().unwrap().cooldowns.remove(&gid);
-                }
-                RearmOutcome::AdvanceWaiting => {
-                    self.pull_current.lock().unwrap().cooldowns.remove(&gid);
-                    let _ = inner.advance(&mut st, &gid);
+        {
+            let mut st = inner.lock();
+            let now_ms = st.tick();
+            let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
+            for gid in gids {
+                match st.rearm_for_url(&gid, url, Rearm::BreakerRecovered, true, now_ms) {
+                    RearmOutcome::NotAffected => {}
+                    RearmOutcome::Rearmed => {
+                        self.pull_current.lock().unwrap().cooldowns.remove(&gid);
+                    }
+                    RearmOutcome::AdvanceWaiting => {
+                        self.pull_current.lock().unwrap().cooldowns.remove(&gid);
+                        let _ = inner.advance(&mut st, &gid);
+                    }
                 }
             }
+            let _ = st.reenqueue_admission_outbox_for_url(url);
         }
-        let _ = st.reenqueue_admission_outbox_for_url(url);
+        self.notify_outbox_workers_for_url(url);
+        self.notify_terminal_outbox();
     }
 }

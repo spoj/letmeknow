@@ -1,9 +1,9 @@
-//! One member's session over lmk-core, lmk-carrier and lmk-membership: its groups and their logs of commits, its held
-//! messages, and the invites it shares and the joiners it admits. Held messages travel through blind HTTPS
-//! Store-and-Forward carriers and are delivered in causal order; commits keep them, by their cuts, advancing only on
-//! cryptographically verified peer summaries. A chat sees a group's content as its held messages are delivered, and
-//! nothing of the rest; the core reads only its own payloads (`Control`). It stores everything in one SQLite database
-//! (the core's `SqliteProvider`), one transaction per step (`Step`): nothing a step produces leaves the node before its
+//! One member's session over lmk-core, lmk-carrier and lmk-membership: its groups and their logs of commits, its
+//! publish-once held messages backed by a durable SQLite outbox, and the invites it shares and the joiners it admits.
+//! Held messages travel through a consensus-bound single blind HTTPS Store-and-Forward carrier per `(group, epoch)`
+//! and are delivered in causal order. A chat sees a group's content as its held messages are delivered, and nothing of
+//! the rest; the core reads only its own payloads (`Control`). It stores everything in one SQLite database (the core's
+//! `SqliteProvider`), one transaction per step (`Step`): nothing a step produces leaves the node before its
 //! transaction commits.
 
 mod admission;
@@ -35,6 +35,7 @@ use lmk_proto::Bytes;
 use lmk_proto::group::Device;
 use lmk_proto::head::Head;
 use lmk_proto::peer::{Seqs, Signed};
+use lmk_proto::ranges::Ranges;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,16 +44,15 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use carrier::{
-    CarrierManager, CarrierOp, CarrierSummary, EpochCarrier, INTRO_VERIFY_PER_MIN, SUMMARY_VERIFY_PER_MIN,
-    SavedInviteSk, SlidingWindowLimiter,
+    CarrierManager, CarrierOp, EpochCarrier, INTRO_VERIFY_PER_MIN, SavedInviteSk, SlidingWindowLimiter,
 };
 use held::{Author, AuthorEpochQuota};
 
-pub use carrier::{CarrierFactory, Heard, http_carriers};
+pub use carrier::{CarrierFactory, http_carriers};
 pub use lmk_carrier;
 pub use lmk_core;
 pub use lmk_proto::clock::now;
-pub use tasks::{create, groups, leaves};
+pub use tasks::{create, groups, has_pending_terminal_outbox, leaves};
 
 /// How long after a member was last seen it counts as recent (2 hours, in milliseconds).
 pub const RECENT: u64 = 7_200_000;
@@ -114,7 +114,7 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<Bytes>,
     pub payload: Value,
-    /// The seqs its requirements reached that this session gave up on, each named once.
+    /// The seqs its requirements reached that this session gave up on or lost, each named once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<Seqs>,
     /// Messages that needed it were delivered without it.
@@ -133,7 +133,8 @@ pub struct Leave {
     pub sig: Bytes,
 }
 
-/// Held messages a member can no longer have, as this session found its own or a member's summary told them.
+/// Held messages a member can no longer have, as this session found its own on epoch eviction or a member's
+/// `Control::Lost` told them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lost {
     pub group: Bytes,
@@ -141,12 +142,13 @@ pub struct Lost {
     pub messages: Vec<LostOf>,
 }
 
-/// Seqs of one author's membership lost, with the ids this session knows: only of its own chat messages, told by others.
+/// Seqs of one author's membership lost (compact inclusive `Ranges` to prevent OOM on large seq jumps), with the ids
+/// this session knows (only of its own chat messages, told by others, bounded in count).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LostOf {
     pub from: Member,
     pub joined: u64,
-    pub seqs: Vec<u64>,
+    pub seqs: Ranges,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<Bytes>,
 }
@@ -158,6 +160,8 @@ pub enum SendError {
     Rate,
     #[error("size: {0}")]
     Size(String),
+    #[error("outbox full: {0}")]
+    OutboxFull(String),
     #[error("let go: the membership service let the group's log go; this session leaves the group")]
     LetGo,
     #[error("pinned: {0}")]
@@ -180,8 +184,9 @@ pub enum Event {
     },
     /// This session was removed, by `by` as it applied the commit, or else with no `by`: by a commit it applied but could
     /// not forget the group at, as it starts again; left the only member of a group it asked to leave; or away past its
-    /// log's retention. The group is gone from it, with its chat messages no cut kept: `not_kept`, by id. Away past its
-    /// log's retention, it signed its `leave`, by which its machine's other sessions in the group remove it.
+    /// log's retention. The group is gone from it, with its chat messages still unconfirmed in the outbox (or failed in
+    /// the same step): `not_kept`, by id. Away past its log's retention, it signed its `leave`, by which its machine's
+    /// other sessions in the group remove it.
     Removed {
         group: Bytes,
         by: Option<Member>,
@@ -191,8 +196,15 @@ pub enum Event {
     },
     /// A held payload, delivered, in causal order; never one of this session's own.
     Message(Message),
-    /// Losses: this session's own, and those members' summaries tell, each seq once.
+    /// Losses: this session's own on epoch eviction, and those members' `Control::Lost` tell, each seq once.
     Lost(Lost),
+    /// An outbound held message could not be confirmed on the carrier before its epoch closed, or was rejected
+    /// permanently by the carrier.
+    SendFailed {
+        group: Bytes,
+        id: Bytes,
+        reason: String,
+    },
     Warning {
         group: Option<Bytes>,
         text: String,
@@ -203,7 +215,10 @@ impl Event {
     /// The group an event concerns, if one.
     pub fn group(&self) -> Option<&Bytes> {
         match self {
-            Event::Joined { group, .. } | Event::Left { group, .. } | Event::Removed { group, .. } => Some(group),
+            Event::Joined { group, .. }
+            | Event::Left { group, .. }
+            | Event::Removed { group, .. }
+            | Event::SendFailed { group, .. } => Some(group),
             Event::Message(message) => Some(&message.group),
             Event::Lost(lost) => Some(&lost.group),
             Event::Warning { group, .. } => group.as_ref(),
@@ -212,7 +227,7 @@ impl Event {
 }
 
 /// A group's own record, beside its MLS state and its log.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Rec {
     /// The last position of its logs read and judged, counted from where this session started.
     position: u64,
@@ -224,8 +239,8 @@ struct Rec {
     committed: u64,
     /// The invites shared with the group, one per inviter's membership and hash, kept for H after they expire.
     invites: Vec<Rule>,
-    /// The `leave`s opened, and the leaves taken from outside (`Node::take_leaves`) at seq 0, which every cut keeps: each
-    /// one's membership, its seq, and the member's leave (`Group::leave`).
+    /// The `leave`s opened, and the leaves taken from outside (`Node::take_leaves`) at seq 0: each one's membership,
+    /// its seq, and the member's leave (`Group::leave`).
     leaves: Vec<(Bytes, u64, u64, Bytes)>,
     /// This session asked to leave: it is in the group until a member removes it.
     leaving: bool,
@@ -237,10 +252,6 @@ struct Rec {
     /// The group delivered a message or changed its members since this session's leaf was last updated: an update is
     /// due once T passed.
     stirred: bool,
-    /// The latest epoch this session's own commit or message showed it in, and when it last did: while it is behind, a
-    /// `present` is due `PRESENT` after that.
-    present: u64,
-    presented: u64,
     /// The seqs this session lost and has not told the group of yet.
     lost: Vec<Seqs>,
     /// The memberships this session knows of in the group: the current ones, and those ended within H.
@@ -251,68 +262,32 @@ struct Rec {
     /// The last delivery index given, and the first one whose message is still kept.
     index: u64,
     first: u64,
-    /// What the last commit applied kept above this session's baselines, held before the next one applies.
-    keep: Vec<Seqs>,
-    /// This session's summary: its last version, and when it was signed.
-    version: u64,
-    signed: u64,
-    /// Anti-storm Summary publication tracking: epoch, digests of `other_uncut_sealed` and `other_uncut_held`, timestamp, and flag.
-    #[serde(default)]
-    summary_pub_epoch: u64,
-    #[serde(default)]
-    summary_pub_digest: [u8; 32],
-    #[serde(default)]
-    summary_pub_held_digest: [u8; 32],
-    #[serde(default)]
-    summary_pub_at: u64,
-    #[serde(default)]
-    summary_published: bool,
-    /// Passive `last_seen` timestamps per member session key (updated from verified Summary, opened HeldInline, Intro, and Commit `by`).
+    /// Passive `last_seen` timestamps per member session key (updated from opened HeldInline, Intro, and Commit `by`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     last_seen: BTreeMap<Bytes, u64>,
     /// The epochs whose ending commits are saved, with when they applied.
     commits: Vec<(u64, u64)>,
-    /// Legacy v0.27.7 field kept for backwards-compatible `Rec` serialization.
-    #[serde(default)]
-    resealed: u64,
-    /// Persisted cursor `seq` for paced background refresh rotation of own unheld messages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    refresh: Option<u64>,
-    /// Durable per-epoch own sealing and refresh budget counters (reset on epoch advance).
-    #[serde(default)]
-    refresh_epoch: u64,
-    #[serde(default)]
-    refresh_count: u32,
-    #[serde(default)]
-    refresh_bytes: u64,
-    #[serde(default)]
-    epoch_seal_count: u32,
     /// The epoch this session joined in.
     since: u64,
     /// When this session created or joined the group, in milliseconds.
     #[serde(default)]
     created: u64,
-    /// Timestamp (ms) when the previous epoch ended (recorded from its ending log head time), for TTL skip on `EvictPull`.
+    /// Timestamp (ms) when the previous epoch ended (recorded from corrected clock), for TTL skip on `EvictPull`.
     #[serde(default)]
     prev_epoch_ended_at: u64,
     /// Pending `EpochMoved` hint persisted in `reading.rs::apply()` when `applied.own`, cleared once uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_epoch_moved: Option<(u64, Head)>,
-}
-
-impl Rec {
-    /// Resets durable per-epoch own sealing and refresh counters whenever the group moves to a new epoch.
-    /// On a mid-epoch upgrade from `0.27.7` (`refresh_epoch == 0` while `epoch > 0`), seeds `epoch_seal_count`
-    /// with `own_epoch_seals` so the 900-seal budget accounts for seals already produced in `epoch`.
-    pub(crate) fn sync_epoch_budgets(&mut self, epoch: u64, own_epoch_seals: u32) {
-        if self.refresh_epoch != epoch {
-            let upgrade_init = self.refresh_epoch == 0 && epoch > 0;
-            self.refresh_epoch = epoch;
-            self.refresh_count = 0;
-            self.refresh_bytes = 0;
-            self.epoch_seal_count = if upgrade_init { own_epoch_seals } else { 0 };
-        }
-    }
+    /// Last message sent by this session's current membership `(seq, id, epoch)`, persisted so `send()` never depends
+    /// on `record_at(seq - 1)` after `expire()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_last: Option<(u64, Bytes, u64)>,
+    /// Per-epoch own send accounting `(epoch, epoch_seq, prior_epoch, epoch_bytes)`.
+    #[serde(default)]
+    own_epoch_state: (u64, u64, u64, u64),
+    /// Highest epoch whose keys have been evicted by this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evicted_epoch: Option<u64>,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -340,64 +315,43 @@ pub(crate) struct G {
     pub(crate) rec: Rec,
     /// Persisted S&F carrier keys retained ONLY for `{e-1, e}`.
     pub(crate) epochs: BTreeMap<u64, EpochCarrier>,
-    /// Persisted verified summaries from other current members: `(member_key, joined) -> CarrierSummary`.
-    pub(crate) summaries: BTreeMap<(Bytes, u64), CarrierSummary>,
-    /// Per-(member, joined) recent Summary verification timestamps (60 s sliding window, capped at 20/min).
-    pub(crate) summary_verify_times: SlidingWindowLimiter<(Bytes, u64)>,
     /// Per-(member, joined) recent Intro verification timestamps (60 s sliding window, capped at 20/min).
     pub(crate) intro_verify_times: SlidingWindowLimiter<(Bytes, u64)>,
-    /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (sealed_epoch, len)`.
-    pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, usize)>,
-    /// Per-(author, joined, epoch) non-`keep` flood & bad-sig quotas.
+    /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (epoch, epoch_seq, len)`.
+    pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, u64, usize)>,
+    /// Per-(author, joined, epoch) post-accept flood quotas.
     pub(crate) epoch_quotas: HashMap<(Bytes, u64, u64), AuthorEpochQuota>,
     /// The flood buckets of the group's memberships, and this session's own.
     pub(crate) buckets: BTreeMap<(Bytes, u64), held::Bucket>,
     pub(crate) sending: held::Bucket,
     /// The hashes of ciphertexts taken lately.
     pub(crate) seen: VecDeque<[u8; 32]>,
-    /// `EvictPull` gate, drained epochs/URLs, and shared offline catch-up wait bound.
+    /// `EvictPull` gate, drained epochs, active `final_seqs`, and shared offline catch-up wait bound.
     pub(crate) evict: reading::Evict,
-    /// Full-pull sweep generation across all non-Open servers (`>= 1` healthy).
-    pub(crate) sweep_gen: u64,
-    /// Timestamp when the most recent completed full pull sweep started.
-    pub(crate) last_sweep_started_at: u64,
-    /// Number of healthy carrier URLs observed on the most recent pull/sweep.
-    pub(crate) active_healthy_servers: usize,
-    /// Whether any carrier URL for this group is currently in `Open` circuit state.
-    pub(crate) carrier_degraded: bool,
-    /// Debounced `Summary` outbox lane (anti-storm Rules 1-3).
-    pub(crate) summary: carrier::SummaryLane,
+    /// Single-URL carrier health for the current epoch (`false` iff current epoch's carrier breaker is `Open`).
+    pub(crate) carrier_healthy: bool,
+    /// Per-epoch timestamp (ms) when the most recent completed pull sweep started on `tag_epoch`.
+    pub(crate) last_pull_started_at: BTreeMap<u64, u64>,
+    /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created /
+    /// joined groups; `false` on reload until `/heads` or terminal catch-up verifies the current log).
+    pub(crate) initial_head_checked: bool,
+    /// Highest epoch known from applied commits or verified `EpochMoved` hints (combined with unread log entries).
+    pub(crate) known_head_epoch: u64,
     /// Coalesced own `Intro` outbox lane.
     pub(crate) intro: carrier::IntroLane,
     /// Pending `EpochMoved` hint outbox lane.
     pub(crate) epoch_moved: carrier::OutboxLane,
-    /// Own unheld refresh ladder backoff state (`5m -> 30m -> 2h -> 12h`, `±15%` jitter).
-    pub(crate) reupload: carrier::Backoff,
-    /// Paced background refresh rotation runtime state (`<= 1 / 2 s`; durable budgets live on `Rec`).
-    pub(crate) refresh_active: bool,
-    pub(crate) refresh_next_at: Option<u64>,
-    pub(crate) refresh_next_seq: u64,
-    pub(crate) refresh_stop_seq: Option<u64>,
-    pub(crate) refresh_end_seq: u64,
-    /// `(epoch, tip_seq)` last uploaded in this process by `reseal_tip_for` (cleared on restart/wipe/recovery).
-    pub(crate) tip_uploaded: Option<(u64, u64)>,
-    /// Whether `reseal_tip` should re-check for a new or un-uploaded R1-held cut tip.
-    pub(crate) tip_dirty: bool,
-    /// Per-URL cooldown timestamps for `Open -> Closed` recovery refreshes (`>= 5m`) and wipe refreshes (`>= 30s`).
-    pub(crate) last_recovery_reupload_at: HashMap<String, u64>,
-    pub(crate) last_wipe_reupload_at: HashMap<String, u64>,
     /// Next scheduled unbatched `/heads` safety check timestamp (ms).
     pub(crate) next_heads_check_at: u64,
 }
 
 impl G {
     fn new(mls: Group, rec: Rec) -> Self {
+        let ep = mls.epoch();
         G {
             mls,
             rec,
             epochs: BTreeMap::new(),
-            summaries: BTreeMap::new(),
-            summary_verify_times: SlidingWindowLimiter::new(60_000, SUMMARY_VERIFY_PER_MIN),
             intro_verify_times: SlidingWindowLimiter::new(60_000, INTRO_VERIFY_PER_MIN),
             unopened_meta: BTreeMap::new(),
             epoch_quotas: HashMap::new(),
@@ -405,24 +359,12 @@ impl G {
             sending: held::Bucket::default(),
             seen: VecDeque::new(),
             evict: reading::Evict::default(),
-            sweep_gen: 0,
-            last_sweep_started_at: 0,
-            active_healthy_servers: 1,
-            carrier_degraded: false,
-            // Rule 3: State::open() and G::new() NEVER set summary dirty.
-            summary: carrier::SummaryLane::default(),
+            carrier_healthy: true,
+            last_pull_started_at: BTreeMap::new(),
+            initial_head_checked: false,
+            known_head_epoch: ep,
             intro: carrier::IntroLane::default(),
             epoch_moved: carrier::OutboxLane::default(),
-            reupload: carrier::Backoff::default(),
-            refresh_active: false,
-            refresh_next_at: None,
-            refresh_next_seq: 0,
-            refresh_stop_seq: None,
-            refresh_end_seq: 0,
-            tip_uploaded: None,
-            tip_dirty: true,
-            last_recovery_reupload_at: HashMap::new(),
-            last_wipe_reupload_at: HashMap::new(),
             next_heads_check_at: 0,
         }
     }
@@ -444,15 +386,13 @@ impl G {
         *entry = (*entry).max(at);
     }
 
-    /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `summaries`, `buckets`, `evict`,
-    /// outbox lanes, etc.) so a savepoint rollback can reattach a reloaded `Group` without losing any in-memory state.
+    /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `buckets`, `evict`, outbox lanes,
+    /// etc.) so a savepoint rollback can reattach a reloaded `Group` without losing any in-memory state.
     pub(crate) fn take_mls(self) -> (Group, impl FnOnce(Group) -> G) {
         let G {
             mls,
             rec,
             epochs,
-            summaries,
-            summary_verify_times,
             intro_verify_times,
             unopened_meta,
             epoch_quotas,
@@ -460,31 +400,18 @@ impl G {
             sending,
             seen,
             evict,
-            sweep_gen,
-            last_sweep_started_at,
-            active_healthy_servers,
-            carrier_degraded,
-            summary,
+            carrier_healthy,
+            last_pull_started_at,
+            initial_head_checked,
+            known_head_epoch,
             intro,
             epoch_moved,
-            reupload,
-            refresh_active,
-            refresh_next_at,
-            refresh_next_seq,
-            refresh_stop_seq,
-            refresh_end_seq,
-            tip_uploaded,
-            tip_dirty,
-            last_recovery_reupload_at,
-            last_wipe_reupload_at,
             next_heads_check_at,
         } = self;
         (mls, move |mls| G {
             mls,
             rec,
             epochs,
-            summaries,
-            summary_verify_times,
             intro_verify_times,
             unopened_meta,
             epoch_quotas,
@@ -492,40 +419,14 @@ impl G {
             sending,
             seen,
             evict,
-            sweep_gen,
-            last_sweep_started_at,
-            active_healthy_servers,
-            carrier_degraded,
-            summary,
+            carrier_healthy,
+            last_pull_started_at,
+            initial_head_checked,
+            known_head_epoch,
             intro,
             epoch_moved,
-            reupload,
-            refresh_active,
-            refresh_next_at,
-            refresh_next_seq,
-            refresh_stop_seq,
-            refresh_end_seq,
-            tip_uploaded,
-            tip_dirty,
-            last_recovery_reupload_at,
-            last_wipe_reupload_at,
             next_heads_check_at,
         })
-    }
-    /// Syncs durable per-epoch own sealing and refresh budgets with `self.mls.epoch()`, initializing
-    /// `epoch_seal_count` from own un-cut records already sealed in `epoch` on a mid-epoch `0.27.7 -> 0.27.8` upgrade.
-    pub(crate) fn sync_epoch_budgets(&mut self, me: &[u8]) {
-        let epoch = self.mls.epoch();
-        if self.rec.refresh_epoch != epoch {
-            let own_epoch_seals = if self.rec.refresh_epoch == 0 && epoch > 0 {
-                self.current(me)
-                    .map(|a| a.sealed.iter().filter(|&(&s, &e)| s > a.cut && e == epoch).count() as u32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            self.rec.sync_epoch_budgets(epoch, own_epoch_seals);
-        }
     }
 }
 
@@ -541,8 +442,8 @@ pub(crate) struct State {
     pub(crate) groups: BTreeMap<Vec<u8>, G>,
     /// The logs this session follows, by id.
     pub(crate) logs: BTreeMap<Vec<u8>, logs::Log>,
-    /// Cached `Directory.carriers` per membership domain (for `Carrier::Directory`).
-    pub(crate) dir_carriers: HashMap<String, Vec<String>>,
+    /// Persisted verified single carrier URL per membership domain (`node/dir_carrier/<domain>`).
+    pub(crate) dir_carriers: HashMap<String, String>,
     /// Inviter-only local invite secret keys: `(gid, invite_hash) -> SavedInviteSk`.
     pub(crate) invite_sks: BTreeMap<(Vec<u8>, [u8; 32]), SavedInviteSk>,
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.
@@ -551,6 +452,10 @@ pub(crate) struct State {
     pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxLane>,
     /// In-process retry tracking for unexpired `node/joining/<secret_hash>` requests.
     pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxLane>,
+    /// `(gid, carrier_url)` pairs with persisted outbox rows discovered synchronously in `State::open()`.
+    pub(crate) startup_outbox_workers: Vec<(Vec<u8>, String)>,
+    /// Whether `State::open()` discovered any persisted `node/terminal_outbox/*` rows.
+    pub(crate) has_startup_terminal_outbox: bool,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
     /// The latest time a step saw, in milliseconds.
@@ -641,10 +546,10 @@ pub(crate) struct Inner {
     pub(crate) outbox: mpsc::UnboundedSender<(Vec<CarrierOp>, Vec<Event>)>,
     /// Each group's commit lock, held while one of its commits is built, posted and read back.
     pub(crate) committing: Mutex<HashMap<Vec<u8>, Arc<tokio::sync::Mutex<()>>>>,
+    /// Reference count of explicit admin removal / carrier-failover commits waiting on `gid` (triggers fast EvictPull).
+    pub(crate) fast_commits: Mutex<HashMap<Vec<u8>, usize>>,
     /// Woken whenever a group's log is read further, for commits waiting to reach its head.
     pub(crate) advanced: tokio::sync::Notify,
-    /// Woken whenever a peer's summary is heard.
-    pub(crate) heard: tokio::sync::Notify,
     /// Woken whenever a pending join completes or receives an authenticated refusal.
     pub(crate) join_notify: tokio::sync::Notify,
     /// Authenticated join refusal reasons keyed by `sha256(secret)`.
@@ -666,6 +571,25 @@ pub(crate) struct Inner {
     pub(crate) contradictions: Mutex<HashSet<Contradicted>>,
     /// The warnings given, each once: a service that signs with another key, or that runs another minor.
     pub(crate) warned: Mutex<HashSet<String>>,
+}
+
+/// RAII guard marking an explicit admin removal or carrier-failover commit in progress on `gid`.
+pub(crate) struct FastCommitGuard {
+    inner: Arc<Inner>,
+    gid: Vec<u8>,
+}
+
+impl Drop for FastCommitGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inner.fast_commits.lock()
+            && let Some(count) = map.get_mut(&self.gid)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.gid);
+            }
+        }
+    }
 }
 
 /// One member's session. Clones share it.
@@ -718,14 +642,36 @@ impl State {
         Ok(self.group(gid)?.mls.members().iter().map(Member::from).collect())
     }
 
+    /// Effective highest known epoch for `gid` from applied commits, verified `EpochMoved` hints, and unread log
+    /// entries / newer signed `/heads`.
+    pub(crate) fn known_head_epoch(&self, gid: &[u8]) -> u64 {
+        let Some(g) = self.groups.get(gid) else {
+            return 0;
+        };
+        let applied = g.mls.epoch();
+        let has_unread = !self.at_head(gid)
+            || self.logs.get(&g.rec.log.0).is_some_and(|l| l.behind_seen());
+        let from_log = applied.saturating_add(u64::from(has_unread));
+        g.known_head_epoch.max(from_log)
+    }
+
     /// A new group's records, its MLS state, its persisted epoch carrier keys, and the log of its epoch.
-    /// Its memberships start at their cuts: this session holds nothing of what came before.
+    /// Existing memberships before our join epoch start with `baseline = 0, baseline_exact = false`; memberships
+    /// starting at or after our join epoch have `baseline_exact = true`.
     pub(crate) fn add_group(&mut self, mls: Group, mut rec: Rec) -> Result<Vec<u8>> {
         let gid = mls.id().to_vec();
         let base = rec.position;
-        (rec.resealed, rec.since) = (mls.epoch(), mls.epoch());
-        rec.authors = mls.cut().iter().map(|r| Author::new(r.key.clone(), r.joined, r.seq)).collect();
-        self.groups.insert(gid.clone(), G::new(mls, rec));
+        let own = mls.epoch();
+        rec.since = own;
+        rec.own_epoch_state = (own, 0, 0, 0);
+        rec.authors = mls
+            .memberships()
+            .iter()
+            .map(|m| Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
+            .collect();
+        let mut g = G::new(mls, rec);
+        g.initial_head_checked = true;
+        self.groups.insert(gid.clone(), g);
         self.ensure_epoch_keys(&gid)?;
         self.next_log(&gid, base)?;
         self.present(&gid)?;
@@ -783,6 +729,15 @@ impl Inner {
 
     pub(crate) fn warn(&self, group: Option<&[u8]>, text: String) {
         self.events.send(Event::Warning { group: group.map(|gid| Bytes(gid.to_vec())), text }).ok();
+    }
+
+    pub(crate) fn begin_fast_commit(self: &Arc<Self>, gid: &[u8]) -> FastCommitGuard {
+        *self.fast_commits.lock().unwrap().entry(gid.to_vec()).or_insert(0) += 1;
+        FastCommitGuard { inner: self.clone(), gid: gid.to_vec() }
+    }
+
+    pub(crate) fn has_fast_commit_pending(&self, gid: &[u8]) -> bool {
+        self.fast_commits.lock().unwrap().get(gid).is_some_and(|&n| n > 0)
     }
 
     /// Acquires read-only access to state without opening a SQLite write transaction or waking `polling()`.
@@ -1082,6 +1037,7 @@ mod tests {
         assert!(node.groups().contains(&gid));
         assert_eq!(node.epoch(&gid.0).unwrap(), 0);
         let _ = node.settings(&gid.0).unwrap();
+        let _ = node.carrier(&gid.0).unwrap();
         assert_eq!(node.members(&gid.0).unwrap().len(), 1);
         assert_eq!(node.presence(&gid.0).unwrap().len(), 1);
         assert!(node.admin(&gid.0, &me.0).unwrap());
@@ -1092,7 +1048,6 @@ mod tests {
         let _ = node.only_here(&gid.0).unwrap();
         let _ = node.shown(&gid.0, &msg_id.0).unwrap();
         let _ = node.log(&gid.0).unwrap();
-        assert!(node.heard(&gid.0).unwrap().is_empty());
         let _ = node.intros(&gid.0).unwrap();
 
         assert!(

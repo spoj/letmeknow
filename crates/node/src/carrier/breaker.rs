@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use lmk_carrier::CarrierError;
 
 use super::store_epoch::{ResetInFlight, StoreEpochGen};
-use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_RESET_COOLDOWN_MS, jitter_ms, url_seed};
+use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_REENQUEUE_COOLDOWN_MS, jitter_ms, url_seed};
 use crate::now;
 
 #[derive(Clone, Debug)]
@@ -33,7 +33,8 @@ struct ServerState {
     rate_limited_until: u64,
     breaker_recovery_gen: u64,
     last_store_epoch: Option<String>,
-    last_store_epoch_reset_at: Option<u64>,
+    /// Rate limit ONLY for expensive post-wipe re-enqueue (Intro, EpochMoved, Admission, Join), NEVER cursor reset.
+    last_store_epoch_reenqueue_at: Option<u64>,
     store_epoch_gen: StoreEpochGen,
 }
 
@@ -137,19 +138,9 @@ impl ServerRegistry {
         matches!(servers.get(url).map(|s| &s.breaker), Some(Breaker::Open { .. }))
     }
 
-    /// Single-lock snapshot of `(healthy_count, any_open)` across `urls`.
-    pub(super) fn health_snapshot(&self, urls: &[String]) -> (usize, bool) {
-        let servers = self.servers.lock().unwrap();
-        let mut healthy = 0usize;
-        let mut degraded = false;
-        for u in urls {
-            if matches!(servers.get(u).map(|s| &s.breaker), Some(Breaker::Open { .. })) {
-                degraded = true;
-            } else {
-                healthy += 1;
-            }
-        }
-        (healthy, degraded)
+    /// Single-URL health check (`true` unless breaker is `Open`).
+    pub(super) fn is_healthy(&self, url: &str) -> bool {
+        !self.is_open(url)
     }
 
     pub(super) fn next_open_wait(&self, url: &str, now_ms: u64) -> Option<u64> {
@@ -173,8 +164,7 @@ impl ServerRegistry {
     }
 
     /// Closes the breaker for `url` and determines whether `store_epoch` needs first-contact hydration or signals a
-    /// rotation. Does NOT advance `last_store_epoch` on mismatch so rate-limited store-epoch resets preserve detection
-    /// of genuine wipes once the 10-minute cooldown elapses.
+    /// rotation.
     pub(super) fn record_success(&self, url: &str, store_epoch: Option<String>) -> SuccessOutcome {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
@@ -277,29 +267,33 @@ impl ServerRegistry {
         transitioned_open
     }
 
-    /// Claims a rate-limited (`<= 1 per 10 min`) store-epoch cursor reset under `servers.lock()`, raising the
-    /// in-flight bit on `store_epoch_gen` BEFORE releasing `servers.lock()`.
+    /// Claims a store-epoch cursor reset under `servers.lock()`, raising the in-flight bit on `store_epoch_gen`
+    /// BEFORE releasing `servers.lock()`.
+    ///
+    /// NEVER rate-limits the cursor reset itself: returns `Some((reset_guard, allow_expensive_reenqueue))` whenever
+    /// `new_epoch` differs from `last_store_epoch`. Only `allow_expensive_reenqueue` (Intro / EpochMoved / Admission /
+    /// Join re-enqueue) is rate-limited (`<= 1 per 10 min`).
     pub(super) fn try_begin_store_epoch_reset(
         &self,
         url: &str,
         new_epoch: &str,
         now_ms: u64,
-    ) -> Option<ResetInFlight> {
+    ) -> Option<(ResetInFlight, bool)> {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
-        if st.last_store_epoch.as_deref() == Some(new_epoch)
-            || st
-                .last_store_epoch_reset_at
-                .is_some_and(|t| now_ms < t.saturating_add(STORE_EPOCH_RESET_COOLDOWN_MS))
-        {
-            None
-        } else {
-            st.last_store_epoch = Some(new_epoch.to_owned());
-            st.last_store_epoch_reset_at = Some(now_ms);
-            // Mark reset in-flight BEFORE releasing `servers.lock()` so no concurrent pull can observe
-            // `last_store_epoch == new_epoch` and commit a pre-wipe cursor before `inner.lock()` runs.
-            Some(st.store_epoch_gen.begin_reset())
+        if st.last_store_epoch.as_deref() == Some(new_epoch) {
+            return None;
         }
+        st.last_store_epoch = Some(new_epoch.to_owned());
+        let allow_expensive_reenqueue = st
+            .last_store_epoch_reenqueue_at
+            .is_none_or(|t| now_ms >= t.saturating_add(STORE_EPOCH_REENQUEUE_COOLDOWN_MS));
+        if allow_expensive_reenqueue {
+            st.last_store_epoch_reenqueue_at = Some(now_ms);
+        }
+        // Mark reset in-flight BEFORE releasing `servers.lock()` so no concurrent pull can observe
+        // `last_store_epoch == new_epoch` and commit a pre-wipe cursor before `inner.lock()` runs.
+        Some((st.store_epoch_gen.begin_reset(), allow_expensive_reenqueue))
     }
 
     #[cfg(test)]

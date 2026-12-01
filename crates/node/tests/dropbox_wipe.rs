@@ -170,10 +170,10 @@ async fn wait_message(events: &mut UnboundedReceiver<Event>, expected_text: &str
     .unwrap_or_else(|_| panic!("timed out waiting for message '{expected_text}'"));
 }
 
-/// (a) Offline-to-offline delivery: Alice sends while Bob is offline and shuts down; Bob wakes, pulls, posts Summary,
-/// and shuts down; Alice wakes, sees Bob's Summary, `only_here` clears, and `Cut` advances cleanly.
+/// (a) Offline-to-offline delivery: Alice sends while Bob is offline -> carrier ACKs -> `only_here` clears ->
+/// Alice shuts down -> Bob wakes while Alice is offline and receives the message cleanly!
 #[tokio::test(flavor = "multi_thread")]
-async fn offline_to_offline_delivery_and_cut_advances_on_verified_summary() {
+async fn offline_to_offline_delivery_retires_outbox_on_carrier_ack() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
     let alice_db = dir.path().join("alice.db");
@@ -189,147 +189,58 @@ async fn offline_to_offline_delivery_and_cut_advances_on_verified_summary() {
     // Bob goes completely offline.
     bob.shutdown().await.unwrap();
 
-    // Alice sends a message while Bob is offline.
+    // Alice sends a message while Bob is offline -> carrier ACKs and durable outbox retires cleanly.
     let before_items = world.carrier.item_count();
     let msg_id = alice.send(&gid.0, &json!({ "type": "message", "content": "offline-hello" }), None).await.unwrap();
     eventually("Alice's message uploaded to dropbox", || world.carrier.item_count() > before_items).await;
-    assert_eq!(alice.only_here(&gid.0).unwrap().len(), 1, "unheld while Bob has not confirmed");
+    eventually("Alice's outbox retires after carrier ACK", || alice.only_here(&gid.0).unwrap().is_empty()).await;
+    assert!(alice.message(&gid.0, &msg_id.0).unwrap().is_some());
 
     // Alice also goes completely offline!
     alice.shutdown().await.unwrap();
 
-    // Bob wakes while Alice is offline, pulls from dropbox, delivers message, and posts debounced Summary.
+    // Bob wakes while Alice is offline, pulls from dropbox, and delivers the message!
     let (bob, mut bob_events) = world.open(&bob_db, 1).await;
     wait_message(&mut bob_events, "offline-hello").await;
-    let items_before_summary = world.carrier.item_count();
-    eventually("Bob publishes debounced Summary", || world.carrier.item_count() > items_before_summary).await;
     bob.shutdown().await.unwrap();
-
-    // Alice wakes while Bob is offline, pulls Bob's Summary -> `only_here` becomes empty -> commit advances Cut!
-    let (alice, _) = world.open(&alice_db, 1).await;
-    eventually("Alice ingests Bob's Summary", || alice.only_here(&gid.0).unwrap().is_empty()).await;
-    let extra_device = Bytes(SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes().to_vec());
-    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(extra_device.clone())).await.unwrap());
-    assert!(alice.only_here(&gid.0).unwrap().is_empty());
-    assert!(alice.message(&gid.0, &msg_id.0).unwrap().is_some());
-    alice.shutdown().await.unwrap();
 }
 
-/// (b) Dropbox wipe BEFORE any peer pulls: Alice still holds plaintext (`unheld() == true`), detects wipe / re-uploads
-/// automatically, and Bob receives the message with zero loss.
+/// (b) Dropbox wipe resets persisted cursors cleanly via `X-Lmk-Store-Epoch`, re-uploads `Intro`, and delivers
+/// subsequent post-wipe messages starting back at dropbox seq 1 without stalling on pre-wipe cursors!
 #[tokio::test(flavor = "multi_thread")]
-async fn dropbox_wipe_before_any_peer_pulls_repairs_automatically_from_author_plaintext() {
+async fn dropbox_wipe_resets_cursors_and_delivers_post_wipe_messages() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
     let alice_db = dir.path().join("alice.db");
     let bob_db = dir.path().join("bob.db");
 
     let (alice, _) = world.open(&alice_db, 1).await;
-    let (bob, _) = world.open(&bob_db, 1).await;
+    let (bob, mut bob_events) = world.open(&bob_db, 1).await;
     let gid = alice.create(world.settings(Carrier::Directory)).unwrap();
     bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.caught_up(&gid.0).await.unwrap();
     bob.caught_up(&gid.0).await.unwrap();
 
-    // Bob goes offline before Alice sends.
-    bob.shutdown().await.unwrap();
+    // Send 3 messages so both cursors advance well past seq 1.
+    for i in 1..=3 {
+        let text = format!("pre-wipe-{i}");
+        alice.send(&gid.0, &json!({ "type": "message", "content": text }), None).await.unwrap();
+        wait_message(&mut bob_events, &text).await;
+    }
 
-    let before_items = world.carrier.item_count();
-    alice.send(&gid.0, &json!({ "type": "message", "content": "survives-wipe" }), None).await.unwrap();
-    eventually("message landed on dropbox", || world.carrier.item_count() > before_items).await;
-    assert_eq!(alice.only_here(&gid.0).unwrap().len(), 1);
-    alice.shutdown().await.unwrap();
-
-    // Wipe the dropbox completely (clears all items, resets seq, rotates X-Lmk-Store-Epoch).
+    // Wipe the dropbox completely (clears all items, resets dropbox seq back to 1, rotates X-Lmk-Store-Epoch).
     let old_epoch = world.carrier.store_epoch();
     let new_epoch = world.carrier.wipe();
     assert_ne!(old_epoch, new_epoch);
     assert_eq!(world.carrier.item_count(), 0);
 
-    // Alice restarts -> resume() detects own unheld message + rotated store_epoch and re-uploads!
-    // Wait for BOTH Alice's Intro and unheld message to land on the wiped dropbox before shutting Alice down.
-    let (alice, _) = world.open(&alice_db, 1).await;
-    eventually("Alice re-uploads Intro + unheld message after wipe", || world.carrier.item_count() >= 2).await;
-    alice.shutdown().await.unwrap();
-
-    // Bob wakes and receives Alice's message with zero loss!
-    let (bob, mut bob_events) = world.open(&bob_db, 1).await;
-    wait_message(&mut bob_events, "survives-wipe").await;
-    bob.shutdown().await.unwrap();
-}
-
-/// (c) 3-member 1B all-members Cut rule: {Alice, Bob, Carol}, Carol offline within `carry`.
-/// Alice sends -> Bob confirms -> `Cut` MUST NOT advance while Carol is offline within `carry` ->
-/// Bob commits -> dropbox wipes -> Alice still holds plaintext and re-uploads -> Carol wakes and receives cleanly!
-#[tokio::test(flavor = "multi_thread")]
-async fn three_member_all_members_cut_protects_offline_third_member_across_dropbox_wipe() {
-    let world = World::new();
-    let dir = tempfile::tempdir().unwrap();
-    let alice_db = dir.path().join("alice.db");
-    let bob_db = dir.path().join("bob.db");
-    let carol_db = dir.path().join("carol.db");
-
-    let (alice, _) = world.open(&alice_db, 1).await;
-    let (bob, mut bob_events) = world.open(&bob_db, 1).await;
-    let (carol, _) = world.open(&carol_db, 1).await;
-    let gid = alice.create(world.settings(Carrier::Directory)).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
-    bob.caught_up(&gid.0).await.unwrap();
-    carol.caught_up(&gid.0).await.unwrap();
-
-    // Carol goes offline (within 7-day carry).
-    carol.shutdown().await.unwrap();
-
-    // Alice sends -> Bob receives and publishes Summary.
-    let msg_id = alice.send(&gid.0, &json!({ "type": "message", "content": "for-carol-too" }), None).await.unwrap();
-    let msg = alice.message(&gid.0, &msg_id.0).unwrap().unwrap();
-    wait_message(&mut bob_events, "for-carol-too").await;
-    eventually("Alice receives Bob's Summary confirming for-carol-too", || {
-        alice.heard(&gid.0).unwrap().iter().any(|h| {
-            h.member.key == bob.key()
-                && h.held.iter().any(|s| s.key == alice.key() && s.joined == msg.joined && s.seqs.contains(msg.seq))
-        })
-    })
-    .await;
-
-    // Because Carol is still within `carry` and has NOT confirmed, Alice MUST still treat the message as `only_here`!
-    assert!(
-        alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == msg_id),
-        "1B all-members cut rule: message must remain unheld while active Carol has not confirmed"
-    );
-
-    // Even if Bob commits a new epoch right now, Bob MUST NOT cut Alice's message while Carol has not confirmed!
-    let dev = Bytes(SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
-    assert!(bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap());
-    alice.caught_up(&gid.0).await.unwrap();
-    assert!(
-        alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == msg_id),
-        "Bob's commit must not cut Alice's message while Carol is offline within carry"
-    );
-
-    // Wipe the dropbox completely before Carol wakes!
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-    world.carrier.wipe();
-    assert_eq!(world.carrier.item_count(), 0);
-
-    // Alice restarts -> resealed message is still unheld -> re-uploaded to dropbox!
-    let (alice, _) = world.open(&alice_db, 1).await;
-    eventually("Alice re-uploads Intro + resealed message after wipe", || world.carrier.item_count() >= 2).await;
-
-    // Carol wakes -> catches up through Bob's commit, pulls Alice's message, delivers it with zero loss!
-    let (carol, mut carol_events) = world.open(&carol_db, 1).await;
-    wait_message(&mut carol_events, "for-carol-too").await;
-
-    // Once Bob and Carol both confirm on the current epoch, Alice's `only_here` clears!
-    let (bob, _) = world.open(&bob_db, 1).await;
-    eventually("Alice sees both Bob and Carol confirm in current epoch", || alice.only_here(&gid.0).unwrap().is_empty()).await;
+    // Post-wipe message lands at dropbox seq 1 (below Bob's old cursor!) -> Bob detects X-Lmk-Store-Epoch rotation,
+    // resets cursors to 0, and delivers post-wipe message cleanly!
+    alice.send(&gid.0, &json!({ "type": "message", "content": "post-wipe-seq-1" }), None).await.unwrap();
+    wait_message(&mut bob_events, "post-wipe-seq-1").await;
 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
-    carol.shutdown().await.unwrap();
 }
 
 /// (d) Dead carrier + `Settings.carrier` admin failover commit applies within `<= 30 s` without deadlocking
@@ -347,7 +258,7 @@ async fn dead_carrier_admin_failover_commit_applies_within_30s_and_messages_flow
     let (bob, mut bob_events) = world.open(&dir.path().join("bob.db"), 1).await;
 
     let gid = alice
-        .create(world.settings(Carrier::Mailbox { urls: vec![old_url.into()], rest: Default::default() }))
+        .create(world.settings(Carrier::Mailbox { url: old_url.into(), rest: Default::default() }))
         .unwrap();
     bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.caught_up(&gid.0).await.unwrap();
@@ -360,7 +271,7 @@ async fn dead_carrier_admin_failover_commit_applies_within_30s_and_messages_flow
     // Admin Alice commits `Settings.carrier` failover to `new_url` while `old_url` is dead, and Bob catches up in
     // parallel — BOTH must apply within the 30 s `carrier_changed` bound without deadlocking on the dead old carrier.
     let started = Instant::now();
-    let new_carrier_cfg = Carrier::Mailbox { urls: vec![new_url.into()], rest: Default::default() };
+    let new_carrier_cfg = Carrier::Mailbox { url: new_url.into(), rest: Default::default() };
     let alice_fut = alice.change_settings(&gid.0, |s| {
         s.carrier = Some(new_carrier_cfg.clone());
     });

@@ -1,47 +1,51 @@
-//! Typed outbox retry lanes (`Backoff`, `OutboxLane`, `SummaryLane`, `IntroLane`), unified outbound carrier
-//! operations (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), dispatch, per-`(gid, epoch)` serialized
-//! `HeldInline` upload queues, and multi-URL `put_multi`.
+//! Typed outbox retry lanes (`Backoff`, `OutboxLane`, `IntroLane`), unified single-URL outbound carrier operations
+//! (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), SQLite-authoritative `(gid, carrier_url)` outbox
+//! workers, durable group-independent `node/terminal_outbox/*` drainer, and single-URL `put_signed_once`.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use lmk_carrier::CarrierError;
-use tokio::task::JoinSet;
+use lmk_proto::sf;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use super::breaker::AttemptGuard;
-use super::sweep::EvictTarget;
-use super::{
-    CarrierManager, PULL_CURRENT_COOLDOWN_MS, SUMMARY_DEBOUNCE_JITTER_MS, SUMMARY_DEBOUNCE_MIN_MS,
-    SUMMARY_MIN_SPACING_MS, epoch_seed, jitter_ms,
+use super::keys::{
+    outbox_meta_key, outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
+    terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
+use super::sweep::EvictTarget;
+use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
+use crate::sending::{OutboxMeta, TerminalOutboxMeta};
 use crate::{Inner, now};
 
-const HELD_RETRY_MIN_MS: u64 = 250;
-const HELD_RETRY_MAX_MS: u64 = 60_000;
+const OUTBOX_RETRY_MIN_MS: u64 = 250;
+const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
 const TERMINAL_UPLOAD_ATTEMPTS: u32 = 8;
-const TERMINAL_UPLOAD_MAX_WAIT: Duration = Duration::from_secs(900);
 
-static NEXT_HELD_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Outcome of a multi-URL lockstep carrier PUT (`put_multi_outcome`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Outcome of a single-URL carrier PUT (`put_signed_once`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PutOutcome {
-    /// At least one attempted URL accepted the upload.
+    /// Carrier returned `200 OK` with verified `seq > 0` and matching `sha256`.
     Ok,
-    /// Every URL was skipped by local breaker/rate-limit admission (no RPC attempted).
+    /// Skipped by local breaker / `Retry-After` admission (no RPC attempted).
     AdmissionWait,
-    /// Transient RPC failure or shutdown: caller must keep the item and retry.
+    /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
-    /// `urls` is empty or every attempted URL returned a non-retryable 4xx: drop item.
-    Permanent,
+    /// Semantic client rejection (`400`, `413`, `415`, `422`): fail permanently.
+    SemanticRejected(String),
 }
 
-fn is_permanent_put_error(err: &CarrierError) -> bool {
-    matches!(err, CarrierError::Rejected(code, _) if (400..=499).contains(code) && !matches!(code, 408 | 429))
+/// Immediate permanent failure ONLY on semantic rejections (`400`, `413`, `415`, `422`).
+/// All other errors (`404`, `405`, `401`, `403`, `408`, `429`, `5xx`, `507`, transport, timeout, protocol) retry
+/// until succeeded or evicted by stale-epoch closure.
+pub(crate) fn is_semantic_put_rejection(err: &CarrierError) -> bool {
+    matches!(err, CarrierError::Rejected(400 | 413 | 415 | 422, _))
 }
 
 /// Advances a monotonic retry `step` along `ladder`, clamping the index at the last rung.
@@ -72,23 +76,6 @@ impl Backoff {
     pub(crate) fn due(&self, now_ms: u64) -> bool {
         self.next_at.is_none_or(|at| now_ms >= at)
     }
-
-    pub(crate) fn next_at(&self) -> Option<u64> {
-        self.next_at
-    }
-
-    /// Arms step 0 of a jittered re-upload ladder (`REUPLOAD_BACKOFF_MS[0] ± 15%`).
-    pub(crate) fn arm_first_jittered(&mut self, now_ms: u64, ladder: &[u64], seed: u64) {
-        self.step = 0;
-        self.next_at = Some(now_ms + jitter_ms(ladder[0], seed));
-    }
-
-    /// Advances to the next clamped rung of a jittered re-upload ladder (`(step + 1).min(len - 1)`).
-    pub(crate) fn advance_jittered(&mut self, now_ms: u64, ladder: &[u64], seed: u64) {
-        let next_step = (self.step + 1).min((ladder.len() - 1) as u32);
-        self.step = next_step;
-        self.next_at = Some(now_ms + jitter_ms(ladder[next_step as usize], seed));
-    }
 }
 
 /// Single-flight outbox upload lane with backoff on failure and safe recovery re-arming.
@@ -109,10 +96,6 @@ impl OutboxLane {
 
     pub(crate) fn is_due(&self, now_ms: u64) -> bool {
         !self.in_flight && self.backoff.due(now_ms)
-    }
-
-    pub(crate) fn retry_at(&self) -> Option<u64> {
-        self.backoff.next_at()
     }
 
     /// Marks an upload in flight and clears any pending retry timestamp (preserving `step`).
@@ -159,107 +142,9 @@ impl OutboxLane {
         (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(now_ms))
     }
 
-    /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due — matching `OutboxRetry`).
+    /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due).
     pub(crate) fn wake_at_or_zero(&self) -> Option<u64> {
         (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(0))
-    }
-}
-
-/// Debounced, rate-capped `Summary` outbox lane (`dirty == dirty_since.is_some()`).
-///
-/// Keeps the prompt first ACK (`1_000..=2_000 ms`) when quiet, enforces at least [`SUMMARY_MIN_SPACING_MS`]
-/// (`5_000 ms`, <= 12/min) between consecutive successful publications under continuous inflow, and guarantees a
-/// trailing flush whenever new items arrive during an in-flight publication. `StoreEpochWipe` re-acks bypass the
-/// minimum spacing via [`Self::mark_dirty_immediate`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SummaryLane {
-    lane: OutboxLane,
-    dirty_since: Option<u64>,
-    last_pub_at: Option<u64>,
-    bypass_spacing: bool,
-}
-
-impl SummaryLane {
-    #[cfg(test)]
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty_since.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_in_flight(&self) -> bool {
-        self.lane.is_in_flight()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retry_at(&self) -> Option<u64> {
-        self.lane.retry_at()
-    }
-
-    pub(crate) fn mark_dirty(&mut self, now_ms: u64) {
-        self.dirty_since.get_or_insert(now_ms);
-    }
-
-    /// Marks dirty for an immediate post-wipe re-ack (`StoreEpochWipe`), bypassing [`SUMMARY_MIN_SPACING_MS`].
-    pub(crate) fn mark_dirty_immediate(&mut self, now_ms: u64) {
-        self.dirty_since.get_or_insert(now_ms);
-        self.bypass_spacing = true;
-    }
-
-    pub(crate) fn clear_dirty_and_reset(&mut self) {
-        self.dirty_since = None;
-        self.bypass_spacing = false;
-        self.lane.rearm();
-    }
-
-    pub(crate) fn rearm(&mut self) {
-        self.lane.rearm();
-    }
-
-    /// Returns when this dirty summary is due to upload (retry timestamp if backing off, otherwise
-    /// `max(dirty_since + [1000..=2000] ms, last_pub_at + SUMMARY_MIN_SPACING_MS)` unless `bypass_spacing` is set),
-    /// or `None` if clean or already in flight.
-    pub(crate) fn wake_at(&self, signed: u64, gid: &[u8]) -> Option<u64> {
-        let dirty_at = self.dirty_since?;
-        if self.lane.is_in_flight() {
-            return None;
-        }
-        if let Some(at) = self.lane.retry_at() {
-            Some(at)
-        } else {
-            let debounce = SUMMARY_DEBOUNCE_MIN_MS + ((signed ^ epoch_seed(gid)) % (SUMMARY_DEBOUNCE_JITTER_MS + 1));
-            let debounced_at = dirty_at.saturating_add(debounce);
-            if self.bypass_spacing {
-                Some(debounced_at)
-            } else if let Some(last_pub) = self.last_pub_at {
-                Some(debounced_at.max(last_pub.saturating_add(SUMMARY_MIN_SPACING_MS)))
-            } else {
-                Some(debounced_at)
-            }
-        }
-    }
-
-    pub(crate) fn begin(&mut self) {
-        self.dirty_since = None;
-        self.bypass_spacing = false;
-        self.lane.begin();
-    }
-
-    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
-        self.lane.finish(ok, now_ms, ladder);
-        if ok {
-            self.last_pub_at = Some(now_ms);
-        } else {
-            self.dirty_since.get_or_insert(now_ms);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_dirty_for_test(&mut self, dirty_at: u64) {
-        self.lane.clear_in_flight();
-        self.lane.rearm();
-        self.dirty_since = Some(dirty_at);
-        self.last_pub_at = None;
-        self.bypass_spacing = false;
     }
 }
 
@@ -314,13 +199,13 @@ impl IntroLane {
     }
 }
 
-/// Shared carrier PUT payload carried by every upload operation.
+/// Shared single-URL carrier PUT payload carried by non-held upload operations (Intro, EpochMoved, Admission, Join).
 #[derive(Clone)]
 pub(crate) struct Upload {
     pub tag: [u8; 32],
     pub write_sk: SigningKey,
     pub wire: Vec<u8>,
-    pub carrier_urls: Vec<String>,
+    pub carrier_url: String,
 }
 
 /// Explicit task abort scope for an outbound upload.
@@ -333,13 +218,6 @@ pub(crate) enum UploadScope {
 
 /// Post-PUT completion action and explicit task scope for [`CarrierOp::Upload`].
 pub(crate) enum UploadCompletion {
-    Summary {
-        gid: Vec<u8>,
-        epoch: u64,
-        digest: [u8; 32],
-        held_digest: [u8; 32],
-        signed_at: u64,
-    },
     Intro {
         gid: Vec<u8>,
     },
@@ -360,8 +238,7 @@ impl UploadCompletion {
     fn scope(&self) -> UploadScope {
         match self {
             UploadCompletion::JoinRequest { .. } => UploadScope::Node,
-            UploadCompletion::Summary { gid, .. }
-            | UploadCompletion::Intro { gid }
+            UploadCompletion::Intro { gid }
             | UploadCompletion::EpochMoved { gid, .. }
             | UploadCompletion::JoinResponse { gid, .. } => UploadScope::Group(gid.clone()),
         }
@@ -370,11 +247,6 @@ impl UploadCompletion {
     fn apply(self, inner: &Arc<Inner>, ok: bool) {
         match self {
             UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
-            UploadCompletion::Summary { gid, epoch, digest, held_digest, signed_at } => {
-                let mut st = inner.lock();
-                let now_ms = st.tick();
-                st.finish_summary_upload(&gid, epoch, digest, held_digest, signed_at, ok, now_ms);
-            }
             UploadCompletion::Intro { gid } => {
                 let mut st = inner.lock();
                 let now_ms = st.tick();
@@ -400,23 +272,20 @@ impl UploadCompletion {
 }
 
 pub(crate) enum CarrierOp {
-    /// Serialized FIFO `HeldInline` upload per `(gid, epoch)` (FIFO order == MLS seal generation order, I1).
-    UploadHeld {
+    /// Ensures a SQLite-authoritative outbox worker is running (and woken) for `(gid, carrier_url)`.
+    EnsureOutboxWorker {
         gid: Vec<u8>,
-        epoch: u64,
-        seq: u64,
-        upload: Upload,
+        carrier_url: String,
     },
-    /// Node-scoped terminal `Control::Leave` upload: drains any queued `(gid, epoch)` FIFO predecessors in order and
-    /// retries each sequentially with bounded backoff so neither predecessors nor Leave are lost on `ForgetGroup`.
-    UploadTerminal {
-        gid: Vec<u8>,
-        epoch: u64,
-        upload: Upload,
-    },
+    /// Wakes all outbox workers for `gid` (e.g. after `initial_head_checked` or epoch advance).
+    NotifyOutboxWorkers(Vec<u8>),
+    /// Synchronously aborts all `(gid, url)` outbox workers before `ForgetGroup` (used by terminal leave).
+    AbortOutboxWorkers(Vec<u8>),
+    /// Ensures the node-scoped durable `node/terminal_outbox/*` drainer is running.
+    DrainTerminalOutbox,
     /// One-shot carrier upload with explicit abort scope and completion callback.
     Upload {
-        upload: Upload,
+        upload: Box<Upload>,
         then: UploadCompletion,
     },
     EvictPull {
@@ -431,32 +300,45 @@ pub(crate) enum CarrierOp {
     ForgetGroup(Vec<u8>),
 }
 
-pub(super) struct HeldUpload {
-    pub(super) seq: u64,
-    pub(super) enqueued_at: u64,
-    pub(super) upload: Upload,
+/// Live worker entry for one `(gid, carrier_url)` SQLite-authoritative outbox queue.
+pub(super) struct OutboxWorkerState {
+    pub(super) worker_id: u64,
+    pub(super) dirty: bool,
+    pub(super) notify: Arc<Notify>,
+    pub(super) handle: JoinHandle<()>,
 }
 
-#[derive(Default)]
-pub(super) struct HeldQueueState {
-    pub(super) queue: VecDeque<Arc<HeldUpload>>,
-    pub(super) worker_id: Option<u64>,
-    /// Lowest `seq` popped from this `(gid, epoch)` FIFO after retry/backoff or slow PUT (`>= 500 ms`), consumed
-    /// once `epoch <= current_epoch - 2` so a delayed PUT that popped right before `E -> E+2` still triggers refresh.
-    pub(super) delayed_min_seq: Option<u64>,
+/// Single-flight node-scoped worker draining `node/terminal_outbox/*`.
+pub(super) struct TerminalOutboxState {
+    pub(super) running: bool,
+    pub(super) dirty: bool,
+    pub(super) notify: Arc<Notify>,
+    pub(super) handle: Option<JoinHandle<()>>,
+}
+
+impl Default for TerminalOutboxState {
+    fn default() -> Self {
+        TerminalOutboxState {
+            running: false,
+            dirty: false,
+            notify: Arc::new(Notify::new()),
+            handle: None,
+        }
+    }
 }
 
 impl CarrierManager {
-    /// Spawns one upload task under `then.scope()` with the fixed sequence:
-    /// `put_multi` -> shutdown check -> `then.apply(inner, ok)`.
+    /// Spawns one single-URL upload task under `then.scope()`.
     fn spawn_upload(self: &Arc<Self>, inner: &Arc<Inner>, upload: Upload, then: UploadCompletion) {
         let scope = then.scope();
         let mgr = self.clone();
         let inner = inner.clone();
         let fut = async move {
+            let (write_pk, put_sig) = sf::put_signature_bytes(&upload.write_sk, &upload.tag, &upload.wire);
             let ok = mgr
-                .put_multi(&inner, &upload.carrier_urls, &upload.tag, &upload.write_sk, upload.wire)
-                .await;
+                .put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire)
+                .await
+                == PutOutcome::Ok;
             if mgr.is_shutdown() {
                 return;
             }
@@ -474,14 +356,20 @@ impl CarrierManager {
             return;
         }
         match op {
-            CarrierOp::UploadHeld { gid, epoch, seq, upload } => {
-                self.enqueue_held(inner, gid, epoch, HeldUpload { seq, enqueued_at: now(), upload });
+            CarrierOp::EnsureOutboxWorker { gid, carrier_url } => {
+                self.ensure_outbox_worker(inner, gid, carrier_url);
             }
-            CarrierOp::UploadTerminal { gid, epoch, upload } => {
-                self.spawn_terminal_upload(inner, gid, epoch, upload);
+            CarrierOp::NotifyOutboxWorkers(gid) => {
+                self.notify_outbox_workers_for_group(&gid);
+            }
+            CarrierOp::AbortOutboxWorkers(gid) => {
+                self.abort_outbox_workers(&gid);
+            }
+            CarrierOp::DrainTerminalOutbox => {
+                self.drain_terminal_outbox(inner);
             }
             CarrierOp::Upload { upload, then } => {
-                self.spawn_upload(inner, upload, then);
+                self.spawn_upload(inner, *upload, then);
             }
             CarrierOp::EvictPull { gid, position, targets } => {
                 let mgr = self.clone();
@@ -523,7 +411,6 @@ impl CarrierManager {
                     let guard = PullCurrentGuard { mgr: mgr.clone(), gid: gid_task.clone() };
                     let swept = mgr.pull_current(&inner, &gid_task, Duration::from_secs(10)).await;
                     if !mgr.is_shutdown() {
-                        // Lock `pull_current` in an explicit inner scope so `pc` is always dropped before `guard`.
                         let mut pc = mgr.pull_current.lock().unwrap();
                         if swept {
                             pc.cooldowns.remove(&gid_task);
@@ -539,7 +426,7 @@ impl CarrierManager {
                 self.sync_subscriptions(inner);
             }
             CarrierOp::ForgetGroup(gid) => {
-                self.held_queues.lock().unwrap().retain(|(g, _), _| *g != gid);
+                self.abort_outbox_workers(&gid);
                 if let Some(handles) = self.group_tasks.lock().unwrap().remove(&gid) {
                     for h in handles {
                         h.abort();
@@ -562,332 +449,450 @@ impl CarrierManager {
         }
     }
 
-    /// Drains all queued `(gid, ep)` FIFO predecessors in ascending epoch order and uploads them followed by `upload`
-    /// (`Control::Leave`) in a single node-scoped task that survives `ForgetGroup`, retrying each sequentially up to
-    /// [`TERMINAL_UPLOAD_ATTEMPTS`] real RPC failures (and within [`TERMINAL_UPLOAD_MAX_WAIT`]) and stopping if a
-    /// predecessor exhausts retries.
-    fn spawn_terminal_upload(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64, upload: Upload) {
-        let mut items: Vec<(u64, Upload)> = {
-            let mut queues = self.held_queues.lock().unwrap();
+    pub(crate) fn abort_outbox_workers(&self, gid: &[u8]) {
+        let mut workers = self.outbox_workers.lock().unwrap();
+        let keys: Vec<(Vec<u8>, String)> = workers
+            .keys()
+            .filter(|(g, _)| g.as_slice() == gid)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(w) = workers.remove(&key) {
+                w.notify.notify_waiters();
+                w.handle.abort();
+            }
+        }
+    }
+
+    pub(crate) fn notify_outbox_workers_for_group(&self, gid: &[u8]) {
+        let workers = self.outbox_workers.lock().unwrap();
+        for ((g, _), w) in workers.iter() {
+            if g.as_slice() == gid {
+                w.notify.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn notify_outbox_workers_for_url(&self, url: &str) {
+        let workers = self.outbox_workers.lock().unwrap();
+        for ((_, u), w) in workers.iter() {
+            if u == url {
+                w.notify.notify_one();
+            }
+        }
+    }
+
+    pub(super) fn notify_terminal_outbox(&self) {
+        self.terminal_outbox.lock().unwrap().notify.notify_one();
+    }
+
+    /// Ensures one SQLite-authoritative outbox worker exists for `(gid, carrier_url)`.
+    /// Always selects the smallest `(epoch, seq)` row in SQLite for `(gid, carrier_url)`, preserving strict
+    /// cross-epoch `(epoch, seq)` MLS generation order on the same URL.
+    pub(crate) fn ensure_outbox_worker(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, carrier_url: String) {
+        if self.is_shutdown() {
+            return;
+        }
+        let key = (gid.clone(), carrier_url.clone());
+        let mut workers = self.outbox_workers.lock().unwrap();
+        if let Some(existing) = workers.get_mut(&key) {
+            if !existing.handle.is_finished() {
+                existing.dirty = true;
+                existing.notify.notify_one();
+                return;
+            }
+            workers.remove(&key);
+        }
+        let worker_id = NEXT_OUTBOX_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        let notify = Arc::new(Notify::new());
+        let mgr = self.clone();
+        let inner = inner.clone();
+        let notify_task = notify.clone();
+        let gid_task = gid.clone();
+        let url_task = carrier_url.clone();
+        let handle = tokio::spawn(async move {
+            mgr.outbox_worker_loop(inner, gid_task, url_task, worker_id, notify_task).await;
+        });
+        workers.insert(key, OutboxWorkerState { worker_id, dirty: false, notify, handle });
+    }
+
+    async fn outbox_worker_loop(
+        self: Arc<Self>,
+        inner: Arc<Inner>,
+        gid: Vec<u8>,
+        carrier_url: String,
+        worker_id: u64,
+        notify: Arc<Notify>,
+    ) {
+        let key = (gid.clone(), carrier_url.clone());
+        struct WorkerGuard {
+            mgr: Arc<CarrierManager>,
+            key: (Vec<u8>, String),
+            worker_id: u64,
+        }
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                if let Ok(mut workers) = self.mgr.outbox_workers.lock()
+                    && workers.get(&self.key).is_some_and(|w| w.worker_id == self.worker_id)
+                {
+                    workers.remove(&self.key);
+                }
+            }
+        }
+        let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
+        let mut attempt: u32 = 0;
+
+        loop {
             if self.is_shutdown() {
                 return;
             }
-            let mut keys: Vec<(Vec<u8>, u64)> =
-                queues.keys().filter(|(g, _)| g.as_slice() == gid.as_slice()).cloned().collect();
-            keys.sort_by_key(|(_, ep)| *ep);
-            let mut drained = Vec::new();
-            for k in keys {
-                if let Some(entry) = queues.remove(&k) {
-                    drained.extend(entry.queue.into_iter().map(|h| (k.1, h.upload.clone())));
+            // Peek smallest `(epoch, seq)` row for `(gid, carrier_url)` from SQLite.
+            let next_step = {
+                let st = inner.read_state();
+                let Some(g) = st.groups.get(&gid) else {
+                    return;
+                };
+                if !g.mls.active() {
+                    return;
                 }
-            }
-            drained
-        };
-        items.push((epoch, upload));
-        let mgr = self.clone();
-        let inner = inner.clone();
-        self.spawn_task(async move {
-            let started = std::time::Instant::now();
-            for (idx, (item_ep, item)) in items.into_iter().enumerate() {
-                let mut attempt = 0u32;
-                let mut ok = false;
-                loop {
-                    if mgr.is_shutdown() {
-                        return;
-                    }
-                    match mgr
-                        .put_multi_outcome(&inner, &item.carrier_urls, &item.tag, &item.write_sk, &item.wire)
-                        .await
-                    {
-                        PutOutcome::Ok | PutOutcome::Permanent => {
-                            ok = true;
+                let initial_head_checked = g.initial_head_checked;
+                let known_head = st.known_head_epoch(&gid);
+                let mut found: Option<OutboxMeta> = None;
+                if let Ok(rows) = st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
+                    for (_, val) in rows {
+                        if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val)
+                            && meta.carrier_url == carrier_url
+                        {
+                            found = Some(meta);
                             break;
                         }
-                        PutOutcome::AdmissionWait => {
-                            if started.elapsed() >= TERMINAL_UPLOAD_MAX_WAIT || mgr.is_shutdown() {
-                                break;
-                            }
-                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, item_ep, idx as u64, attempt);
-                            sleep(Duration::from_millis(wait_ms)).await;
-                        }
-                        PutOutcome::Retry => {
-                            attempt = attempt.saturating_add(1);
-                            if attempt >= TERMINAL_UPLOAD_ATTEMPTS
-                                || started.elapsed() >= TERMINAL_UPLOAD_MAX_WAIT
-                                || mgr.is_shutdown()
-                            {
-                                break;
-                            }
-                            let wait_ms = mgr.held_retry_wait_ms(&item.carrier_urls, item_ep, idx as u64, attempt - 1);
-                            sleep(Duration::from_millis(wait_ms)).await;
-                        }
                     }
                 }
-                if !ok {
-                    break;
+                (found, initial_head_checked, known_head)
+            };
+
+            let (Some(meta), initial_head_checked, known_head) = next_step else {
+                // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
+                let mut workers = self.outbox_workers.lock().unwrap();
+                if let Some(w) = workers.get_mut(&key)
+                    && w.worker_id == worker_id
+                {
+                    if w.dirty {
+                        w.dirty = false;
+                        continue;
+                    }
+                    workers.remove(&key);
                 }
-            }
-        });
-    }
+                return;
+            };
 
-    /// Returns `true` iff the `(gid, epoch)` held FIFO has no pending or retrying items.
-    /// Acquires only the `held_queues` leaf lock.
-    pub(crate) fn held_queue_empty(&self, gid: &[u8], epoch: u64) -> bool {
-        let queues = self.held_queues.lock().unwrap();
-        queues.get(&(gid.to_vec(), epoch)).is_none_or(|e| e.queue.is_empty())
-    }
-
-    /// Returns `(still_queued_min_seq, delayed_popped_min_seq)` for `gid` across all epochs `<= current_epoch - 2`
-    /// (past `PAST_EPOCHS = 1`), consuming any `delayed_min_seq` markers for those stale epochs so each fires once.
-    /// Acquires only the `held_queues` leaf lock.
-    pub(crate) fn take_stale_held_seq(&self, gid: &[u8], current_epoch: u64) -> (Option<u64>, Option<u64>) {
-        if current_epoch < 2 {
-            return (None, None);
-        }
-        let cutoff = current_epoch - 2;
-        let mut queues = self.held_queues.lock().unwrap();
-        let mut still_queued: Option<u64> = None;
-        let mut delayed_popped: Option<u64> = None;
-        for ((g, ep), entry) in queues.iter_mut() {
-            if g.as_slice() != gid || *ep > cutoff {
+            // 1. Stale-epoch fail-closed eviction: never upload to an evicted tag (`row.epoch + 1 < known_head`).
+            if meta.epoch.saturating_add(1) < known_head {
+                let mut st = inner.lock();
+                let _ = st.fail_outbox_row(
+                    &gid,
+                    meta.epoch,
+                    meta.seq,
+                    "upload unconfirmed before epoch closed",
+                );
+                attempt = 0;
                 continue;
             }
-            if let Some(min_q) = entry.queue.iter().map(|u| u.seq).min() {
-                still_queued = Some(still_queued.map_or(min_q, |cur| cur.min(min_q)));
+
+            // 2. Startup `/heads` gate: hold startup-resumed outbox rows until initial `/heads` verification completes
+            // so a node waking up 2+ epochs behind fails closed instead of uploading to an evicted tag.
+            if !initial_head_checked {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inner.read_state().groups.get(&gid).is_some_and(|g| !g.initial_head_checked) {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                continue;
             }
-            if let Some(d) = entry.delayed_min_seq.take() {
-                delayed_popped = Some(delayed_popped.map_or(d, |cur| cur.min(d)));
+
+            // 3. Load raw wire bytes from split `outbox_wire` keyspace.
+            let wire_opt = {
+                let st = inner.read_state();
+                st.provider.get(&outbox_wire_key(&gid, meta.epoch, meta.seq)).ok().flatten()
+            };
+            let Some(wire) = wire_opt else {
+                // Missing wire blob: clean up dangling meta row.
+                let mut st = inner.lock();
+                let _ = st.fail_outbox_row(&gid, meta.epoch, meta.seq, "outbox wire payload missing");
+                attempt = 0;
+                continue;
+            };
+
+            // 4. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
+            match self
+                .put_signed_once(&inner, &carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
+                .await
+            {
+                PutOutcome::Ok => {
+                    let mut st = inner.lock();
+                    let meta_k = outbox_meta_key(&gid, meta.epoch, meta.seq);
+                    if st.provider.get(&meta_k).ok().flatten().is_some() {
+                        let _ = st.provider.delete(&meta_k);
+                        let _ = st.provider.delete(&outbox_wire_key(&gid, meta.epoch, meta.seq));
+                        st.scrub = true;
+                    }
+                    if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                        let _ = inner.advance(&mut st, &gid);
+                    }
+                    attempt = 0;
+                }
+                PutOutcome::SemanticRejected(reason) => {
+                    let mut st = inner.lock();
+                    let _ = st.fail_outbox_row(
+                        &gid,
+                        meta.epoch,
+                        meta.seq,
+                        &format!("carrier rejected upload: {reason}"),
+                    );
+                    attempt = 0;
+                }
+                PutOutcome::AdmissionWait => {
+                    if self.is_shutdown() {
+                        return;
+                    }
+                    let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                }
+                PutOutcome::Retry => {
+                    if self.is_shutdown() {
+                        return;
+                    }
+                    let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
+                    attempt = attempt.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                }
             }
         }
-        queues.retain(|_, e| !e.queue.is_empty() || e.worker_id.is_some() || e.delayed_min_seq.is_some());
-        (still_queued, delayed_popped)
     }
 
-    /// Serializes own `HeldInline` uploads strictly in FIFO order per `(gid, epoch)` (I1: FIFO order == MLS seal
-    /// generation order). The worker peeks the head item and retries the exact same bytes on transient failure/429,
-    /// popping only on [`PutOutcome::Ok`] or [`PutOutcome::Permanent`].
-    fn enqueue_held(self: &Arc<Self>, inner: &Arc<Inner>, gid: Vec<u8>, epoch: u64, upload: HeldUpload) {
-        let key = (gid.clone(), epoch);
-        let worker_id = {
-            let mut queues = self.held_queues.lock().unwrap();
+    /// Spawns (or wakes) the single-flight node-scoped worker draining `node/terminal_outbox/*`.
+    /// Survives `ForgetGroup` and crashes; skips exhausted predecessors so `Control::Leave` always attempts upload.
+    pub(crate) fn drain_terminal_outbox(self: &Arc<Self>, inner: &Arc<Inner>) {
+        if self.is_shutdown() {
+            return;
+        }
+        let mut term = self.terminal_outbox.lock().unwrap();
+        if term.running && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            term.dirty = true;
+            term.notify.notify_one();
+            return;
+        }
+        term.running = true;
+        term.dirty = false;
+        let notify = term.notify.clone();
+        let mgr = self.clone();
+        let inner = inner.clone();
+        term.handle = Some(tokio::spawn(async move {
+            mgr.terminal_outbox_loop(inner, notify).await;
+        }));
+    }
+
+    async fn terminal_outbox_loop(self: Arc<Self>, inner: Arc<Inner>, notify: Arc<Notify>) {
+        struct TermGuard {
+            mgr: Arc<CarrierManager>,
+        }
+        impl Drop for TermGuard {
+            fn drop(&mut self) {
+                if let Ok(mut term) = self.mgr.terminal_outbox.lock() {
+                    term.running = false;
+                }
+            }
+        }
+        let _guard = TermGuard { mgr: self.clone() };
+
+        loop {
             if self.is_shutdown() {
                 return;
             }
-            let entry = queues.entry(key.clone()).or_default();
-            entry.queue.push_back(Arc::new(upload));
-            if entry.worker_id.is_some() {
-                None
-            } else {
-                let id = NEXT_HELD_WORKER_ID.fetch_add(1, Ordering::Relaxed);
-                entry.worker_id = Some(id);
-                Some(id)
-            }
-        };
-        let Some(worker_id) = worker_id else {
-            return;
-        };
-        let mgr = self.clone();
-        let inner = inner.clone();
-        self.spawn_group_task(gid, async move {
-            struct HeldWorkerGuard {
-                mgr: Arc<CarrierManager>,
-                key: (Vec<u8>, u64),
-                worker_id: u64,
-            }
-            impl Drop for HeldWorkerGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut queues) = self.mgr.held_queues.lock()
-                        && let Some(entry) = queues.get_mut(&self.key)
-                        && entry.worker_id == Some(self.worker_id)
-                    {
-                        entry.worker_id = None;
-                        if entry.queue.is_empty() && entry.delayed_min_seq.is_none() {
-                            queues.remove(&self.key);
-                        }
-                    }
+            let next_row = {
+                let st = inner.read_state();
+                st.provider
+                    .list_prefix(terminal_outbox_prefix())
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+            };
+            let Some((raw_key, val)) = next_row else {
+                let mut term = self.terminal_outbox.lock().unwrap();
+                if term.dirty {
+                    term.dirty = false;
+                    continue;
                 }
+                term.running = false;
+                term.handle = None;
+                return;
+            };
+            let Some(row_id) = parse_terminal_outbox_key(&raw_key) else {
+                let mut st = inner.lock();
+                let _ = st.provider.delete(&raw_key);
+                st.scrub = true;
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&val) else {
+                let mut st = inner.lock();
+                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
+                st.scrub = true;
+                continue;
+            };
+            if now() >= meta.expires_at {
+                let mut st = inner.lock();
+                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
+                st.scrub = true;
+                continue;
             }
-            let _guard = HeldWorkerGuard { mgr: mgr.clone(), key: key.clone(), worker_id };
+            let wire_opt = {
+                let st = inner.read_state();
+                st.provider.get(&terminal_outbox_wire_key(&row_id)).ok().flatten()
+            };
+            let Some(wire) = wire_opt else {
+                let mut st = inner.lock();
+                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                st.scrub = true;
+                continue;
+            };
+
             let mut attempt: u32 = 0;
-            let mut was_delayed = false;
+            let mut idx_seed = 0u64;
+            for b in row_id.iter().take(8) {
+                idx_seed = (idx_seed << 8) | u64::from(*b);
+            }
             loop {
-                if mgr.is_shutdown() {
+                if self.is_shutdown() {
+                    return;
+                }
+                if now() >= meta.expires_at {
+                    // Expired: drop row and continue so subsequent items (including Control::Leave) still run.
+                    let mut st = inner.lock();
+                    let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                    let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
+                    st.scrub = true;
                     break;
                 }
-                let next = {
-                    let mut queues = mgr.held_queues.lock().unwrap();
-                    let Some(entry) = queues.get_mut(&key) else {
-                        break;
-                    };
-                    match entry.queue.front().cloned() {
-                        Some(item) => item,
-                        None => {
-                            if entry.worker_id == Some(worker_id) {
-                                entry.worker_id = None;
-                                if entry.delayed_min_seq.is_none() {
-                                    queues.remove(&key);
-                                }
-                            }
-                            break;
-                        }
-                    }
-                };
-                match mgr
-                    .put_multi_outcome(
-                        &inner,
-                        &next.upload.carrier_urls,
-                        &next.upload.tag,
-                        &next.upload.write_sk,
-                        &next.upload.wire,
-                    )
+                match self
+                    .put_signed_once(&inner, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire.clone())
                     .await
                 {
-                    PutOutcome::Ok | PutOutcome::Permanent => {
-                        let slow_or_retried = was_delayed || now().saturating_sub(next.enqueued_at) >= 500;
-                        let mut queues = mgr.held_queues.lock().unwrap();
-                        if let Some(entry) = queues.get_mut(&key)
-                            && entry.queue.front().is_some_and(|head| Arc::ptr_eq(head, &next))
-                        {
-                            entry.queue.pop_front();
-                            if slow_or_retried {
-                                entry.delayed_min_seq =
-                                    Some(entry.delayed_min_seq.map_or(next.seq, |cur| cur.min(next.seq)));
-                            }
-                        }
-                        attempt = 0;
-                        was_delayed = false;
+                    PutOutcome::Ok | PutOutcome::SemanticRejected(_) => {
+                        let mut st = inner.lock();
+                        let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                        let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
+                        st.scrub = true;
+                        break;
                     }
                     PutOutcome::AdmissionWait => {
-                        if mgr.is_shutdown() {
-                            break;
+                        if self.is_shutdown() {
+                            return;
                         }
-                        was_delayed = true;
-                        let wait_ms = mgr.held_retry_wait_ms(&next.upload.carrier_urls, epoch, next.seq, attempt);
-                        sleep(Duration::from_millis(wait_ms)).await;
+                        let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, attempt);
+                        let rem = meta.expires_at.saturating_sub(now());
+                        if rem == 0 {
+                            continue;
+                        }
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms.min(rem))) => {}
+                            _ = notified => {}
+                        }
                     }
                     PutOutcome::Retry => {
-                        if mgr.is_shutdown() {
+                        attempt = attempt.saturating_add(1);
+                        if attempt >= TERMINAL_UPLOAD_ATTEMPTS || now() >= meta.expires_at {
+                            // Exhausted retries on this row: drop it and SKIP to the next row so `Control::Leave`
+                            // ALWAYS still attempts upload even when a predecessor failed!
+                            let mut st = inner.lock();
+                            let _ = st.provider.delete(&terminal_outbox_key(&row_id));
+                            let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
+                            st.scrub = true;
                             break;
                         }
-                        was_delayed = true;
-                        let wait_ms = mgr.held_retry_wait_ms(&next.upload.carrier_urls, epoch, next.seq, attempt);
-                        attempt = attempt.saturating_add(1);
-                        sleep(Duration::from_millis(wait_ms)).await;
+                        if self.is_shutdown() {
+                            return;
+                        }
+                        let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, attempt - 1);
+                        let rem = meta.expires_at.saturating_sub(now());
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms.min(rem.max(1)))) => {}
+                            _ = notified => {}
+                        }
                     }
                 }
             }
-        });
+        }
     }
 
-    /// Computes bounded decorrelated retry sleep (`[250 ms, 60 s]`) for a head held item: uses the earliest
-    /// `next_open_wait` across `urls` (with positive jitter so `Retry-After` has elapsed on wakeup) when every URL is
-    /// backed off, or bounded exponential backoff (`250 ms * 2^attempt ± 15%`) when at least one URL is eligible.
-    fn held_retry_wait_ms(&self, urls: &[String], epoch: u64, seq: u64, attempt: u32) -> u64 {
+    /// Computes bounded decorrelated retry sleep (`[250 ms, 60 s]`) for an outbox upload: honors `next_open_wait(url)`
+    /// with positive jitter when `url` is backed off, or bounded exponential backoff (`250 ms * 2^attempt ± 15%`).
+    fn outbox_retry_wait_ms(&self, url: &str, epoch: u64, seq: u64, attempt: u32) -> u64 {
         let now_ms = now();
         let seed = now_ms ^ epoch ^ seq ^ u64::from(attempt);
-        let mut earliest_wait: Option<u64> = None;
-        let mut any_eligible = false;
-        for u in urls {
-            match self.next_open_wait(u, now_ms) {
-                Some(w) => earliest_wait = Some(earliest_wait.map_or(w, |cur| cur.min(w))),
-                None => any_eligible = true,
-            }
-        }
-        if !any_eligible && let Some(earliest) = earliest_wait {
+        if let Some(wait) = self.next_open_wait(url, now_ms) {
             let mix = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seed >> 30);
-            let extra = mix % (earliest / 10).max(50);
-            earliest.saturating_add(extra).clamp(HELD_RETRY_MIN_MS, HELD_RETRY_MAX_MS)
+            let extra = mix % (wait / 10).max(50);
+            wait.saturating_add(extra).clamp(OUTBOX_RETRY_MIN_MS, OUTBOX_RETRY_MAX_MS)
         } else {
-            let base = HELD_RETRY_MIN_MS.saturating_mul(1u64 << attempt.min(8));
-            jitter_ms(base, seed).clamp(HELD_RETRY_MIN_MS, HELD_RETRY_MAX_MS)
+            let base = OUTBOX_RETRY_MIN_MS.saturating_mul(1u64 << attempt.min(8));
+            jitter_ms(base, seed).clamp(OUTBOX_RETRY_MIN_MS, OUTBOX_RETRY_MAX_MS)
         }
     }
 
-    /// Writes `wire` concurrently to ALL non-`Open` URLs in `urls` (succeeding if `>= 1` returns `Ok`).
-    /// Uses `JoinSet` so aborting the parent task on `Node::shutdown()` aborts all child PUTs cleanly.
-    pub(super) async fn put_multi(
+    /// Executes one single-URL `EnvelopeCarrier::put_signed` call under circuit-breaker / `Retry-After` admission.
+    pub(super) async fn put_signed_once(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
-        urls: &[String],
+        url: &str,
         tag: &[u8; 32],
-        write_sk: &SigningKey,
+        write_pk: &[u8; 32],
+        put_sig: &[u8; 64],
         wire: Vec<u8>,
-    ) -> bool {
-        self.put_multi_outcome(inner, urls, tag, write_sk, &wire).await == PutOutcome::Ok
-    }
-
-    /// Writes `wire` concurrently to ALL non-`Open` URLs in `urls`, returning [`PutOutcome`].
-    pub(super) async fn put_multi_outcome(
-        self: &Arc<Self>,
-        inner: &Arc<Inner>,
-        urls: &[String],
-        tag: &[u8; 32],
-        write_sk: &SigningKey,
-        wire: &[u8],
     ) -> PutOutcome {
         if self.is_shutdown() {
             return PutOutcome::Retry;
         }
-        if urls.is_empty() {
-            return PutOutcome::Permanent;
-        }
         let now_ms = now();
-        let targets: Vec<(String, AttemptGuard)> = urls
-            .iter()
-            .filter_map(|u| self.try_acquire_attempt(u, now_ms).map(|guard| (u.clone(), guard)))
-            .collect();
-        if targets.is_empty() {
+        let Some(_attempt) = self.try_acquire_attempt(url, now_ms) else {
             return PutOutcome::AdmissionWait;
-        }
-        let mut set = JoinSet::new();
-        for (url, attempt) in targets {
-            let mgr = self.clone();
-            let inner = inner.clone();
-            let tag = *tag;
-            let write_sk = write_sk.clone();
-            let wire = wire.to_vec();
-            set.spawn(async move {
-                let _attempt = attempt;
-                let carrier = match mgr.get_carrier(&url) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        tracing::debug!("carrier handle for {url} failed: {err:#}");
-                        mgr.record_error(&inner, &url, &CarrierError::Transport(format!("{err:#}")));
-                        return PutOutcome::Retry;
-                    }
-                };
-                match carrier.put(&tag, &write_sk, wire).await {
-                    Ok(store_epoch) => {
-                        let _ = mgr.complete_carrier_success(&inner, &url, store_epoch);
-                        PutOutcome::Ok
-                    }
-                    Err(err) => {
-                        tracing::debug!("carrier put to {url} failed: {err}");
-                        mgr.record_error(&inner, &url, &err);
-                        if is_permanent_put_error(&err) {
-                            PutOutcome::Permanent
-                        } else {
-                            PutOutcome::Retry
-                        }
-                    }
-                }
-            });
-        }
-        let mut any_ok = false;
-        let mut all_permanent = true;
-        while let Some(res) = set.join_next().await {
-            match res {
-                Ok(PutOutcome::Ok) => any_ok = true,
-                Ok(PutOutcome::Permanent) => {}
-                Ok(PutOutcome::AdmissionWait | PutOutcome::Retry) | Err(_) => all_permanent = false,
+        };
+        let carrier = match self.get_carrier(url) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::debug!("carrier handle for {url} failed: {err:#}");
+                self.record_error(inner, url, &CarrierError::Transport(format!("{err:#}")));
+                return PutOutcome::Retry;
             }
-        }
-        if any_ok {
-            PutOutcome::Ok
-        } else if all_permanent {
-            PutOutcome::Permanent
-        } else {
-            PutOutcome::Retry
+        };
+        match carrier.put_signed(tag, write_pk, put_sig, wire).await {
+            Ok(store_epoch) => {
+                let _ = self.complete_carrier_success(inner, url, store_epoch);
+                PutOutcome::Ok
+            }
+            Err(err) => {
+                tracing::debug!("carrier put to {url} failed: {err}");
+                self.record_error(inner, url, &err);
+                if is_semantic_put_rejection(&err) {
+                    PutOutcome::SemanticRejected(err.to_string())
+                } else {
+                    PutOutcome::Retry
+                }
+            }
         }
     }
 }

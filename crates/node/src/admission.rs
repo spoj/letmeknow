@@ -1,10 +1,13 @@
-//! Durable crash-safe `#16.` inviter-only admission over blind S&F carriers.
+//! Durable crash-safe `#17.` inviter-only admission over a single rendezvous blind S&F carrier URL.
 //!
-//! - ONLY the inviter (`by`) persists `(invite_sk, invite_pk)` locally in `node/invite_sk/<gid>/<hash>`, watches
-//!   `join_req_tag`, stages `PendingAdmission` in `node/admitting/<gid>/<epoch_be>` inside the same `Step` transaction
-//!   as `g.mls.commit()` BEFORE `append()`, and publishes `SfJoinResponse::Admitted` ONLY inside `reading.rs::apply()`
-//!   when `applied.own && applied.admission.is_some()` (retried on `resume()` across crashes; scrubbed on permanent
-//!   `Refused` or lost race).
+//! - ONLY the inviter (`by`) persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>`,
+//!   watches `join_req_tag`, stages `PendingAdmission` in `node/admitting/<gid>/<epoch_be>` inside the same `Step`
+//!   transaction as `g.mls.commit()` BEFORE `append()`, and publishes `SfJoinResponse::Admitted` ONLY inside
+//!   `reading.rs::apply()` when `applied.own && applied.admission.is_some()` (retried on `resume()` across crashes;
+//!   scrubbed on permanent `Refused` or lost race).
+//! - The inviter encodes `carrier: Some(url)` into the `#17.` invite link whenever `url != https://<domain>` (and
+//!   always for `Carrier::Mailbox { url }`), so inviter and joiner are structurally bound to the exact same rendezvous
+//!   carrier URL (`link.carrier_url()`).
 //! - The joiner persists `PendingJoin` in `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`, watches
 //!   `join_resp_tag` across restarts until a valid `Admitted` passes `Group::join` or the invite expires/cancels
 //!   (scrubbing `KeyPackage` on expiry/cancel). Refusals are honored ONLY when authenticated by `sender_eph_pk ==
@@ -17,6 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
 use lmk_core::group::{Change, Group, Invited, delete_key_package, key_package_leaf, key_package_reference};
 use lmk_proto::clock::corrected;
+use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Control, Leaf, Service};
 use lmk_proto::links::Invite;
 use lmk_proto::peer::{Admitted, Join};
@@ -53,7 +57,6 @@ pub(crate) const MAX_JOIN_REFUSALS_PER_MIN: usize = 10;
 const ADMIT_TRANSIENT_RETRY_MS: [u64; 3] = [2_000, 5_000, 10_000];
 
 /// Definitive admission policy refusals (carried on the wire inside `Answer::Refused`).
-/// `Display` strings are part of the v0.27 wire contract and MUST stay byte-identical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 enum AdmitRefusal {
     /// The answer to a secret no rule admits by: whether it is unknown, used or expired is not told.
@@ -186,7 +189,7 @@ pub(crate) struct PendingJoin {
     pub by: [u8; 32],
     pub joined: u64,
     pub invite_pk: [u8; 32],
-    pub carrier_urls: Vec<String>,
+    pub carrier_url: String,
     pub key_package: Bytes,
     pub key_package_ref: [u8; 32],
     pub joiner_eph_sk: [u8; 32],
@@ -216,7 +219,7 @@ pub(crate) struct PendingAdmission {
     pub invite_sk: [u8; 32],
     pub join_resp_tag: [u8; 32],
     pub join_resp_write_sk: [u8; 32],
-    pub carrier_urls: Vec<String>,
+    pub carrier_url: String,
     pub committed: bool,
     pub created_at: u64,
     pub expires: u64,
@@ -230,13 +233,15 @@ impl Drop for PendingAdmission {
 }
 
 impl Node {
-    /// Creates an inviter-only `#16.` invite valid for `valid` milliseconds.
+    /// Creates an inviter-only `#17.` invite valid for `valid` milliseconds.
     ///
-    /// Persists `(invite_sk, invite_pk)` locally in `node/invite_sk/<gid>/<hash>` and starts watching `join_req_tag`.
-    /// When `to` is `None`, records `Control::Invite { hash, expires }` in the group (without `invite_sk`).
+    /// Persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>` and starts watching
+    /// `join_req_tag`. Encodes `carrier: Some(url)` whenever `url != https://<domain>` (and always for
+    /// `Carrier::Mailbox { url }`) so inviter and joiner always rendezvous on the exact same URL. When `to` is `None`,
+    /// records `Control::Invite { hash, expires }` in the group (without `invite_sk`).
     pub async fn invite(&self, gid: &[u8], valid: u64, to: Option<&[u8]>) -> Result<Invite> {
-        // Resolve `Directory.carriers` before snapshotting `SavedInviteSk.carrier_urls` so fresh split-host
-        // `Carrier::Directory` inviters watch and advertise the real external carriers instead of a 404 fallback.
+        // Resolve `Directory` before snapshotting `SavedInviteSk.carrier_url` so fresh split-host
+        // `Carrier::Directory` inviters adopt and advertise the real external carrier URL.
         let dir_target = {
             let st = self.inner.read_state();
             let g = st.group(gid)?;
@@ -250,7 +255,27 @@ impl Node {
             }
         };
         if let Some((domain, key_arr)) = dir_target {
-            let _ = self.inner.resolve_directory_urls(&domain, &key_arr).await;
+            let _ = self.inner.resolve_directory_url(&domain, &key_arr).await;
+            let needs_adopt = {
+                let st = self.inner.read_state();
+                st.group(gid)
+                    .ok()
+                    .and_then(|g| st.desired_carrier(gid).ok().map(|d| d != g.mls.carrier()))
+                    .unwrap_or(false)
+            };
+            if needs_adopt {
+                let _ = self
+                    .inner
+                    .commit(gid, |st, g| {
+                        let desired = st.desired_carrier(g.mls.id())?;
+                        Ok((desired != g.mls.carrier()).then(|| Change {
+                            leaf: Some(st.session.leaf.clone()),
+                            carrier: desired,
+                            ..Change::default()
+                        }))
+                    })
+                    .await;
+            }
         }
 
         let secret: [u8; 16] = lmk_core::random();
@@ -258,22 +283,31 @@ impl Node {
         let expires = corrected() + valid;
         let to = to.map(|key| Bytes(key.to_vec()));
         let (invite_sk, invite_pk) = sf::x25519_keypair();
-        let (hash, hash_arr, joined, link_carriers, active_urls) = {
+        let (hash, joined, link_carrier) = {
             let mut st = self.inner.lock();
             let g = st.group(gid)?;
             let joined = g.mls.joined(&by.0).context("a member of its group")?;
             let hash = Invited::new(by.clone(), joined, &secret).hash(gid);
             let hash_arr: [u8; 32] = hash.0.as_slice().try_into().context("invite hash is 32 bytes")?;
-            let link_carriers = match st.effective_carrier(gid) {
-                Some(Carrier::Mailbox { urls, .. }) => urls,
-                Some(Carrier::Directory) | None => Vec::new(),
+            let Service::Serve { domain, .. } = g.mls.settings().membership else {
+                bail!("unsupported membership service");
+            };
+            let active_url = g.mls.carrier().to_owned();
+            let default_url = directory::carrier_url(&domain);
+            let is_mailbox = match st.effective_carrier(gid) {
+                Some(Carrier::Mailbox { .. }) => true,
+                Some(Carrier::Directory) | None => false,
                 Some(Carrier::Newer(_)) => bail!("unsupported carrier"),
             };
-            let active_urls = st.resolve_group_carrier_urls(gid);
+            let link_carrier = if is_mailbox || active_url != default_url {
+                Some(active_url.clone())
+            } else {
+                None
+            };
             let sk_rec = SavedInviteSk {
                 sk: *invite_sk,
                 pk: invite_pk,
-                carrier_urls: active_urls.clone(),
+                carrier_url: active_url,
                 expires: expires.saturating_add(INVITE_SK_REFUSAL_GRACE_MS),
             };
             put(&st.provider, &invite_sk_key(gid, &hash_arr), &sk_rec)?;
@@ -287,9 +321,8 @@ impl Node {
             });
             st.save(gid)?;
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
-            (hash, hash_arr, joined, link_carriers, active_urls)
+            (hash, joined, link_carrier)
         };
-        let _ = (hash_arr, active_urls);
         match to {
             Some(_) => self.inner.caught_up(gid).await?,
             None => {
@@ -310,11 +343,11 @@ impl Node {
             by: by.0.as_slice().try_into()?,
             joined,
             invite_pk,
-            carriers: link_carriers,
+            carrier: link_carrier,
         })
     }
 
-    /// Joins through a `#16.` invite link over S&F carriers.
+    /// Joins through a `#17.` invite link over the link's single rendezvous S&F carrier.
     ///
     /// Persists `PendingJoin` in `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`, watches
     /// `join_resp_tag` across restarts until a valid `Admitted` passes `Group::join` or an inviter-authenticated
@@ -414,8 +447,7 @@ impl State {
         Ok(())
     }
 
-    /// Re-enqueues `UploadJoinRequest` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs
-    /// expired ones. Logs and continues per entry so one invalid record never starves subsequent joins.
+    /// Re-enqueues `Upload` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs expired ones.
     pub(crate) fn resume_pending_joins(&mut self) -> Result<()> {
         let now_corrected = corrected();
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
@@ -448,8 +480,6 @@ impl State {
     }
 
     /// Handles post-PUT completion for an outbound `SfJoinRequest`.
-    /// Preserves the joining-lane backoff schedule where `step` advances on both success and failure so periodic
-    /// re-uploads back off across attempts.
     pub(crate) fn finish_join_request_upload(&mut self, secret_hash: [u8; 32], ok: bool, now_ms: u64) {
         if !self.pending_joins.contains_key(&secret_hash) {
             self.joining_retry.remove(&secret_hash);
@@ -476,7 +506,7 @@ impl State {
     /// `poll_admission_outbox`, and `reenqueue_admission_outbox_for_url`.
     ///
     /// F23 invariant: NEVER returns [`AdmissionDisposition::Drop`] while `g.mls.posted().is_some()`,
-    /// `g.mls.epoch() <= pending.epoch`, or an upload for `key` is currently in flight.
+    /// `g.mls.epoch() <= pending.epoch`, or an upload for the row is currently in flight.
     fn admission_disposition(
         &self,
         key: &AdmittingKey,
@@ -542,8 +572,7 @@ impl State {
 
     /// Called ONLY inside `reading.rs::apply()` when `applied.own && applied.admission.is_some()`.
     /// Marks `PendingAdmission.committed = true`, extends its retry TTL so committed responses survive past
-    /// `rule.expires`, seals `SfJoinResponse::Admitted` using `pending.invite_sk`, and enqueues
-    /// `CarrierOp::UploadJoinResponse`.
+    /// `rule.expires`, seals `SfJoinResponse::Admitted` using `pending.invite_sk`, and enqueues `Upload`.
     pub(crate) fn on_admission_applied(&mut self, gid: &[u8], ending: u64, admitted: &Admitted) -> Result<()> {
         let key = admitting_key(gid, ending);
         let Some(mut pending) = get::<PendingAdmission>(&self.provider, &key)? else {
@@ -565,7 +594,7 @@ impl State {
         self.enqueue_committed_admission(gid, &pending, admitted)
     }
 
-    /// Seals and enqueues `UploadJoinResponse` for a committed `PendingAdmission`, authenticated by `pending.invite_sk`
+    /// Seals and enqueues `Upload` for a committed `PendingAdmission`, authenticated by `pending.invite_sk`
     /// so `wire[1..33] == invite_pk`.
     fn enqueue_committed_admission(&mut self, gid: &[u8], pending: &PendingAdmission, admitted: &Admitted) -> Result<()> {
         let resp: SfJoinResponse = Answer::Ok(admitted.clone());
@@ -579,12 +608,12 @@ impl State {
         )?;
         self.admitting_retry.entry((gid.to_vec(), pending.epoch)).or_default().begin();
         self.carrier_out.push(CarrierOp::Upload {
-            upload: Upload {
+            upload: Box::new(Upload {
                 tag: pending.join_resp_tag,
                 write_sk: SigningKey::from_bytes(&pending.join_resp_write_sk),
                 wire,
-                carrier_urls: pending.carrier_urls.clone(),
-            },
+                carrier_url: pending.carrier_url.clone(),
+            }),
             then: UploadCompletion::JoinResponse {
                 gid: gid.to_vec(),
                 admitting_epoch: Some(pending.epoch),
@@ -593,7 +622,7 @@ impl State {
         Ok(())
     }
 
-    /// Scans `node/admitting/*` on startup `resume()`: re-enqueues `UploadJoinResponse` for any `committed == true`
+    /// Scans `node/admitting/*` on startup `resume()`: re-enqueues `Upload` for any `committed == true`
     /// record whose HTTP upload was interrupted by a crash, drops stale retry entries for uncommitted rows, and scrubs
     /// expired records only once no commit is posted and the group has moved past `pending.epoch`.
     pub(crate) fn resume_committed_admissions(&mut self) -> Result<()> {
@@ -689,7 +718,7 @@ impl State {
                     }
                 }
                 AdmissionDisposition::Enqueue(admitted) => {
-                    if !pending.carrier_urls.iter().any(|u| u == url) {
+                    if pending.carrier_url != url {
                         continue;
                     }
                     if self.admitting_retry.get(&(key.gid.clone(), key.epoch)).is_some_and(|r| r.is_in_flight()) {
@@ -706,7 +735,7 @@ impl State {
             .iter()
             .filter(|(h, p)| {
                 now_corrected < p.expires
-                    && p.carrier_urls.iter().any(|u| u == url)
+                    && p.carrier_url == url
                     && !self.joining_retry.get(*h).is_some_and(|r| r.is_in_flight())
             })
             .map(|(h, _)| *h)
@@ -758,23 +787,20 @@ fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<Car
         &inner,
     )?;
     Ok(CarrierOp::Upload {
-        upload: Upload {
+        upload: Box::new(Upload {
             tag: req_ch.tag,
             write_sk: req_ch.write_sk,
             wire,
-            carrier_urls: pending.carrier_urls.clone(),
-        },
+            carrier_url: pending.carrier_url.clone(),
+        }),
         then: UploadCompletion::JoinRequest { secret_hash },
     })
 }
 
 impl Inner {
     async fn join_link(self: &Arc<Self>, link: &Invite, leave: Option<Bytes>, limit: Duration) -> Result<Bytes> {
-        let carrier_urls = if !link.carriers.is_empty() {
-            link.carriers.clone()
-        } else {
-            self.resolve_directory_urls(&link.domain, &link.key).await
-        };
+        // Inviter and joiner are structurally bound to the exact same single rendezvous URL from the `#17.` link.
+        let carrier_url = link.carrier_url();
         let secret_hash: [u8; 32] = Sha256::digest(link.secret).into();
         let invited = Invited::new(Bytes(link.by.to_vec()), link.joined, &link.secret);
         let invite_hash: [u8; 32] = invited.hash(&link.group).0.as_slice().try_into()?;
@@ -787,7 +813,6 @@ impl Inner {
             let reusable = match st.pending_joins.get(&secret_hash).cloned() {
                 Some(existing) if now_corrected < existing.expires => Some(existing),
                 Some(_) => {
-                    // Expired PendingJoin: delete old KeyPackage and recreate fresh below.
                     st.cancel_pending_join(&secret_hash)?;
                     None
                 }
@@ -795,8 +820,7 @@ impl Inner {
             };
             let (pending, created_new) = match reusable {
                 Some(mut existing) => {
-                    // Refresh resolved carrier URLs if updated.
-                    existing.carrier_urls = carrier_urls;
+                    existing.carrier_url = carrier_url;
                     if leave.is_some() {
                         existing.leave = leave;
                     }
@@ -816,7 +840,7 @@ impl Inner {
                         by: link.by,
                         joined: link.joined,
                         invite_pk: link.invite_pk,
-                        carrier_urls,
+                        carrier_url,
                         key_package: Bytes(key_package_bytes),
                         key_package_ref,
                         joiner_eph_sk: *joiner_eph_sk,
@@ -888,8 +912,7 @@ impl Inner {
             }
             Answer::Refused { refused } => {
                 // Cryptographic inviter authentication: ONLY honor Refused when sealed by the sole inviter's `invite_sk`
-                // (`sender_eph_pk == pending.invite_pk`). Forged/unauthenticated Refused frames are silently ignored so
-                // the joiner never aborts or deletes its KeyPackage on untrusted refusals.
+                // (`sender_eph_pk == pending.invite_pk`).
                 if sender_eph_pk == pending.invite_pk {
                     let mut st = self.lock();
                     let _ = st.cancel_pending_join(&secret_hash);
@@ -906,13 +929,7 @@ impl Inner {
     /// Joins the group a `PendingJoin` names from an `Admitted` response, deletes `node/joining/<secret_hash>`, reads
     /// the group's log, and commits `merge()`.
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
-        // Ensure `st.dir_carriers` is populated before `add_group()` / `merge()` snapshot carrier URLs
-        // (crucial after a restart on split-host `Carrier::Directory` deployments).
-        let needs_dir = !self.read_state().dir_carriers.contains_key(&pending.domain);
-        if needs_dir {
-            let _ = self.resolve_directory_urls(&pending.domain, &pending.service_key).await;
-        }
-        let gid = {
+        let (gid, uses_directory) = {
             let mut st = self.lock();
             if st.groups.contains_key(pending.group.as_slice()) {
                 st.pending_joins.remove(&secret_hash);
@@ -924,7 +941,8 @@ impl Inner {
             let st = &mut *st;
             let admission = lmk_core::group::Admission {
                 welcome: admitted.welcome.0,
-                cut: admitted.cut,
+                memberships: admitted.memberships,
+                carrier: admitted.carrier,
                 sig: admitted.sig.0,
             };
             let mls = Group::join(
@@ -937,13 +955,20 @@ impl Inner {
                 &pending.service_key,
             )?;
             let gid = st.add_group(mls, Rec { stirred: true, created: now(), ..Rec::default() })?;
+            let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
             st.pending_joins.remove(&secret_hash);
             st.joining_retry.remove(&secret_hash);
             st.provider.delete(&joining_key(&secret_hash))?;
             st.scrub = true;
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
-            gid
+            (gid, uses_directory)
         };
+        if uses_directory {
+            let inner = self.clone();
+            self.spawn(async move {
+                inner.refresh_directories().await;
+            });
+        }
         if let Err(error) = self.read_group(&gid).await {
             self.warn(Some(&gid), format!("reading the group's log: {error:#}"));
         }
@@ -971,8 +996,6 @@ impl Inner {
     }
 
     /// Inviter-only handler for a pulled `SfJoinRequest` on `join_req_tag`.
-    /// Consumes the [`AdmittedJoinRequest`] produced by [`Self::try_reserve_join_request_slot`], keeping its
-    /// semaphore permit alive across retries.
     pub(crate) async fn handle_join_request(self: &Arc<Self>, admitted: AdmittedJoinRequest) {
         let AdmittedJoinRequest { gid, invite_hash, req, _permit } = admitted;
         let invite_sk = req.invite_sk;
@@ -1024,7 +1047,6 @@ impl Inner {
         let refused = match result {
             Ok(()) => return,
             Err(AdmitError::Transient(error)) => {
-                // Never publish terminal authenticated `Refused` on transient network / busy / race errors.
                 tracing::debug!("transient error handling join request for {}: {error:#}", crate::hex(&gid));
                 return;
             }
@@ -1039,12 +1061,10 @@ impl Inner {
             }
         };
 
-        // Rate-limit outbound `Answer::Refused` PUTs per `(gid, invite_hash)`.
         if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
             tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
             return;
         }
-        // Send inviter-authenticated Refused ONLY when no commit is still staged/in-flight for `gid`.
         let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
         let resp_ch = sf::join_resp_keys(&gid_arr, &invite_hash, &joiner_eph_pk);
         let resp: SfJoinResponse = Answer::Refused { refused };
@@ -1063,18 +1083,21 @@ impl Inner {
             tracing::debug!("suppressing Refused while a commit is staged for {}", crate::hex(&gid));
             return;
         }
-        let carrier_urls = st
+        let Some(carrier_url) = st
             .invite_sks
             .get(&(gid.clone(), invite_hash))
-            .map(|sk| sk.carrier_urls.clone())
-            .unwrap_or_else(|| st.resolve_group_carrier_urls(&gid));
+            .map(|sk| sk.carrier_url.clone())
+            .or_else(|| st.groups.get(&gid).map(|g| g.mls.carrier().to_owned()))
+        else {
+            return;
+        };
         st.carrier_out.push(CarrierOp::Upload {
-            upload: Upload {
+            upload: Box::new(Upload {
                 tag: resp_ch.tag,
                 write_sk: resp_ch.write_sk,
                 wire,
-                carrier_urls,
-            },
+                carrier_url,
+            }),
             then: UploadCompletion::JoinResponse { gid, admitting_epoch: None },
         });
     }
@@ -1099,33 +1122,30 @@ impl Inner {
             return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
 
-        let (rule, joiner, kp_ref, carrier_urls) = {
+        let (rule, joiner, kp_ref, carrier_url) = {
             let st = self.read_state();
             let me = st.me();
             if invited.by.0 != me {
                 return Err(AdmitError::Policy(AdmitRefusal::Unknown));
             }
-            let rule = st
-                .groups
-                .get(&gid)
-                .and_then(|g| {
-                    g.rec
-                        .invites
-                        .iter()
-                        .find(|r| r.by == invited.by && r.joined == joined && r.hash == hash)
-                        .cloned()
-                })
+            let g = st.groups.get(&gid).ok_or(AdmitError::Policy(AdmitRefusal::Unknown))?;
+            let rule = g
+                .rec
+                .invites
+                .iter()
+                .find(|r| r.by == invited.by && r.joined == joined && r.hash == hash)
+                .cloned()
                 .ok_or(AdmitError::Policy(AdmitRefusal::Unknown))?;
             let joiner = key_package_leaf(&st.provider, &key_package.0)
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
             let kp_ref = key_package_reference(&st.provider, &key_package.0)
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
-            let carrier_urls = st
+            let carrier_url = st
                 .invite_sks
                 .get(&(gid.clone(), expected_hash))
-                .map(|sk| sk.carrier_urls.clone())
-                .unwrap_or_else(|| st.resolve_group_carrier_urls(&gid));
-            (rule, joiner, kp_ref, carrier_urls)
+                .map(|sk| sk.carrier_url.clone())
+                .unwrap_or_else(|| g.mls.carrier().to_owned());
+            (rule, joiner, kp_ref, carrier_url)
         };
 
         let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
@@ -1134,14 +1154,14 @@ impl Inner {
         let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
-                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
+                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
                 .map_err(AdmitError::Transient);
         }
         self.caught_up(&gid).await.map_err(AdmitError::Transient)?;
         let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
         if let Some(epoch) = existing {
             return self
-                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
+                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
                 .map_err(AdmitError::Transient);
         }
 
@@ -1168,7 +1188,7 @@ impl Inner {
         let resp_write_sk_bytes = resp_ch.write_sk.to_bytes();
         let rule_for_change = rule.clone();
         let joiner_for_change = joiner.clone();
-        let urls_for_hook = carrier_urls.clone();
+        let url_for_hook = carrier_url.clone();
         let expires = rule.expires.max(corrected()).saturating_add(JOIN_PENDING_TTL_MS);
 
         let gid_for_hook = gid.clone();
@@ -1189,7 +1209,7 @@ impl Inner {
                         invite_sk,
                         join_resp_tag: resp_tag,
                         join_resp_write_sk: resp_write_sk_bytes,
-                        carrier_urls: urls_for_hook.clone(),
+                        carrier_url: url_for_hook.clone(),
                         committed: false,
                         created_at: now(),
                         expires,
@@ -1205,7 +1225,7 @@ impl Inner {
             Err(error) => {
                 let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
                 if let Some(epoch) = existing {
-                    self.re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_urls)
+                    self.re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
                         .map_err(AdmitError::Transient)
                 } else {
                     Err(classify_admit_commit_error(error))
@@ -1221,7 +1241,7 @@ impl Inner {
         resp_ch: &sf::InviteChannelKeys,
         invite_sk: [u8; 32],
         joiner_eph_pk: [u8; 32],
-        carrier_urls: Vec<String>,
+        carrier_url: String,
     ) -> Result<()> {
         let mut st = self.lock();
         let admitted = get::<Admitted>(&st.provider, &commit_key(gid, epoch))?.context("an Add's answer is kept")?;
@@ -1235,12 +1255,12 @@ impl Inner {
             &inner,
         )?;
         st.carrier_out.push(CarrierOp::Upload {
-            upload: Upload {
+            upload: Box::new(Upload {
                 tag: resp_ch.tag,
                 write_sk: resp_ch.write_sk.clone(),
                 wire,
-                carrier_urls,
-            },
+                carrier_url,
+            }),
             then: UploadCompletion::JoinResponse { gid: gid.to_vec(), admitting_epoch: None },
         });
         Ok(())
@@ -1313,7 +1333,7 @@ mod tests {
             invite_sk: *invite_sk,
             join_resp_tag: [0x22; 32],
             join_resp_write_sk: [0x33; 32],
-            carrier_urls: vec![url.clone()],
+            carrier_url: url.clone(),
             committed,
             created_at: 1,
             expires,
@@ -1335,7 +1355,8 @@ mod tests {
             let admitted = Admitted {
                 commit: Bytes(b"commit".to_vec()),
                 welcome: Bytes(b"welcome".to_vec()),
-                cut: Vec::new(),
+                memberships: Vec::new(),
+                carrier: url.clone(),
                 sig: Bytes(vec![0; 64]),
             };
             put(&st.provider, &commit_key(&gid_a.0, 2), &admitted).unwrap();
@@ -1346,7 +1367,7 @@ mod tests {
                 .get_mut(&gid_b.0)
                 .unwrap()
                 .mls
-                .commit(provider, session, Change::default())
+                .commit(provider, session, Change { carrier: url.clone(), ..Change::default() })
                 .unwrap();
             assert!(st.group(&gid_b.0).unwrap().mls.posted().is_some());
             put(&st.provider, &admitting_key(&gid_b.0, 0), &make_pending(0, false, 1)).unwrap();

@@ -73,7 +73,7 @@ fn unlimited() -> Policy {
 #[tokio::test(flavor = "multi_thread")]
 async fn f14_split_host_directory_full_node_lifecycle() {
     let carrier = TestBackend::start_carrier_only().await;
-    let hub = TestBackend::start_membership_only(vec![carrier.carrier_url().to_owned()]).await;
+    let hub = TestBackend::start_membership_only(Some(carrier.carrier_url().to_owned())).await;
 
     let http = http_client_trusting(&[&hub, &carrier]);
     let post = post_trusting(&[&hub, &carrier]);
@@ -105,11 +105,17 @@ async fn f14_split_host_directory_full_node_lifecycle() {
 
     let gid = alice.create(settings).unwrap();
     let link = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
-    assert!(link.carriers.is_empty(), "Carrier::Directory links omit explicit carriers");
+    assert_eq!(
+        link.carrier.as_deref(),
+        Some(carrier.carrier_url()),
+        "split-host #17. invite link binds exact external carrier URL"
+    );
 
     assert_eq!(bob.join(&link, None).await.unwrap(), gid);
     alice.caught_up(&gid.0).await.unwrap();
     bob.caught_up(&gid.0).await.unwrap();
+    assert_eq!(alice.carrier(&gid.0).unwrap(), carrier.carrier_url());
+    assert_eq!(bob.carrier(&gid.0).unwrap(), carrier.carrier_url());
 
     alice.send(&gid.0, &json!({ "type": "message", "content": "split-host-hello" }), None).await.unwrap();
     wait_message(&mut bob_events, "split-host-hello").await;
@@ -117,8 +123,7 @@ async fn f14_split_host_directory_full_node_lifecycle() {
     bob.send(&gid.0, &json!({ "type": "message", "content": "split-host-reply" }), None).await.unwrap();
     wait_message(&mut alice_events, "split-host-reply").await;
 
-    // Verify Alice sees Bob's Summary over the external carrier (not stranded on 404 membership host).
-    eventually("Alice receives Bob's Summary on split-host carrier", || {
+    eventually("Alice's outbox clears on split-host external carrier", || {
         alice.only_here(&gid.0).unwrap().is_empty()
     })
     .await;
@@ -371,7 +376,7 @@ async fn f25_and_f35_low_order_invite_and_expired_pending_join_recovery() {
         by: good_invite.by,
         joined: 0,
         invite_pk: good_invite.invite_pk,
-        carriers: vec![default_url.clone()],
+        carrier: Some(default_url.clone()),
     };
     let bob_clone = bob.clone();
     let dummy_clone = dummy_link.clone();
@@ -439,25 +444,24 @@ async fn f25_and_f35_low_order_invite_and_expired_pending_join_recovery() {
     bob.shutdown().await.unwrap();
 }
 
-/// F16 integration test: 2-URL `Carrier::Mailbox` group where a message exists ONLY on `url2` (because `url1` failed
-/// PUTs), and `url2` fails its first pull transiently during Bob's `EvictPull` -> Bob retries `url2`, delivers the
-/// message cleanly, and emits ZERO `Event::Lost`!
+/// F16 integration test: single-URL `Carrier::Mailbox` group where the carrier fails its first pull transiently
+/// during Bob's `EvictPull` -> Bob retries cleanly, delivers the message, and emits ZERO `Event::Lost`!
 #[tokio::test(flavor = "multi_thread")]
-async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
+async fn f16_single_carrier_transient_evict_pull_failure_retries_no_false_lost() {
     #[derive(Clone)]
     struct FlakyCarrier {
         inner: MemoryCarrier,
-        fail_puts: Arc<AtomicUsize>,
         fail_pulls: Arc<AtomicUsize>,
     }
     impl EnvelopeCarrier for FlakyCarrier {
-        fn put<'a>(&'a self, tag: &'a [u8; 32], auth: &'a SigningKey, wire: Vec<u8>) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-            Box::pin(async move {
-                if self.fail_puts.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok() {
-                    return Err(CarrierError::Transport("put fault".into()));
-                }
-                self.inner.put(tag, auth, wire).await
-            })
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            Box::pin(async move { self.inner.put_signed(tag, write_pk, put_sig, wire).await })
         }
         fn pull<'a>(&'a self, tag: &'a [u8; 32], cursor: &'a Cursor, limit: usize) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
             Box::pin(async move {
@@ -478,19 +482,16 @@ async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
     let membership = Membership::new(store, unlimited());
     let domain = "relay.f16.example".to_owned();
     let url1 = "https://sf1.f16.example".to_owned();
-    let url2 = "https://sf2.f16.example".to_owned();
-    let c1 = FlakyCarrier { inner: MemoryCarrier::new(), fail_puts: Arc::new(AtomicUsize::new(0)), fail_pulls: Arc::new(AtomicUsize::new(0)) };
-    let c2 = FlakyCarrier { inner: MemoryCarrier::new(), fail_puts: Arc::new(AtomicUsize::new(0)), fail_pulls: Arc::new(AtomicUsize::new(0)) };
+    let c1 = FlakyCarrier { inner: MemoryCarrier::new(), fail_pulls: Arc::new(AtomicUsize::new(0)) };
     let mut map = HashMap::new();
     map.insert(url1.clone(), c1.clone());
-    map.insert(url2.clone(), c2.clone());
     let carriers = Arc::new(Mutex::new(map));
 
     let make_cfg = |seed: u8| {
         let membership = membership.clone();
         let carriers = carriers.clone();
         let dom = domain.clone();
-        let dir_entry = Directory { key: public, carriers: vec![url1.clone(), url2.clone()] };
+        let dir_entry = Directory { key: public, carriers: vec![url1.clone()] };
         Config {
             home: domain.clone(),
             post: Arc::new(move |_, route, body| {
@@ -529,7 +530,7 @@ async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
         carry: 7,
         update: UPDATE,
         membership: service,
-        carrier: Some(Carrier::Mailbox { urls: vec![url1.clone(), url2.clone()], rest: Default::default() }),
+        carrier: Some(Carrier::Mailbox { url: url1.clone(), rest: Default::default() }),
         admins: vec![],
         admitted: vec![],
         subgroup: None,
@@ -542,28 +543,25 @@ async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
     // Bob goes offline.
     bob.shutdown().await.unwrap();
 
-    // Fail PUTs to `url1` so Alice's message lands ONLY on `url2`!
-    c1.fail_puts.store(100, Ordering::SeqCst);
-    let before = c2.inner.item_count();
-    alice.send(&gid.0, &json!({ "type": "message", "content": "only-on-sf2" }), None).await.unwrap();
-    eventually("message landed on url2", || c2.inner.item_count() > before).await;
-    c1.fail_puts.store(0, Ordering::SeqCst);
+    let before = c1.inner.item_count();
+    alice.send(&gid.0, &json!({ "type": "message", "content": "survives-evict-pull-retry" }), None).await.unwrap();
+    eventually("message landed on carrier", || c1.inner.item_count() > before).await;
 
     // Alice advances epoch (so Bob will run EvictPull on `e - 1` when he wakes!).
     let extra = Bytes(SigningKey::from_bytes(&[88; 32]).verifying_key().to_bytes().to_vec());
     alice.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
 
-    // Make `url2` fail 1 pull transiently during Bob's EvictPull!
-    c2.fail_pulls.store(1, Ordering::SeqCst);
+    // Make `url1` fail 1 pull transiently during Bob's EvictPull!
+    c1.fail_pulls.store(1, Ordering::SeqCst);
 
-    // Bob wakes -> EvictPull succeeds on empty `url1`, fails once on `url2`, retries `url2`, and delivers cleanly!
+    // Bob wakes -> EvictPull fails once, retries via backoff, and delivers cleanly with ZERO Event::Lost!
     let (bob, mut bob_events) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(1)).await.unwrap();
     let mut got_msg = false;
     let mut got_lost = false;
     tokio::time::timeout(WAIT, async {
         while !got_msg {
             match bob_events.recv().await.unwrap() {
-                Event::Message(m) if m.payload["content"] == "only-on-sf2" => got_msg = true,
+                Event::Message(m) if m.payload["content"] == "survives-evict-pull-retry" => got_msg = true,
                 Event::Lost(_) => got_lost = true,
                 _ => {}
             }
@@ -577,7 +575,7 @@ async fn f16_multi_carrier_partial_evict_pull_no_false_lost() {
             got_lost = true;
         }
     }
-    assert!(!got_lost, "multi-carrier partial EvictPull must NOT emit false Event::Lost");
+    assert!(!got_lost, "transient EvictPull failure must NOT emit false Event::Lost");
     let _ = Path::new(&bob_db);
 
     alice.shutdown().await.unwrap();

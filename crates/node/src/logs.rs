@@ -20,6 +20,7 @@ use lmk_proto::membership::{Expiry, STALE};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout};
 
+use crate::carrier::CarrierOp;
 use crate::{Inner, SendError, State, Work, get, hex, put};
 
 pub(crate) const NOT_FOLLOWED: &str = "this session does not follow that log";
@@ -196,9 +197,21 @@ impl State {
         self.save_log(id)
     }
 
+    /// Marks `gid`'s initial startup `/heads` check complete once at head on the current verified log and wakes any
+    /// waiting durable outbox workers for `gid`.
+    pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) {
+        if self.at_head(gid)
+            && let Some(g) = self.groups.get_mut(gid)
+            && !g.initial_head_checked
+        {
+            g.initial_head_checked = true;
+            self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
+        }
+    }
+
     /// Records an in-memory monotonic timestamp of a direct service observation confirming `id`, unless `id` is lapsed,
-    /// contradicted, or behind a newer signed head. Also resets the group's unbatched `/heads` safety timer when `id`
-    /// is the group's current log.
+    /// contradicted, or behind a newer signed head. Also resets the group's unbatched `/heads` safety timer and clears
+    /// the startup outbox `/heads` hold when `id` is the group's current log at head.
     pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) {
         let group = if let Some(log) = self.logs.get_mut(id)
             && !log.contradicted
@@ -214,6 +227,7 @@ impl State {
             && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
         {
             self.reset_heads_timer(&gid);
+            self.mark_initial_head_checked(&gid);
         }
     }
 
@@ -311,8 +325,7 @@ enum HeadVerdict {
     VerifiedCurrent,
     /// Service reported a longer head (now recorded in `seen_heads`) or `seen_heads` already holds a longer head.
     CatchUp,
-    /// Service reported a shorter live head (`head.length < held && !stale && !lapsed`): caller-specific policy
-    /// (`refresh` triggers catch-up; `check_head_for_log` is a no-op).
+    /// Service reported a shorter live head (`head.length < held && !stale && !lapsed`): caller-specific policy.
     ShorterLive,
     /// Log is expired, already lapsed, or newly lapsed due to staleness.
     LapsedOrExpired,
@@ -381,9 +394,15 @@ impl Inner {
         let has_longer = self.check_seen_heads(st, log_id, asked, &head)?;
         if head.length > held {
             let observed = Instant::now();
-            if let Some(log) = st.logs.get_mut(log_id) {
+            let gid = if let Some(log) = st.logs.get_mut(log_id) {
                 log.seen_heads.entry(head.length).or_insert((head, observed));
                 log.verified = None;
+                Some(log.group.0.clone())
+            } else {
+                None
+            };
+            if let Some(gid) = gid {
+                let _ = st.evict_stale_outbox(&gid);
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
@@ -533,7 +552,8 @@ impl Inner {
     }
 
     /// Reads a log from its service through its end; when `verify` is true (during `refresh` catch-up), stamps the
-    /// in-memory refresh cache on a clean terminal empty page of the group's current log.
+    /// in-memory refresh cache on a clean terminal empty page of the group's current log. Always lifts the startup
+    /// outbox `/heads` hold on a clean terminal match at head.
     pub(crate) async fn read_log(&self, id: &[u8], verify: bool) -> Result<()> {
         loop {
             let (capability, service, frontier) = {
@@ -581,17 +601,23 @@ impl Inner {
                 st.read_as_of(id, head_time)?;
             }
             if !more {
-                let current_matching = verify
-                    && exact_match
-                    && st.logs.get(id).is_some_and(|log| {
-                        st.groups.get(&log.group.0).is_some_and(|g| g.rec.log.0 == id)
+                let current_gid = exact_match.then(|| {
+                    st.logs.get(id).and_then(|log| {
+                        let gid = &log.group.0;
+                        (st.groups.get(gid).is_some_and(|g| g.rec.log.0 == id)
                             && !log.stale()
                             && log.lapsed.is_none()
                             && !log.contradicted
-                            && !log.behind_seen()
-                    });
-                if current_matching {
-                    st.mark_verified(id, asked);
+                            && !log.behind_seen())
+                        .then(|| gid.clone())
+                    })
+                }).flatten();
+                if let Some(gid) = current_gid {
+                    if verify {
+                        st.mark_verified(id, asked);
+                    } else {
+                        st.mark_initial_head_checked(&gid);
+                    }
                 }
                 return Ok(());
             }
@@ -654,6 +680,7 @@ impl Inner {
         st.save_log(id)?;
         let group = st.log(id)?.group.0.clone();
         if fresh && st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id) {
+            st.evict_stale_outbox(&group)?;
             self.advance(st, &group)?;
         }
         Ok(())

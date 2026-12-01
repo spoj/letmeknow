@@ -1,7 +1,8 @@
-//! Inbound carrier subscription management, per-URL `/sf/1/watch` loops, paginated `/sf/1/pull`,
-//! three-phase `ingest_pull_page` (`decode_page` -> `commit_items` -> `post_commit`), `WireDedup`, and `WakeupGate`.
+//! Inbound single-URL carrier subscription management, per-URL `/sf/1/watch` loops, paginated `/sf/1/pull`,
+//! three-phase `ingest_pull_page` (`decode_page` -> `commit_items` -> `post_commit`), `WatchCursors` L1 empty-page
+//! skips, and `WakeupGate`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -9,9 +10,8 @@ use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, PullPage};
 use lmk_proto::clock::corrected;
-use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, SUMMARY, Signed, Summary};
+use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Signed};
 use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
-use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 use zeroize::Zeroize;
 
@@ -20,48 +20,11 @@ use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
 use super::uplink::advance_backoff;
 use super::{
     CarrierManager, MAX_EPOCH_MOVED_JSON, MAX_INTRO_SIGNED_JSON, MAX_JOIN_REQUEST_JSON, MAX_JOIN_RESPONSE_JSON,
-    MAX_SUMMARY_AUTHORS, MAX_SUMMARY_BODY, MAX_SUMMARY_RANGES, MAX_SUMMARY_SIGNED_JSON, PULL_PAGE_LIMIT,
-    SIGNED_INTRO, WAKEUP_COOLDOWN_MS, WIRE_DEDUP_CAP, WIRE_DEDUP_TTL_MS,
+    PULL_PAGE_LIMIT, SIGNED_INTRO, WAKEUP_COOLDOWN_MS,
 };
 use crate::admission::InboundJoinRequest;
 use crate::logs::authority;
-use crate::{Inner, Step, Work, get, hex, now, put};
-
-/// Bounded TTL cache of recent outer wire SHA-256 hashes for cross-URL deduplication.
-#[derive(Default)]
-pub(super) struct WireDedup {
-    order: VecDeque<[u8; 32]>,
-    seen: HashMap<[u8; 32], u64>,
-}
-
-impl WireDedup {
-    /// Read-only check: returns `true` iff `hash` was already seen within `WIRE_DEDUP_TTL_MS`.
-    pub(super) fn is_seen(&self, hash: &[u8; 32], now_ms: u64) -> bool {
-        self.seen.get(hash).is_some_and(|&at| now_ms.saturating_sub(at) < WIRE_DEDUP_TTL_MS)
-    }
-
-    /// Returns `true` iff `hash` was already seen within `WIRE_DEDUP_TTL_MS`; otherwise records/refreshes `now_ms`.
-    pub(super) fn check_and_record(&mut self, hash: [u8; 32], now_ms: u64) -> bool {
-        if self.is_seen(&hash, now_ms) {
-            return true;
-        }
-        if !self.seen.contains_key(&hash) {
-            while self.order.len() >= WIRE_DEDUP_CAP {
-                if let Some(old) = self.order.pop_front() {
-                    self.seen.remove(&old);
-                }
-            }
-            self.order.push_back(hash);
-        }
-        self.seen.insert(hash, now_ms);
-        false
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.order.clear();
-        self.seen.clear();
-    }
-}
+use crate::{Inner, Step, get, hex, now, put};
 
 #[derive(Default)]
 pub(super) struct WakeupState {
@@ -121,14 +84,12 @@ struct DecodedJoinReq {
 
 enum DecodedGroupPayload {
     HeldInline(Vec<u8>),
-    Summary { signed: Signed, summary: Summary },
     Intro { signed: Signed, intro: Intro },
     EpochMoved(EpochMoved),
 }
 
 struct DecodedGroupItem {
     item_cursor: u64,
-    wire_hash: [u8; 32],
     gid: Vec<u8>,
     epoch: u64,
     payload: DecodedGroupPayload,
@@ -149,8 +110,8 @@ struct DecodedPage {
 
 struct CommittedPage {
     backpressure_cursors: HashMap<(Vec<u8>, u64), u64>,
+    storage_error: bool,
     wakeup_candidates: Vec<WakeupCandidate>,
-    any_summary: bool,
 }
 
 impl CarrierManager {
@@ -168,23 +129,19 @@ impl CarrierManager {
                 if !g.mls.active() || !st.at_head(gid) {
                     continue;
                 }
-                // Subscribe to every retained epoch in `g.epochs` (`{e - 1, e}`): without bulk resealing on epoch
-                // advance, messages sealed in `e - 1` (delayed 429 retries, or items missed on a transient pull
-                // error / startup `/heads` race before advancing to `e`) stay live on `tag_{e-1}` until evicted.
+                // Subscribe to every retained epoch in `g.epochs` (`{e - 1, e}`) on its consensus-bound single URL.
                 for (&epoch, ec) in &g.epochs {
                     let role = TagRole::GroupEpoch {
                         gid: gid.clone(),
                         epoch,
                         outer_aead_key: ec.keys.outer_aead_key,
                     };
-                    for url in &ec.carrier_urls {
-                        new_subs
-                            .entry(url.clone())
-                            .or_default()
-                            .entry(ec.keys.tag)
-                            .or_default()
-                            .push(role.clone());
-                    }
+                    new_subs
+                        .entry(ec.carrier_url.clone())
+                        .or_default()
+                        .entry(ec.keys.tag)
+                        .or_default()
+                        .push(role);
                 }
             }
             for ((gid, hash), sk) in &st.invite_sks {
@@ -198,14 +155,12 @@ impl CarrierManager {
                     invite_hash: *hash,
                     invite_sk: sk.sk,
                 };
-                for url in &sk.carrier_urls {
-                    new_subs
-                        .entry(url.clone())
-                        .or_default()
-                        .entry(req_ch.tag)
-                        .or_default()
-                        .push(role.clone());
-                }
+                new_subs
+                    .entry(sk.carrier_url.clone())
+                    .or_default()
+                    .entry(req_ch.tag)
+                    .or_default()
+                    .push(role);
             }
             for (secret_hash, pending) in &st.pending_joins {
                 if now_corrected >= pending.expires {
@@ -216,14 +171,12 @@ impl CarrierManager {
                     joiner_eph_sk: pending.joiner_eph_sk,
                     invite_pk: pending.invite_pk,
                 };
-                for url in &pending.carrier_urls {
-                    new_subs
-                        .entry(url.clone())
-                        .or_default()
-                        .entry(pending.join_resp_tag)
-                        .or_default()
-                        .push(role.clone());
-                }
+                new_subs
+                    .entry(pending.carrier_url.clone())
+                    .or_default()
+                    .entry(pending.join_resp_tag)
+                    .or_default()
+                    .push(role);
             }
         }
 
@@ -231,7 +184,6 @@ impl CarrierManager {
         *self.subscriptions.lock().unwrap() = new_subs;
 
         let mut watchers = self.watchers.lock().unwrap();
-        // Remove finished or obsolete watchers.
         watchers.retain(|url, handle| {
             if urls.contains(url) && !handle.is_finished() {
                 true
@@ -297,10 +249,8 @@ impl CarrierManager {
                 continue;
             }
 
-            // Prune cursors for tags no longer subscribed.
             cursors.retain_subscribed(&tag_map);
 
-            // Respect circuit breaker / Retry-After backoff (RAII AttemptGuard ensures HalfOpen never deadlocks).
             let now_ms = now();
             let Some(attempt) = self.try_acquire_attempt(&url, now_ms) else {
                 let wait_ms = self.next_open_wait(&url, now_ms).unwrap_or(5_000);
@@ -339,10 +289,10 @@ impl CarrierManager {
                 let sweep_started = now();
                 match self.pull_tag_to_head(&inner, &url, &carrier, tag, roles, &mut cursors, None).await {
                     Ok(backpressure) => {
-                        cursors.mark_pulled(tag);
                         if backpressure {
                             any_backpressure = true;
                         } else {
+                            cursors.mark_pulled(tag);
                             self.note_group_pull_completed(&inner, &url, roles, sweep_started);
                         }
                     }
@@ -385,9 +335,6 @@ impl CarrierManager {
                 }
             }
 
-            // F10: When holding a `HalfOpen` probe lock (`attempt.probe_id.is_some()`), pass `Duration::ZERO` so a
-            // healthy idle carrier responds in 1 RTT and immediately closes the breaker instead of blocking all
-            // uploads/pulls for 25 s.
             let is_probe = attempt.probe_id.is_some();
             let chunk_timeout = if is_probe {
                 Duration::ZERO
@@ -417,7 +364,6 @@ impl CarrierManager {
                         let completion = self.complete_carrier_success(&inner, &url, watch_res.store_epoch);
                         let cur_gen = epoch_gen.completed();
                         if completion.wiped || cur_gen != last_gen {
-                            // Server wiped: re-pull every subscribed tag from cursor 0!
                             last_gen = cur_gen;
                             cursors.on_wipe();
                             break;
@@ -482,8 +428,8 @@ impl CarrierManager {
     }
 
     /// Paginated `/sf/1/pull` from persisted `durable_cursor` until `!has_more`, committing each page + cursor
-    /// atomically inside ONE `Step` transaction. Returns `Ok(true)` iff local receive-bucket backpressure paused
-    /// cursor advancement before the end of the page.
+    /// atomically inside ONE `Step` transaction. Returns `Ok(true)` iff local receive-bucket backpressure or a
+    /// storage error paused cursor advancement before the end of the page.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn pull_tag_to_head(
         self: &Arc<Self>,
@@ -500,7 +446,6 @@ impl CarrierManager {
             if self.is_shutdown() {
                 return Ok(false);
             }
-            // Wait out any in-flight store-epoch cursor reset before sampling `token` and reading cursors.
             let Some(token) = epoch_gen.token() else {
                 tokio::task::yield_now().await;
                 continue;
@@ -517,7 +462,6 @@ impl CarrierManager {
                 },
                 None => carrier.pull(&tag, &cursor, PULL_PAGE_LIMIT).await?,
             };
-            // Check BEFORE `complete_carrier_success` so a stale pre-wipe response cannot trigger a reverse store-epoch reset.
             if !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
                 continue;
@@ -525,7 +469,6 @@ impl CarrierManager {
             let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone());
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
-                // Re-loop from cursor 0 after wipe without clobbering the reset cursor with stale pre-wipe `next_seq`.
                 continue;
             }
             if completion.recovered
@@ -553,52 +496,22 @@ impl CarrierManager {
     }
 
     /// Phase 1 (outside `inner.lock()`): open outer envelopes, enforce raw size caps, deserialize JSON, and verify
-    /// Summary/Intro Ed25519 signatures so malformed/forged floods never stall `Mutex<State>`.
+    /// Intro Ed25519 signatures so malformed/forged floods never stall `Mutex<State>`.
     fn decode_page(&self, tag: [u8; 32], roles: &[TagRole], page: &PullPage) -> DecodedPage {
         let mut join_reqs: Vec<DecodedJoinReq> = Vec::new();
         let mut join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)> = Vec::new();
         let mut group_items: Vec<DecodedGroupItem> = Vec::new();
 
-        let dedup_now = now();
-        let mut page_seen: HashSet<[u8; 32]> = HashSet::new();
         for item in &page.items {
             let item_cursor = item.cursor.as_u64().unwrap_or(0);
-            let wire_hash: [u8; 32] = Sha256::digest(&item.wire).into();
-            // Read-only pre-filter outside `inner.lock()` to skip redundant AEAD decryption;
-            // mutations to `wire_dedup` happen ONLY inside `inner.lock()` after `store_epoch_gen` is verified.
-            let already_seen =
-                !page_seen.insert(wire_hash) || self.wire_dedup.lock().unwrap().is_seen(&wire_hash, dedup_now);
             for role in roles {
                 match role {
                     TagRole::GroupEpoch { gid, epoch, outer_aead_key } => {
-                        if already_seen {
-                            continue;
-                        }
                         let Ok((kind, payload)) = sf::open_v1(&tag, outer_aead_key, &item.wire) else {
                             continue;
                         };
                         let parsed = match kind {
                             sf::SF_KIND_HELD_INLINE => Some(DecodedGroupPayload::HeldInline(payload)),
-                            sf::SF_KIND_SUMMARY => {
-                                if payload.len() <= MAX_SUMMARY_SIGNED_JSON
-                                    && let Ok(signed) = serde_json::from_slice::<Signed>(&payload)
-                                    && signed.body.0.len() <= MAX_SUMMARY_BODY
-                                    && signed.sig.0.len() == 64
-                                    && let Ok(summary) = serde_json::from_slice::<Summary>(&signed.body.0)
-                                    && summary.held.len() <= MAX_SUMMARY_AUTHORS
-                                    && summary.sealed.len() <= MAX_SUMMARY_AUTHORS
-                                    && !summary
-                                        .held
-                                        .iter()
-                                        .chain(&summary.sealed)
-                                        .any(|s| s.seqs.ranges().len() > MAX_SUMMARY_RANGES)
-                                    && lmk_core::group::verify(&summary.member.0, SUMMARY, &signed.body.0, &signed.sig.0)
-                                {
-                                    Some(DecodedGroupPayload::Summary { signed, summary })
-                                } else {
-                                    None
-                                }
-                            }
                             sf::SF_KIND_INTRO => {
                                 if payload.len() <= MAX_INTRO_SIGNED_JSON
                                     && let Ok(signed) = serde_json::from_slice::<Signed>(&payload)
@@ -627,7 +540,6 @@ impl CarrierManager {
                         if let Some(payload) = parsed {
                             group_items.push(DecodedGroupItem {
                                 item_cursor,
-                                wire_hash,
                                 gid: gid.clone(),
                                 epoch: *epoch,
                                 payload,
@@ -651,7 +563,6 @@ impl CarrierManager {
                         }
                     }
                     TagRole::InviteResp { secret_hash, joiner_eph_sk, invite_pk } => {
-                        // Opus #5: verify sender_eph_pk == invite_pk in wire header BEFORE attempting X25519/open_v2.
                         if item.wire.len() >= 33
                             && item.wire[1..33] == *invite_pk
                             && let Ok((sf::SF_KIND_JOIN_RESPONSE, payload, sender_eph_pk)) =
@@ -670,8 +581,9 @@ impl CarrierManager {
         DecodedPage { group_items, join_reqs, join_resps }
     }
 
-    /// Phase 2 (inside `Step`): record `wire_dedup` per accepted item, ingest all decoded group items, and advance
-    /// `durable_cursor` monotonically.
+    /// Phase 2 (inside `Step`): ingests all decoded group items and advances `durable_cursor` monotonically.
+    /// Distinguishes storage errors (`Err(err)` -> abort further page ingestion for `(gid, epoch)`, cap cursor before
+    /// the failing item so it remains retryable) from invalid wire items (`Ok(false)` -> skip item).
     #[allow(clippy::too_many_arguments)]
     fn commit_items(
         &self,
@@ -684,66 +596,54 @@ impl CarrierManager {
         group_items: Vec<DecodedGroupItem>,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
+        let mut storage_error = false;
         let mut wakeup_candidates: Vec<WakeupCandidate> = Vec::new();
-        let mut any_summary = false;
-
-        let record_now = now();
         let mut ingested_any = false;
+
         for decoded in group_items {
             if !st.groups.contains_key(&decoded.gid) {
                 continue;
             }
             if backpressure_cursors.contains_key(&(decoded.gid.clone(), decoded.epoch)) {
-                // Stop ingesting further items for this (gid, epoch) once backpressure pauses cursor advancement.
-                continue;
-            }
-            let is_dup = self.wire_dedup.lock().unwrap().is_seen(&decoded.wire_hash, record_now);
-            if is_dup {
                 continue;
             }
             match decoded.payload {
                 DecodedGroupPayload::HeldInline(ciphertext) => {
                     match inner.take_from_carrier(st, &decoded.gid, ciphertext) {
                         Ok(true) => {
-                            // Backpressure: do NOT record wire_dedup and cap durable_cursor before this item!
+                            // Backpressure: cap durable_cursor strictly before this item so it retries.
                             backpressure_cursors
                                 .entry((decoded.gid, decoded.epoch))
                                 .or_insert(decoded.item_cursor.saturating_sub(1));
-                            continue;
                         }
                         Ok(false) => {
-                            self.wire_dedup.lock().unwrap().check_and_record(decoded.wire_hash, record_now);
                             ingested_any = true;
                         }
                         Err(err) => {
-                            tracing::debug!("taking HeldInline for {}: {err:#}", hex(&decoded.gid));
-                            self.wire_dedup.lock().unwrap().check_and_record(decoded.wire_hash, record_now);
+                            // Storage error: abort remaining page ingestion for this (gid, epoch) and leave cursor retryable!
+                            tracing::warn!("storage error taking HeldInline for {}: {err:#}", hex(&decoded.gid));
+                            storage_error = true;
+                            backpressure_cursors
+                                .entry((decoded.gid, decoded.epoch))
+                                .or_insert(decoded.item_cursor.saturating_sub(1));
                         }
-                    }
-                }
-                DecodedGroupPayload::Summary { signed, summary } => {
-                    self.wire_dedup.lock().unwrap().check_and_record(decoded.wire_hash, record_now);
-                    ingested_any = true;
-                    match st.ingest_summary_parsed(&decoded.gid, decoded.epoch, signed, summary, true) {
-                        Ok(true) => {
-                            any_summary = true;
-                            if st.groups.get(&decoded.gid).is_some_and(|g| !g.rec.leaves.is_empty()) {
-                                inner.work.send(Work::Duties(decoded.gid.clone())).ok();
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(err) => tracing::debug!("ingesting Summary for {}: {err:#}", hex(&decoded.gid)),
                     }
                 }
                 DecodedGroupPayload::Intro { signed, intro } => {
-                    self.wire_dedup.lock().unwrap().check_and_record(decoded.wire_hash, record_now);
-                    ingested_any = true;
-                    if let Err(err) = st.ingest_intro_parsed(&decoded.gid, signed, intro, true) {
-                        tracing::debug!("ingesting Intro for {}: {err:#}", hex(&decoded.gid));
+                    match st.ingest_intro_parsed(&decoded.gid, signed, intro, true) {
+                        Ok(_) => {
+                            ingested_any = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!("storage error ingesting Intro for {}: {err:#}", hex(&decoded.gid));
+                            storage_error = true;
+                            backpressure_cursors
+                                .entry((decoded.gid, decoded.epoch))
+                                .or_insert(decoded.item_cursor.saturating_sub(1));
+                        }
                     }
                 }
                 DecodedGroupPayload::EpochMoved(moved) => {
-                    self.wire_dedup.lock().unwrap().check_and_record(decoded.wire_hash, record_now);
                     ingested_any = true;
                     if let Some(g) = st.groups.get(&decoded.gid) {
                         let cur_epoch = g.mls.epoch();
@@ -765,8 +665,9 @@ impl CarrierManager {
                 }
             }
         }
-        // F31 + F15 + L1: advance durable_cursor monotonically ONLY for still-active retained epochs
-        // on non-empty pages, never regressing backwards and never advancing past a backpressured item.
+
+        // Advance durable_cursor monotonically ONLY for still-active retained epochs on non-empty pages,
+        // never regressing backwards and never advancing past a backpressured or storage-failed item.
         if !page.items.is_empty() && next_seq <= i64::MAX as u64 {
             for role in roles {
                 if let TagRole::GroupEpoch { gid, epoch, .. } = role
@@ -778,8 +679,11 @@ impl CarrierManager {
                         Some(&capped) => existing.max(capped),
                         None => existing.max(next_seq),
                     };
-                    if target > existing {
-                        let _ = put(&st.provider, &key, &target);
+                    if target > existing
+                        && let Err(err) = put(&st.provider, &key, &target)
+                    {
+                        tracing::warn!("persisting durable_cursor for {}: {err:#}", hex(gid));
+                        storage_error = true;
                     }
                 }
             }
@@ -787,11 +691,11 @@ impl CarrierManager {
         if !ingested_any {
             st.quiet = true;
         }
-        CommittedPage { backpressure_cursors, wakeup_candidates, any_summary }
+        CommittedPage { backpressure_cursors, storage_error, wakeup_candidates }
     }
 
-    /// Phase 3 (outside `Step`): notify heard summaries, verify `EpochMoved` wakeups, dispatch bounded join requests,
-    /// update ephemeral cursors, and spawn join-response handlers (preserving exact spawn order).
+    /// Phase 3 (outside `Step`): verify `EpochMoved` wakeups, dispatch bounded join requests, update ephemeral
+    /// cursors (L1 empty-page skips), and spawn join-response handlers.
     #[allow(clippy::too_many_arguments)]
     fn post_commit(
         self: &Arc<Self>,
@@ -805,10 +709,6 @@ impl CarrierManager {
         join_reqs: Vec<DecodedJoinReq>,
         join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
     ) -> IngestOutcome {
-        if committed.any_summary {
-            inner.heard.notify_waiters();
-        }
-        // Verify EpochMoved signatures OUTSIDE `inner.lock()` with per-group rate limiting.
         let mut woke_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
         for WakeupCandidate { gid, cur_epoch, auth, head } in committed.wakeup_candidates {
             if woke_groups.contains(&(gid.clone(), cur_epoch)) {
@@ -824,8 +724,7 @@ impl CarrierManager {
                 self.trigger_wakeup(inner, gid, cur_epoch);
             }
         }
-        // F30 + M2: bound concurrent `handle_join_request` tasks via semaphore and per-invite rate limit;
-        // if a request cannot be dispatched right now, stop before it and cap `ephemeral[tag]` so it retries.
+
         let mut join_backpressure_cursor: Option<u64> = None;
         let mut to_spawn = Vec::new();
         for DecodedJoinReq { seq, gid, invite_hash, invite_sk, joiner_eph_pk, join } in join_reqs {
@@ -855,11 +754,11 @@ impl CarrierManager {
                 inner.handle_join_request(admitted).await;
             });
         }
+
         let has_invite_role =
             roles.iter().any(|r| matches!(r, TagRole::InviteReq { .. } | TagRole::InviteResp { .. }));
         if page.items.is_empty() {
-            // L1: keep empty-page skips strictly in-memory so expired/evicted tags don't spin `/sf/1/watch`,
-            // while never persisting them to SQLite and rejecting implausible `> i64::MAX` values.
+            // L1: keep empty-page skips strictly in-memory so expired/evicted tags don't spin `/sf/1/watch`.
             cursors.advance_ephemeral(tag, next_seq);
         } else if has_invite_role {
             let target = match join_backpressure_cursor {
@@ -867,7 +766,7 @@ impl CarrierManager {
                 None => next_seq,
             };
             cursors.advance_ephemeral(tag, target);
-        } else {
+        } else if !committed.storage_error && committed.backpressure_cursors.is_empty() {
             cursors.clear_tag(&tag);
         }
         for (secret_hash, sender_eph_pk, resp) in join_resps {
@@ -876,7 +775,7 @@ impl CarrierManager {
                 inner.handle_join_response(secret_hash, sender_eph_pk, resp).await;
             });
         }
-        if committed.backpressure_cursors.is_empty() && join_backpressure_cursor.is_none() {
+        if !committed.storage_error && committed.backpressure_cursors.is_empty() && join_backpressure_cursor.is_none() {
             IngestOutcome::Ok
         } else {
             IngestOutcome::Backpressure
@@ -972,8 +871,6 @@ impl CarrierManager {
                 match state_after {
                     Some((ep, true)) if ep == cur_epoch => {
                         if had_pending && !reran_noop {
-                            // A verified hint arrived while this read was in flight; re-run once immediately before
-                            // applying no-op backoff so a commit landing right after our HTTP read isn't dropped.
                             reran_noop = true;
                             continue;
                         }
@@ -983,14 +880,11 @@ impl CarrierManager {
                         return;
                     }
                     Some((ep, false)) if ep == cur_epoch => {
-                        // `read_group` fetched new unapplied entries (e.g. a commit paused at the EvictPull gate),
-                        // so this was NOT a no-op poll: clear cooldowns and exit without falsely backing off.
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
                         w.in_flight.remove(&gid_task);
                         return;
                     }
                     Some((ep, _)) => {
-                        // Epoch advanced: clear cooldowns and drain any hint that arrived while we were reading.
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
                         if had_pending {
                             cur_epoch = ep;
@@ -1001,7 +895,6 @@ impl CarrierManager {
                         return;
                     }
                     None => {
-                        // Group left: drop all wakeup state.
                         w.in_flight.remove(&gid_task);
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
                         return;

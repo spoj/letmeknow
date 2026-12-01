@@ -1,12 +1,13 @@
-//! The node's public API, but for admission (`admission`) and the carrier summaries/presence (`carrier`).
+//! The node's public API, but for admission (`admission`) and the carrier helpers (`carrier`).
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use lmk_core::group::{Change, Group};
 use lmk_membership::Expired;
 use lmk_proto::Bytes;
-use lmk_proto::group::{Control, Settings};
+use lmk_proto::directory::{self, Directory};
+use lmk_proto::group::{Carrier, Control, Service, Settings};
 use serde_json::Value;
 
 use crate::logs::Check;
@@ -45,6 +46,11 @@ impl Node {
         Ok(self.inner.read_state().group(gid)?.mls.settings())
     }
 
+    /// The consensus-bound single carrier base URL for `gid`'s current epoch.
+    pub fn carrier(&self, gid: &[u8]) -> Result<String> {
+        Ok(self.inner.read_state().group(gid)?.mls.carrier().to_owned())
+    }
+
     pub fn epoch(&self, gid: &[u8]) -> Result<u64> {
         Ok(self.inner.read_state().group(gid)?.mls.epoch())
     }
@@ -53,8 +59,8 @@ impl Node {
         self.inner.read_state().members(gid)
     }
 
-    /// Each member, with when it was last passively seen (`max(at)` across verified `Summary`, opened `HeldInline`,
-    /// `Intro`, and applied `Commit` `by`): none for this session, and for a member not yet observed.
+    /// Each member, with when it was last passively seen (`max(at)` across opened `HeldInline`, `Intro`, and applied
+    /// `Commit` `by`): none for this session, and for a member not yet observed.
     pub fn presence(&self, gid: &[u8]) -> Result<Vec<(Member, Option<Seen>)>> {
         let st = self.inner.read_state();
         let me = st.me();
@@ -73,15 +79,48 @@ impl Node {
             .collect())
     }
 
-    /// A new group with this session its only member.
+    /// A new group (or subgroup when `settings.subgroup.is_some()`) with this session its only member.
+    ///
+    /// Resolves the initial consensus-bound single carrier URL:
+    /// - Subgroup: inherits its parent group's current `g.mls.carrier()`.
+    /// - `Carrier::Mailbox { url }`: uses `url`.
+    /// - `Carrier::Directory`: uses persisted verified `dir_carrier` for `domain`, or `Directory::builtin` (when
+    ///   matching `lmk_proto::links::DOMAIN`), or `https://<domain>`.
     pub fn create(&self, settings: Settings) -> Result<Bytes> {
         let (gid, uses_directory) = {
             let mut st = self.inner.lock();
             let st = &mut *st;
-            let mls = Group::create(&st.provider, &st.session, &settings)?;
+            let initial_carrier = if let Some(sub) = &settings.subgroup {
+                st.groups
+                    .get(&sub.parent.0)
+                    .filter(|p| p.mls.active())
+                    .context("parent group is not active")?
+                    .mls
+                    .carrier()
+                    .to_owned()
+            } else {
+                match &settings.carrier {
+                    Some(Carrier::Mailbox { url, .. }) => url.clone(),
+                    Some(Carrier::Directory) => {
+                        let Service::Serve { domain, .. } = &settings.membership else {
+                            bail!("unsupported membership service authority");
+                        };
+                        if let Some(url) = st.dir_carriers.get(domain) {
+                            url.clone()
+                        } else if domain == lmk_proto::links::DOMAIN {
+                            Directory::builtin().carrier(domain)
+                        } else {
+                            directory::carrier_url(domain)
+                        }
+                    }
+                    Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
+                    None => bail!("a top-level group must set a carrier"),
+                }
+            };
+            let mls = Group::create(&st.provider, &st.session, &settings, &initial_carrier)?;
             let now = now();
             let gid = st.add_group(mls, Rec { updated: now, created: now, ..Rec::default() })?;
-            let uses_directory = matches!(st.effective_carrier(&gid), Some(lmk_proto::group::Carrier::Directory) | None);
+            let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
             (gid, uses_directory)
         };
         if uses_directory {
@@ -102,6 +141,14 @@ impl Node {
     /// whether it committed: not once they are as `edit` leaves them.
     pub async fn change_settings(&self, gid: &[u8], edit: impl Fn(&mut Settings)) -> Result<bool> {
         self.ensure_admin(gid)?;
+        let carrier_will_change = {
+            let st = self.inner.read_state();
+            let current = st.group(gid)?.mls.settings();
+            let mut next = current.clone();
+            edit(&mut next);
+            next.carrier != current.carrier
+        };
+        let _fast = carrier_will_change.then(|| self.inner.begin_fast_commit(gid));
         let change = |_: &State, g: &G| {
             let mut settings = g.mls.settings();
             edit(&mut settings);
@@ -122,6 +169,7 @@ impl Node {
         self.ensure_admin(gid)?;
         let members = self.inner.read_state().group(gid)?.mls.members();
         ensure!(keys.iter().all(|key| members.iter().any(|m| m.key == key.0)), "not a member");
+        let _fast = self.inner.begin_fast_commit(gid);
         let remove = |_: &State, g: &G| {
             let remove: Vec<u32> = g.mls.members().into_iter().filter(|m| keys.iter().any(|key| key.0 == m.key)).map(|m| m.index).collect();
             Ok((!remove.is_empty()).then(|| Change { remove, ..Change::default() }))
@@ -132,6 +180,7 @@ impl Node {
     /// Removes every other member, in one commit, as an admin: the group is then this session's alone.
     pub async fn remove_others(&self, gid: &[u8]) -> Result<()> {
         self.ensure_admin(gid)?;
+        let _fast = self.inner.begin_fast_commit(gid);
         let others = |_: &State, g: &G| {
             let remove: Vec<u32> = g.mls.members().into_iter().map(|m| m.index).filter(|index| *index != g.mls.own_index()).collect();
             Ok((!remove.is_empty()).then(|| Change { remove, ..Change::default() }))
@@ -161,8 +210,9 @@ impl Node {
     }
 
     /// Sends this session's `leave`, which carries its leave, and marks the group as one it leaves: the others remove it
-    /// once a cut keeps the `leave`, and it is in the group until then. Forgets a group it is alone in. Returns the
-    /// `leave`'s id; none once this session is out of the group.
+    /// once they deliver the `leave`, and it is in the group until then. Re-sends a fresh `Control::Leave` in the
+    /// current epoch if a previous `leave` failed closed or aged past `PAST_EPOCHS = 1`. Forgets a group it is alone
+    /// in. Returns the `leave`'s id; none once this session is out of the group.
     pub fn leave(&self, gid: &[u8]) -> Result<Option<Bytes>> {
         let mut st = self.inner.lock();
         let g = st.group(gid)?;
@@ -172,11 +222,15 @@ impl Node {
             return Ok(None);
         }
         let joined = g.mls.joined(&me).context("a member of its group")?;
-        let kept = match g.left(&me) {
-            Some((seq, _)) => st.id_at(gid, &me, joined, seq)?,
+        let current_epoch = g.mls.epoch();
+        let live_id = match g.left(&me) {
+            Some((seq, _)) => match st.record_at(gid, &me, joined, seq)? {
+                Some(rec) if !rec.send_failed && rec.header.epoch.saturating_add(1) >= current_epoch => Some(rec.id),
+                _ => None,
+            },
             None => None,
         };
-        let id = match kept {
+        let id = match live_id {
             Some(id) => id,
             None => {
                 let leave = serde_json::to_value(Control::Leave { sig: g.mls.leave(&st.session)? })?;
@@ -190,9 +244,8 @@ impl Node {
     }
 
     /// Takes members' leaves from outside, as this session's machine keeps them: of each of a member of one of this
-    /// session's groups at that `joined` whose signature holds, its duties remove that member as they remove a leaver
-    /// whose `leave` a cut kept. Answers those of this session's groups that name no member at that `joined`, of an epoch
-    /// this session reached: that membership ended.
+    /// session's groups at that `joined` whose signature holds, its duties remove that member. Answers those of this
+    /// session's groups that name no member at that `joined`, of an epoch this session reached: that membership ended.
     pub fn take_leaves(&self, leaves: Vec<Leave>) -> Result<Vec<Leave>> {
         let mut st = self.inner.lock();
         let mut ended = Vec::new();
@@ -257,7 +310,7 @@ impl Node {
         self.inner.read_state().messages(gid)
     }
 
-    /// Replaces a held message's payload, as when its text is forgotten; it is still kept as ciphertext.
+    /// Replaces a held message's payload, as when its text is forgotten.
     pub fn redact(&self, gid: &[u8], id: &[u8], payload: Value) -> Result<()> {
         let mut st = self.inner.lock();
         let Some(mut record) = st.record(gid, id)? else { return Ok(()) };

@@ -461,8 +461,9 @@ async fn redact_and_atomic_forget_scrub_leave_no_residual_keys() {
     for prefix in [
         b"node/carrier/epoch/".as_slice(),
         b"node/carrier/cursor/".as_slice(),
-        b"node/carrier/summary/".as_slice(),
         b"node/carrier/unopened/".as_slice(),
+        b"node/outbox_meta/".as_slice(),
+        b"node/outbox_wire/".as_slice(),
         b"node/admitting/".as_slice(),
         b"node/invite_sk/".as_slice(),
         b"node/message/".as_slice(),
@@ -476,10 +477,10 @@ async fn redact_and_atomic_forget_scrub_leave_no_residual_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn multi_url_mailbox_replication_survives_single_carrier_outage() {
+async fn single_url_mailbox_delivers_and_fails_over_via_settings() {
     let world = World::new();
-    let url1 = "https://sf1.multi.example";
-    let url2 = "https://sf2.multi.example";
+    let url1 = "https://sf1.single.example";
+    let url2 = "https://sf2.single.example";
     let c1 = world.add_carrier(url1);
     let c2 = world.add_carrier(url2);
 
@@ -487,7 +488,7 @@ async fn multi_url_mailbox_replication_survives_single_carrier_outage() {
     let mut bob = world.session().await;
 
     let settings = Settings {
-        carrier: Some(Carrier::Mailbox { urls: vec![url1.into(), url2.into()], rest: Default::default() }),
+        carrier: Some(Carrier::Mailbox { url: url1.into(), rest: Default::default() }),
         ..world.settings()
     };
     let gid = alice.node.create(settings).unwrap();
@@ -495,29 +496,39 @@ async fn multi_url_mailbox_replication_survives_single_carrier_outage() {
     alice.node.caught_up(&gid.0).await.unwrap();
     bob.node.caught_up(&gid.0).await.unwrap();
 
-    // Both carriers receive writes when healthy, and Bob delivers once (deduped across URLs).
-    let m1 = alice.node.send(&gid.0, &message("replicated-both"), None).await.unwrap();
+    let m1 = alice.node.send(&gid.0, &message("on-sf1"), None).await.unwrap();
     bob.until(|e| matches!(e, Event::Message(m) if m.id == m1).then_some(())).await;
-    assert!(c1.item_count() >= 1 && c2.item_count() >= 1, "writes replicate concurrently to all non-Open URLs");
+    assert!(c1.item_count() >= 1 && c2.item_count() == 0, "group writes strictly to its consensus-bound single carrier");
 
-    // Take carrier 1 completely offline: messages continue flowing seamlessly via carrier 2!
-    c1.set_offline(true);
-    let m2 = alice.node.send(&gid.0, &message("via-sf2-only"), None).await.unwrap();
+    // Admin commits failover to carrier 2 -> subsequent messages flow over carrier 2!
+    alice
+        .node
+        .change_settings(&gid.0, |s| {
+            s.carrier = Some(Carrier::Mailbox { url: url2.into(), rest: Default::default() });
+        })
+        .await
+        .unwrap();
+    bob.node.caught_up(&gid.0).await.unwrap();
+    assert_eq!(alice.node.carrier(&gid.0).unwrap(), url2);
+    assert_eq!(bob.node.carrier(&gid.0).unwrap(), url2);
+
+    let m2 = alice.node.send(&gid.0, &message("via-sf2"), None).await.unwrap();
     bob.until(|e| matches!(e, Event::Message(m) if m.id == m2).then_some(())).await;
+    assert!(c2.item_count() >= 1);
 
     alice.node.shutdown().await.unwrap();
     bob.node.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn what_a_member_sends_alone_needs_no_holder_and_reaches_no_joiner() {
+async fn what_a_member_sends_alone_retires_after_ack_and_reaches_no_joiner() {
     let world = World::new();
     let alice = world.session().await;
     let bob = world.session().await;
 
     let gid = alice.node.create(world.settings()).unwrap();
     let solo_msg = alice.node.send(&gid.0, &message("alone"), None).await.unwrap();
-    assert!(alice.node.only_here(&gid.0).unwrap().is_empty(), "alone in group -> no entitled peer");
+    eventually("Alice's outbox retires after carrier ACK", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
 
     bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.node.caught_up(&gid.0).await.unwrap();

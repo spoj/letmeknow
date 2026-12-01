@@ -1,30 +1,61 @@
-//! Membership-service `Directory.carriers` resolution and periodic refresh for `Carrier::Directory` groups.
+//! Membership-service `Directory` single-carrier URL resolution, SQLite persistence (`node/dir_carrier/<domain>`),
+//! and periodic refresh for `Carrier::Directory` groups.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lmk_proto::directory::{self, Directory};
+use anyhow::Result;
+use lmk_proto::carrier::check_carrier_url;
+use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Service};
 use tokio::time::timeout;
 
-use crate::carrier::{CarrierOp, epoch_key, invite_sk_key};
-use crate::{Inner, put};
+use crate::carrier::{dir_carrier_key, dir_carrier_prefix};
+use crate::{Inner, State, Work, put};
 
 /// Outer safety timeout for directory resolution (strictly above `PROXIED_TIMEOUT = 15 s`).
 const DIRECTORY_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
+impl State {
+    /// Synchronously loads persisted verified `node/dir_carrier/<domain>` entries during `State::open()`.
+    pub(crate) fn load_dir_carriers(&mut self) -> Result<()> {
+        self.dir_carriers.clear();
+        let prefix = dir_carrier_prefix();
+        for (raw_key, value) in self.provider.list_prefix(prefix)? {
+            let Some(rest) = raw_key.strip_prefix(prefix) else { continue };
+            let Ok(domain) = std::str::from_utf8(rest) else { continue };
+            if directory::check_domain(domain).is_err() {
+                continue;
+            }
+            if let Ok(url) = serde_json::from_slice::<String>(&value)
+                && check_carrier_url(&url).is_ok()
+            {
+                self.dir_carriers.insert(domain.to_owned(), url);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Inner {
-    /// Attempts to resolve `Directory.carriers` for `domain` (verifying `dir.key == expected_key`). Returns `None` on
-    /// timeout, fetch error, or key mismatch so callers never overwrite cached `dir_carriers` on transient outages.
-    async fn try_resolve_directory_urls(&self, domain: &str, expected_key: &[u8; 32]) -> Option<Vec<String>> {
-        let fallback = vec![directory::carrier_url(domain)];
+    /// Attempts to resolve the single active carrier URL from `Directory` for `domain` (verifying
+    /// `dir.key == expected_key`). Returns `None` on timeout, fetch error, invalid URL, or key mismatch so callers
+    /// never overwrite persisted `dir_carriers` on transient outages.
+    async fn try_resolve_directory_url(&self, domain: &str, expected_key: &[u8; 32]) -> Option<String> {
         let Ok(dir) = timeout(DIRECTORY_RESOLVE_TIMEOUT, (self.resolve)(domain.to_owned())).await else {
             return None;
         };
         match dir {
-            Ok(Directory { key, carriers }) if key == *expected_key => {
-                Some(if carriers.is_empty() { fallback } else { carriers })
+            Ok(dir) if dir.key == *expected_key => {
+                let url = dir.carrier(domain);
+                match check_carrier_url(&url) {
+                    Ok(canonical) => Some(canonical),
+                    Err(err) => {
+                        tracing::warn!("directory for {domain} advertised invalid carrier URL {url:?}: {err:#}");
+                        None
+                    }
+                }
             }
             Ok(_) => {
                 tracing::warn!("directory for {domain} returned mismatched service key; ignoring response");
@@ -37,107 +68,64 @@ impl Inner {
         }
     }
 
-    /// Merges newly verified `Directory.carriers` into `old_urls`, dropping an unadvertised fallback membership-domain
-    /// URL (`https://<domain>`) once verified `Directory.carriers` resolves without it, while preserving unioned
-    /// external URLs (up to `MAX_CARRIER_URLS`) for smooth carrier cutover.
-    fn merge_directory_carrier_urls(domain: &str, new_urls: &[String], old_urls: &[String]) -> Vec<String> {
-        let fallback = directory::carrier_url(domain);
-        let mut merged = new_urls.to_vec();
-        for old_url in old_urls {
-            if merged.len() >= lmk_proto::carrier::MAX_CARRIER_URLS {
-                break;
-            }
-            if *old_url == fallback && !new_urls.iter().any(|u| u == &fallback) {
-                continue;
-            }
-            if !merged.contains(old_url) {
-                merged.push(old_url.clone());
-            }
-        }
-        merged
-    }
-
-    /// Applies verified `Directory.carriers` updates to `st.dir_carriers`, active `Carrier::Directory` groups'
-    /// current-epoch snapshots, and active `st.invite_sks`.
-    fn apply_resolved_directories(&self, resolved: Vec<(String, Vec<String>)>) {
+    /// Persists verified `dir_carrier` updates to `node/dir_carrier/<domain>` and wakes active `Carrier::Directory`
+    /// groups whose current consensus-bound epoch carrier differs from the newly verified URL so `duties` commits an
+    /// epoch transition cleanly. Never mutates an active epoch's carrier mid-epoch.
+    fn apply_resolved_directories(&self, resolved: Vec<(String, String)>) {
         if resolved.is_empty() {
             return;
         }
         let mut st = self.lock();
         let mut changed = false;
         let mut updated_domains: HashSet<String> = HashSet::new();
-        for (domain, urls) in resolved {
-            if st.dir_carriers.get(&domain) != Some(&urls) {
-                st.dir_carriers.insert(domain.clone(), urls);
+        for (domain, url) in resolved {
+            if st.dir_carriers.get(&domain) != Some(&url) {
+                let _ = put(&st.provider, &dir_carrier_key(&domain), &url);
+                st.dir_carriers.insert(domain.clone(), url);
                 changed = true;
             }
             updated_domains.insert(domain);
         }
-        let mut subs_changed = false;
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in gids {
             let Some(g) = st.groups.get(&gid) else { continue };
             if !g.mls.active() {
                 continue;
             }
-            if !matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None) {
+            // Only top-level `Carrier::Directory` groups adopt directory changes directly; child subgroups adopt
+            // their parent's carrier once the parent applies `carrier_changed`.
+            if !matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
                 continue;
             }
             let Service::Serve { domain, .. } = g.mls.settings().membership else { continue };
             if !updated_domains.contains(&domain) {
                 continue;
             }
-            let new_urls = st.resolve_group_carrier_urls(&gid);
-            let cur_ep = g.mls.epoch();
-            if let Some(ec) = st.groups.get_mut(&gid).and_then(|g| g.epochs.get_mut(&cur_ep)) {
-                let merged = Self::merge_directory_carrier_urls(&domain, &new_urls, &ec.carrier_urls);
-                if ec.carrier_urls != merged {
-                    ec.carrier_urls = merged;
-                    let saved = ec.to_saved();
-                    let _ = put(&st.provider, &epoch_key(&gid, cur_ep), &saved);
-                    subs_changed = true;
-                }
-            }
-            // Update active `st.invite_sks` for this group too so fresh split-host invites watch real carriers.
-            let sk_keys: Vec<[u8; 32]> = st
-                .invite_sks
-                .keys()
-                .filter(|(g_id, _)| g_id.as_slice() == gid.as_slice())
-                .map(|(_, h)| *h)
-                .collect();
-            for hash in sk_keys {
-                if let Some(sk) = st.invite_sks.get_mut(&(gid.clone(), hash)) {
-                    let merged = Self::merge_directory_carrier_urls(&domain, &new_urls, &sk.carrier_urls);
-                    if sk.carrier_urls != merged {
-                        sk.carrier_urls = merged;
-                        let sk_copy = sk.clone();
-                        let _ = put(&st.provider, &invite_sk_key(&gid, &hash), &sk_copy);
-                        subs_changed = true;
-                    }
-                }
+            if st.dir_carriers.get(&domain).is_some_and(|u| u != g.mls.carrier()) {
+                self.work.send(Work::Duties(gid)).ok();
             }
         }
-        if subs_changed {
-            st.carrier_out.push(CarrierOp::SyncSubscriptions);
-        } else if !changed {
+        if !changed {
             st.quiet = true;
         }
     }
 
-    /// Resolves `Directory.carriers` for `domain` (verifying `dir.key == expected_key`), caching verified URLs into
-    /// `st.dir_carriers` (and updating active `Carrier::Directory` groups/invites), falling back to `https://<domain>`
-    /// if resolution fails or `dir.carriers` is empty.
-    pub(crate) async fn resolve_directory_urls(&self, domain: &str, expected_key: &[u8; 32]) -> Vec<String> {
-        if let Some(urls) = self.try_resolve_directory_urls(domain, expected_key).await {
-            self.apply_resolved_directories(vec![(domain.to_owned(), urls.clone())]);
-            urls
+    /// Resolves and persists the single active carrier URL for `domain` (verifying `dir.key == expected_key`),
+    /// falling back to any persisted `dir_carriers` entry or `https://<domain>` if unreachable.
+    pub(crate) async fn resolve_directory_url(&self, domain: &str, expected_key: &[u8; 32]) -> String {
+        if let Some(url) = self.try_resolve_directory_url(domain, expected_key).await {
+            self.apply_resolved_directories(vec![(domain.to_owned(), url.clone())]);
+            url
         } else {
-            vec![directory::carrier_url(domain)]
+            self.read_state()
+                .dir_carriers
+                .get(domain)
+                .cloned()
+                .unwrap_or_else(|| directory::carrier_url(domain))
         }
     }
 
-    /// Refreshes `Directory.carriers` for all domains used by `Carrier::Directory` groups, updating active current-epoch
-    /// carrier URLs, active `invite_sks`, and syncing subscriptions only on verified successful fetches.
+    /// Refreshes `Directory` single-carrier URLs for all domains used by active `Carrier::Directory` groups.
     pub(crate) async fn refresh_directories(self: &Arc<Self>) {
         let domains: Vec<(String, [u8; 32])> = {
             let st = self.read_state();
@@ -162,8 +150,8 @@ impl Inner {
         }
         let mut resolved = Vec::with_capacity(domains.len());
         for (domain, key) in domains {
-            if let Some(urls) = self.try_resolve_directory_urls(&domain, &key).await {
-                resolved.push((domain, urls));
+            if let Some(url) = self.try_resolve_directory_url(&domain, &key).await {
+                resolved.push((domain, url));
             }
         }
         self.apply_resolved_directories(resolved);
@@ -215,7 +203,7 @@ mod tests {
 
         let mailbox_url = format!("https://{}", net.domain);
         let parent_settings = Settings {
-            carrier: Some(Carrier::Mailbox { urls: vec![mailbox_url.clone()], rest: Default::default() }),
+            carrier: Some(Carrier::Mailbox { url: mailbox_url.clone(), rest: Default::default() }),
             ..net.settings()
         };
         let parent_gid = alice.create(parent_settings).unwrap();
@@ -232,9 +220,9 @@ mod tests {
 
         assert!(matches!(
             alice.inner.read_state().effective_carrier(&sub_gid.0),
-            Some(Carrier::Mailbox { ref urls, .. }) if urls == std::slice::from_ref(&mailbox_url)
+            Some(Carrier::Mailbox { ref url, .. }) if url == &mailbox_url
         ));
-        assert_eq!(alice.inner.read_state().resolve_group_carrier_urls(&sub_gid.0), vec![mailbox_url]);
+        assert_eq!(alice.carrier(&sub_gid.0).unwrap(), mailbox_url);
 
         alice.inner.refresh_directories().await;
         assert_eq!(
