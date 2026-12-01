@@ -400,12 +400,13 @@ async fn f25_and_f35_low_order_invite_and_expired_pending_join_recovery() {
     jt.abort();
     bob.shutdown().await.unwrap();
 
-    // Backdate that PendingJoin's `expires` to `corrected() + 300` ms, restart Bob -> `polling()` sweeps it at runtime!
+    // Backdate that PendingJoin's `expires` and `created_local_ms` to expire in 300 ms, restart Bob -> `polling()` sweeps it at runtime!
     {
         let db = SqliteProvider::open(&bob_db).unwrap();
         let (k, v) = db.list_prefix(b"node/joining/").unwrap().remove(0);
         let mut val: serde_json::Value = serde_json::from_slice(&v).unwrap();
         val["expires"] = json!(corrected() + 300);
+        val["created_local_ms"] = json!(lmk_node::now().saturating_sub(24 * 3600 * 1000 - 300));
         db.put(&k, &serde_json::to_vec(&val).unwrap()).unwrap();
     }
     let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(1)).await.unwrap();
@@ -433,12 +434,14 @@ async fn f25_and_f35_low_order_invite_and_expired_pending_join_recovery() {
         let (k, v) = db.list_prefix(b"node/joining/").unwrap().remove(0);
         let mut val: serde_json::Value = serde_json::from_slice(&v).unwrap();
         val["expires"] = json!(corrected().saturating_sub(10_000));
+        val["created_local_ms"] = json!(lmk_node::now().saturating_sub(24 * 3600 * 1000 + 10_000));
         db.put(&k, &serde_json::to_vec(&val).unwrap()).unwrap();
 
         // Poisoned entry with lower key (`[0u8; 32]`) and low-order `invite_pk` (`[0u8; 32]`):
         let mut poisoned = val.clone();
         poisoned["invite_pk"] = json!(vec![0u8; 32]);
         poisoned["expires"] = json!(corrected() + 60_000);
+        poisoned["created_local_ms"] = json!(lmk_node::now());
         let mut pk = b"node/joining/".to_vec();
         pk.extend_from_slice(&[0u8; 32]);
         db.put(&pk, &serde_json::to_vec(&poisoned).unwrap()).unwrap();

@@ -767,7 +767,7 @@ impl State {
                 self.joining_retry.remove(&secret_hash);
                 continue;
             };
-            if now_corrected >= pending.expires {
+            if pending.is_expired(now_ms, now_corrected) {
                 self.cancel_pending_join(&secret_hash)?;
                 continue;
             }
@@ -822,11 +822,12 @@ impl State {
             }
         }
 
+        let now_local = now();
         let join_keys: Vec<[u8; 32]> = self
             .pending_joins
             .iter()
             .filter(|(h, p)| {
-                now_corrected < p.expires
+                !p.is_expired(now_local, now_corrected)
                     && p.carrier_url == url
                     && !self.pending_welcomes.contains_key(*h)
                     && !self.joining_retry.get(*h).is_some_and(|r| r.is_in_flight())
@@ -1910,10 +1911,16 @@ mod tests {
         .expect("Alice must receive Bob seq 1");
         block_bob_p1.store(true, Ordering::SeqCst);
         assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
-        let id2 = bob
-            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-2-excluded" }), None)
-            .await
-            .unwrap();
+        let id2 = {
+            let mut st = bob.inner.lock();
+            bob.inner
+                .send_from_duties(
+                    &mut st,
+                    &gid.0,
+                    &serde_json::json!({ "type": "message", "content": "bob-seq-2-excluded" }),
+                )
+                .unwrap()
+        };
         tokio::time::timeout(Duration::from_secs(5), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;

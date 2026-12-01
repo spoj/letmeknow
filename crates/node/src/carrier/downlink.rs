@@ -184,8 +184,9 @@ impl CarrierManager {
                     .or_default()
                     .push(role);
             }
+            let now_local = now();
             for (secret_hash, pending) in &st.pending_joins {
-                if now_corrected >= pending.expires {
+                if pending.is_expired(now_local, now_corrected) {
                     continue;
                 }
                 let role = TagRole::InviteResp {
