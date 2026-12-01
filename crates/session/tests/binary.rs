@@ -103,7 +103,7 @@ fn the_binary_refuses_an_earlier_home_in_the_default_device_directory() {
         assert!(error.contains(&format!("{} holds the state of an earlier letmeknow, which this one cannot read: move it away", home.display())), "{error}");
         assert_eq!(std::fs::read_to_string(home.join("format")).unwrap(), "4\n");
         assert_eq!(std::fs::read_to_string(home.join("device.json")).unwrap(), r#"{"name":"old device"}"#);
-        assert!(!dir.path().join("letmeknow-v16").exists());
+        assert!(!dir.path().join("letmeknow-v17").exists());
     }
 }
 
@@ -130,18 +130,40 @@ fn the_binary_runs_skill_and_serve_with_an_earlier_home_in_the_default_device_di
     assert!(serve.status.success(), "{}", String::from_utf8_lossy(&serve.stderr));
     assert!(String::from_utf8(serve.stdout).unwrap().starts_with("membership: relay.example\nkey: "));
     assert!(String::from_utf8(run(&["sessions"]).stderr).unwrap().contains("earlier letmeknow"));
-    assert!(!dir.path().join("letmeknow-v16").exists());
+    assert!(!dir.path().join("letmeknow-v17").exists());
 }
 
 #[test]
 fn the_binary_reuses_the_device_key_in_an_explicit_current_home() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("format"), "16\n").unwrap();
+    std::fs::write(dir.path().join("format"), "17\n").unwrap();
     let first = letmeknow(dir.path(), &["device"]);
     assert!(first.status.success());
     let again = letmeknow(dir.path(), &["device"]);
     assert!(again.status.success());
     assert_eq!(first.stdout, again.stdout);
+}
+
+#[test]
+fn the_binary_refuses_v16_home_without_touching_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("letmeknow-v16");
+    let old_session = home.join("sessions/abcd1234abcd1234");
+    std::fs::create_dir_all(&old_session).unwrap();
+    std::fs::write(home.join("format"), "16\n").unwrap();
+    std::fs::write(old_session.join("session.db"), b"v16-sentinel-bytes").unwrap();
+
+    let listen = letmeknow(&home, &["listen"]);
+    assert!(!listen.status.success());
+    let stderr = String::from_utf8(listen.stderr).unwrap();
+    assert!(stderr.contains("earlier letmeknow"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(home.join("format")).unwrap(), "16\n");
+    assert_eq!(std::fs::read(old_session.join("session.db")).unwrap(), b"v16-sentinel-bytes");
+    let entries: Vec<String> = std::fs::read_dir(home.join("sessions"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["abcd1234abcd1234"]);
 }
 
 #[cfg(unix)]

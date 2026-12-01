@@ -2,8 +2,8 @@
 
 use serde_json::Value;
 
-/// Another member's message addressed to this session, answering one of its messages, or urgent; `removed`; and another
-/// member's `lost` of this session's messages, which it may send again.
+/// Another member's message addressed to this session, answering one of its messages, or urgent; `removed`;
+/// `send_failed`; `warning`; and another member's `lost` of this session's messages, which it may send again.
 pub fn wakes(item: &Value, mine: impl Fn(&str) -> bool) -> bool {
     match item["type"].as_str() {
         Some("message") if item["from"]["you"] != true => {
@@ -11,7 +11,7 @@ pub fn wakes(item: &Value, mine: impl Fn(&str) -> bool) -> bool {
             to_me || item["urgent"] == true || item["reply_to"].as_str().is_some_and(mine)
         }
         Some("lost") => item["member"]["you"] != true,
-        Some("removed" | "warning") => true,
+        Some("removed" | "send_failed" | "warning") => true,
         _ => false,
     }
 }
@@ -38,6 +38,7 @@ mod tests {
         assert!(!wakes(&json!({ "type": "joined", "by": { "fp": "b", "you": true } }), mine));
         assert!(!wakes(&json!({ "type": "left" }), mine));
         assert!(wakes(&json!({ "type": "removed" }), mine));
+        assert!(wakes(&json!({ "type": "send_failed", "group": "g", "id": "m1", "reason": "upload unconfirmed before epoch closed" }), mine));
         assert!(wakes(&json!({ "type": "warning" }), mine));
         assert!(wakes(&json!({ "type": "lost", "member": { "fp": "a" }, "ids": ["x"] }), mine));
         assert!(!wakes(&json!({ "type": "lost", "member": { "fp": "b", "you": true } }), mine));

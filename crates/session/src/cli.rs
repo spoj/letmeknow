@@ -68,6 +68,14 @@ fn parse_carrier_url(raw: &str) -> Result<String, String> {
     lmk_proto::carrier::check_carrier_url_syntax(raw).map_err(|e| format!("{e:#}"))
 }
 
+fn parse_carrier_target(raw: &str) -> Result<String, String> {
+    if raw == "directory" {
+        Ok(raw.to_owned())
+    } else {
+        parse_carrier_url(raw)
+    }
+}
+
 #[derive(clap::Args, Debug)]
 pub struct Serve {
     /// Offline: create a NEW authority/store in a nonexistent --state directory, print public config, and exit
@@ -89,9 +97,9 @@ pub struct Serve {
     /// Enable the Plane 2 blind store-and-forward carrier (/sf/1/*)
     #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub carrier: bool,
-    /// Carrier base URL(s) advertised in /.well-known/letmeknow.json (1..=4 canonical https:// URLs)
+    /// Carrier base URL advertised in /.well-known/letmeknow.json (canonical https:// URL; defaults to https://<domain> when --carrier=true)
     #[arg(long, value_name = "URL", value_parser = parse_carrier_url)]
-    pub advertise_carrier: Vec<String>,
+    pub advertise_carrier: Option<String>,
     /// Directory for carrier.db (defaults to --state)
     #[arg(long, value_name = "PATH")]
     pub carrier_state: Option<PathBuf>,
@@ -140,7 +148,7 @@ pub struct Serve {
     /// Uniform retention TTL for carrier blobs in hours (1 to 720)
     #[arg(long, value_name = "HOURS", default_value_t = lmk_proto::sf::SF_TTL_SECS / 3600, value_parser = clap::value_parser!(u64).range(1..=720))]
     pub sf_ttl_hours: u64,
-    /// Run the carrier mailbox store in SQLite :memory: (default 512 MiB cap unless --sf-disk is set)
+    /// Run the carrier mailbox store in SQLite :memory: (ephemeral/best-effort; reboot loses RAM store; default 512 MiB cap unless --sf-disk is set)
     #[arg(long)]
     pub sf_ram_only: bool,
     /// MiB of carrier requests and answers each source may have in flight
@@ -233,10 +241,10 @@ pub enum Request {
         #[arg(long, value_name = "MINUTES", default_value_t = VALID)]
         #[serde(default = "valid")]
         valid: u64,
-        /// Explicit store-and-forward carrier base URLs for a new group (1..=4, https://; defaults to the membership service's directory)
+        /// Explicit store-and-forward carrier base URL for a new group (canonical https:// URL; defaults to the membership service's directory)
         #[arg(long, value_name = "URL", conflicts_with = "group", value_parser = parse_carrier_url)]
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        carrier: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carrier: Option<String>,
     },
     /// Join a group through an invite link
     #[command(display_order = 11)]
@@ -251,7 +259,7 @@ pub enum Request {
         #[serde(default)]
         all: bool,
     },
-    /// This session's groups: each one's size, the members seen in the last two hours (recent), and the sends no other member holds yet (only_here)
+    /// This session's groups: each one's size, the members seen in the last two hours (recent), and sends still waiting for carrier upload (only_here)
     #[command(display_order = 15)]
     Groups {
         /// Only this group
@@ -300,6 +308,16 @@ pub enum Request {
         /// A unique beginning of a device's fingerprint, or its whole key in hex
         #[serde(default)]
         keys: Vec<String>,
+    },
+    /// Show a group's active carrier URL, or (admins only) switch it to `directory` or an explicit `https://` carrier URL in one commit
+    #[command(display_order = 20)]
+    Carrier {
+        #[arg(long)]
+        group: Option<String>,
+        /// New carrier: `directory` (follow the membership service's directory) or a canonical `https://` URL
+        #[arg(value_name = "directory|URL", value_parser = parse_carrier_target)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     /// Leave a group; with --end, end it for everyone: remove the other members, and leave
     #[command(display_order = 17)]
@@ -437,7 +455,7 @@ pub fn device_dir(home: Option<&Path>) -> Result<PathBuf> {
 pub fn home_dir(home: Option<PathBuf>) -> Result<PathBuf> {
     match home {
         Some(home) => Ok(home),
-        None => Ok(dirs::data_local_dir().context("no local data directory")?.join("letmeknow-v16")),
+        None => Ok(dirs::data_local_dir().context("no local data directory")?.join(format!("letmeknow-v{}", lmk_proto::group::PROTOCOL))),
     }
 }
 
@@ -941,7 +959,6 @@ mod tests {
             "--sf-watches-total", "2048",
             "--sf-put-mib-per-day", "1024",
             "--advertise-carrier", "https://sf1.example.com",
-            "--advertise-carrier", "https://sf2.example.com",
         ])
         .unwrap();
         let cp = custom.carrier_policy();
@@ -957,11 +974,15 @@ mod tests {
         assert_eq!(cp.bytes_at_once_in_all, 128 << 20);
         assert_eq!(cp.watches_total, 2_048);
         assert_eq!(cp.put_bytes_per_day, 1_024 << 20);
-        assert_eq!(custom.advertise_carrier, vec!["https://sf1.example.com", "https://sf2.example.com"]);
+        assert_eq!(custom.advertise_carrier.as_deref(), Some("https://sf1.example.com"));
 
         assert!(parse_serve(&["--sf-ttl-hours", "0"]).is_err());
         assert!(parse_serve(&["--sf-ttl-hours", "721"]).is_err());
         assert!(parse_serve(&["--advertise-carrier", "http://bad.example.com"]).is_err());
+        assert!(parse_serve(&[
+            "--advertise-carrier", "https://sf1.example.com",
+            "--advertise-carrier", "https://sf2.example.com",
+        ]).is_err());
         assert!(parse_serve(&["--qad-port", "7842"]).is_err());
     }
 
@@ -974,13 +995,43 @@ mod tests {
         let inv = parse(["letmeknow", "invite", "--carry", "3", "--carrier", "https://sf.example.com"]).unwrap();
         let Command::Request(Request::Invite { carry, carrier, .. }) = inv.command else { panic!("not invite") };
         assert_eq!(carry, 3);
-        assert_eq!(carrier, vec!["https://sf.example.com"]);
+        assert_eq!(carrier.as_deref(), Some("https://sf.example.com"));
 
         assert!(parse(["letmeknow", "invite", "--carry", "0"]).is_err());
         assert!(parse(["letmeknow", "invite", "--carry", "8"]).is_err());
         assert!(parse(["letmeknow", "invite", "--group", "g", "--carrier", "https://sf.example.com"]).is_err());
+        assert!(parse([
+            "letmeknow", "invite",
+            "--carrier", "https://sf1.example.com",
+            "--carrier", "https://sf2.example.com",
+        ]).is_err());
         assert!(parse(["letmeknow", "subgroup", "ab"]).is_err());
         assert!(parse(["letmeknow", "dm", "--to", "ab", "hi"]).is_err());
+    }
+
+    #[test]
+    fn carrier_subcommand_parses_inspect_directory_and_url() {
+        let Command::Request(Request::Carrier { group: None, target: None }) = parse(["letmeknow", "carrier"]).unwrap().command else {
+            panic!("not carrier");
+        };
+        let Command::Request(Request::Carrier { group, target }) =
+            parse(["letmeknow", "carrier", "--group", "-G", "directory"]).unwrap().command
+        else {
+            panic!("not carrier");
+        };
+        assert_eq!((group.as_deref(), target.as_deref()), (Some("-G"), Some("directory")));
+        let Command::Request(Request::Carrier { group, target }) =
+            parse(["letmeknow", "carrier", "https://sf2.example.com", "--group", "-G"]).unwrap().command
+        else {
+            panic!("not carrier");
+        };
+        assert_eq!((group.as_deref(), target.as_deref()), (Some("-G"), Some("https://sf2.example.com")));
+        assert!(parse(["letmeknow", "carrier", "http://bad.example.com"]).is_err());
+        assert!(parse(["letmeknow", "carrier", "not-a-carrier"]).is_err());
+        assert_eq!(
+            super::home_dir(None).unwrap().file_name().unwrap().to_str().unwrap(),
+            "letmeknow-v17"
+        );
     }
 
     #[tokio::test]

@@ -152,7 +152,10 @@ impl RetentionPolicy {
     fn keeps(&self, line: &str) -> Result<bool> {
         let item: Value = serde_json::from_str(line)?;
         let group = item["group"].as_str();
-        if group.is_some() && group == self.gone.as_deref() && item["type"] != "removed" {
+        if group.is_some()
+            && group == self.gone.as_deref()
+            && !matches!(item["type"].as_str(), Some("removed" | "send_failed"))
+        {
             return Ok(false);
         }
         Ok(item["at"].as_str().unwrap_or_default() >= group.and_then(|group| self.cutoffs.get(group)).unwrap_or(&self.default_cutoff).as_str())
@@ -403,8 +406,9 @@ impl Session {
         Ok(self.db.query_row("SELECT seq, line FROM held ORDER BY seq LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
 
-    /// Rewrites the log without the lines of `gone` but its `removed`, and those older than their group's H, or than `KEEP` days where the
-    /// session is in no such group; the lines held for a reader go as theirs in the log go.
+    /// Rewrites the log without the lines of `gone` except its `removed` and `send_failed`, and those older than their
+    /// group's H, or than `KEEP` days where the session is in no such group; the lines held for a reader go as theirs in
+    /// the log go.
     pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
         let policy = RetentionPolicy::snapshot(&self.node, gone, lmk_proto::clock::now())?;
         self.rewrite_log(&policy)?;
@@ -555,11 +559,12 @@ impl Session {
                 let invite = async move {
                     let existing_gid = existing_gid?;
                     let carrier = if existing_gid.is_none() {
-                        if carrier.is_empty() {
-                            Some(Carrier::Directory)
-                        } else {
-                            lmk_proto::carrier::check_carrier_urls(&carrier)?;
-                            Some(Carrier::Mailbox { urls: carrier, rest: Default::default() })
+                        match carrier {
+                            None => Some(Carrier::Directory),
+                            Some(url) => {
+                                lmk_proto::carrier::check_carrier_url(&url)?;
+                                Some(Carrier::Mailbox { url, rest: Default::default() })
+                            }
                         }
                     } else {
                         None
@@ -621,6 +626,41 @@ impl Session {
             }
             Request::Admins { group, action, keys } => return self.lists(group, false, action, keys, reply),
             Request::Admitted { group, action, keys } => return self.lists(group, true, action, keys, reply),
+            Request::Carrier { group, target } => {
+                let gid = self.resolve(group);
+                let carrier_req = async move {
+                    let gid = gid?;
+                    if let Some(target) = target {
+                        let next = if target == "directory" {
+                            Carrier::Directory
+                        } else {
+                            lmk_proto::carrier::check_carrier_url(&target)?;
+                            Carrier::Mailbox { url: target, rest: Default::default() }
+                        };
+                        ensure!(
+                            node.settings(&gid.0)?.subgroup.is_none(),
+                            "a subgroup inherits its parent group's carrier; change the parent group's carrier instead"
+                        );
+                        node.change_settings(&gid.0, |settings| {
+                            settings.carrier = Some(next.clone());
+                        })
+                        .await?;
+                    }
+                    let settings = node.settings(&gid.0)?;
+                    let mode = if settings.subgroup.is_some() {
+                        "subgroup"
+                    } else {
+                        match settings.carrier {
+                            Some(Carrier::Directory) => "directory",
+                            Some(Carrier::Mailbox { .. }) => "mailbox",
+                            _ => "unknown",
+                        }
+                    };
+                    Ok(json!({ "group": b64(&gid.0), "carrier": node.carrier(&gid.0)?, "mode": mode }))
+                };
+                _ = self.running.spawn_local(async move { Answered(carrier_req.await, Some(reply)) });
+                return;
+            }
             Request::Leave { group, end } => {
                 let gid = self.resolve(group);
                 let leave = async move {
@@ -674,8 +714,8 @@ impl Session {
         _ = self.running.spawn_local(async move { Answered(lists.await, Some(reply)) });
     }
 
-    /// This session's groups, or only `group`: each one's settings, size, the members seen in the last `RECENT`, its
-    /// admins and admitted devices, and the sends of this session that no other member holds yet.
+    /// This session's groups, or only `group`: each one's settings, active carrier URL, size, the members seen in the
+    /// last `RECENT`, its admins and admitted devices, and the sends still pending carrier confirmation (`only_here`).
     fn list_groups(&self, group: Option<String>) -> Result<Value> {
         let now = lmk_node::now();
         let gids = match group {
@@ -691,7 +731,7 @@ impl Session {
             let lists = listed_lists(&self.node, &gid)?;
             let mut item = json!({
                 "group": b64(&gid.0), "size": presence.len(), "recent": 1 + presence.iter().filter(|(_, seen)| seen.is_some_and(|seen| now.saturating_sub(seen.at) < RECENT)).count(),
-                "carry": settings.carry, "membership": settings.membership, "epoch": self.node.epoch(&gid.0)?, "only_here": only_here,
+                "carry": settings.carry, "membership": settings.membership, "carrier": self.node.carrier(&gid.0)?, "epoch": self.node.epoch(&gid.0)?, "only_here": only_here,
                 "admins": lists["admins"], "admitted": lists["admitted"],
             });
             if let Some(sub) = settings.subgroup {
@@ -741,8 +781,11 @@ impl Session {
     /// Takes an event of the node.
     pub fn event(&mut self, event: Event) {
         let group = event.group().cloned();
-        // The node may tell of a group after the session let go of it, its log lines too: only its `removed` is logged.
-        if group.as_ref().is_some_and(|gid| !self.node.groups().contains(gid)) && !matches!(event, Event::Removed { .. }) {
+        // The node may tell of a group after the session let go of it, its log lines too: only its `removed` and
+        // `send_failed` are logged so a failure right before removal is never dropped.
+        if group.as_ref().is_some_and(|gid| !self.node.groups().contains(gid))
+            && !matches!(event, Event::Removed { .. } | Event::SendFailed { .. })
+        {
             return;
         }
         if let Err(error) = self.on(event) {
@@ -792,6 +835,12 @@ impl Session {
                     json!({ "type": "lost", "group": lost.group, "member": member, "ids": ids })
                 }
             }
+            Event::SendFailed { group, id, reason } => json!({
+                "type": "send_failed",
+                "group": group,
+                "id": hex::encode(&id.0),
+                "reason": reason,
+            }),
             Event::Warning { group, text } => json!({ "type": "warning", "group": group, "text": text }),
         };
         if item.get("via_group").is_none()
@@ -823,7 +872,9 @@ impl Session {
         }
         self.record_pending_forget(gid)?;
         let group = json!(gid);
-        self.out.retain(|(item, _)| item["group"] != group || item["type"] == "removed");
+        self.out.retain(|(item, _)| {
+            item["group"] != group || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
+        });
         self.complete_forget(gid)
     }
 
@@ -954,7 +1005,7 @@ impl Session {
     fn message_item(&self, message: &Message, attachment: Option<&str>) -> Value {
         let (gid, payload, me) = (&message.group, &message.payload, self.node.key());
         let members = self.node.members(&gid.0).unwrap_or_default();
-        let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs.iter().collect::<Vec<_>>() })).collect();
+        let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs })).collect();
         let id = hex::encode(&message.id.0);
         let mut item = json!({ "type": "message", "group": gid, "id": id, "from": describe(&me, &message.sender), "seq": message.seq });
         if let Some(sub) = self.node.settings(&gid.0).ok().and_then(|s| s.subgroup) {
@@ -1427,12 +1478,25 @@ mod tests {
         assert!(!policy.keeps(r#"{"type":"warning","at":"2026-06-04T23:59:59Z"}"#).unwrap());
         assert!(policy.keeps(r#"{"type":"message","group":"other","at":"2026-06-05T00:00:00Z"}"#).unwrap());
 
-        // Gone group: non-removed lines dropped regardless of age; removed lines still checked against cutoff.
+        // Gone group: non-removed/non-send_failed lines dropped regardless of age; removed and send_failed lines still
+        // checked against cutoff.
         assert!(!policy.keeps(r#"{"type":"message","group":"gone","at":"2026-06-20T00:00:00Z"}"#).unwrap());
         assert!(policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-05T00:00:00Z"}"#).unwrap());
         assert!(!policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-04T23:59:59Z"}"#).unwrap());
+        assert!(policy.keeps(r#"{"type":"send_failed","group":"gone","id":"abcd","reason":"closed","at":"2026-06-05T00:00:00Z"}"#).unwrap());
+        assert!(!policy.keeps(r#"{"type":"send_failed","group":"gone","id":"abcd","reason":"closed","at":"2026-06-04T23:59:59Z"}"#).unwrap());
 
         // Malformed complete line errors instead of silently dropping.
         assert!(policy.keeps("{not valid json").is_err());
+    }
+
+    #[test]
+    fn huge_ranges_serialize_compactly_without_oom() {
+        let huge = lmk_proto::ranges::Ranges::range(1, i64::MAX as u64);
+        let lost_entry = json!({ "from": "peer", "seqs": huge });
+        assert_eq!(lost_entry["seqs"], json!([[1, i64::MAX]]));
+        let seqs = lmk_proto::peer::Seqs { key: Bytes(vec![1; 32]), joined: 0, seqs: lmk_proto::ranges::Ranges::range(2, i64::MAX as u64) };
+        let missing_entry = json!({ "from": "peer", "seqs": seqs.seqs });
+        assert_eq!(missing_entry["seqs"], json!([[2, i64::MAX]]));
     }
 }

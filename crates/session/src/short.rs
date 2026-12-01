@@ -128,4 +128,28 @@ mod tests {
         assert_eq!(iso(951_782_400_000), "2000-02-29T00:00:00Z");
         assert_eq!(iso(1_792_533_552_590), "2026-10-20T21:59:12Z");
     }
+
+    #[test]
+    fn send_failed_compacts_id_and_preserves_ranges() {
+        let mut failed = json!({
+            "type": "send_failed",
+            "group": "g",
+            "id": "c".repeat(64),
+            "reason": "upload unconfirmed before epoch closed",
+        });
+        compact(&mut failed);
+        assert_eq!(failed["id"], "c".repeat(ID));
+        assert_eq!(failed["reason"], "upload unconfirmed before epoch closed");
+
+        let mut lost = json!({
+            "type": "lost",
+            "group": "g",
+            "member": { "fp": "me", "you": true },
+            "messages": [{ "from": { "fp": "peer" }, "seqs": [[1, 5], [10, 9_223_372_036_854_775_807i64]] }],
+        });
+        compact(&mut lost);
+        assert_eq!(lost["member"], "you");
+        assert_eq!(lost["messages"][0]["from"], "peer");
+        assert_eq!(lost["messages"][0]["seqs"], json!([[1, 5], [10, 9_223_372_036_854_775_807i64]]));
+    }
 }

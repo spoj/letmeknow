@@ -224,7 +224,7 @@ async fn pair(world: &World) -> (Agent, Agent, String) {
     let invite = alice.cmd(&["invite"]).await.unwrap();
     assert_eq!(keys(&invite), keys(&json!({ "link": 0, "group": 0, "expires": 0 })));
     let link = invite["link"].as_str().unwrap();
-    assert!(link.starts_with("https://letmeknow.dev/i#16."));
+    assert!(link.starts_with("https://letmeknow.dev/i#17."));
     let joined = bob.cmd(&["join", link]).await.unwrap();
     assert_eq!(joined["group"], invite["group"]);
     assert_eq!(joined["members"].as_array().unwrap().len() + joined["offline"].as_u64().unwrap_or(0) as usize, 2);
@@ -560,25 +560,80 @@ fn a_session_out_of_a_group_by_itself_joins_it_again_by_its_leave() {
     });
 }
 
-/// `status` lists this session's sends that no other member holds yet, with a warning, until a member connected to it holds
-/// them.
+/// `groups` lists this session's sends still waiting in the durable outbox for carrier confirmation (`only_here`), and
+/// clears them once the carrier ACKs (even while other members are offline).
 #[test]
 fn status_lists_sends_held_only_here() {
+    struct GatedPutCarrier {
+        inner: Arc<dyn lmk_carrier::EnvelopeCarrier>,
+        paused: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl lmk_carrier::EnvelopeCarrier for GatedPutCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
+            let mut rx = self.paused.clone();
+            Box::pin(async move {
+                while *rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                self.inner.put_signed(tag, write_pk, sig, wire).await
+            })
+        }
+
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a lmk_carrier::Cursor,
+            limit: usize,
+        ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::PullPage, lmk_carrier::CarrierError>> {
+            self.inner.pull(tag, cursor, limit)
+        }
+
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], lmk_carrier::Cursor)],
+            timeout: Duration,
+        ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
+            self.inner.watch(tags, timeout)
+        }
+    }
+
     local(async {
-        let world = world("only-here").await;
-        let (mut alice, mut bob, group) = pair(&world).await;
-        alice.cmd(&["send", "hello"]).await.unwrap();
-        // Bob takes it, and the invite before it: once his summary tells Alice, her next commit keeps both.
-        bob.told(&["message"]).await;
-        until(|| async { alice.cmd(&["groups"]).await.unwrap() }, |status| status["groups"][0]["only_here"].is_null()).await;
-        add_and_remove(&world, &mut alice, &group).await;
+        let mut world = world("only-here").await;
+        let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+        let base_carriers = world.network.carriers.clone();
+        world.network.carriers = Arc::new(move |url: &str| {
+            Ok(Arc::new(GatedPutCarrier {
+                inner: base_carriers(url)?,
+                paused: pause_rx.clone(),
+            }) as Arc<dyn lmk_carrier::EnvelopeCarrier>)
+        });
+
+        let (alice, mut bob, _group) = pair(&world).await;
         bob.stop().await;
-        let sent = alice.cmd(&["send", "anyone?"]).await.unwrap();
+
+        // Pause carrier PUTs so Alice's send remains unconfirmed in her durable SQLite outbox.
+        pause_tx.send_replace(true);
+        let sent = alice.cmd(&["send", "waiting for carrier"]).await.unwrap();
         let status = alice.cmd(&["groups"]).await.unwrap();
         assert_eq!(status["groups"][0]["only_here"], json!([{ "what": "message", "id": sent["id"] }]));
-        let _bob = world.start("bob").await;
+
+        // Release carrier PUTs: `only_here` clears on carrier ACK even while Bob is still stopped.
+        pause_tx.send_replace(false);
         let status = until(|| async { alice.cmd(&["groups"]).await.unwrap() }, |status| status["groups"][0]["only_here"].is_null()).await;
-        assert!(status["groups"][0]["only_here"].is_null(), "Bob holds it: {status}");
+        assert!(status["groups"][0]["only_here"].is_null(), "carrier ACK should clear only_here: {status}");
+
+        // Bob comes back and pulls the durable message from the carrier.
+        let mut bob = world.start("bob").await;
+        assert_eq!(bob.told(&["message"]).await["content"], "waiting for carrier");
     });
 }
 
@@ -1007,7 +1062,10 @@ fn messages_not_for_a_session_are_logged_in_order_and_print_not() {
 fn a_home_of_another_format_is_refused() {
     local(async {
         let world = world("format").await;
-        for (format, names) in [("15", "an earlier letmeknow"), ("17", "a newer letmeknow")] {
+        let current = lmk_proto::group::PROTOCOL;
+        let earlier = (current - 1).to_string();
+        let newer = (current + 1).to_string();
+        for (format, names) in [(earlier.as_str(), "an earlier letmeknow"), (newer.as_str(), "a newer letmeknow")] {
             let home = world.root.path().join(format!("format-{format}"));
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join("format"), format!("{format}\n")).unwrap();
@@ -1017,6 +1075,9 @@ fn a_home_of_another_format_is_refused() {
             assert_eq!(std::fs::read_to_string(home.join("format")).unwrap(), format!("{format}\n"));
             assert!(!home.join("sessions").exists());
         }
+        let fresh = world.root.path().join("format-fresh");
+        crate::own_format(&fresh).unwrap();
+        assert_eq!(std::fs::read_to_string(fresh.join("format")).unwrap(), format!("{current}\n"));
     });
 }
 
@@ -2446,7 +2507,7 @@ async fn delete_stopped_refuses_unreadable_metadata_rechecks_db_and_keeps_last_c
             admitted: vec![],
             subgroup: None,
         };
-        let mls = lmk_core::group::Group::create(&db, &session, &settings).unwrap();
+        let mls = lmk_core::group::Group::create(&db, &session, &settings, "https://relay.letmeknow.dev").unwrap();
         let gid_b64 = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
         let groups_str = serde_json::to_string(&vec![gid_b64.clone()]).unwrap();
         db.put(b"node/groups", groups_str.as_bytes()).unwrap();
@@ -2906,13 +2967,14 @@ struct GatedWatchCarrier {
 }
 
 impl lmk_carrier::EnvelopeCarrier for GatedWatchCarrier {
-    fn put<'a>(
+    fn put_signed<'a>(
         &'a self,
         tag: &'a [u8; 32],
-        auth: &'a ed25519_dalek::SigningKey,
+        write_pk: &'a [u8; 32],
+        sig: &'a [u8; 64],
         wire: Vec<u8>,
     ) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
-        self.inner.put(tag, auth, wire)
+        self.inner.put_signed(tag, write_pk, sig, wire)
     }
 
     fn pull<'a>(
@@ -3136,7 +3198,7 @@ fn admins_add_and_invite_for_catch_up_on_newly_joined_member() {
         let (inv_tx, inv_rx) = oneshot::channel();
         inbound_tx
             .send(crate::session::Inbound::Request(
-                Request::Invite { group: None, for_member: Some(carol.fp.clone()), carry: 7, valid: 60, carrier: vec![] },
+                Request::Invite { group: None, for_member: Some(carol.fp.clone()), carry: 7, valid: 60, carrier: None },
                 inv_tx,
             ))
             .unwrap();
@@ -3172,5 +3234,162 @@ fn admins_add_and_invite_for_catch_up_on_newly_joined_member() {
         done.await.unwrap();
     });
 }
+
+#[test]
+fn letmeknow_carrier_inspects_and_switches_carrier() {
+    local(async {
+        let root = tempfile::Builder::new().prefix("lmk-session-carrier-").tempdir().unwrap();
+        let backend1 = TestBackend::start().await;
+        let backend2 = TestBackend::start().await;
+        let domain = backend1.domain().to_owned();
+        let key = hex::encode(backend1.directory().unwrap().key);
+        let url1 = format!("https://{}", backend1.domain());
+        let url2 = format!("https://{}", backend2.domain());
+        let combined_ca = format!("{}\n{}", backend1.ca_pem(), backend2.ca_pem());
+        let roots = root_store_from_pem(Some(combined_ca.as_bytes())).unwrap();
+        let network = crate::Network::with_roots(root.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
+        let world = World { _backend: backend1, network, root, domain, key };
+
+        let (mut alice, mut bob, group) = pair(&world).await;
+
+        // Inspect default directory carrier.
+        assert_eq!(
+            alice.cmd(&["carrier"]).await.unwrap(),
+            json!({ "group": group, "carrier": url1, "mode": "directory" })
+        );
+
+        // Non-admin Bob is refused.
+        let err = bob.cmd(&["carrier", &url2]).await.unwrap_err().to_string();
+        assert!(err.contains("no admin"), "{err}");
+
+        // Admin Alice fails over to backend2 via explicit mailbox URL.
+        assert_eq!(
+            alice.cmd(&["carrier", &url2]).await.unwrap(),
+            json!({ "group": group, "carrier": url2, "mode": "mailbox" })
+        );
+        let bob_switched = until(
+            || async { bob.cmd(&["carrier"]).await.unwrap() },
+            |ans| ans["carrier"] == url2,
+        )
+        .await;
+        assert_eq!(bob_switched, json!({ "group": group, "carrier": url2, "mode": "mailbox" }));
+
+        // Messages flow over carrier 2.
+        alice.cmd(&["send", "--to", &bob.fp, "over carrier 2"]).await.unwrap();
+        assert_eq!(bob.expect("message").await["content"], "over carrier 2");
+        bob.cmd(&["send", "--to", &alice.fp, "reply on carrier 2"]).await.unwrap();
+        assert_eq!(alice.expect("message").await["content"], "reply on carrier 2");
+
+        // Admin Alice switches back to `directory`.
+        assert_eq!(
+            alice.cmd(&["carrier", "directory"]).await.unwrap(),
+            json!({ "group": group, "carrier": url1, "mode": "directory" })
+        );
+        let bob_back = until(
+            || async { bob.cmd(&["carrier"]).await.unwrap() },
+            |ans| ans["carrier"] == url1 && ans["mode"] == "directory",
+        )
+        .await;
+        assert_eq!(bob_back, json!({ "group": group, "carrier": url1, "mode": "directory" }));
+
+        alice.cmd(&["send", "--to", &bob.fp, "back on directory"]).await.unwrap();
+        assert_eq!(bob.expect("message").await["content"], "back on directory");
+        drop(backend2);
+    });
+}
+
+#[test]
+fn send_failed_event_wakes_and_survives_group_removal() {
+    use std::sync::atomic::AtomicBool;
+
+    struct RejectPutCarrier {
+        inner: Arc<dyn lmk_carrier::EnvelopeCarrier>,
+        reject_puts: Arc<AtomicBool>,
+    }
+
+    impl lmk_carrier::EnvelopeCarrier for RejectPutCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
+            if self.reject_puts.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(lmk_carrier::CarrierError::Rejected(400, "malformed envelope".into()))
+                });
+            }
+            self.inner.put_signed(tag, write_pk, sig, wire)
+        }
+
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a lmk_carrier::Cursor,
+            limit: usize,
+        ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::PullPage, lmk_carrier::CarrierError>> {
+            self.inner.pull(tag, cursor, limit)
+        }
+
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], lmk_carrier::Cursor)],
+            timeout: Duration,
+        ) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
+            self.inner.watch(tags, timeout)
+        }
+    }
+
+    local(async {
+        let mut world = world("send-failed").await;
+        let reject_puts = Arc::new(AtomicBool::new(false));
+        let base_carriers = world.network.carriers.clone();
+        let flag = Arc::clone(&reject_puts);
+        world.network.carriers = Arc::new(move |url: &str| {
+            Ok(Arc::new(RejectPutCarrier {
+                inner: base_carriers(url)?,
+                reject_puts: Arc::clone(&flag),
+            }) as Arc<dyn lmk_carrier::EnvelopeCarrier>)
+        });
+
+        let (mut alice, _bob, group) = pair(&world).await;
+
+        reject_puts.store(true, Ordering::SeqCst);
+        let sent = alice.cmd(&["send", "doomed send"]).await.unwrap();
+        let sent_id = sent["id"].as_str().unwrap().to_owned();
+        assert_eq!(sent_id.len(), crate::short::ID);
+
+        // `send_failed` wakes the listening agent and carries compact `id`, `group`, and `reason`.
+        let failed = alice.expect("send_failed").await;
+        assert_eq!(failed["group"], group);
+        assert_eq!(failed["id"], sent_id);
+        assert!(
+            failed["reason"].as_str().is_some_and(|r| r.contains("400") || r.contains("malformed")),
+            "{failed}"
+        );
+
+        // Outbox row is retired so `only_here` clears.
+        let status = until(|| async { alice.cmd(&["groups"]).await.unwrap() }, |s| s["groups"][0]["only_here"].is_null()).await;
+        assert!(status["groups"][0]["only_here"].is_null(), "{status}");
+
+        // Leaving/forgetting the group preserves `send_failed` in `log.jsonl` alongside `removed`.
+        reject_puts.store(false, Ordering::SeqCst);
+        alice.cmd(&["leave", "--end"]).await.unwrap();
+        let log = until(
+            || async { json!(alice.log()) },
+            |lines| lines.as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains(r#""type":"send_failed""#)),
+        )
+        .await;
+        assert!(
+            log.as_array().unwrap().iter().any(|l| {
+                let v: Value = serde_json::from_str(l.as_str().unwrap()).unwrap();
+                v["type"] == "send_failed" && v["group"] == group && v["id"] == sent_id
+            }),
+            "send_failed must survive group removal/prune: {log}"
+        );
+    });
+}
+
 
 

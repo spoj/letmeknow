@@ -66,7 +66,7 @@ pub(crate) fn build_serve_config(serve: cli::Serve) -> Result<(lmk_serve::ServeC
     config.http_port = Some(serve.http_port);
     config.membership = membership;
     config.carrier = carrier;
-    config.advertise_carriers = serve.advertise_carrier;
+    config.advertise_carrier = serve.advertise_carrier;
     config.max_connections = serve.max_connections;
     config.max_connections_per_ip = serve.max_connections_per_ip;
     if let (Some(chain), Some(key)) = (serve.cert, serve.key) {
@@ -327,7 +327,10 @@ pub(crate) fn remove_empty_session(dir: &Path, held: Arc<lock::SessionLock>) -> 
     let lock = Arc::try_unwrap(held).expect("Session dropped before teardown");
     let db_path = dir.join("session.db");
     let empty = match SqliteProvider::open(&db_path) {
-        Ok(provider) => lmk_node::groups(&provider)?.is_empty(),
+        Ok(provider) => {
+            lmk_node::groups(&provider)?.is_empty()
+                && !lmk_node::has_pending_terminal_outbox(&provider)?
+        }
         Err(_) if !dir.exists() => return Ok(()),
         Err(error) => return Err(error),
     };
@@ -381,19 +384,21 @@ pub fn device(dir: &Path) -> Result<SigningKey> {
 
 /// Refuses a home that another format of letmeknow's state is in, and marks it as this one's.
 fn own_format(home: &Path) -> Result<()> {
+    let current = lmk_proto::group::PROTOCOL;
+    let current_str = current.to_string();
     let format = home.join("format");
     let found = std::fs::read_to_string(&format).ok().map(|found| found.trim().to_owned());
     match found.as_deref() {
-        Some("16") => return Ok(()),
+        Some(found) if found == current_str => return Ok(()),
         None => {}
-        Some(newer) if newer.parse::<u32>().is_ok_and(|format| format > 16) => bail!(
+        Some(newer) if newer.parse::<u32>().is_ok_and(|format| format > current) => bail!(
             "{home} holds state that a newer letmeknow wrote (format {newer}), which this one cannot read: run the newest release, `npx -y @letmeknow/cli@latest --home {home} listen`, or use another --home for this one",
             home = home.display()
         ),
         _ => bail!("{} holds the state of an earlier letmeknow, which this one cannot read: move it away, or use another --home", home.display()),
     }
     cli::private_dir(home)?;
-    cli::private_file(&format, b"16\n")
+    cli::private_file(&format, format!("{current}\n").as_bytes())
 }
 
 /// Makes a new session in `home`, in a directory named by its fingerprint.
