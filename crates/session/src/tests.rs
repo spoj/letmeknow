@@ -347,7 +347,11 @@ fn membership_changes_are_told_and_a_removed_session_learns_it() {
     local(async {
         let world = world("remove").await;
         let (mut alice, mut bob, group) = pair(&world).await;
-        let members = bob.cmd(&["members", "--all", "--group", &group[..6]]).await.unwrap();
+        let members = until(
+            || async { bob.cmd(&["members", "--all", "--group", &group[..6]]).await.unwrap() },
+            |m| m["members"][0]["last_seen"] == "0m",
+        )
+        .await;
         assert_eq!((&members["members"][0]["fp"], &members["members"][0]["last_seen"]), (&json!(alice.fp), &json!("0m")));
         assert_eq!(members["members"][1], json!({ "fp": bob.fp, "you": true, "device": world.device("bob") }));
         let other = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
