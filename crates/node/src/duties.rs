@@ -377,8 +377,10 @@ impl Inner {
             return Ok(());
         };
         let fast = removing || carrier_update;
-        // Before a scheduled update commit (not a removal or carrier change), run 1 bounded retained-epoch pull (<= 5 s).
-        if !fast {
+        // Before a scheduled update commit (not a removal or carrier change, and only after initial startup `/heads`
+        // verification so a restarted node never pulls a tag before learning about pending removal `final_seqs`),
+        // run 1 bounded retained-epoch pull (<= 5 s).
+        if !fast && self.read_state().groups.get(gid).is_some_and(|g| g.initial_head_checked) {
             self.carrier.pull_current(self, gid, UPDATE_PULL_TIMEOUT).await;
         }
         let _fast = fast.then(|| self.begin_fast_commit(gid));

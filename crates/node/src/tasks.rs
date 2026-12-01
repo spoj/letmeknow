@@ -194,7 +194,8 @@ impl Inner {
             let works: Vec<Work> = st
                 .groups
                 .iter()
-                .map(|(gid, g)| if g.mls.active() { Work::Duties(gid.clone()) } else { Work::Gone(gid.clone()) })
+                .filter(|(_, g)| !g.mls.active())
+                .map(|(gid, _)| Work::Gone(gid.clone()))
                 .collect();
             (workers, terminal, works)
         };
@@ -249,18 +250,13 @@ impl Inner {
                 if !st.groups.get(gid).is_some_and(|g| g.mls.active()) {
                     continue;
                 }
-                match st.evict_stale_outbox(gid) {
-                    Ok(true) => {
-                        self.work.send(Work::Duties(gid.clone())).ok();
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
-                    }
+                if let Err(error) = st.evict_stale_outbox(gid) {
+                    tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
                 }
                 if let Err(error) = st.enqueue_pending_epoch_moved(gid) {
                     tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
                 }
+                self.work.send(Work::Duties(gid.clone())).ok();
             }
             // Replay any durable un-acked `SendFailed` entries from before crash/restart (deduplicating against
             // `Event::SendFailed` already queued in this same step).

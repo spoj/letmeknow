@@ -586,6 +586,7 @@ impl CarrierManager {
         let mut io_err: u32 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
         let mut consecutive_507: u32 = 0;
+        let mut leave_reject_streak: u32 = 0;
 
         loop {
             if self.is_shutdown() {
@@ -708,21 +709,21 @@ impl CarrierManager {
                 consecutive_507 = 0;
             }
 
-            let fail_row_and_wake = |reason: &str| -> anyhow::Result<()> {
+            let fail_row_and_wake = |reason: &str, defer_leave_wake: bool| -> anyhow::Result<bool> {
                 let mut st = inner.lock();
                 let (_, wake_duties) = st.fail_outbox_row(&gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
-                if wake_duties {
+                if wake_duties && !defer_leave_wake {
                     inner.work.send(Work::Duties(gid.clone())).ok();
                 }
                 if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
                     let _ = inner.advance(&mut st, &gid);
                 }
-                Ok(())
+                Ok(wake_duties)
             };
 
             // 1. Stale-epoch fail-closed eviction strictly against applied MLS epoch (`row.epoch + 1 < applied_epoch`).
             if meta.epoch.saturating_add(1) < applied_epoch {
-                if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed") {
+                if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false) {
                     tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
@@ -735,6 +736,7 @@ impl CarrierManager {
                 }
                 attempt = 0;
                 consecutive_507 = 0;
+                leave_reject_streak = 0;
                 continue;
             }
 
@@ -773,7 +775,7 @@ impl CarrierManager {
                     .open_since(&carrier_url)
                     .is_some_and(|opened| now().saturating_sub(opened) >= EVICT_WAIT_FAST_MS)
             {
-                if let Err(err) = fail_row_and_wake("old carrier unreachable after failover") {
+                if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false) {
                     tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
@@ -786,6 +788,7 @@ impl CarrierManager {
                 }
                 attempt = 0;
                 consecutive_507 = 0;
+                leave_reject_streak = 0;
                 continue;
             }
 
@@ -798,7 +801,7 @@ impl CarrierManager {
                 Ok(Some(wire)) => wire,
                 Ok(None) => {
                     // Truly missing wire blob: clean up dangling meta row.
-                    if let Err(err) = fail_row_and_wake("outbox wire payload missing") {
+                    if let Err(err) = fail_row_and_wake("outbox wire payload missing", false) {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -811,6 +814,7 @@ impl CarrierManager {
                     }
                     attempt = 0;
                     consecutive_507 = 0;
+                    leave_reject_streak = 0;
                     continue;
                 }
                 Err(err) => {
@@ -861,18 +865,42 @@ impl CarrierManager {
                     io_err = 0;
                     attempt = 0;
                     consecutive_507 = 0;
+                    leave_reject_streak = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
-                    if let Err(err) = fail_row_and_wake(&format!("carrier rejected upload: {reason}")) {
-                        tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
+                    const LEAVE_RETRY_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
+                    let defer = leave_reject_streak > 0;
+                    match fail_row_and_wake(&format!("carrier rejected upload: {reason}"), defer) {
+                        Err(err) => {
+                            tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
+                            let wait_ms = sqlite_io_backoff_ms(io_err);
+                            io_err = io_err.saturating_add(1);
+                            let notified = notify.notified();
+                            tokio::select! {
+                                _ = sleep(Duration::from_millis(wait_ms)) => {}
+                                _ = notified => {}
+                            }
+                            continue;
                         }
-                        continue;
+                        Ok(wake_duties) => {
+                            if wake_duties {
+                                if defer {
+                                    let idx = (leave_reject_streak as usize).min(LEAVE_RETRY_LADDER_MS.len() - 1);
+                                    let wait_ms = LEAVE_RETRY_LADDER_MS[idx];
+                                    let notified = notify.notified();
+                                    tokio::select! {
+                                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                                        _ = notified => {}
+                                    }
+                                    if !self.is_shutdown() {
+                                        inner.work.send(Work::Duties(gid.clone())).ok();
+                                    }
+                                }
+                                leave_reject_streak = leave_reject_streak.saturating_add(1);
+                            } else {
+                                leave_reject_streak = 0;
+                            }
+                        }
                     }
                     attempt = 0;
                     consecutive_507 = 0;
