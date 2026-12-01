@@ -1104,9 +1104,14 @@ impl Inner {
                     )?;
                     let gid = mls.id().to_vec();
                     let own = mls.epoch();
+                    let join_now = now();
                     let mut rec = Rec {
                         stirred: true,
-                        created: now(),
+                        created: join_now,
+                        // Neon R6 M2 / Astra R6 M4: stamp local join time as `prev_epoch_ended_at` so no
+                        // pre-Welcome `Live(A)` or `FreshCache(A)` observation can revert the Welcome's
+                        // consensus carrier `B -> A` on initial `merge()` or after admin promotion.
+                        prev_epoch_ended_at: join_now,
                         since: own,
                         own_epoch_state: (own, 0, 0, 0),
                         ..Rec::default()

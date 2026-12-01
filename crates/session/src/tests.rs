@@ -4036,3 +4036,71 @@ fn r4_astra_r4_7_failed_keep_leave_skips_ack_and_preserves_notify() {
     });
 }
 
+/// Round 6 Astra M5: `stored_with_modified` reads both the cached directory JSON and its `mtime` from the same open
+/// `File` handle, binding the timestamp to the exact inode whose contents were parsed (never mixing old `A` content
+/// with a concurrently renamed `B`'s newer mtime).
+#[test]
+fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example.json");
+    let dir_a = Directory { key: [0x11; 32], carriers: vec!["https://a.example".into()] };
+    let dir_b = Directory { key: [0x11; 32], carriers: vec!["https://b.example".into()] };
+    crate::cli::private_file(&path, &serde_json::to_vec(&dir_a).unwrap()).unwrap();
+
+    let (parsed_a, mtime_a) = crate::stored_with_modified(&path).expect("must read cached dir A");
+    assert_eq!(parsed_a, dir_a);
+    let mtime_a = mtime_a.expect("mtime must be present");
+
+    // Atomic replacement via `private_file` creates a new inode with content B and a newer mtime.
+    std::thread::sleep(Duration::from_millis(20));
+    crate::cli::private_file(&path, &serde_json::to_vec(&dir_b).unwrap()).unwrap();
+    let (parsed_b, mtime_b) = crate::stored_with_modified(&path).expect("must read cached dir B");
+    assert_eq!(parsed_b, dir_b);
+    let mtime_b = mtime_b.expect("mtime must be present");
+    assert!(mtime_b >= mtime_a);
+
+    // Concurrently replacing `path` with `A` (backdated) / `B` (current) across reader threads must ALWAYS return
+    // consistent `(content, mtime)` pairs from one open FD!
+    let t_old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let old_file = dir.path().join("old-a.json");
+    std::fs::write(&old_file, serde_json::to_vec(&dir_a).unwrap()).unwrap();
+    std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t_old).unwrap();
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_w = done.clone();
+    let path_w = path.clone();
+    let dir_w = dir.path().to_path_buf();
+    let bytes_a = serde_json::to_vec(&dir_a).unwrap();
+    let bytes_b = serde_json::to_vec(&dir_b).unwrap();
+    let writer = std::thread::spawn(move || {
+        for i in 0..200u32 {
+            let tmp = dir_w.join(format!(".swap-{i}"));
+            if i % 2 == 0 {
+                std::fs::write(&tmp, &bytes_a).unwrap();
+                std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(t_old).unwrap();
+            } else {
+                std::fs::write(&tmp, &bytes_b).unwrap();
+            }
+            let _ = std::fs::rename(&tmp, &path_w);
+        }
+        done_w.store(true, std::sync::atomic::Ordering::Release);
+    });
+    while !done.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some((parsed, Some(mtime))) = crate::stored_with_modified(&path) {
+            if parsed == dir_a {
+                assert_eq!(
+                    mtime, t_old,
+                    "Astra R6 M5: cached dir A MUST NEVER be paired with dir B's newer mtime!"
+                );
+            } else {
+                assert_eq!(parsed, dir_b);
+                assert!(
+                    mtime > t_old,
+                    "Astra R6 M5: cached dir B MUST NEVER be paired with dir A's old mtime!"
+                );
+            }
+        }
+    }
+    writer.join().unwrap();
+}
+

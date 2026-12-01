@@ -219,8 +219,13 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
         Box::pin(async move {
             check_domain(&domain)?;
             let file = dir.join(format!("{}.json", domain.replace(':', "_")));
-            if age(&file).is_some_and(|age| age < FRESH) && let Some(directory) = stored(&file) {
-                let mtime = modified_ms(&file);
+            if let Some((directory, modified)) = stored_with_modified(&file)
+                && modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age < FRESH)
+            {
+                let mtime = modified
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
                 return Ok(if mtime > 0 {
                     ResolvedDirectory::fresh_cache(directory, mtime)
                 } else {
@@ -262,20 +267,20 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
 }
 
 fn stored(file: &Path) -> Option<Directory> {
-    Directory::parse(&std::fs::read(file).ok()?).ok()
+    stored_with_modified(file).map(|(dir, _)| dir)
 }
 
-fn age(file: &Path) -> Option<Duration> {
-    std::fs::metadata(file).ok()?.modified().ok()?.elapsed().ok()
-}
-
-fn modified_ms(file: &Path) -> u64 {
-    std::fs::metadata(file)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// Reads a cached directory JSON and its `mtime` from the SAME open `std::fs::File` descriptor (`fstat` + `read`)
+/// so a concurrent atomic sibling rename cannot pair old directory contents with a newer replacement file's `mtime`
+/// (Astra R6 M5).
+pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<SystemTime>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let directory = Directory::parse(&bytes).ok()?;
+    Some((directory, modified))
 }
 
 /// The directory of the own membership service at `domain`. Its key is pinned in `home` at the first directory that names

@@ -776,4 +776,138 @@ mod tests {
 
         alice.shutdown().await.unwrap();
     }
+
+    /// Round 6 Neon M2 + Astra M4:
+    /// A newly welcomed session MUST initialize `Rec::prev_epoch_ended_at = now()` so neither:
+    /// (a) a newly welcomed admin (same admin device key) holding a pre-join `Live(A)` / `FreshCache(A)` observation,
+    /// nor (b) a newly welcomed non-admin holding pre-join `FreshCache(A)` who is later promoted to admin
+    /// can revert a `Carrier::Directory` group already migrated to `B` back to `A`, while a post-join observation
+    /// of `C` (`verified_at > join_time`) IS adopted cleanly!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r6_neon_m2_astra_m4_welcomed_admin_with_prejoin_cache_never_reverts_carrier() {
+        let net = TestNet::with_domain("welcomed.test.example");
+        let url_a = "https://welcomed.test.example".to_owned();
+        let url_b = "https://carrier-b.welcomed.test.example".to_owned();
+        let url_c = "https://carrier-c.welcomed.test.example".to_owned();
+        net.add_carrier(&url_b);
+        net.add_carrier(&url_c);
+        let svc_key = {
+            let Service::Serve { key, .. } = &net.service else { panic!() };
+            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
+        };
+
+        // 1. Alice (device 1) resolves `B` and creates/migrates group `G` onto `B`.
+        let alice_reply = Arc::new(std::sync::Mutex::new(ResolvedDirectory::live(Directory {
+            key: svc_key,
+            carriers: vec![url_b.clone()],
+        })));
+        let alice_reply_cl = alice_reply.clone();
+        let mut alice_cfg = net.config(1);
+        alice_cfg.resolve = Arc::new(move |_| {
+            let r = alice_reply_cl.lock().unwrap().clone();
+            Box::pin(async move { Ok(r) })
+        });
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
+        alice.note_directory(
+            &net.domain,
+            &ResolvedDirectory::live(Directory { key: svc_key, carriers: vec![url_b.clone()] }),
+        );
+        let gid = alice.create(net.settings()).unwrap();
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
+
+        // 2. S2 shares Alice's admin device key (device 1) AND already holds a pre-join `Live(A)` observation at `t0`.
+        //    S3 is a non-admin (device 3) holding a pre-join `FreshCache(A)` observation at `t0`.
+        let t_pre_join = crate::now().max(1);
+        let s2_reply = Arc::new(std::sync::Mutex::new(ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+            t_pre_join,
+        )));
+        let s2_reply_cl = s2_reply.clone();
+        let mut s2_cfg = net.config(1); // Same admin device key as Alice!
+        s2_cfg.resolve = Arc::new(move |_| {
+            let r = s2_reply_cl.lock().unwrap().clone();
+            Box::pin(async move { Ok(r) })
+        });
+        let s2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), s2_cfg).await.unwrap().0;
+        s2.note_directory(
+            &net.domain,
+            &ResolvedDirectory::fresh_cache(Directory { key: svc_key, carriers: vec![url_a.clone()] }, t_pre_join),
+        );
+
+        let s3_reply = Arc::new(std::sync::Mutex::new(ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+            t_pre_join,
+        )));
+        let s3_reply_cl = s3_reply.clone();
+        let mut s3_cfg = net.config(3);
+        s3_cfg.resolve = Arc::new(move |_| {
+            let r = s3_reply_cl.lock().unwrap().clone();
+            Box::pin(async move { Ok(r) })
+        });
+        let s3 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), s3_cfg).await.unwrap().0;
+        s3.note_directory(
+            &net.domain,
+            &ResolvedDirectory::fresh_cache(Directory { key: svc_key, carriers: vec![url_a.clone()] }, t_pre_join),
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // 3. Admit S2 (already an admin via shared device key) onto `G` (carrier `B`).
+        //    `welcomed()` runs `self.merge(&gid)` immediately; S2 MUST stay on `B` and NOT revert `B -> A`!
+        let invite_s2 = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        s2.join(&invite_s2, None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        s2.caught_up(&gid.0).await.unwrap();
+        assert!(s2.admin(&gid.0, &s2.key().0).unwrap(), "S2 must be admin via shared device key");
+        assert!(
+            s2.inner.read_state().group(&gid.0).unwrap().rec.prev_epoch_ended_at >= t_pre_join,
+            "Neon R6 M2 / Astra R6 M4: welcomed group must stamp prev_epoch_ended_at = join time"
+        );
+        assert_eq!(
+            s2.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "Neon R6 M2 / Astra R6 M4: pre-join FreshCache(A) must NOT authorize B -> A rollback on newly welcomed admin"
+        );
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_b, "group must stay on B after S2's merge");
+        assert_eq!(s2.carrier(&gid.0).unwrap(), url_b);
+
+        // 4. Admit non-admin S3 on `B`, then promote S3's device key to admin -> S3's pre-join `FreshCache(A)`
+        //    MUST STILL NOT revert `B -> A`!
+        let invite_s3 = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        s3.join(&invite_s3, None).await.unwrap();
+        let s3_dev = lmk_proto::Bytes(net.config(3).device.verifying_key().to_bytes().to_vec());
+        assert!(alice.change_settings(&gid.0, |s| s.admins.push(s3_dev.clone())).await.unwrap());
+        s3.caught_up(&gid.0).await.unwrap();
+        assert!(s3.admin(&gid.0, &s3.key().0).unwrap());
+        assert_eq!(
+            s3.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "Neon R6 M2: promoted joiner's pre-join FreshCache(A) must NOT revert B -> A"
+        );
+
+        // 5. A genuine post-join Live(C) observation (`verified_at > join_time`) IS adopted cleanly!
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        *s2_reply.lock().unwrap() = ResolvedDirectory::live(Directory {
+            key: svc_key,
+            carriers: vec![url_c.clone()],
+        });
+        s2.inner.refresh_directories().await;
+        assert_eq!(
+            s2.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_c,
+            "post-join Live(C) observation must still be adopted"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while alice.carrier(&gid.0).unwrap() != url_c {
+                let _ = alice.caught_up(&gid.0).await;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("welcomed admin must still adopt genuine post-join carrier C");
+
+        alice.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        s3.shutdown().await.unwrap();
+    }
 }
