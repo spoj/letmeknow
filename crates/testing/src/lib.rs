@@ -132,7 +132,7 @@ pub fn unlimited_carrier_policy() -> CarrierPolicy {
         pulls_per_minute: u32::MAX,
         pull_bytes_per_minute: big,
         new_tags_per_day: big,
-        max_source_bytes: Some(big),
+        max_source_bytes: Some(0),
         ..CarrierPolicy::default()
     }
 }

@@ -12,7 +12,7 @@ pub use service::{
     SF_WATCHES_PER_MIN, SF_WATCHES_PER_SOURCE,
 };
 pub use store::{
-    MailboxStore, MaintainReport, POWER_LOSS_SEQ_BUMP, PullPage, PutError, PutResult,
-    SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SpaceProbe, StoreConfig, fs_space,
+    FullScope, MailboxStore, MaintainReport, POWER_LOSS_SEQ_BUMP, PullPage, PutError, PutResult,
+    SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT, SourceKeys, SpaceProbe, StoreConfig, fs_space,
 };
 pub use watch::{WatchGuard, WatchHub};

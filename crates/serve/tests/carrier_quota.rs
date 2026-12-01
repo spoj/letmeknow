@@ -13,7 +13,7 @@ use lmk_proto::{
     Bytes as ProtoBytes,
     membership::{Answer, Append, Appended, Page, Read},
     sf::{
-        CarrierKeys, HEADER_PK, HEADER_SIG, HEADER_TAG, PullRequest, SF_BUCKETS,
+        CarrierKeys, HEADER_FULL, HEADER_PK, HEADER_SIG, HEADER_TAG, PullRequest, SF_BUCKETS,
         SF_KIND_HELD_INLINE, WatchRequest, WatchTag, decode_pull_response, seal_v1, sign_put,
     },
 };
@@ -1377,7 +1377,7 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
         .unwrap();
     assert_eq!(r2.status(), 200);
 
-    // 3rd MiB from 127.0.0.1 hits per-source cap -> 507 Insufficient Storage.
+    // 3rd MiB from 127.0.0.1 hits per-source cap -> 507 Insufficient Storage with X-Lmk-Full: source.
     let (k3, w3, s3) = make_1mib(0xa3);
     let r3 = v4_client
         .post(&put_url)
@@ -1390,6 +1390,10 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
         .unwrap();
     assert_eq!(r3.status(), 507);
     assert!(r3.headers().contains_key("retry-after"));
+    assert_eq!(
+        r3.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()),
+        Some("source")
+    );
 
     // Idempotent dedup of k1 from 127.0.0.1 still succeeds (200 OK, identical seq).
     let dedup = v4_client
@@ -1419,7 +1423,9 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
         .unwrap();
     assert_eq!(r4.status(), 200);
 
-    // Verify carrier.db stores only 32-byte keyed source hashes (never raw IPs) in source_meta.
+    // Verify source.key lives outside carrier.db and carrier.db stores only 32-byte HMAC source
+    // hashes (1 IPv4 /32 row @ 2 MiB + 2 IPv6 rows [/64 and /48] @ 1 MiB each).
+    assert_eq!(std::fs::read(state.join("source.key")).unwrap().len(), 32);
     let conn = rusqlite::Connection::open_with_flags(
         state.join("carrier.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -1432,9 +1438,10 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].1 as u64, 2 << 20);
     assert_eq!(rows[1].1 as u64, 1 << 20);
+    assert_eq!(rows[2].1 as u64, 1 << 20);
     for (src_key, _) in &rows {
         assert_eq!(src_key.len(), 32);
         assert!(
@@ -1444,4 +1451,196 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
     }
 
     server.abort();
+}
+
+/// Opus N1 / N2: Over live HTTPS, `507` emits accurate `X-Lmk-Full` headers (`tag`, `source`,
+/// `disk`) with `Retry-After`, and `max_source_bytes: Some(0)` disables the per-source live-byte
+/// cap cleanly (for reverse-proxy deployments).
+#[tokio::test(flavor = "multi_thread")]
+async fn http_507_emits_scoped_x_lmk_full_headers_and_zero_disables_source_cap() {
+    let make_1mib = |keys: &CarrierKeys, fill: u8| {
+        let wire = seal_v1(
+            &keys.tag,
+            &keys.outer_aead_key,
+            &keys.nonce_key,
+            SF_KIND_HELD_INLINE,
+            &vec![fill; 512 << 10],
+        )
+        .unwrap();
+        assert_eq!(wire.len(), SF_BUCKETS[4]); // 1 MiB
+        let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
+        (wire, sig)
+    };
+
+    // 1. `X-Lmk-Full: tag` and `X-Lmk-Full: source` on a single live server.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (config, cert) = configure_with(
+            &state,
+            CarrierPolicy {
+                disk: 16 << 20,
+                min_free: Some(0),
+                tag_bytes: 1 << 20,
+                max_source_bytes: Some(2 << 20),
+                ..CarrierPolicy::default()
+            },
+        );
+        let https = config.https_port;
+        let server = tokio::spawn(serve(config));
+        wait_for_https(https).await;
+
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(client_tls_h2(&cert))
+            .no_proxy()
+            .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+            .build()
+            .unwrap();
+        let put_url = format!("https://localhost:{https}/sf/1/put");
+
+        let k_tag = CarrierKeys::from_ikm(&[0xb1; 32]);
+        let (w1, s1) = make_1mib(&k_tag, 1);
+        let r1 = client
+            .post(&put_url)
+            .header(HEADER_TAG, hex::encode(k_tag.tag))
+            .header(HEADER_PK, hex::encode(k_tag.write_pk))
+            .header(HEADER_SIG, hex::encode(s1))
+            .body(w1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), 200);
+
+        // 2nd MiB on the SAME tag hits `tag_bytes` (1 MiB) while source (1/2 MiB) and disk (1/16 MiB)
+        // have headroom -> 507 with `X-Lmk-Full: tag`.
+        let (w2, s2) = make_1mib(&k_tag, 2);
+        let r_tag_full = client
+            .post(&put_url)
+            .header(HEADER_TAG, hex::encode(k_tag.tag))
+            .header(HEADER_PK, hex::encode(k_tag.write_pk))
+            .header(HEADER_SIG, hex::encode(s2))
+            .body(w2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tag_full.status(), 507);
+        assert_eq!(
+            r_tag_full.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()),
+            Some("tag")
+        );
+        assert_eq!(
+            r_tag_full.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+
+        // Upload 1 MiB to a 2nd tag (source now at 2/2 MiB), then a 3rd tag hits `X-Lmk-Full: source`.
+        let k2 = CarrierKeys::from_ikm(&[0xb2; 32]);
+        let (w3, s3) = make_1mib(&k2, 3);
+        assert_eq!(
+            client
+                .post(&put_url)
+                .header(HEADER_TAG, hex::encode(k2.tag))
+                .header(HEADER_PK, hex::encode(k2.write_pk))
+                .header(HEADER_SIG, hex::encode(s3))
+                .body(w3)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let k3 = CarrierKeys::from_ikm(&[0xb3; 32]);
+        let (w4, s4) = make_1mib(&k3, 4);
+        let r_src_full = client
+            .post(&put_url)
+            .header(HEADER_TAG, hex::encode(k3.tag))
+            .header(HEADER_PK, hex::encode(k3.write_pk))
+            .header(HEADER_SIG, hex::encode(s4))
+            .body(w4)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_src_full.status(), 507);
+        assert_eq!(
+            r_src_full.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()),
+            Some("source")
+        );
+        assert_eq!(
+            r_src_full.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+
+        server.abort();
+    }
+
+    // 2. `max_source_bytes: Some(0)` disables per-source cap cleanly AND global cap emits `X-Lmk-Full: disk`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (config, cert) = configure_with(
+            &state,
+            CarrierPolicy {
+                disk: 3 << 20, // default disk/16 would only be 192 KiB; Some(0) disables source cap
+                min_free: Some(0),
+                max_source_bytes: Some(0),
+                ..CarrierPolicy::default()
+            },
+        );
+        let https = config.https_port;
+        let server = tokio::spawn(serve(config));
+        wait_for_https(https).await;
+
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(client_tls_h2(&cert))
+            .no_proxy()
+            .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+            .build()
+            .unwrap();
+        let put_url = format!("https://localhost:{https}/sf/1/put");
+
+        // Single IPv4 source fills all 3 MiB across 3 distinct tags without hitting any source cap.
+        for seed in [0xc1u8, 0xc2, 0xc3] {
+            let k = CarrierKeys::from_ikm(&[seed; 32]);
+            let (w, s) = make_1mib(&k, seed);
+            let resp = client
+                .post(&put_url)
+                .header(HEADER_TAG, hex::encode(k.tag))
+                .header(HEADER_PK, hex::encode(k.write_pk))
+                .header(HEADER_SIG, hex::encode(s))
+                .body(w)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                200,
+                "max_source_bytes=Some(0) must disable per-source cap (seed {seed})"
+            );
+        }
+
+        // 4th MiB exceeds global `disk` (3 MiB) -> 507 with `X-Lmk-Full: disk`.
+        let k4 = CarrierKeys::from_ikm(&[0xc4; 32]);
+        let (w4, s4) = make_1mib(&k4, 0xc4);
+        let r_disk_full = client
+            .post(&put_url)
+            .header(HEADER_TAG, hex::encode(k4.tag))
+            .header(HEADER_PK, hex::encode(k4.write_pk))
+            .header(HEADER_SIG, hex::encode(s4))
+            .body(w4)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_disk_full.status(), 507);
+        assert_eq!(
+            r_disk_full.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()),
+            Some("disk")
+        );
+        assert_eq!(
+            r_disk_full.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+
+        server.abort();
+    }
 }

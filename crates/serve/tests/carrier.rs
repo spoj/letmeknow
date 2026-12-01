@@ -16,10 +16,11 @@ use lmk_proto::sf::{
 use lmk_serve::{
     CarrierPolicy, Certificate, ServeConfig,
     carrier::{
-        MailboxStore, POWER_LOSS_SEQ_BUMP, PutError, SF_RAM_DISK_DEFAULT, StoreConfig,
+        FullScope, MailboxStore, POWER_LOSS_SEQ_BUMP, PutError, SF_RAM_DISK_DEFAULT, StoreConfig,
         store::{
-            SQL_DEDUP, SQL_IDLE_TAGS, SQL_PULL_ITEMS, SQL_SOURCE_BYTES, SQL_SOURCE_TTL_EXPIRE,
-            SQL_TAG_HEAD, SQL_TAG_TTL_EXPIRE, SQL_TTL_EXPIRE,
+            SQL_DEDUP, SQL_IDLE_TAGS, SQL_PULL_ITEMS, SQL_SOURCE_BYTES,
+            SQL_SOURCE_GROUP_TTL_EXPIRE, SQL_SOURCE_TTL_EXPIRE, SQL_TAG_HEAD, SQL_TAG_TTL_EXPIRE,
+            SQL_TTL_EXPIRE,
         },
     },
     serve,
@@ -425,18 +426,20 @@ fn carrier_sqlite_query_plans_have_zero_fullscan_and_zero_sort_at_50k_rows() {
          SELECT CAST(printf('k%031d', i) AS BLOB), 4096
          FROM n;
          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{population})
-         INSERT INTO items (tag, sha256, size, created_at, wire, source_key)
+         INSERT INTO items (tag, sha256, size, created_at, wire, source_key, source_group_key)
          SELECT CAST(printf('%032d', i) AS BLOB), CAST(printf('s%031d', i) AS BLOB),
-                4096, 100000 + i, zeroblob(64), CAST(printf('k%031d', i) AS BLOB)
+                4096, 100000 + i, zeroblob(64), CAST(printf('k%031d', i) AS BLOB),
+                CAST(printf('g%031d', i) AS BLOB)
          FROM n;
          COMMIT;"
     ))
     .unwrap();
 
-    // Insert one hot target tag, hot source, and one idle tag matching every boundary query.
+    // Insert one hot target tag, hot source, hot group, and one idle tag matching every boundary query.
     let hot_tag = vec![0x77u8; 32];
     let hot_sha = vec![0x88u8; 32];
     let hot_src = vec![0x66u8; 32];
+    let hot_grp = vec![0x55u8; 32];
     let idle_tag = vec![0x99u8; 32];
     conn.execute(
         "INSERT INTO tag_meta (tag, head_seq, item_count, total_bytes, updated_at) VALUES (?1, 999999, 3, 20000000, 50)",
@@ -454,8 +457,13 @@ fn carrier_sqlite_query_plans_have_zero_fullscan_and_zero_sort_at_50k_rows() {
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO items (tag, sha256, size, created_at, wire, source_key) VALUES (?1, ?2, 4096, 10, zeroblob(64), ?3)",
-        params![hot_tag, hot_sha, hot_src],
+        "INSERT INTO source_meta (source_key, total_bytes) VALUES (?1, 4096)",
+        [&hot_grp],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO items (tag, sha256, size, created_at, wire, source_key, source_group_key) VALUES (?1, ?2, 4096, 10, zeroblob(64), ?3, ?4)",
+        params![hot_tag, hot_sha, hot_src, hot_grp],
     )
     .unwrap();
 
@@ -504,6 +512,16 @@ fn carrier_sqlite_query_plans_have_zero_fullscan_and_zero_sort_at_50k_rows() {
                 Value::Integer(1024),
             ],
             "items_source_created_at",
+        ),
+        (
+            "source_group_ttl_expire",
+            SQL_SOURCE_GROUP_TTL_EXPIRE,
+            vec![
+                Value::Blob(hot_grp.clone()),
+                Value::Integer(50),
+                Value::Integer(1024),
+            ],
+            "items_source_group_created_at",
         ),
         (
             "source_bytes",
@@ -1656,4 +1674,257 @@ async fn soft_floor_ttl_expiry_with_507_triggers_maintain_notify_immediately() {
     );
 
     server.abort();
+}
+
+/// Opus N1: Hierarchical IPv6 `/64` + `/48` live-byte cap blocks distinct `/64`s within the same
+/// `/48` from exceeding `max_source_bytes` in aggregate, keeps unrelated `/48`s unaffected, expires
+/// across the `/48` via `items_source_group_created_at` updating both `/64` and `/48` atomically,
+/// and migrates DBs that have `source_key` but lack `source_group_key`.
+#[test]
+fn ipv6_slash_48_aggregate_cap_blocks_multiple_slash_64s_and_recovers_on_ttl_expiry() {
+    use std::net::IpAddr;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        sf_disk: 16 << 20,
+        sf_min_free: Some(0),
+        sf_ttl: Duration::from_secs(3_600),
+        max_source_bytes: Some(2 << 20), // 2 MiB cap shared across /48 aggregate
+        ..StoreConfig::default()
+    };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+
+    // Verify hierarchical key structure: IPv4 has group == None, IPv6 shares /48 group across /64s.
+    let v4 = store.source_keys_for_ip("198.51.100.1".parse::<IpAddr>().unwrap());
+    let v4_mapped = store.source_keys_for_ip("::ffff:198.51.100.1".parse::<IpAddr>().unwrap());
+    assert_eq!(v4, v4_mapped);
+    assert!(v4.group.is_none());
+
+    let s64_a = store.source_keys_for_ip("2001:db8:cafe:1::1".parse::<IpAddr>().unwrap());
+    let s64_b = store.source_keys_for_ip("2001:db8:cafe:2::1".parse::<IpAddr>().unwrap());
+    let s64_c = store.source_keys_for_ip("2001:db8:cafe:3::1".parse::<IpAddr>().unwrap());
+    let other_48 = store.source_keys_for_ip("2001:db8:beef:1::1".parse::<IpAddr>().unwrap());
+    assert_ne!(s64_a.primary, s64_b.primary);
+    assert_ne!(s64_b.primary, s64_c.primary);
+    assert_eq!(s64_a.group, s64_b.group);
+    assert_eq!(s64_b.group, s64_c.group);
+    let grp_cafe = s64_a.group.expect("native IPv6 must track /48 group");
+    assert_ne!(grp_cafe, s64_a.primary);
+    assert_ne!(Some(grp_cafe), other_48.group);
+
+    let t0 = 10_000_000u64;
+    let w1 = vec![0x21u8; SF_BUCKETS[4]]; // 1 MiB
+    let s1: [u8; 32] = Sha256::digest(&w1).into();
+    store
+        .put_for_sources(Some(s64_a), &[0x21u8; 32], &s1, &w1, t0, || true)
+        .unwrap();
+
+    let w2 = vec![0x22u8; SF_BUCKETS[4]]; // 1 MiB
+    let s2: [u8; 32] = Sha256::digest(&w2).into();
+    store
+        .put_for_sources(Some(s64_b), &[0x22u8; 32], &s2, &w2, t0 + 120_000, || true)
+        .unwrap();
+
+    assert_eq!(store.source_live_bytes(&s64_a.primary).unwrap(), 1 << 20);
+    assert_eq!(store.source_live_bytes(&s64_b.primary).unwrap(), 1 << 20);
+    assert_eq!(store.source_live_bytes(&grp_cafe).unwrap(), 2 << 20);
+
+    // A 3rd /64 within the SAME /48 (with 0 bytes on its own /64) MUST be blocked by the /48 cap
+    // with `FullScope::Source`, without consuming `allow_new_tag`.
+    let w3 = vec![0x23u8; SF_BUCKETS[4]];
+    let s3: [u8; 32] = Sha256::digest(&w3).into();
+    let new_tag_calls = AtomicUsize::new(0);
+    let err = store
+        .put_for_sources(Some(s64_c), &[0x23u8; 32], &s3, &w3, t0 + 180_000, || {
+            new_tag_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, PutError::StorageFull { scope: FullScope::Source, .. }),
+        "expected FullScope::Source on /48 cap, got {err:?}"
+    );
+    assert_eq!(new_tag_calls.load(Ordering::Relaxed), 0);
+
+    // An unrelated /48 succeeds cleanly.
+    let w_other = vec![0x24u8; SF_BUCKETS[4]];
+    let s_other: [u8; 32] = Sha256::digest(&w_other).into();
+    store
+        .put_for_sources(Some(other_48), &[0x24u8; 32], &s_other, &w_other, t0 + 180_000, || true)
+        .unwrap();
+    assert_eq!(store.source_live_bytes(&other_48.group.unwrap()).unwrap(), 1 << 20);
+
+    // Once /64 #1's item expires past TTL (while /64 #2 is still live), /64 #3's PUT expires
+    // /64 #1's row via `items_source_group_created_at`, decrements BOTH /64 #1 and /48, and succeeds.
+    let t_recover = t0 + 3_600 * 1_000 + 30_000;
+    store
+        .put_for_sources(Some(s64_c), &[0x23u8; 32], &s3, &w3, t_recover, || true)
+        .unwrap();
+    assert_eq!(store.source_live_bytes(&s64_a.primary).unwrap(), 0);
+    assert_eq!(store.source_live_bytes(&s64_b.primary).unwrap(), 1 << 20);
+    assert_eq!(store.source_live_bytes(&s64_c.primary).unwrap(), 1 << 20);
+    assert_eq!(store.source_live_bytes(&grp_cafe).unwrap(), 2 << 20);
+
+    // After all rows expire via maintain(), every `source_meta` row (both /64 and /48) is removed.
+    let m = store.maintain(t_recover + 2 * 3_600 * 1_000).unwrap();
+    assert_eq!(m.expired_rows, 3);
+    assert_eq!(store.source_live_bytes(&grp_cafe).unwrap(), 0);
+    assert_eq!(store.source_live_bytes(&s64_b.primary).unwrap(), 0);
+    assert_eq!(store.source_live_bytes(&s64_c.primary).unwrap(), 0);
+    let db_path = store.db_path().unwrap().to_path_buf();
+    drop(store);
+    let conn = Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM source_meta", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Idempotent migration from an intermediate 0.28 DB having `source_key` but no `source_group_key`.
+    let mid_dir = tempfile::tempdir().unwrap();
+    let mid_db = mid_dir.path().join("carrier.db");
+    {
+        let conn = Connection::open(&mid_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 8192;
+             PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), format INTEGER NOT NULL, store_epoch BLOB NOT NULL CHECK (length(store_epoch) = 8));
+             CREATE TABLE tag_meta (tag BLOB PRIMARY KEY CHECK (length(tag) = 32), head_seq INTEGER NOT NULL DEFAULT 0, item_count INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE TABLE source_meta (source_key BLOB PRIMARY KEY CHECK (length(source_key) = 32), total_bytes INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+             CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, tag BLOB NOT NULL CHECK (length(tag) = 32), sha256 BLOB NOT NULL CHECK (length(sha256) = 32), size INTEGER NOT NULL, created_at INTEGER NOT NULL, wire BLOB NOT NULL, source_key BLOB CHECK (source_key IS NULL OR length(source_key) = 32));
+             CREATE UNIQUE INDEX items_tag_sha256 ON items (tag, sha256);
+             CREATE INDEX items_tag_id ON items (tag, id);
+             CREATE INDEX items_tag_created_at ON items (tag, created_at);
+             CREATE INDEX items_created_at ON items (created_at);
+             CREATE INDEX items_source_created_at ON items (source_key, created_at) WHERE source_key IS NOT NULL;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (id, format, store_epoch) VALUES (1, 1, ?1)",
+            [[2u8; 8].as_slice()],
+        )
+        .unwrap();
+    }
+    let upgraded = MailboxStore::open(
+        Some(mid_dir.path().to_path_buf()),
+        StoreConfig {
+            sf_disk: 16 << 20,
+            sf_min_free: Some(0),
+            max_source_bytes: Some(SF_BUCKETS[0] as u64),
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let k_a = upgraded.source_keys_for_ip("2001:db8:abcd:1::1".parse::<IpAddr>().unwrap());
+    let k_b = upgraded.source_keys_for_ip("2001:db8:abcd:2::1".parse::<IpAddr>().unwrap());
+    let wa = vec![0x31u8; SF_BUCKETS[0]];
+    let sa: [u8; 32] = Sha256::digest(&wa).into();
+    upgraded
+        .put_for_sources(Some(k_a), &[0x31u8; 32], &sa, &wa, 5_000, || true)
+        .unwrap();
+    let wb = vec![0x32u8; SF_BUCKETS[0]];
+    let sb: [u8; 32] = Sha256::digest(&wb).into();
+    assert!(matches!(
+        upgraded.put_for_sources(Some(k_b), &[0x32u8; 32], &sb, &wb, 6_000, || true),
+        Err(PutError::StorageFull { scope: FullScope::Source, .. })
+    ));
+}
+
+/// Astra M6: Source attribution uses a persistent 32-byte secret in `<carrier_state>/source.key`
+/// (mode `0600` on Unix) strictly outside `carrier.db`, never public `store_epoch`, so leaking
+/// `carrier.db` does not allow offline IP brute-forcing; `ram_only` uses an ephemeral random key.
+#[test]
+fn source_key_hmac_secret_persists_outside_carrier_db_and_diverges_from_store_epoch() {
+    use std::net::IpAddr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig {
+        sf_disk: 16 << 20,
+        sf_min_free: Some(0),
+        ..StoreConfig::default()
+    };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
+    let key_path = store.source_key_path().expect("disk store has source.key");
+    assert_eq!(key_path, dir.path().join("source.key"));
+    let secret = std::fs::read(&key_path).unwrap();
+    assert_eq!(secret.len(), 32, "source.key must be 32 random bytes");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "source.key must be mode 0600, got {:o}", mode);
+    }
+
+    let ip_v4: IpAddr = "203.0.113.7".parse().unwrap();
+    let ip_v6: IpAddr = "2001:db8:feed:1::42".parse().unwrap();
+    let k_v4 = store.source_keys_for_ip(ip_v4);
+    let k_v6 = store.source_keys_for_ip(ip_v6);
+    let epoch = store.store_epoch();
+
+    // Must NOT match the old public `SHA-256(DOMAIN || store_epoch || prefix)` derivation.
+    let legacy_v4_old: [u8; 32] = Sha256::new()
+        .chain_update(b"letmeknow sf source v1\0")
+        .chain_update(epoch)
+        .chain_update([4u8, 203, 0, 113, 7, 0, 0, 0, 0])
+        .finalize()
+        .into();
+    let legacy_v4_short: [u8; 32] = Sha256::new()
+        .chain_update(b"letmeknow sf source v1\0")
+        .chain_update(epoch)
+        .chain_update([4u8, 203, 0, 113, 7])
+        .finalize()
+        .into();
+    assert_ne!(k_v4.primary, legacy_v4_old);
+    assert_ne!(k_v4.primary, legacy_v4_short);
+
+    let legacy_v6: [u8; 32] = Sha256::new()
+        .chain_update(b"letmeknow sf source v1\0")
+        .chain_update(epoch)
+        .chain_update([6u8, 0x20, 0x01, 0x0d, 0xb8, 0xfe, 0xed, 0x00, 0x01])
+        .finalize()
+        .into();
+    assert_ne!(k_v6.primary, legacy_v6);
+
+    // Insert a row, checkpoint, and confirm `source.key` bytes never appear inside `carrier.db`.
+    let w = vec![0x44u8; SF_BUCKETS[0]];
+    let s: [u8; 32] = Sha256::digest(&w).into();
+    store
+        .put_for_sources(Some(k_v6), &[0x44u8; 32], &s, &w, 10_000, || true)
+        .unwrap();
+    store.checkpoint().unwrap();
+    let db_path = store.db_path().unwrap().to_path_buf();
+    drop(store);
+
+    let db_bytes = std::fs::read(&db_path).unwrap();
+    assert!(
+        !db_bytes.windows(secret.len()).any(|win| win == secret.as_slice()),
+        "source.key secret must NEVER be written into carrier.db"
+    );
+
+    // Reopen reuses the persistent `source.key` and yields identical source keys.
+    let reopened = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+    assert_eq!(reopened.source_keys_for_ip(ip_v4), k_v4);
+    assert_eq!(reopened.source_keys_for_ip(ip_v6), k_v6);
+
+    // `ram_only` creates no `source.key` file and uses fresh random ephemeral keys per instance.
+    let ram1 = MailboxStore::open(
+        None,
+        StoreConfig {
+            ram_only: true,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let ram2 = MailboxStore::open(
+        None,
+        StoreConfig {
+            ram_only: true,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(ram1.source_key_path().is_none());
+    assert_ne!(ram1.source_keys_for_ip(ip_v4), ram2.source_keys_for_ip(ip_v4));
 }
