@@ -38,8 +38,7 @@ impl State {
             bump(now + 1_000);
         }
         for (gid, g) in self.groups.iter().filter(|(_, g)| g.mls.active()) {
-            let at_head = self.at_head(gid);
-            if at_head && let Some(at) = g.intro.wake_at(now) {
+            if self.intro_upload_allowed(gid) && let Some(at) = g.intro.wake_at(now) {
                 bump(at);
             }
             if g.rec.pending_epoch_moved.is_some() && let Some(at) = g.epoch_moved.wake_at(now) {
@@ -161,7 +160,7 @@ impl Inner {
         );
 
         // 1. Failed own Intro & pending EpochMoved in-process retries.
-        if retry_intro && st.at_head(gid) {
+        if retry_intro && st.intro_upload_allowed(gid) {
             st.enqueue_own_intro(gid)?;
         }
         if retry_epoch_moved {

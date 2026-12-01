@@ -345,7 +345,9 @@ impl Node {
         let secret: [u8; 16] = lmk_core::random();
         let by = self.key();
         let now_local = now();
-        let expires = corrected().saturating_add(valid);
+        let synced_now = lmk_proto::clock::correct_if_synced(now_local);
+        let issued_local_only = synced_now.is_none();
+        let expires = synced_now.unwrap_or(now_local).saturating_add(valid);
         let expires_local_ms = now_local
             .saturating_add(valid)
             .saturating_add(INVITE_SK_REFUSAL_GRACE_MS);
@@ -378,6 +380,7 @@ impl Node {
                 carrier_url: active_url,
                 expires: expires.saturating_add(INVITE_SK_REFUSAL_GRACE_MS),
                 expires_local_ms,
+                issued_local_only,
             };
             put(&st.provider, &invite_sk_key(gid, &hash_arr), &sk_rec)?;
             st.invite_sks.insert((gid.to_vec(), hash_arr), sk_rec);
@@ -433,17 +436,22 @@ impl Node {
     }
 }
 
-/// Whether an invite `Rule` has expired: when the home service clock is synced (`now_corrected.is_some()`),
-/// honors the authoritative service clock (`corrected >= rule_expires`, preventing NTP wall-clock rollback from
-/// extending an expired invite — Astra R10 M4); when unsynced on cold start, falls back to the inviter's local
-/// `SavedInviteSk.expires_local_ms` deadline (minus refusal grace) or `MAX_OFFSET` for legacy rows (Astra R9 M4).
+/// Whether an invite `Rule` has expired: when the invite was issued before any home-service clock reading existed
+/// (`issued_local_only`), compares in the local clock domain matching `rule_expires` (Astra R11 M4); otherwise when
+/// the home service clock is synced (`now_corrected.is_some()`), honors the authoritative service clock
+/// (`corrected >= rule_expires`, preventing NTP wall-clock rollback from extending an expired invite — Astra R10 M4);
+/// when unsynced on cold start, falls back to the inviter's local `SavedInviteSk.expires_local_ms` deadline (minus
+/// refusal grace) or `MAX_OFFSET` for legacy rows (Astra R9 M4).
 fn rule_expired(
     rule_expires: u64,
     saved_sk_expires_local_ms: u64,
+    issued_local_only: bool,
     now_local: u64,
     now_corrected: Option<u64>,
 ) -> bool {
-    if let Some(corrected) = now_corrected {
+    if issued_local_only && saved_sk_expires_local_ms > 0 {
+        now_local >= saved_sk_expires_local_ms.saturating_sub(INVITE_SK_REFUSAL_GRACE_MS)
+    } else if let Some(corrected) = now_corrected {
         corrected >= rule_expires
     } else if saved_sk_expires_local_ms > 0 {
         now_local >= saved_sk_expires_local_ms.saturating_sub(INVITE_SK_REFUSAL_GRACE_MS)
@@ -459,11 +467,12 @@ fn admits(
     (joiner, leaf): &(Vec<u8>, Leaf),
     rule: &Rule,
     saved_sk_expires_local_ms: u64,
+    issued_local_only: bool,
 ) -> std::result::Result<(), AdmitRefusal> {
     let members = g.mls.members();
     let now_local = now();
     let now_corr = lmk_proto::clock::correct_if_synced(now_local);
-    if rule_expired(rule.expires, saved_sk_expires_local_ms, now_local, now_corr) || g.mls.used(&rule.hash.0) {
+    if rule_expired(rule.expires, saved_sk_expires_local_ms, issued_local_only, now_local, now_corr) || g.mls.used(&rule.hash.0) {
         return Err(AdmitRefusal::Unknown);
     }
     if !(g.mls.joined(&rule.by.0) == Some(rule.joined) && g.left(&rule.by.0).is_none()) {
@@ -1216,7 +1225,7 @@ impl Inner {
                     groups.insert(gid.clone(), g);
                     inserted_gid = Some(gid.clone());
                     let _ = crate::carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
-                    added_log = Some(crate::logs::next_log_in(provider, groups, logs, &gid, 0)?);
+                    added_log = Some(crate::logs::next_log_in(provider, groups, logs, &gid, 0, true)?);
                     let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
                     put(provider, b"node/groups", &gids)?;
                     provider.delete(&joining_key(&secret_hash))?;
@@ -1421,7 +1430,7 @@ impl Inner {
             return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
 
-        let (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms) = {
+        let (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms, saved_sk_local_only) = {
             let st = self.read_state();
             let me = st.me();
             if invited.by.0 != me {
@@ -1441,10 +1450,11 @@ impl Inner {
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
             let saved_sk = st.invite_sks.get(&(gid.clone(), expected_hash));
             let saved_sk_expires_local_ms = saved_sk.map(|sk| sk.expires_local_ms).unwrap_or(0);
+            let saved_sk_local_only = saved_sk.is_some_and(|sk| sk.issued_local_only);
             let carrier_url = saved_sk
                 .map(|sk| sk.carrier_url.clone())
                 .unwrap_or_else(|| g.mls.carrier().to_owned());
-            (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms)
+            (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms, saved_sk_local_only)
         };
 
         let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
@@ -1479,7 +1489,7 @@ impl Inner {
         {
             let st = self.read_state();
             let g = st.group(&gid).map_err(|_| AdmitError::Policy(AdmitRefusal::InviterLeft))?;
-            admits(g, st.me(), &joiner, &rule, saved_sk_expires_local_ms).map_err(AdmitError::Policy)?;
+            admits(g, st.me(), &joiner, &rule, saved_sk_expires_local_ms, saved_sk_local_only).map_err(AdmitError::Policy)?;
         }
 
         let add = Change { add: vec![key_package.0.clone()], invite: Some(invited), ..Change::default() };
@@ -1501,7 +1511,7 @@ impl Inner {
             .commit_with(
                 &gid,
                 move |st, g| {
-                    admits(g, st.me(), &joiner_for_change, &rule_for_change, saved_sk_expires_local_ms)?;
+                    admits(g, st.me(), &joiner_for_change, &rule_for_change, saved_sk_expires_local_ms, saved_sk_local_only)?;
                     Ok(Some(add.clone()))
                 },
                 Some(move |st: &mut State, epoch: u64| {
@@ -2334,6 +2344,7 @@ mod tests {
             carrier_url: url.clone(),
             expires: t_local.saturating_sub(60_000),
             expires_local_ms: t_local.saturating_add(240_000),
+            issued_local_only: false,
         };
         let legacy_sk = SavedInviteSk {
             sk: [0x33; 32],
@@ -2341,9 +2352,17 @@ mod tests {
             carrier_url: url.clone(),
             expires: t_local.saturating_sub(60_000),
             expires_local_ms: 0,
+            issued_local_only: false,
         };
-        assert!(!current_sk.is_expired(t_local, None), "current SavedInviteSk uses local deadline");
-        assert!(!current_sk.is_expired(t_local, Some(t_local)), "current SavedInviteSk survives even zero-offset sync");
+        assert!(!current_sk.is_expired(t_local, None), "current SavedInviteSk uses local deadline on unsynced cold start");
+        assert!(
+            !current_sk.is_expired(t_local, Some(t_local.saturating_sub(300_000))),
+            "current SavedInviteSk survives synced -5m offset"
+        );
+        assert!(
+            current_sk.is_expired(t_local, Some(t_local)),
+            "current SavedInviteSk honors synced clock once synced past expires"
+        );
         assert!(current_sk.is_expired(t_local + 240_000, None), "current SavedInviteSk expires at local deadline");
         assert!(!legacy_sk.is_expired(t_local, None), "legacy SavedInviteSk survives unsynced cold start");
         assert!(
@@ -2437,29 +2456,33 @@ mod tests {
 
         // Unit truth table for `rule_expired`:
         assert!(
-            !rule_expired(rule_expires, live_local_sk_exp, t_local, None),
+            !rule_expired(rule_expires, live_local_sk_exp, false, t_local, None),
             "Astra R9 M4: unsynced current invite with 3 min local validity left must not be treated as expired"
         );
         assert!(
-            rule_expired(rule_expires, expired_local_sk_exp, t_local, None),
+            rule_expired(rule_expires, expired_local_sk_exp, false, t_local, None),
             "current invite past local validity (inside 60s refusal grace) must still be refused"
         );
         assert!(
-            !rule_expired(rule_expires, 0, t_local, None),
+            !rule_expired(rule_expires, 0, false, t_local, None),
             "Astra R9 M4: unsynced legacy invite within MAX_OFFSET must not receive a false expiry refusal"
         );
         assert!(
-            !rule_expired(rule_expires, 0, t_local, Some(t_local.saturating_sub(300_000))),
+            !rule_expired(rule_expires, 0, false, t_local, Some(t_local.saturating_sub(300_000))),
             "legacy invite with synced -5m offset must still be valid"
         );
         assert!(
-            rule_expired(rule_expires, 0, t_local, Some(t_local)),
+            rule_expired(rule_expires, 0, false, t_local, Some(t_local)),
             "legacy invite synced past rule.expires must be refused"
         );
 
         let net = TestNet::new();
         let url = format!("https://{}", net.domain);
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        // Block Plane 1 on Alice so background `heads_safety_loop` cannot race and sync `clock::READING` before we
+        // test the unsynced cold-start `admits()` and `duties::pass` behavior.
+        let mut alice_cfg = net.config(1);
+        alice_cfg.post = Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("simulated unsynced cold start") }));
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
         let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
         let gid = alice.create(net.settings()).unwrap();
 
@@ -2486,12 +2509,12 @@ mod tests {
             let st = alice.inner.read_state();
             let g = st.group(&gid.0).unwrap();
             assert!(
-                admits(g, st.me(), &(bob_key.clone(), bob_leaf.clone()), &rule, live_local_sk_exp).is_ok(),
+                admits(g, st.me(), &(bob_key.clone(), bob_leaf.clone()), &rule, live_local_sk_exp, false).is_ok(),
                 "Astra R9 M4: admits() must accept live invite even when raw corrected() >= rule.expires"
             );
             assert!(
                 matches!(
-                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, expired_local_sk_exp),
+                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, expired_local_sk_exp, false),
                     Err(AdmitRefusal::Unknown)
                 ),
                 "admits() must still refuse once local validity window elapses"
@@ -2509,6 +2532,7 @@ mod tests {
                 carrier_url: url,
                 expires: t_local.saturating_sub(60_000),
                 expires_local_ms: live_local_sk_exp,
+                issued_local_only: false,
             };
             put(&st.provider, &invite_sk_key(&gid.0, &hash), &sk).unwrap();
             st.invite_sks.insert((gid.0.clone(), hash), sk);
@@ -2622,16 +2646,16 @@ mod tests {
 
         // Unit truth table: synced service clock takes precedence over `saved_sk_expires_local_ms`.
         assert!(
-            rule_expired(rule_expires, stale_local_sk_exp, t_now, Some(t_now)),
+            rule_expired(rule_expires, stale_local_sk_exp, false, t_now, Some(t_now)),
             "Astra R10 M4: synced service clock past rule.expires MUST expire invite despite stale local deadline"
         );
         assert!(
-            !rule_expired(t_now.saturating_add(60_000), stale_local_sk_exp, t_now, Some(t_now)),
+            !rule_expired(t_now.saturating_add(60_000), stale_local_sk_exp, false, t_now, Some(t_now)),
             "synced service clock before rule.expires must keep invite valid"
         );
         // Unsynced cold start still falls back to `saved_sk_expires_local_ms` (preserving Astra R9 M4).
         assert!(
-            !rule_expired(rule_expires, stale_local_sk_exp, t_now, None),
+            !rule_expired(rule_expires, stale_local_sk_exp, false, t_now, None),
             "unsynced cold start must still honor saved_sk_expires_local_ms"
         );
 
@@ -2664,7 +2688,7 @@ mod tests {
             let g = st.group(&gid.0).unwrap();
             assert!(
                 matches!(
-                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, stale_local_sk_exp),
+                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, stale_local_sk_exp, false),
                     Err(AdmitRefusal::Unknown)
                 ),
                 "Astra R10 M4: admits() with synced clock MUST refuse expired invite even with 4m left on saved_sk_expires_local_ms"
@@ -2673,5 +2697,69 @@ mod tests {
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
+    }
+
+    /// Round 11 Astra M4 & M5:
+    /// - M4: An invite issued cold (before any home-service clock reading, `issued_local_only = true`) at local 12:00
+    ///   for 10 minutes while the home service is at 12:05 MUST stay valid after the home clock syncs at 12:06 local
+    ///   (service 12:11) with 4 minutes of promised lifetime remaining.
+    /// - M5: An invite issued synced with a 5-minute slow local clock (local 12:00, service 12:05, rule expires 12:15,
+    ///   `expires_local_ms = 12:11`) MUST NOT have its `SavedInviteSk` swept when NTP corrects local clock forward to
+    ///   12:11 (service 12:11 < 12:15 + grace)!
+    #[test]
+    fn r11_astra_m4_m5_cold_issued_invite_and_slow_clock_correction() {
+        let t_issue_local = 1_700_000_000_000u64;
+        let valid = 10 * 60_000;
+
+        // M4: issued cold at local 12:00 (no home reading yet -> rule_expires = 12:10, issued_local_only = true).
+        let cold_rule_expires = t_issue_local + valid;
+        let cold_sk = SavedInviteSk {
+            sk: [0x11; 32],
+            pk: [0x22; 32],
+            carrier_url: "https://relay.example".into(),
+            expires: cold_rule_expires + INVITE_SK_REFUSAL_GRACE_MS,
+            expires_local_ms: t_issue_local + valid + INVITE_SK_REFUSAL_GRACE_MS,
+            issued_local_only: true,
+        };
+        // 6 minutes later (local 12:06), home service reading arrives with +5 min offset (service = 12:11).
+        let t_redeem_local = t_issue_local + 6 * 60_000;
+        let t_redeem_service = t_redeem_local + 5 * 60_000;
+        assert!(
+            !rule_expired(cold_rule_expires, cold_sk.expires_local_ms, cold_sk.issued_local_only, t_redeem_local, Some(t_redeem_service)),
+            "Astra R11 M4: cold-issued invite must not expire 4 minutes early when +5m home reading arrives"
+        );
+        assert!(
+            !cold_sk.is_expired(t_redeem_local, Some(t_redeem_service)),
+            "Astra R11 M4: cold-issued SavedInviteSk must stay alive until local deadline"
+        );
+        assert!(
+            rule_expired(cold_rule_expires, cold_sk.expires_local_ms, cold_sk.issued_local_only, t_issue_local + valid, Some(t_issue_local + valid + 5 * 60_000)),
+            "cold-issued invite still expires at its promised local validity"
+        );
+
+        // M5: issued synced at local 12:00, service 12:05 -> rule expires 12:15, sk.expires = 12:16, expires_local_ms = 12:11.
+        let slow_rule_expires = t_issue_local + 5 * 60_000 + valid;
+        let slow_sk = SavedInviteSk {
+            sk: [0x33; 32],
+            pk: [0x44; 32],
+            carrier_url: "https://relay.example".into(),
+            expires: slow_rule_expires + INVITE_SK_REFUSAL_GRACE_MS,
+            expires_local_ms: t_issue_local + valid + INVITE_SK_REFUSAL_GRACE_MS,
+            issued_local_only: false,
+        };
+        // 6 minutes later, NTP steps slow local clock forward to 12:11 (synced service time is also 12:11).
+        let t_corrected = t_issue_local + 11 * 60_000;
+        assert!(
+            !slow_sk.is_expired(t_corrected, Some(t_corrected)),
+            "Astra R11 M5: correcting a slow clock forward must NOT sweep SavedInviteSk while service time < sk.expires"
+        );
+        assert!(
+            slow_sk.next_expiry_local(t_corrected, Some(t_corrected)) > t_corrected,
+            "next_expiry_local must schedule future service-time deadline, not already-elapsed local deadline"
+        );
+        assert!(
+            slow_sk.is_expired(slow_sk.expires, Some(slow_sk.expires)),
+            "SavedInviteSk still expires cleanly at service deadline"
+        );
     }
 }

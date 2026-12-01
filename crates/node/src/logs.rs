@@ -185,6 +185,7 @@ pub(crate) fn next_log_in(
     logs: &mut BTreeMap<Vec<u8>, Log>,
     gid: &[u8],
     base: u64,
+    fenced: bool,
 ) -> Result<(Vec<u8>, Option<Log>)> {
     let g = groups.get(gid).context("this session is not in that group")?;
     let service = g.mls.settings().membership;
@@ -198,7 +199,12 @@ pub(crate) fn next_log_in(
     }
     put(provider, b"node/logs", &ids)?;
     let g = groups.get_mut(gid).context("this session is not in that group")?;
-    g.mark_log_catchup();
+    if fenced {
+        g.mark_log_catchup();
+        g.rec.catchup_fenced = true;
+    } else {
+        g.rec.catchup_fenced = false;
+    }
     let rec = &mut g.rec;
     (rec.log, rec.base) = (Bytes(id.clone()), base);
     put(provider, &crate::rec_key(gid), rec)?;
@@ -267,6 +273,9 @@ impl State {
             }
             self.reset_heads_timer(gid);
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
+            if self.intro_upload_allowed(gid) && self.groups.get(gid).is_some_and(|g| g.intro.is_dirty()) {
+                let _ = self.enqueue_own_intro(gid);
+            }
             return true;
         }
         false
@@ -486,7 +495,12 @@ impl Inner {
                 g.mark_log_catchup();
                 if !g.rec.catchup_fenced {
                     g.rec.catchup_fenced = true;
-                    st.save(&gid)?;
+                    if let Err(err) = st.save(&gid) {
+                        if let Some(g) = st.groups.get_mut(&gid) {
+                            g.rec.catchup_fenced = false;
+                        }
+                        return Err(err);
+                    }
                 }
             }
             Ok(HeadVerdict::CatchUp)
@@ -499,7 +513,12 @@ impl Inner {
                 g.mark_log_catchup();
                 if !g.rec.catchup_fenced {
                     g.rec.catchup_fenced = true;
-                    st.save(&gid)?;
+                    if let Err(err) = st.save(&gid) {
+                        if let Some(g) = st.groups.get_mut(&gid) {
+                            g.rec.catchup_fenced = false;
+                        }
+                        return Err(err);
+                    }
                 }
             }
             Ok(HeadVerdict::CatchUp)
@@ -844,11 +863,26 @@ impl Inner {
             && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
             && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
         if is_current && (fresh || unapplied_idle) {
-            // Astra R5 High #1: entering log catch-up on a running session must defer `deliver_ready()` until
-            // the final log actually reaches verified head, preventing intermediate commits from publishing
-            // sequences above a subsequent removal's `final_seq`.
-            if let Some(g) = st.groups.get_mut(&group) {
+            // Astra R5 High #1 + Neon R11 M1: entering log catch-up on a running session must defer `deliver_ready()`
+            // and persist `catchup_fenced = true` until the final log actually reaches verified head, preventing
+            // intermediate commits from publishing sequences above a subsequent removal's `final_seq` or allowing
+            // post-restart sends under stale epoch keys while Plane 1 is unreachable.
+            let need_save = if let Some(g) = st.groups.get_mut(&group) {
                 g.mark_log_catchup();
+                if !g.rec.catchup_fenced {
+                    g.rec.catchup_fenced = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if need_save && let Err(err) = st.save(&group) {
+                if let Some(g) = st.groups.get_mut(&group) {
+                    g.rec.catchup_fenced = false;
+                }
+                return Err(err);
             }
             self.advance(st, &group)?;
         }

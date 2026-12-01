@@ -350,6 +350,15 @@ impl Evict {
         }
     }
 
+    /// Records that `url` answered a settled carrier pull for the active eviction at `position`, so a later
+    /// deadline expiry while another target or page is still in flight does not poison `catchup_since[url]`
+    /// for the next removal commit (Astra R11 H1).
+    pub(crate) fn record_healthy_url(&mut self, position: u64, url: &str) {
+        if self.is_waiting_at(position) && self.drained_position == Some(position) {
+            self.healthy_urls.insert(url.to_owned());
+        }
+    }
+
     /// Merges per-epoch outcomes from a completed `EvictPull` for `position`:
     /// - Discards late completions immediately when `position` no longer matches the active gate (preventing stale
     ///   completions from mutating retry backoff, `catchup_since`, or `drained` of another commit).
@@ -1058,7 +1067,7 @@ impl Inner {
                 g.rec.position = position;
 
                 if !applied.gone {
-                    added_log = Some(next_log_in(provider, groups, logs, gid, position)?);
+                    added_log = Some(next_log_in(provider, groups, logs, gid, position, true)?);
                 } else {
                     g.rec.removed_by = Some(by.clone());
                     put(provider, &rec_key(gid), &g.rec)?;

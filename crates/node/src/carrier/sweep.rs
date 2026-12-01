@@ -216,6 +216,7 @@ impl CarrierManager {
         limit: Duration,
         now_ms: u64,
         from_cursor: Option<(u64, Option<GenToken>)>,
+        evict_health: Option<(&[u8], u64)>,
         context: &str,
     ) -> Option<PullResult> {
         let _attempt = self.try_acquire_attempt(url, now_ms)?;
@@ -228,7 +229,18 @@ impl CarrierManager {
             }
         };
         match self
-            .pull_tag_from(inner, url, &carrier, tag, roles, cursors, Some(limit), from_cursor)
+            .pull_tag_from_inner(
+                inner,
+                url,
+                &carrier,
+                tag,
+                roles,
+                cursors,
+                Some(limit),
+                from_cursor,
+                evict_health,
+                || {},
+            )
             .await
         {
             Ok(res) if !res.backpressure && res.token.is_some() => Some(res),
@@ -290,6 +302,7 @@ impl CarrierManager {
                     EVICT_PULL_TIMEOUT,
                     now(),
                     Some((from_cursor, gen_token)),
+                    None,
                     "TargetedPull",
                 )
                 .await;
@@ -379,6 +392,7 @@ impl CarrierManager {
                     &mut cursors,
                     limit,
                     now(),
+                    None,
                     None,
                     "pull_current",
                 )
@@ -507,6 +521,7 @@ impl CarrierManager {
                         EVICT_PULL_TIMEOUT,
                         now(),
                         cur_from_cursor.map(|c| (c, cur_from_token)),
+                        Some((&gid, position)),
                         "EvictPull",
                     )
                     .await;

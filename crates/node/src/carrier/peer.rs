@@ -181,28 +181,35 @@ pub(crate) struct SavedInviteSk {
     /// `clock::READING` offset absence before the first membership response syncs the clock (Astra R8 M5).
     #[serde(default)]
     pub expires_local_ms: u64,
+    /// Set when the invite was issued before any home-service clock reading existed (`correct_if_synced == None`),
+    /// so `expires` was stamped in local time rather than home-service time and must stay in the local clock domain
+    /// even after a later home-service reading arrives (Astra R11 M4).
+    #[serde(default)]
+    pub issued_local_only: bool,
 }
 
 impl SavedInviteSk {
     pub(crate) fn is_expired(&self, now_local: u64, now_corrected: Option<u64>) -> bool {
-        if self.expires_local_ms > 0 {
+        if self.issued_local_only && self.expires_local_ms > 0 {
+            now_local >= self.expires_local_ms
+        } else if let Some(corrected) = now_corrected {
+            corrected >= self.expires
+        } else if self.expires_local_ms > 0 {
             now_local >= self.expires_local_ms
         } else {
-            match now_corrected {
-                Some(corrected) => corrected >= self.expires,
-                None => now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
-            }
+            now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         }
     }
 
     pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: Option<u64>) -> u64 {
-        if self.expires_local_ms > 0 {
+        if self.issued_local_only && self.expires_local_ms > 0 {
+            self.expires_local_ms
+        } else if let Some(corrected) = now_corrected {
+            now_local.saturating_add(self.expires.saturating_sub(corrected))
+        } else if self.expires_local_ms > 0 {
             self.expires_local_ms
         } else {
-            match now_corrected {
-                Some(corrected) => now_local.saturating_add(self.expires.saturating_sub(corrected)),
-                None => self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
-            }
+            self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         }
     }
 }
@@ -405,10 +412,24 @@ impl State {
         self.introduce(gid, own.and_then(|intro| intro.text))
     }
 
-    /// Signs what this session says of itself to the group and queues an `Upload` to the current epoch's tag.
+    /// Whether this group's current epoch is verified at membership-log head and safe to seal & upload our own
+    /// signed `Intro` without leaking user text under pre-removal epoch keys (Astra R11 M6).
+    pub(crate) fn intro_upload_allowed(&self, gid: &[u8]) -> bool {
+        let Some(g) = self.groups.get(gid) else { return false };
+        g.mls.active()
+            && g.initial_head_checked
+            && g.at_log_head
+            && g.catchup_fence_at.is_none()
+            && self.at_head(gid)
+            && self.logs.get(&g.rec.log.0).is_some_and(|l| !l.stale() && !l.behind_seen() && l.lapsed.is_none())
+    }
+
+    /// Signs what this session says of itself to the group and queues an `Upload` to the current epoch's tag once
+    /// the group is verified at log head (deferring upload while fenced so removed members cannot read new text).
     pub(crate) fn introduce(&mut self, gid: &[u8], text: Option<String>) -> Result<()> {
         ensure!(text.as_ref().is_none_or(|text| text.len() <= MAX_INTRO), "an intro is at most {MAX_INTRO} bytes");
         let (me, now) = (self.me().to_vec(), self.tick());
+        let allowed = self.intro_upload_allowed(gid);
         let g = self.group(gid)?;
         let last = g.intros().find(|(intro, _)| intro.member.0 == me).map_or(0, |(intro, _)| intro.version);
         let joined = g.mls.joined(&me).context("a member of its group")?;
@@ -417,21 +438,27 @@ impl State {
         let body = serde_json::to_vec(&intro)?;
         let sig = self.session.sign(&[INTRO, &body].concat());
         let signed = Signed { body: Bytes(body), sig: Bytes(sig) };
-        self.group_mut(gid)?.keep_intro(&intro, signed);
+        let g = self.group_mut(gid)?;
+        g.keep_intro(&intro, signed);
+        if !allowed {
+            g.rec.intro_pending = true;
+        }
         self.save(gid)?;
         self.enqueue_own_intro(gid)
     }
 
     /// Re-uploads this session's own active signed `Intro` to the current epoch's tag (called on `introduce`,
-    /// entering a new epoch, `X-Lmk-Store-Epoch` wipe, and `on_url_recovered`).
+    /// entering a new epoch, `X-Lmk-Store-Epoch` wipe, and `on_url_recovered`), deferring whenever the group is
+    /// fenced or unverified at membership-log head.
     pub(crate) fn enqueue_own_intro(&mut self, gid: &[u8]) -> Result<()> {
         let me = self.me().to_vec();
+        let allowed = self.intro_upload_allowed(gid);
         let own_signed = {
             let g = self.group_mut(gid)?;
             if !g.mls.active() {
                 return Ok(());
             }
-            if g.intro.is_in_flight() {
+            if !allowed || g.intro.is_in_flight() {
                 g.intro.mark_dirty();
                 return Ok(());
             }
@@ -455,8 +482,22 @@ impl State {
     }
 
     pub(super) fn finish_intro_upload(&mut self, gid: &[u8], ok: bool, now_ms: u64) {
-        if let Some(g) = self.groups.get_mut(gid) {
+        let clear_pending = if let Some(g) = self.groups.get_mut(gid) {
             g.intro.finish(ok, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+            if ok && !g.intro.is_dirty() && g.rec.intro_pending {
+                g.rec.intro_pending = false;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if clear_pending && let Err(err) = self.save(gid) {
+            tracing::warn!("clearing intro_pending for {}: {err:#}", crate::hex(gid));
+            if let Some(g) = self.groups.get_mut(gid) {
+                g.rec.intro_pending = true;
+            }
         }
     }
 

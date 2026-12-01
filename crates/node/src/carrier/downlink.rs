@@ -530,6 +530,35 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
         explicit_cursor: Option<(u64, Option<GenToken>)>,
+        before_sample: F,
+    ) -> Result<PullResult, CarrierError> {
+        self.pull_tag_from_inner(
+            inner,
+            url,
+            carrier,
+            tag,
+            roles,
+            cursors,
+            per_page_timeout,
+            explicit_cursor,
+            None,
+            before_sample,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn pull_tag_from_inner<F: FnMut()>(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        carrier: &Arc<dyn EnvelopeCarrier>,
+        tag: [u8; 32],
+        roles: &[TagRole],
+        cursors: &mut WatchCursors,
+        per_page_timeout: Option<Duration>,
+        explicit_cursor: Option<(u64, Option<GenToken>)>,
+        evict_health: Option<(&[u8], u64)>,
         mut before_sample: F,
     ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
@@ -611,6 +640,15 @@ impl CarrierManager {
                 pass_token = None;
                 overflows.clear();
                 continue;
+            }
+            if let Some((evict_gid, evict_pos)) = evict_health {
+                let mut st = inner.lock();
+                if self.registry.fence_still_settled(url, &token)
+                    && let Some(g) = st.groups.get_mut(evict_gid)
+                {
+                    g.evict.record_healthy_url(evict_pos, url);
+                }
+                st.quiet = true;
             }
             if explicit_cursor.is_none()
                 && completion.recovered

@@ -319,6 +319,10 @@ struct Rec {
     /// restart so offline `send()` fails closed while Plane 1 remains unavailable (Neon R10 H1 / Astra R10 H1).
     #[serde(default)]
     catchup_fenced: bool,
+    /// Set when `introduce()` deferred uploading a new intro while fenced or unverified at head; cleared once a
+    /// post-fence upload completes so restarts still publish the deferred intro once head is verified (Astra R11 M6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    intro_pending: bool,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -402,6 +406,10 @@ pub(crate) struct G {
 impl G {
     fn new(mls: Group, rec: Rec) -> Self {
         let catchup_fence_at = rec.catchup_fenced.then(tokio::time::Instant::now);
+        let mut intro = carrier::IntroLane::default();
+        if rec.intro_pending {
+            intro.mark_dirty();
+        }
         G {
             mls,
             rec,
@@ -418,7 +426,7 @@ impl G {
             initial_head_checked: false,
             at_log_head: false,
             initial_heads_retry_step: 0,
-            intro: carrier::IntroLane::default(),
+            intro,
             epoch_moved: carrier::OutboxLane::default(),
             next_heads_check_at: 0,
             last_carrier_proposal_epoch: None,
@@ -785,7 +793,7 @@ impl State {
                 groups.insert(gid.clone(), g);
                 inserted_gid = Some(gid.clone());
                 let _ = carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
-                added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base)?);
+                added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base, false)?);
                 if let Some(g) = groups.get_mut(&gid) {
                     g.at_log_head = true;
                     g.catchup_fence_at = None;
