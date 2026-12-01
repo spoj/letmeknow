@@ -18,8 +18,8 @@ use lmk_serve::{
     carrier::{
         MailboxStore, POWER_LOSS_SEQ_BUMP, PutError, SF_RAM_DISK_DEFAULT, StoreConfig,
         store::{
-            SQL_DEDUP, SQL_FAIR_VICTIM, SQL_GLOBAL_OLDEST, SQL_IDLE_TAGS, SQL_PULL_ITEMS,
-            SQL_TAG_HEAD, SQL_TAG_OLDEST, SQL_TTL_EXPIRE,
+            SQL_DEDUP, SQL_IDLE_TAGS, SQL_PULL_ITEMS, SQL_TAG_HEAD, SQL_TAG_TTL_EXPIRE,
+            SQL_TTL_EXPIRE,
         },
     },
     serve,
@@ -476,22 +476,14 @@ fn carrier_sqlite_query_plans_have_zero_fullscan_and_zero_sort_at_50k_rows() {
             "items_created_at",
         ),
         (
-            "fair_victim",
-            SQL_FAIR_VICTIM,
-            vec![Value::Integer(1_000_000)],
-            "tag_meta_by_bytes",
-        ),
-        (
-            "tag_oldest",
-            SQL_TAG_OLDEST,
-            vec![Value::Blob(hot_tag.clone()), Value::Integer(256)],
-            "items_tag_id",
-        ),
-        (
-            "global_oldest",
-            SQL_GLOBAL_OLDEST,
-            vec![Value::Integer(128)],
-            "items_created_at",
+            "tag_ttl_expire",
+            SQL_TAG_TTL_EXPIRE,
+            vec![
+                Value::Blob(hot_tag.clone()),
+                Value::Integer(50),
+                Value::Integer(1024),
+            ],
+            "items_tag_created_at",
         ),
         (
             "idle_tags",
@@ -591,93 +583,152 @@ fn idle_tag_meta_gc_preserves_strictly_monotonic_autoincrement_seq() {
 }
 
 #[test]
-fn fair_share_evicts_whale_and_sybil_falls_back_to_global_fifo_without_507() {
-    // 1. Fair-share whale eviction protects small tags.
+fn disk_and_tag_caps_return_507_preserving_unexpired_rows_until_ttl_expiry() {
+    use std::sync::atomic::AtomicUsize;
+
+    // 1. Global `sf_disk` cap: refuses new writes with 507 once full of unexpired rows,
+    //    preserves every unexpired row, allows idempotent dedup, never consumes `allow_new_tag`,
+    //    and accepts new writes once TTL-expired rows can be reclaimed.
     let dir1 = tempfile::tempdir().unwrap();
-    let cfg_whale = StoreConfig {
-        sf_disk: 20 << 20, // 20 MiB ceiling -> cap 17 MiB, target 14 MiB
+    let cfg_disk = StoreConfig {
+        sf_disk: 4 << 20, // 4 MiB ceiling
         sf_min_free: Some(0),
-        fair_share_bytes: 2 << 20,
+        sf_ttl: Duration::from_secs(3_600),
         ..StoreConfig::default()
     };
-    let store = MailboxStore::open(Some(dir1.path().to_path_buf()), cfg_whale).unwrap();
-    let mut now = 1_000_000u64;
+    let store = MailboxStore::open(Some(dir1.path().to_path_buf()), cfg_disk).unwrap();
+    let t0 = 10_000_000u64;
 
-    // 4 small tags: 256 KiB each (all well below fair share).
-    let small_tags: Vec<[u8; 32]> = (1u8..=4).map(|i| [i; 32]).collect();
-    for (idx, tag) in small_tags.iter().enumerate() {
-        let mut wire = vec![idx as u8; SF_BUCKETS[3]]; // 256 KiB
+    let mut seeded = Vec::new();
+    for i in 1u8..=4 {
+        let tag = [i; 32];
+        let mut wire = vec![i; SF_BUCKETS[4]]; // 1 MiB each -> 4 MiB == sf_disk
+        wire[0] = i;
+        let sha: [u8; 32] = Sha256::digest(&wire).into();
+        let res = store.put(&tag, &sha, &wire, t0 + u64::from(i) * 10, || true).unwrap();
+        seeded.push((tag, sha, wire, res.seq));
+    }
+    assert_eq!(store.logical_bytes(), 4 << 20);
+
+    // Unexpired 5th MiB on a brand-new tag returns StorageFull without consuming `allow_new_tag`.
+    let overflow_tag = [0xeeu8; 32];
+    let overflow_wire = vec![0xee; SF_BUCKETS[4]];
+    let overflow_sha: [u8; 32] = Sha256::digest(&overflow_wire).into();
+    let new_tag_calls = AtomicUsize::new(0);
+    let err = store
+        .put(&overflow_tag, &overflow_sha, &overflow_wire, t0 + 1_000, || {
+            new_tag_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap_err();
+    assert!(matches!(err, PutError::StorageFull), "expected StorageFull, got {err:?}");
+    assert_eq!(new_tag_calls.load(Ordering::Relaxed), 0);
+
+    // Every unexpired seeded row survives intact.
+    for (tag, _, _, _) in &seeded {
+        assert_eq!(store.pull(tag, 0, 10).unwrap().items.len(), 1);
+    }
+    assert_eq!(store.logical_bytes(), 4 << 20);
+
+    // Idempotent dedup still succeeds even at 100% capacity.
+    let (ref tag0, ref sha0, ref wire0, seq0) = seeded[0];
+    let dedup = store.put(tag0, sha0, wire0, t0 + 2_000, || panic!("dedup must not call allow_new_tag")).unwrap();
+    assert!(dedup.deduplicated);
+    assert_eq!(dedup.seq, seq0);
+
+    // After TTL elapses (beyond refreshed tag0 as well), new PUT expires old rows and succeeds.
+    let after_ttl = t0 + 2 * 3_600 * 1_000;
+    let res = store
+        .put(&overflow_tag, &overflow_sha, &overflow_wire, after_ttl, || {
+            new_tag_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+    assert!(res.is_new_tag);
+    assert_eq!(new_tag_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(store.pull(&overflow_tag, 0, 10).unwrap().items.len(), 1);
+
+    // 2. Per-tag `tag_items` and `tag_bytes` caps preserve unexpired rows and expire only
+    //    TTL-expired rows on that tag.
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg_tag = StoreConfig {
+        sf_disk: 16 << 20,
+        sf_min_free: Some(0),
+        sf_ttl: Duration::from_secs(3_600),
+        tag_items: 3,
+        tag_bytes: 2 * (SF_BUCKETS[2] as u64), // 128 KiB
+        ..StoreConfig::default()
+    };
+    let tag_store = MailboxStore::open(Some(dir2.path().to_path_buf()), cfg_tag).unwrap();
+
+    // 2a. `tag_items` cap (3 x 4 KiB = 12 KiB < 128 KiB).
+    let tag_a = [0xa1u8; 32];
+    let mut a_items = Vec::new();
+    for (idx, ts) in [t0, t0 + 60_000, t0 + 120_000].into_iter().enumerate() {
+        let mut wire = vec![idx as u8; SF_BUCKETS[0]]; // 4 KiB
         wire[0] = idx as u8;
         let sha: [u8; 32] = Sha256::digest(&wire).into();
-        now += 10;
-        store.put(tag, &sha, &wire, now, || true).unwrap();
+        let r = tag_store.put(&tag_a, &sha, &wire, ts, || true).unwrap();
+        a_items.push((sha, wire, r.seq));
     }
+    let a4 = vec![4u8; SF_BUCKETS[0]];
+    let a4_sha: [u8; 32] = Sha256::digest(&a4).into();
+    assert!(matches!(
+        tag_store.put(&tag_a, &a4_sha, &a4, t0 + 180_000, || true),
+        Err(PutError::StorageFull)
+    ));
+    assert_eq!(tag_store.pull(&tag_a, 0, 10).unwrap().items.len(), 3);
+    // Dedup still succeeds at per-tag item cap.
+    let a_dedup = tag_store.put(&tag_a, &a_items[1].0, &a_items[1].1, t0 + 180_000, || true).unwrap();
+    assert!(a_dedup.deduplicated);
+    assert_eq!(a_dedup.seq, a_items[1].2);
+    // Once only item 0 has expired (`t0 + 3600s + 10s`), PUT expires item 0 and keeps items 1 & 2.
+    let t_one_expired = t0 + 3_600 * 1_000 + 10_000;
+    let a4_ok = tag_store.put(&tag_a, &a4_sha, &a4, t_one_expired, || true).unwrap();
+    assert!(!a4_ok.deduplicated);
+    let a_seqs: Vec<u64> = tag_store
+        .pull(&tag_a, 0, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(a_seqs, vec![a_items[1].2, a_items[2].2, a4_ok.seq]);
 
-    // 1 whale tag: 16 MiB (16 x 1 MiB items).
-    let whale_tag = [0xeeu8; 32];
-    for i in 0u8..16 {
-        let mut wire = vec![0xaa; SF_BUCKETS[4]]; // 1 MiB
-        wire[0] = i;
-        let sha: [u8; 32] = Sha256::digest(&wire).into();
-        now += 10;
-        store.put(&whale_tag, &sha, &wire, now, || true).unwrap();
-    }
+    // 2b. `tag_bytes` cap (2 x 64 KiB == 128 KiB, item_count 2 < 3).
+    let tag_b = [0xb2u8; 32];
+    let b0 = vec![0x10u8; SF_BUCKETS[2]]; // 64 KiB
+    let b0_sha: [u8; 32] = Sha256::digest(&b0).into();
+    let r_b0 = tag_store.put(&tag_b, &b0_sha, &b0, t0, || true).unwrap();
+    let b1 = vec![0x20u8; SF_BUCKETS[2]]; // 64 KiB
+    let b1_sha: [u8; 32] = Sha256::digest(&b1).into();
+    let r_b1 = tag_store.put(&tag_b, &b1_sha, &b1, t0 + 60_000, || true).unwrap();
 
-    // Add 4 more MiB on a new tag -> crosses 85% (17 MiB) and triggers fair-share eviction.
-    let trigger_tag = [0xddu8; 32];
-    for i in 0u8..4 {
-        let mut wire = vec![0xbb; SF_BUCKETS[4]]; // 1 MiB
-        wire[0] = i;
-        let sha: [u8; 32] = Sha256::digest(&wire).into();
-        now += 10;
-        store.put(&trigger_tag, &sha, &wire, now, || true).unwrap();
-    }
+    let b2 = vec![0x30u8; SF_BUCKETS[0]]; // 4 KiB pushes over 128 KiB
+    let b2_sha: [u8; 32] = Sha256::digest(&b2).into();
+    assert!(matches!(
+        tag_store.put(&tag_b, &b2_sha, &b2, t0 + 120_000, || true),
+        Err(PutError::StorageFull)
+    ));
+    let b_before: Vec<u64> = tag_store
+        .pull(&tag_b, 0, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(b_before, vec![r_b0.seq, r_b1.seq]);
 
-    // Every small tag's item MUST survive intact while whale lost items.
-    for tag in &small_tags {
-        let page = store.pull(tag, 0, 10).unwrap();
-        assert_eq!(page.items.len(), 1, "small tag was wrongly evicted");
-    }
-    let whale_page = store.pull(&whale_tag, 0, 100).unwrap();
-    assert!(
-        whale_page.items.len() < 16,
-        "whale tag should have been evicted, still has {} items",
-        whale_page.items.len()
-    );
-
-    // 2. Anti-Sybil many-small-tags flood falls back to Phase B2 global FIFO and NEVER returns 507!
-    let dir2 = tempfile::tempdir().unwrap();
-    let cfg_sybil = StoreConfig {
-        sf_disk: 4 << 20, // 4 MiB ceiling -> cap 3.4 MiB, target 2.8 MiB
-        sf_min_free: Some(0),
-        fair_share_bytes: 16 << 20,
-        ..StoreConfig::default()
-    };
-    let sybil_store = MailboxStore::open(Some(dir2.path().to_path_buf()), cfg_sybil).unwrap();
-    for i in 0u32..160 {
-        let mut tag = [0u8; 32];
-        tag[..4].copy_from_slice(&i.to_be_bytes());
-        let mut wire = vec![0x55; SF_BUCKETS[2]]; // 64 KiB each -> 160 * 64 KiB = 10 MiB > 4 MiB
-        wire[..4].copy_from_slice(&i.to_be_bytes());
-        let sha: [u8; 32] = Sha256::digest(&wire).into();
-        let res = sybil_store.put(&tag, &sha, &wire, 1_000_000 + u64::from(i) * 10, || true);
-        assert!(
-            !matches!(res, Err(PutError::StorageFull)),
-            "Sybil flood stalled with 507 on tag {i}"
-        );
-        res.unwrap();
-    }
-    assert!(
-        sybil_store.logical_bytes() <= (4 << 20),
-        "logical bytes exceeded sf_disk: {}",
-        sybil_store.logical_bytes()
-    );
-    // Earliest Sybil tag was evicted by global FIFO, newest survives.
-    let first_tag = [0u8; 32];
-    let mut last_tag = [0u8; 32];
-    last_tag[..4].copy_from_slice(&159u32.to_be_bytes());
-    assert!(sybil_store.pull(&first_tag, 0, 10).unwrap().items.is_empty());
-    assert_eq!(sybil_store.pull(&last_tag, 0, 10).unwrap().items.len(), 1);
+    // Once b0 expires (while b1 is still live), b2 expires b0 only and succeeds.
+    let r_b2 = tag_store.put(&tag_b, &b2_sha, &b2, t_one_expired, || true).unwrap();
+    let b_after: Vec<u64> = tag_store
+        .pull(&tag_b, 0, 10)
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(b_after, vec![r_b1.seq, r_b2.seq]);
 }
 
 #[test]
@@ -898,21 +949,28 @@ fn pull_with_high_bit_after_values_does_not_wrap_signed_i64() {
 }
 
 #[test]
-fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
+fn under_soft_floor_returns_507_without_evicting_unexpired_rows() {
+    use std::sync::atomic::AtomicUsize;
+
     let dir = tempfile::tempdir().unwrap();
-    // Seed 16 small tags (256 KiB each = 4 MiB total) well below 70% of 64 MiB (44.8 MiB).
+    // Seed 16 small unexpired tags (256 KiB each = 4 MiB total).
     let seed_cfg = StoreConfig {
         sf_disk: 64 << 20,
         sf_min_free: Some(0),
-        fair_share_bytes: 16 << 20,
         ..StoreConfig::default()
     };
     let store = MailboxStore::open(Some(dir.path().to_path_buf()), seed_cfg).unwrap();
+    let mut first_sha = [0u8; 32];
+    let mut first_wire = Vec::new();
     for i in 0u8..16 {
         let tag = [i + 1; 32];
         let mut wire = vec![i; SF_BUCKETS[3]]; // 256 KiB
         wire[0] = i;
         let sha: [u8; 32] = Sha256::digest(&wire).into();
+        if i == 0 {
+            first_sha = sha;
+            first_wire = wire.clone();
+        }
         store
             .put(&tag, &sha, &wire, 1_000_000 + u64::from(i) * 10, || true)
             .unwrap();
@@ -923,7 +981,8 @@ fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
 
     // Reopen with a deterministic space_probe simulating 10 GiB total, 1022 MiB free,
     // soft_floor = 1024 MiB (hard_floor = 512 MiB < 1022 MiB free):
-    // under_soft = true, need_soft = 2 MiB + incoming (256 KiB) = 2.25 MiB <= 4 MiB logical_bytes.
+    // with 0 TTL-expired rows, PUT MUST return StorageFull (507) without evicting unexpired rows
+    // or consuming `allow_new_tag`.
     let soft_over = 2u64 << 20;
     let soft_floor = 1u64 << 30;
     let sim_free = soft_floor - soft_over;
@@ -932,7 +991,6 @@ fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
     let under_soft_cfg = StoreConfig {
         sf_disk: 64 << 20,
         sf_min_free: Some(soft_floor),
-        fair_share_bytes: 16 << 20,
         space_probe: Some(Arc::new(move || Ok((sim_free, sim_total)))),
         ..StoreConfig::default()
     };
@@ -940,23 +998,28 @@ fn under_soft_floor_triggers_phase_b2_global_fifo_even_below_logical_target() {
     let incoming_tag = [0xfeu8; 32];
     let incoming_wire = vec![0xfe; SF_BUCKETS[3]]; // 256 KiB
     let incoming_sha: [u8; 32] = Sha256::digest(&incoming_wire).into();
-    let res = store
-        .put(&incoming_tag, &incoming_sha, &incoming_wire, 2_000_000, || true)
-        .unwrap();
-    assert!(res.is_new_tag);
+    let new_tag_calls = AtomicUsize::new(0);
+    let err = store
+        .put(&incoming_tag, &incoming_sha, &incoming_wire, 2_000_000, || {
+            new_tag_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap_err();
+    assert!(matches!(err, PutError::StorageFull), "expected StorageFull, got {err:?}");
+    assert_eq!(new_tag_calls.load(Ordering::Relaxed), 0);
 
-    // Phase B2 must have evicted at least `need_soft >= 2.25 MiB` (9 x 256 KiB items), leaving <= 2 MiB.
-    let evicted_bytes = seeded_bytes + (incoming_wire.len() as u64) - store.logical_bytes();
-    assert!(
-        evicted_bytes >= soft_over + (incoming_wire.len() as u64),
-        "expected Phase B2 eviction >= {} under soft floor, got {} (logical_bytes={})",
-        soft_over + (incoming_wire.len() as u64),
-        evicted_bytes,
-        store.logical_bytes()
-    );
-    // Earliest small tag was evicted FIFO while the newly inserted tag is present.
-    assert!(store.pull(&[1u8; 32], 0, 10).unwrap().items.is_empty());
-    assert_eq!(store.pull(&incoming_tag, 0, 10).unwrap().items.len(), 1);
+    // All 16 seeded unexpired tags remain 100% intact.
+    assert_eq!(store.logical_bytes(), seeded_bytes);
+    for i in 0u8..16 {
+        let tag = [i + 1; 32];
+        assert_eq!(store.pull(&tag, 0, 10).unwrap().items.len(), 1);
+    }
+
+    // Idempotent dedup of an existing unexpired row still succeeds.
+    let dedup = store
+        .put(&[1u8; 32], &first_sha, &first_wire, 2_000_000, || true)
+        .unwrap();
+    assert!(dedup.deduplicated);
 }
 
 #[test]
@@ -1157,41 +1220,6 @@ fn startup_fails_closed_when_sf_disk_exceeds_partition_and_ram_only_clamps_defau
     let pol = CarrierPolicy::ram_only_default();
     assert!(pol.ram_only);
     assert_eq!(pol.disk, SF_RAM_DISK_DEFAULT);
-}
-
-#[test]
-fn sybil_4k_tags_do_not_collapse_fair_active_tags() {
-    let store = MailboxStore::open(
-        None,
-        StoreConfig {
-            ram_only: true,
-            sf_disk: 16 << 20,
-            ..StoreConfig::default()
-        },
-    )
-    .unwrap();
-
-    // 100 distinct 4 KiB Sybil tags do not contribute to `fair_active_tags`.
-    for i in 0u32..100 {
-        let mut tag = [0u8; 32];
-        tag[..4].copy_from_slice(&i.to_be_bytes());
-        let mut wire = vec![1u8; SF_BUCKETS[0]]; // 4 KiB
-        wire[..4].copy_from_slice(&i.to_be_bytes());
-        let sha: [u8; 32] = Sha256::digest(&wire).into();
-        store.put(&tag, &sha, &wire, 1_000_000 + u64::from(i), || true).unwrap();
-    }
-    assert_eq!(store.active_tags(), 100);
-    assert_eq!(store.fair_active_tags(), 0);
-
-    // Two real 64 KiB tags increment `fair_active_tags` to 2.
-    for i in 0u8..2 {
-        let tag = [0xa0 + i; 32];
-        let wire = vec![0xa0 + i; SF_BUCKETS[2]]; // 64 KiB
-        let sha: [u8; 32] = Sha256::digest(&wire).into();
-        store.put(&tag, &sha, &wire, 2_000_000 + u64::from(i), || true).unwrap();
-    }
-    assert_eq!(store.active_tags(), 102);
-    assert_eq!(store.fair_active_tags(), 2);
 }
 
 #[test]

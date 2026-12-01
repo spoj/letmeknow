@@ -47,10 +47,9 @@ use crate::{
     },
 };
 
-/// Internal tuning constants (plan.md §4.1).
+/// Internal tuning constants.
 pub const SF_TAG_BYTES: u64 = 128 << 20;
 pub const SF_TAG_ITEMS: u64 = 8_192;
-pub const SF_FAIR_SHARE_BYTES: u64 = 16 << 20;
 pub const SF_PUT_MIB_PER_HOUR: u64 = 512;
 pub const SF_PUTS_PER_MIN: u32 = 600;
 pub const SF_PULLS_PER_MIN: u32 = 600;
@@ -98,7 +97,7 @@ pub struct CarrierPolicy {
     pub min_free: Option<u64>,
     /// Uniform retention TTL (`1h..=30d`, default `7d`).
     pub ttl: Duration,
-    /// Run `MailboxStore` in SQLite `:memory:`.
+    /// Run `MailboxStore` in SQLite `:memory:` (best-effort / ephemeral: reboot loses RAM store).
     pub ram_only: bool,
     /// Per-source in-flight bytes cap (default 64 MiB).
     pub bytes_at_once: u64,
@@ -128,8 +127,6 @@ pub struct CarrierPolicy {
     pub tag_bytes: u64,
     /// Per-tag item count ceiling (default 8192).
     pub tag_items: u64,
-    /// Fair-share eviction threshold cap (default 16 MiB).
-    pub fair_share_bytes: u64,
     /// Maximum tracked sources per short-window quota (day-window quotas are capped at 65,536).
     pub sources: usize,
     /// Background maintenance cadence (default `10 s`).
@@ -178,7 +175,6 @@ impl Default for CarrierPolicy {
             new_tags_per_day: SF_NEW_TAGS_PER_DAY,
             tag_bytes: SF_TAG_BYTES,
             tag_items: SF_TAG_ITEMS,
-            fair_share_bytes: SF_FAIR_SHARE_BYTES,
             sources: 1 << 20,
             maintain_interval: MAINTAIN_INTERVAL,
             pull_resp_timeout: SF_PULL_RESP_TIMEOUT,
@@ -212,7 +208,6 @@ impl CarrierPolicy {
             ram_only: self.ram_only,
             tag_bytes: self.tag_bytes,
             tag_items: self.tag_items,
-            fair_share_bytes: self.fair_share_bytes,
             space_probe: self.space_probe.clone(),
         }
     }

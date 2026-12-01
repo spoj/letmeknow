@@ -29,7 +29,7 @@ use lmk_membership::{
     store::Store,
 };
 use lmk_proto::{
-    carrier::check_carrier_urls,
+    carrier::check_carrier_url,
     directory::{self, Directory},
     group,
     membership::MAX_BODY,
@@ -211,9 +211,10 @@ pub struct ServeConfig {
     pub membership: Option<Policy>,
     /// Plane 2 blind store-and-forward carrier policy (`None` disables `/sf/1/*`).
     pub carrier: Option<CarrierPolicy>,
-    /// Explicit carrier base URL(s) advertised in `Directory.carriers` (`1..=4`).
-    /// When empty and `carrier.is_some()`, defaults to `["https://<domain>"]`.
-    pub advertise_carriers: Vec<String>,
+    /// Explicit single carrier base URL advertised in `Directory.carriers`.
+    /// When `None` and `carrier.is_some()`, defaults to `["https://<domain>"]`; when `None` and
+    /// `carrier.is_none()`, advertises `[]`.
+    pub advertise_carrier: Option<String>,
     /// Maximum concurrent TCP/TLS connections across all clients (default `4096`).
     pub max_connections: usize,
     /// Maximum concurrent TCP/TLS connections per client IP (default `32`).
@@ -232,7 +233,7 @@ impl ServeConfig {
             certificate: Certificate::Acme { contact: None },
             membership: Some(Policy::default()),
             carrier: Some(CarrierPolicy::default()),
-            advertise_carriers: Vec::new(),
+            advertise_carrier: None,
             max_connections: MAX_CONNECTIONS_DEFAULT,
             max_connections_per_ip: MAX_CONNECTIONS_PER_IP_DEFAULT,
             h2_idle_timeout: H2_IDLE_TIMEOUT,
@@ -254,13 +255,13 @@ impl ServeConfig {
 
     /// Validated `Directory.carriers` list for `/.well-known/letmeknow.json`.
     pub fn advertised_carriers(&self) -> Result<Vec<String>> {
-        if !self.advertise_carriers.is_empty() {
-            check_carrier_urls(&self.advertise_carriers)?;
-            return Ok(self.advertise_carriers.clone());
+        if let Some(url) = &self.advertise_carrier {
+            check_carrier_url(url)?;
+            return Ok(vec![url.clone()]);
         }
         if self.carrier.is_some() {
             let default_url = self.base_url();
-            check_carrier_urls(std::slice::from_ref(&default_url))?;
+            check_carrier_url(&default_url)?;
             return Ok(vec![default_url]);
         }
         Ok(Vec::new())

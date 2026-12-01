@@ -66,3 +66,30 @@ async fn restart_rejects_missing_store_before_certificates_or_listeners() {
     assert!(!path.join("carrier.db").exists());
     assert!(!path.join("acme").exists());
 }
+
+#[test]
+fn advertised_carriers_follows_single_carrier_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+
+    // Default dual-plane: advertises own https://<domain>.
+    let mut cfg = ServeConfig::new("relay.example", &path);
+    assert_eq!(
+        cfg.advertised_carriers().unwrap(),
+        vec!["https://relay.example".to_owned()]
+    );
+
+    // Explicit advertise_carrier overrides default even when carrier role is disabled.
+    cfg.carrier = None;
+    assert!(cfg.advertised_carriers().unwrap().is_empty());
+
+    cfg.advertise_carrier = Some("https://box.example".to_owned());
+    assert_eq!(
+        cfg.advertised_carriers().unwrap(),
+        vec!["https://box.example".to_owned()]
+    );
+
+    // Invalid URL is rejected.
+    cfg.advertise_carrier = Some("https://box.example/sf/1".to_owned());
+    assert!(cfg.advertised_carriers().is_err());
+}

@@ -185,7 +185,7 @@ pub struct TestBackendBuilder {
     port: Option<u16>,
     membership: Option<Policy>,
     carrier: Option<CarrierPolicy>,
-    advertise_carriers: Vec<String>,
+    advertise_carrier: Option<String>,
     state_dir: Option<PathBuf>,
     cert_key_pem: Option<(String, String)>,
 }
@@ -204,7 +204,7 @@ impl TestBackendBuilder {
             port: None,
             membership: Some(unlimited_membership_policy()),
             carrier: Some(unlimited_carrier_policy()),
-            advertise_carriers: Vec::new(),
+            advertise_carrier: None,
             state_dir: None,
             cert_key_pem: None,
         }
@@ -234,9 +234,10 @@ impl TestBackendBuilder {
         self
     }
 
-    /// Sets explicit `Directory.carriers` base URLs (`1..=4`) advertised by `/.well-known/letmeknow.json`.
-    pub fn advertise_carriers(mut self, urls: Vec<String>) -> Self {
-        self.advertise_carriers = urls;
+    /// Sets the explicit single carrier base URL advertised in `Directory.carriers`
+    /// by `/.well-known/letmeknow.json`.
+    pub fn advertise_carrier(mut self, url: Option<String>) -> Self {
+        self.advertise_carrier = url;
         self
     }
 
@@ -292,7 +293,7 @@ impl TestBackendBuilder {
         };
         config.membership = self.membership;
         config.carrier = self.carrier;
-        config.advertise_carriers = self.advertise_carriers;
+        config.advertise_carrier = self.advertise_carrier;
 
         let domain = config.domain();
         let base_url = config.base_url();
@@ -407,11 +408,11 @@ impl TestBackend {
     }
 
     /// Starts a membership-only test backend (`membership = Some(...)`, `carrier = None`)
-    /// advertising the given external carrier base URL(s) in `Directory.carriers`.
-    pub async fn start_membership_only(advertise_carriers: Vec<String>) -> Self {
+    /// advertising the optional external carrier base URL in `Directory.carriers`.
+    pub async fn start_membership_only(advertise_carrier: Option<String>) -> Self {
         Self::builder()
             .carrier(None)
-            .advertise_carriers(advertise_carriers)
+            .advertise_carrier(advertise_carrier)
             .start()
             .await
             .expect("starting membership-only TestBackend")
@@ -706,22 +707,15 @@ mod tests {
             .unwrap();
         assert_eq!(wk.status().as_u16(), 404);
 
-        // Split-host membership backend advertises both external carriers.
-        let hub = TestBackend::start_membership_only(vec![
-            carrier1.carrier_url().to_owned(),
-            carrier2.carrier_url().to_owned(),
-        ])
-        .await;
+        // Split-host membership backend advertises an external carrier.
+        let hub = TestBackend::start_membership_only(Some(carrier1.carrier_url().to_owned())).await;
 
         let hub_health = hub.health().await.unwrap();
         assert_eq!(hub_health["roles"]["membership"], true);
         assert_eq!(hub_health["roles"]["carrier"], false);
         assert_eq!(
             hub.directory().unwrap().carriers,
-            vec![
-                carrier1.carrier_url().to_owned(),
-                carrier2.carrier_url().to_owned(),
-            ]
+            vec![carrier1.carrier_url().to_owned()]
         );
 
         // Single HTTP client trusting all three backends works across all hosts.
