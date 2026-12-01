@@ -4362,45 +4362,64 @@ async fn r4_astra_r4_3_explicit_cursor_compared_with_first_request_token() {
     let mgr = &alice.inner.carrier;
     let epoch_gen = mgr.store_epoch_gen(&url);
     let tok_old = epoch_gen.token().unwrap();
-    // Hold `ResetInFlight` when `pull_tag_from` starts so it MUST wait for the replacement generation token
-    // (`tok_new != tok_old`) before dispatching the first `carrier.pull`!
-    let reset_guard = epoch_gen.begin_reset();
     let rec = Arc::new(RecordingPullCarrier { seen_cursors: std::sync::Mutex::new(Vec::new()) });
     let rec_dyn: Arc<dyn EnvelopeCarrier> = rec.clone();
     let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&0].clone();
     let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: 0, outer_aead_key: ec.keys.outer_aead_key }];
 
-    let pull_task = {
-        let mgr = mgr.clone();
-        let inner = alice.inner.clone();
-        let url = url.clone();
-        tokio::spawn(async move {
-            let mut cursors = WatchCursors::default();
-            mgr.pull_tag_from(
-                &inner,
-                &url,
-                &rec_dyn,
-                ec.keys.tag,
-                &roles,
-                &mut cursors,
-                Some(Duration::from_secs(5)),
-                Some((10_000, Some(tok_old))),
-            )
-            .await
-            .unwrap()
-        })
-    };
-
-    // Release the wipe reset after `pull_tag_from` has entered its sampling loop: its first sampled token is
-    // strictly `tok_new != tok_old`, so it MUST clamp `10_000 -> 0` before dispatching `carrier.pull`!
-    sleep(Duration::from_millis(30)).await;
-    drop(reset_guard);
-    let res = timeout(Duration::from_secs(5), pull_task).await.unwrap().unwrap();
+    // 1. Fire the wipe *after* `pull_tag_from_with_hook` enters (while `tok_old` was STILL valid at function entry!)
+    //    and right *before* the first `epoch_gen.token()` sample: any pre-loop `epoch_gen.still(&tok_old)` check
+    //    would have seen `true` and kept cursor `10_000`, whereas comparing `*cur_tok != Some(token)` against the
+    //    first sampled request token clamps `10_000 -> 0`!
+    let mut wiped_once = false;
+    let mut cursors = WatchCursors::default();
+    let res = mgr
+        .pull_tag_from_with_hook(
+            &alice.inner,
+            &url,
+            &rec_dyn,
+            ec.keys.tag,
+            &roles,
+            &mut cursors,
+            Some(Duration::from_secs(5)),
+            Some((10_000, Some(tok_old))),
+            || {
+                if !wiped_once {
+                    wiped_once = true;
+                    assert!(epoch_gen.still(&tok_old), "tok_old must still be valid at entry before wipe fires");
+                    drop(epoch_gen.begin_reset());
+                }
+            },
+        )
+        .await
+        .unwrap();
     assert!(res.token.is_some());
     assert_eq!(
         *rec.seen_cursors.lock().unwrap(),
         vec![0u64],
-        "Astra R4-3: replacement store MUST be queried at cursor 0, NEVER stale pre-wipe cursor 10_000"
+        "Astra R4-3: wipe between entry and first request token sample MUST clamp 10_000 -> 0"
+    );
+
+    // 2. Also verify a `None` explicit-cursor token (`Some((10_000, None))`) clamps to `0` even when no wipe is active.
+    rec.seen_cursors.lock().unwrap().clear();
+    let res2 = mgr
+        .pull_tag_from(
+            &alice.inner,
+            &url,
+            &rec_dyn,
+            ec.keys.tag,
+            &roles,
+            &mut cursors,
+            Some(Duration::from_secs(5)),
+            Some((10_000, None)),
+        )
+        .await
+        .unwrap();
+    assert!(res2.token.is_some());
+    assert_eq!(
+        *rec.seen_cursors.lock().unwrap(),
+        vec![0u64],
+        "Astra R4-3: explicit cursor without token must clamp to 0"
     );
 
     alice.shutdown().await.unwrap();

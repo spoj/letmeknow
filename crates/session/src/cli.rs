@@ -813,22 +813,23 @@ pub fn private_file(path: &Path, contents: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&new);
         return Err(err.into());
     }
-    sync_parent_dir(path);
+    sync_parent_dir(path)?;
     Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        std::fs::File::open(dir)?.sync_all()?;
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_path: &Path) {}
+pub(crate) fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1199,5 +1200,31 @@ mod tests {
         let pol = serve.carrier_policy();
         assert_eq!(pol.max_source_bytes, Some(256 << 20));
         assert_eq!(pol.resolved_max_source_bytes(), Some(256 << 20));
+    }
+
+    /// Round 5 Astra Med #8: On Unix, `private_file` must propagate `sync_parent_dir` open/fsync errors rather than
+    /// discarding them, so `keep_leave` only succeeds (allowing `ack_notification`) when the rename is durably synced.
+    #[cfg(unix)]
+    #[test]
+    fn r5_astra_m8_private_file_propagates_parent_dir_sync_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("wx_only");
+        std::fs::create_dir(&sub).unwrap();
+        // Write+execute without read (`0o300`): `create_new` + `rename` succeed, while `File::open(parent)` fails
+        // with `PermissionDenied` for non-root users.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let parent_open_fails = std::fs::File::open(&sub).is_err();
+        let target = sub.join("leave.json");
+        let res = super::private_file(&target, b"{\"sig\":\"ok\"}");
+        // Restore `0o700` before asserting so tempdir cleanup always succeeds.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if parent_open_fails {
+            assert!(
+                res.is_err(),
+                "Astra R5 Med #8: private_file must propagate parent-dir open/sync_all errors on Unix"
+            );
+        }
     }
 }

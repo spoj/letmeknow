@@ -523,7 +523,7 @@ impl Session {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
-        sync_parent_dir(&path);
+        sync_parent_dir(&path)?;
         Ok(())
     }
 

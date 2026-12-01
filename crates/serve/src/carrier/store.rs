@@ -1342,8 +1342,9 @@ impl MailboxStore {
     /// exceeded, expires TTL-expired rows only; if still over budget after expiring all TTL-expired
     /// rows, returns `Err(PutError::StorageFull { trigger_maintain, scope })` (`507`) while leaving
     /// every unexpired row intact. `allow_new_tag` is invoked ONLY when `tag` has no existing
-    /// `tag_meta` row and all capacity checks succeed, so `StorageFull` never consumes new-tag
-    /// quota.
+    /// `tag_meta` row and all pre-insert capacity probes succeed (so quota/cap `StorageFull` never
+    /// consumes new-tag quota; only an unexpected SQLite `DiskFull` during the final insert can
+    /// still occur after it).
     pub fn put_for_sources(
         &self,
         sources: Option<SourceKeys>,

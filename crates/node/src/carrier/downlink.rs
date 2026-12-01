@@ -487,6 +487,33 @@ impl CarrierManager {
         per_page_timeout: Option<Duration>,
         explicit_cursor: Option<(u64, Option<GenToken>)>,
     ) -> Result<PullResult, CarrierError> {
+        self.pull_tag_from_with_hook(
+            inner,
+            url,
+            carrier,
+            tag,
+            roles,
+            cursors,
+            per_page_timeout,
+            explicit_cursor,
+            || {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn pull_tag_from_with_hook<F: FnMut()>(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        carrier: &Arc<dyn EnvelopeCarrier>,
+        tag: [u8; 32],
+        roles: &[TagRole],
+        cursors: &mut WatchCursors,
+        per_page_timeout: Option<Duration>,
+        explicit_cursor: Option<(u64, Option<GenToken>)>,
+        mut before_sample: F,
+    ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
         let mut explicit_cursor = explicit_cursor;
         let mut pass_token: Option<GenToken> = None;
@@ -496,6 +523,7 @@ impl CarrierManager {
             if self.is_shutdown() {
                 return Ok(PullResult { backpressure: false, sweep_started, token: None, overflows });
             }
+            before_sample();
             let Some(token) = epoch_gen.token() else {
                 sleep(Duration::from_millis(10)).await;
                 continue;
