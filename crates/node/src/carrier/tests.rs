@@ -152,7 +152,7 @@ impl EnvelopeCarrier for FaultCarrier {
 }
 
 async fn stop_node_tasks(node: &Node) {
-    node.inner.carrier.shutdown();
+    node.inner.carrier.shutdown_and_wait().await;
     let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
     for task in &tasks {
         task.abort();
@@ -160,6 +160,7 @@ async fn stop_node_tasks(node: &Node) {
     for task in tasks {
         let _ = task.await;
     }
+    node.inner.carrier.shutdown_and_wait().await;
 }
 
 fn fault_factory(map: Arc<Mutex<HashMap<String, FaultCarrier>>>) -> CarrierFactory {
