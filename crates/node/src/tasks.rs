@@ -16,10 +16,10 @@ use tokio::sync::mpsc;
 
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
 use crate::carrier::{
-    CarrierManager, CarrierOp, SlidingWindowLimiter, outbox_meta_all_prefix, parse_outbox_meta_key,
-    send_failed_all_prefix, terminal_outbox_prefix,
+    CarrierManager, CarrierOp, SlidingWindowLimiter, notify_prefix, outbox_meta_all_prefix,
+    parse_outbox_meta_key, terminal_outbox_prefix,
 };
-use crate::sending::{OutboxMeta, PersistedSendFailed, TerminalOutboxMeta};
+use crate::sending::{OutboxMeta, PersistedNotification, TerminalOutboxMeta};
 use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
@@ -108,9 +108,13 @@ pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
         return Ok(true);
     }
     const OUTBOX_GC_MAX_AGE_MS: u64 = (lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000;
+    #[derive(serde::Deserialize)]
+    struct OutboxCreatedAt {
+        created_at: u64,
+    }
     let now_ms = now();
     for (_, value) in provider.list_prefix(outbox_meta_all_prefix())? {
-        if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&value)
+        if let Ok(meta) = serde_json::from_slice::<OutboxCreatedAt>(&value)
             && now_ms.saturating_sub(meta.created_at) < OUTBOX_GC_MAX_AGE_MS
         {
             return Ok(true);
@@ -155,6 +159,7 @@ impl State {
             startup_outbox_workers: Vec::new(),
             pre_startup_outbox: HashSet::new(),
             has_startup_terminal_outbox: false,
+            notifications_replayed: false,
             quiet: false,
             time: started_at,
         };
@@ -184,6 +189,26 @@ impl State {
         }
         state.has_startup_terminal_outbox = !state.provider.list_prefix(terminal_outbox_prefix())?.is_empty();
         Ok(state)
+    }
+
+    /// Replays all durable un-acked group-independent notifications (`node/notify/<event_id_be>`) in ascending
+    /// `event_id` order, deduplicating against `self.events` by `event_id`. Marks `notifications_replayed = true`
+    /// ONLY on a clean scan so transient SQLite errors retry from `polling()` (Astra H10 / M2).
+    pub(crate) fn replay_pending_notifications(&mut self) -> Result<()> {
+        let rows = self.provider.list_prefix(notify_prefix())?;
+        for (_, val) in rows {
+            let Ok(entry) = serde_json::from_slice::<PersistedNotification>(&val) else { continue };
+            let eid = entry.event_id();
+            let already_queued = self.events.iter().any(|ev| match ev {
+                Event::SendFailed { event_id, .. } | Event::Removed { event_id, .. } => *event_id == eid,
+                _ => false,
+            });
+            if !already_queued {
+                self.events.push(entry.into_event());
+            }
+        }
+        self.notifications_replayed = true;
+        Ok(())
     }
 }
 
@@ -268,24 +293,11 @@ impl Inner {
                 }
                 self.work.send(Work::Duties(gid.clone())).ok();
             }
-            // Replay any durable un-acked `SendFailed` entries from before crash/restart (deduplicating against
-            // `Event::SendFailed` already queued in this same step).
-            if let Ok(rows) = st.provider.list_prefix(send_failed_all_prefix()) {
-                for (_, val) in rows {
-                    if let Ok(entry) = serde_json::from_slice::<PersistedSendFailed>(&val)
-                        && !entry.acked
-                        && st.groups.contains_key(&entry.group.0)
-                        && !st.events.iter().any(|ev| {
-                            matches!(ev, Event::SendFailed { group, id, .. } if *group == entry.group && *id == entry.id)
-                        })
-                    {
-                        st.events.push(Event::SendFailed {
-                            group: entry.group,
-                            id: entry.id,
-                            reason: entry.reason,
-                        });
-                    }
-                }
+            // Replay durable group-independent notifications (`Event::Removed` and `Event::SendFailed`) from before
+            // crash/restart; on transient SQLite scan failure, `notifications_replayed` stays `false` so `polling()`
+            // retries until it succeeds (Astra H10 / M2).
+            if let Err(error) = st.replay_pending_notifications() {
+                tracing::warn!("replaying pending notifications: {error:#}");
             }
             if let Err(error) = st.resume_committed_admissions() {
                 tracing::debug!("resuming committed admissions: {error:#}");

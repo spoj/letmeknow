@@ -2530,7 +2530,7 @@ async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_clos
         alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
         timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(Event::SendFailed { group, id, reason }) = events.recv().await
+                if let Some(Event::SendFailed { group, id, reason, .. }) = events.recv().await
                     && group == gid
                     && id == msg_id
                 {
@@ -2890,32 +2890,33 @@ async fn r1_astra_m2_m3_neon_m2_durable_send_failed_and_ordinary_leave_recovery(
             (gid, id)
         };
 
-        // Restart #1: un-acked `SendFailed` MUST replay on startup!
+        // Restart #1: un-acked `SendFailed` MUST replay on startup with the same `event_id`!
         fault.set_put_hook(None);
         {
             let (alice2, mut events2) =
                 Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
-            timeout(Duration::from_secs(5), async {
+            let replayed_eid = timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Some(Event::SendFailed { group, id, .. }) = events2.recv().await
+                    if let Some(Event::SendFailed { event_id, group, id, .. }) = events2.recv().await
                         && group == gid
                         && id == failed_id
                     {
-                        break;
+                        return event_id;
                     }
                 }
             })
             .await
             .expect("Astra M2: un-acked SendFailed must replay after crash/restart");
+            assert!(replayed_eid >= 1, "durable SendFailed must allocate event_id >= 1");
 
             // Now acknowledge it so it won't replay again.
-            alice2.ack_send_failed(&gid.0, &failed_id.0).unwrap();
+            alice2.ack_notification(replayed_eid).unwrap();
             alice2.shutdown().await.unwrap();
         }
 
         // Restart #2: acked `SendFailed` must NOT replay, AND sole-member `leave()` MUST emit `Event::Removed`
-        // whose `not_kept` STILL includes `failed_id`!
-        {
+        // whose `not_kept` STILL includes `failed_id` AND whose durable `Event::Removed` survives crash before ACK!
+        let removed_eid = {
             let (alice3, mut events3) =
                 Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
             sleep(Duration::from_millis(200)).await;
@@ -2923,22 +2924,58 @@ async fn r1_astra_m2_m3_neon_m2_durable_send_failed_and_ordinary_leave_recovery(
                 assert!(!matches!(ev, Event::SendFailed { id, .. } if id == failed_id), "acked SendFailed must not replay");
             }
             assert!(alice3.leave(&gid.0).unwrap().is_none(), "sole-member leave returns None");
-            timeout(Duration::from_secs(5), async {
+            let eid = timeout(Duration::from_secs(5), async {
                 loop {
-                    if let Some(Event::Removed { group, not_kept, .. }) = events3.recv().await
+                    if let Some(Event::Removed { event_id, group, not_kept, .. }) = events3.recv().await
                         && group == gid
                     {
                         assert!(
                             not_kept.contains(&failed_id),
                             "sole-member leave must emit Event::Removed with failed_id in not_kept: {not_kept:?}"
                         );
-                        break;
+                        return event_id;
                     }
                 }
             })
             .await
             .expect("Astra M2: sole-member leave must emit Event::Removed");
+            assert!(eid >= 1, "durable Removed must allocate event_id >= 1");
+            // Shut down WITHOUT acking `Event::Removed` -> must replay across restart even though group is forgotten!
             alice3.shutdown().await.unwrap();
+            eid
+        };
+
+        // Restart #3: un-acked `Event::Removed` MUST replay even after `forget()` purged group state!
+        {
+            let (alice4, mut events4) =
+                Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+            assert!(alice4.groups().is_empty(), "group was already forgotten");
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Event::Removed { event_id, group, not_kept, .. }) = events4.recv().await
+                        && group == gid
+                    {
+                        assert_eq!(event_id, removed_eid);
+                        assert!(not_kept.contains(&failed_id));
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Astra H10: un-acked Event::Removed must replay across restart after forget()");
+            alice4.ack_notification(removed_eid).unwrap();
+            alice4.shutdown().await.unwrap();
+        }
+
+        // Restart #4: acked `Event::Removed` must NOT replay again.
+        {
+            let (alice5, mut events5) =
+                Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+            sleep(Duration::from_millis(200)).await;
+            while let Ok(ev) = events5.try_recv() {
+                assert!(!matches!(ev, Event::Removed { group, .. } if group == gid), "acked Removed must not replay");
+            }
+            alice5.shutdown().await.unwrap();
         }
     }
 

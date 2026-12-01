@@ -491,12 +491,19 @@ fn a_group_the_node_forgot_before_the_session_published_is_let_go_as_it_starts()
         session.shutdown().await;
         drop(session);
 
-        let bob = world.start("bob").await;
+        let mut bob = world.start("bob").await;
+        // Astra H10: the durable `Event::Removed` persisted atomically with `forget()` replays cleanly on restart!
+        let removed = bob.expect("removed").await;
+        assert_eq!(removed["group"], g1);
         assert_eq!(bob.cmd(&["groups"]).await.unwrap()["groups"][0]["group"], g2);
         assert_eq!(crate::sessions(&bob.home).await.unwrap()["sessions"][0]["groups"], json!([g2]));
         assert_eq!(taken(), 0);
         assert!(!path.exists());
-        assert!(bob.log().iter().all(|line| !line.contains(&g1)));
+        assert!(
+            bob.log().iter().all(|line| !line.contains(&g1) || line.contains(r#""type":"removed""#)),
+            "all non-removed lines of forgotten group must be purged, while durable removed survives: {:?}",
+            bob.log()
+        );
     });
 }
 
@@ -527,7 +534,7 @@ fn a_session_out_of_a_group_by_itself_keeps_its_leave() {
         alice.stop().await;
         let (mut session, _events) = world.open_session(world.config("alice", "alice")).await;
         let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![1]), key: lmk_proto::Bytes(vec![2; 32]), joined: 3, sig: lmk_proto::Bytes(vec![4; 64]) };
-        session.event(lmk_node::Event::Removed { group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None });
+        session.event(lmk_node::Event::Removed { event_id: 0, group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None });
         let kept: Vec<lmk_node::Leave> =
             std::fs::read_dir(alice.home.join("leaves")).unwrap().map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()).collect();
         assert_eq!(kept, [leave]);
@@ -3390,6 +3397,4 @@ fn send_failed_event_wakes_and_survives_group_removal() {
         );
     });
 }
-
-
 

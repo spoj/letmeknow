@@ -22,15 +22,15 @@ use serde_json::Value;
 
 use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{
-    CarrierOp, outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix, outbox_wire_key,
-    outbox_wire_prefix, send_failed_key, send_failed_prefix, sig64, terminal_outbox_id,
-    terminal_outbox_key, terminal_outbox_wire_key,
+    CarrierOp, notify_key, notify_seq_key, outbox_meta_epoch_prefix, outbox_meta_key,
+    outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, send_failed_key, send_failed_prefix,
+    sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
 };
 use crate::held::{
     CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
     MAX_AUTHOR_EPOCH_MSGS, Record, control_in_parts, deliver_in_parts, show_in, store_in,
 };
-use crate::{Event, G, Inner, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
+use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
 /// Per-group durable outbox caps (non-control messages), checked BEFORE sealing / consuming an MLS generation.
 pub(crate) const MAX_OUTBOX_ITEMS: usize = 256;
@@ -52,17 +52,70 @@ pub(crate) const TERMINAL_LEAVE_RESERVE_MS: u64 = 5 * 60 * 1000;
 
 static TERMINAL_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Durable non-control `SendFailed` record persisted at `node/send_failed/<gid>/<id>`.
-/// Un-acked entries replay on startup (`tasks.rs::resume`); acked entries remain until `H` expiry or `forget()` so
-/// `Event::Removed { not_kept }` still reports failed messages across restarts.
+/// Group-scoped failed non-control chat record persisted at `node/send_failed/<gid>/<id>` until `H` expiry or
+/// `forget()` so `Event::Removed { not_kept }` still reports failed messages across restarts even after their
+/// durable `node/notify/*` notification has been acknowledged.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedSendFailed {
     pub group: Bytes,
     pub id: Bytes,
     pub reason: String,
     pub at: u64,
-    #[serde(default)]
-    pub acked: bool,
+}
+
+/// Durable group-independent notification persisted at `node/notify/<event_id_be>` inside the SAME SQLite savepoint
+/// as `forget()` (for `Removed`) or `fail_outbox_row()` (for `SendFailed`). Survives `forget()` and crash/restart
+/// until the consumer durably persists it and calls `Node::ack_notification(event_id)` (Astra H10 / M2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PersistedNotification {
+    SendFailed {
+        event_id: u64,
+        group: Bytes,
+        id: Bytes,
+        reason: String,
+    },
+    Removed {
+        event_id: u64,
+        group: Bytes,
+        by: Option<Member>,
+        not_kept: Vec<Bytes>,
+        leave: Option<Leave>,
+        parent: Option<Bytes>,
+    },
+}
+
+impl PersistedNotification {
+    pub(crate) fn event_id(&self) -> u64 {
+        match self {
+            PersistedNotification::SendFailed { event_id, .. }
+            | PersistedNotification::Removed { event_id, .. } => *event_id,
+        }
+    }
+
+    pub(crate) fn into_event(self) -> Event {
+        match self {
+            PersistedNotification::SendFailed { event_id, group, id, reason } => {
+                Event::SendFailed { event_id, group, id, reason }
+            }
+            PersistedNotification::Removed { event_id, group, by, not_kept, leave, parent } => {
+                Event::Removed { event_id, group, by, not_kept, leave, parent }
+            }
+        }
+    }
+}
+
+/// Allocates the next monotonic `event_id` (`>= 1`) and writes `node/notify/<event_id_be>` inside the caller's
+/// active SQLite savepoint so notification persistence is strictly atomic with `forget()` or `fail_outbox_row()`.
+pub(crate) fn persist_notification_in(
+    provider: &SqliteProvider,
+    make: impl FnOnce(u64) -> PersistedNotification,
+) -> Result<u64> {
+    let next = get::<u64>(provider, notify_seq_key())?.unwrap_or(0).saturating_add(1).max(1);
+    put(provider, notify_seq_key(), &next)?;
+    let notification = make(next);
+    put(provider, &notify_key(next), &notification)?;
+    Ok(next)
 }
 
 /// Lightweight metadata persisted at `node/outbox_meta/<gid>/<epoch_be>/<seq_be>` (NO `write_sk` stored).
@@ -209,7 +262,7 @@ impl State {
         let sp_res = {
             let State { provider, groups, .. } = self;
             let sp = provider.begin_savepoint()?;
-            let body = (|| -> Result<Option<(OutboxMeta, bool)>> {
+            let body = (|| -> Result<Option<(OutboxMeta, bool, Option<u64>)>> {
                 let Some(meta) = get::<OutboxMeta>(provider, &meta_k)? else {
                     return Ok(None);
                 };
@@ -225,6 +278,7 @@ impl State {
                 }
 
                 let mut wake_duties = false;
+                let mut event_id = None;
                 if meta.is_control {
                     if meta.what == "leave"
                         && let Some(g) = groups.get_mut(gid)
@@ -245,16 +299,22 @@ impl State {
                         id: meta.id.clone(),
                         reason: reason.to_owned(),
                         at: now_ms,
-                        acked: false,
                     };
                     put(provider, &send_failed_key(gid, &meta.id.0), &persisted)?;
+                    let eid = persist_notification_in(provider, |event_id| PersistedNotification::SendFailed {
+                        event_id,
+                        group: Bytes(gid.to_vec()),
+                        id: meta.id.clone(),
+                        reason: reason.to_owned(),
+                    })?;
+                    event_id = Some(eid);
                 }
-                Ok(Some((meta, wake_duties)))
+                Ok(Some((meta, wake_duties, event_id)))
             })();
             resolve_savepoint(sp, "failing outbox row", body)
         };
 
-        let Some((meta, wake_duties)) = (match sp_res {
+        let Some((meta, wake_duties, event_id)) = (match sp_res {
             Ok(v) => v,
             Err(err) => {
                 if let Some(leaves) = saved_leaves
@@ -274,6 +334,7 @@ impl State {
             return Ok((None, wake_duties));
         }
         self.events.push(Event::SendFailed {
+            event_id: event_id.expect("non-control SendFailed allocates event_id"),
             group: Bytes(gid.to_vec()),
             id: meta.id.clone(),
             reason: reason.to_owned(),

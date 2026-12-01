@@ -625,25 +625,44 @@ mod tests {
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
 
+        let now_ms = lmk_node::now();
         let dir = sessions.join("ordinary-outbox");
         std::fs::create_dir_all(&dir).unwrap();
         let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
         lmk_node::create(&provider).unwrap();
         provider.put(b"node/groups", b"[]").unwrap();
-        provider.put(b"node/outbox_meta/gid/00000000/00000001", b"{}").unwrap();
+        let fresh_meta = serde_json::json!({ "created_at": now_ms }).to_string();
+        provider.put(b"node/outbox_meta/gid/00000000/00000001", fresh_meta.as_bytes()).unwrap();
         assert!(
             lmk_node::has_pending_outbox(&provider).unwrap(),
-            "has_pending_outbox must return true for pending ordinary outbox_meta"
+            "has_pending_outbox must return true for fresh pending ordinary outbox_meta"
         );
         drop(provider);
         std::fs::write(dir.join("groups.json"), "[]").unwrap();
 
+        // Opus L-N5: An abandoned ordinary outbox row older than SF_TTL + 1d (8 days) must NOT block GC forever!
+        let stale_dir = sessions.join("stale-outbox");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale_provider = SqliteProvider::open(&stale_dir.join("session.db")).unwrap();
+        lmk_node::create(&stale_provider).unwrap();
+        stale_provider.put(b"node/groups", b"[]").unwrap();
+        let stale_ts = now_ms.saturating_sub(9 * 24 * 3600 * 1000);
+        let stale_meta = serde_json::json!({ "created_at": stale_ts }).to_string();
+        stale_provider.put(b"node/outbox_meta/gid/00000000/00000001", stale_meta.as_bytes()).unwrap();
+        assert!(
+            !lmk_node::has_pending_outbox(&stale_provider).unwrap(),
+            "Opus L-N5: has_pending_outbox must ignore ordinary outbox rows older than 8 days"
+        );
+        drop(stale_provider);
+        std::fs::write(stale_dir.join("groups.json"), "[]").unwrap();
+
         let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(dir.exists(), "pending ordinary outbox_meta must prevent GC deletion");
+        assert!(dir.exists(), "fresh pending ordinary outbox_meta must prevent GC deletion");
+        assert!(!stale_dir.exists(), "Opus L-N5: stale (>8d) abandoned outbox_meta must be deleted by GC");
 
         let lock = std::sync::Arc::new(SessionLock::try_acquire(&dir).unwrap());
         crate::remove_empty_session(&dir, lock).unwrap();
-        assert!(dir.exists(), "remove_empty_session must preserve pending ordinary outbox_meta");
+        assert!(dir.exists(), "remove_empty_session must preserve fresh pending ordinary outbox_meta");
     }
 }

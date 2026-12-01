@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS taken (id BLOB PRIMARY KEY, gid BLOB NOT NULL, at INT
 CREATE TABLE IF NOT EXISTS held (seq INTEGER PRIMARY KEY, line TEXT NOT NULL);
 -- Groups the session left or was removed from whose local cleanup has not finished yet.
 CREATE TABLE IF NOT EXISTS pending_forget (gid BLOB PRIMARY KEY);
+-- Durable node notification IDs already persisted to log.jsonl (+ held when detached) so crash-replay never duplicates them.
+CREATE TABLE IF NOT EXISTS acked_notify (event_id INTEGER PRIMARY KEY);
 ";
 
 pub fn open(path: &Path) -> Result<Connection> {

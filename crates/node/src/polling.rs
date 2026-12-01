@@ -70,6 +70,9 @@ impl State {
         for sk in self.invite_sks.values() {
             bump(now.saturating_add(sk.expires.saturating_sub(now_corrected)));
         }
+        if !self.notifications_replayed {
+            bump(now + 1_000);
+        }
         next
     }
 }
@@ -100,6 +103,11 @@ impl Inner {
 
     fn poll(&self, st: &mut State) -> Result<()> {
         let now_ms = st.tick();
+        if !st.notifications_replayed
+            && let Err(error) = st.replay_pending_notifications()
+        {
+            tracing::warn!("replaying pending notifications: {error:#}");
+        }
         if let Err(error) = st.sweep_expired_joins() {
             tracing::warn!("sweeping expired joins: {error:#}");
         }

@@ -142,6 +142,9 @@ pub struct Serve {
     /// Logical storage cap for carrier.db in MiB [default: 16384, or 512 with --sf-ram-only]
     #[arg(long, value_name = "MiB")]
     pub sf_disk: Option<u64>,
+    /// Per-source live storage cap for carrier.db in MiB (`0` disables per-source cap for reverse proxies) [default: sf_disk / 16]
+    #[arg(long, value_name = "MiB")]
+    pub sf_source_mib: Option<u64>,
     /// Soft OS partition free-space floor for the carrier in MiB [default: max(1024, fs_total/10)]
     #[arg(long, value_name = "MiB")]
     pub sf_min_free: Option<u64>,
@@ -206,6 +209,7 @@ impl Serve {
         if let Some(mib) = self.sf_disk {
             policy.disk = mib.saturating_mul(1 << 20);
         }
+        policy.max_source_bytes = self.sf_source_mib.map(|mib| mib.saturating_mul(1 << 20));
         policy.min_free = self.sf_min_free.map(|mib| mib.saturating_mul(1 << 20));
         policy.ttl = Duration::from_secs(self.sf_ttl_hours.saturating_mul(3600));
         policy.ram_only = self.sf_ram_only;
@@ -1160,5 +1164,40 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["attachment.bin"]);
+    }
+
+    #[test]
+    fn serve_sf_source_mib_flag_wires_to_carrier_policy() {
+        use clap::Parser;
+
+        // 1. Omitted -> None -> default `disk / 16` (`16 GiB / 16 = 1 GiB`).
+        let cli = super::Cli::try_parse_from(["letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st"]).unwrap();
+        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
+        assert_eq!(serve.sf_source_mib, None);
+        let pol = serve.carrier_policy();
+        assert_eq!(pol.max_source_bytes, None);
+        assert_eq!(pol.resolved_max_source_bytes(), Some(pol.disk / 16));
+
+        // 2. Explicit `0` -> `Some(0)` -> disabled (`resolved_max_source_bytes() == None`).
+        let cli = super::Cli::try_parse_from([
+            "letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st", "--sf-source-mib", "0",
+        ])
+        .unwrap();
+        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
+        assert_eq!(serve.sf_source_mib, Some(0));
+        let pol = serve.carrier_policy();
+        assert_eq!(pol.max_source_bytes, Some(0));
+        assert_eq!(pol.resolved_max_source_bytes(), None);
+
+        // 3. Explicit positive MiB (`256`) -> `Some(256 MiB)`.
+        let cli = super::Cli::try_parse_from([
+            "letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st", "--sf-source-mib", "256",
+        ])
+        .unwrap();
+        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
+        assert_eq!(serve.sf_source_mib, Some(256));
+        let pol = serve.carrier_policy();
+        assert_eq!(pol.max_source_bytes, Some(256 << 20));
+        assert_eq!(pol.resolved_max_source_bytes(), Some(256 << 20));
     }
 }

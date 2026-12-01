@@ -18,7 +18,9 @@ use crate::carrier::{
 };
 use crate::held::unopened_prefix;
 use crate::logs::Log;
-use crate::sending::{send_terminal_in, transfer_to_terminal_outbox_in};
+use crate::sending::{
+    PersistedNotification, persist_notification_in, send_terminal_in, transfer_to_terminal_outbox_in,
+};
 use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
@@ -356,6 +358,13 @@ fn forget_db_in(
     Ok(())
 }
 
+struct RemovedNotificationData {
+    by: Option<Member>,
+    not_kept: Vec<Bytes>,
+    leave: Option<Leave>,
+    parent: Option<Bytes>,
+}
+
 impl Inner {
     fn finish_forget_mem(&self, st: &mut State, gid: &[u8], plan: ForgetPlan) {
         for log_id in &plan.logs {
@@ -378,10 +387,20 @@ impl Inner {
     }
 
     /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, outbox, send_failed, carrier,
-    /// admitting, invite_sk, and matching joining keys are purged via prefix deletes, `scrub` is set, and
-    /// `CarrierManager` aborts/zeroizes all non-terminal tasks for `gid`. On any SQLite error, rolls back the
-    /// savepoint and preserves in-memory state.
+    /// admitting, invite_sk, and matching joining keys are purged via prefix deletes (while preserving group-independent
+    /// `node/notify/*` notifications), `scrub` is set, and `CarrierManager` aborts/zeroizes all non-terminal tasks for
+    /// `gid`. On any SQLite error, rolls back the savepoint and preserves in-memory state.
+    #[cfg(test)]
     pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        self.forget_with_removed(st, gid, None).map(drop)
+    }
+
+    fn forget_with_removed(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        removed: Option<&RemovedNotificationData>,
+    ) -> Result<Option<u64>> {
         ensure!(st.groups.contains_key(gid), "this session is not in that group");
         let plan = prepare_forget(st, gid);
         let sp = st.provider.begin_savepoint()?;
@@ -390,26 +409,42 @@ impl Inner {
             .remove(gid)
             .context("this session is not in that group")?
             .take_mls();
-        let db_res = forget_db_in(&st.provider, &st.logs, gid, mls, &plan);
-        if let Err(err) = resolve_savepoint(sp, "forgetting a group", db_res) {
-            reload_or_abort(
-                "reloading group state after forget rollback",
-                (|| -> Result<()> {
-                    let reloaded = Group::load(&st.provider, gid)?;
-                    st.groups.insert(gid.to_vec(), reattach(reloaded));
-                    Ok(())
-                })(),
-            );
-            return Err(err);
-        }
+        let db_res = (|| -> Result<Option<u64>> {
+            forget_db_in(&st.provider, &st.logs, gid, mls, &plan)?;
+            if let Some(rm) = removed {
+                let eid = persist_notification_in(&st.provider, |event_id| PersistedNotification::Removed {
+                    event_id,
+                    group: Bytes(gid.to_vec()),
+                    by: rm.by.clone(),
+                    not_kept: rm.not_kept.clone(),
+                    leave: rm.leave.clone(),
+                    parent: rm.parent.clone(),
+                })?;
+                return Ok(Some(eid));
+            }
+            Ok(None)
+        })();
+        let event_id = match resolve_savepoint(sp, "forgetting a group", db_res) {
+            Ok(eid) => eid,
+            Err(err) => {
+                reload_or_abort(
+                    "reloading group state after forget rollback",
+                    (|| -> Result<()> {
+                        let reloaded = Group::load(&st.provider, gid)?;
+                        st.groups.insert(gid.to_vec(), reattach(reloaded));
+                        Ok(())
+                    })(),
+                );
+                return Err(err);
+            }
+        };
         self.finish_forget_mem(st, gid, plan);
         st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
-        Ok(())
+        Ok(event_id)
     }
 
-    /// Forgets a removed group and reports removal once that step is durable, with this session's non-control chat
-    /// messages still unconfirmed in the durable outbox or failed (`node/send_failed/<gid>/*`): `not_kept`, by id;
-    /// and, where it leaves by itself as its log was let go, its leave.
+    /// Forgets a removed group and persists `PersistedNotification::Removed` atomically inside the SAME savepoint so
+    /// removal (with `not_kept` and `leave`) survives a crash before session logging (Astra H10).
     pub(crate) fn gone_checked(&self, st: &mut State, gid: &[u8], by: Option<Member>) -> Result<()> {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         let parent = g.mls.settings().subgroup.map(|s| s.parent);
@@ -427,8 +462,18 @@ impl Inner {
             .filter(|(_, other)| other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid))
             .map(|(child, _)| child.clone())
             .collect();
-        self.forget(st, gid)?;
-        st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by, not_kept, leave, parent });
+        let rm = RemovedNotificationData { by, not_kept, leave, parent };
+        let event_id = self
+            .forget_with_removed(st, gid, Some(&rm))?
+            .expect("Removed notification allocates event_id");
+        st.events.push(Event::Removed {
+            event_id,
+            group: Bytes(gid.to_vec()),
+            by: rm.by,
+            not_kept: rm.not_kept,
+            leave: rm.leave,
+            parent: rm.parent,
+        });
         for child in children {
             self.work.send(Work::Duties(child)).ok();
         }
@@ -485,7 +530,7 @@ impl Inner {
             let State { provider, session, groups, events, logs, .. } = st;
             let sp = provider.begin_savepoint()?;
             let mut reattach_slot: Option<Box<dyn FnOnce(Group) -> G>> = None;
-            let body_res = (|| -> Result<bool> {
+            let body_res = (|| -> Result<(bool, u64)> {
                 let mut wrote_terminal = false;
                 if let Some(payload) = &leave_payload {
                     let prepared = match send_terminal_in(provider, session, groups, events, now_ms, gid, payload) {
@@ -508,16 +553,24 @@ impl Inner {
                     .take_mls();
                 reattach_slot = Some(Box::new(reattach));
                 forget_db_in(provider, logs, gid, mls, &plan)?;
-                Ok(wrote_terminal)
+                let event_id = persist_notification_in(provider, |event_id| PersistedNotification::Removed {
+                    event_id,
+                    group: Bytes(gid.to_vec()),
+                    by: None,
+                    not_kept: not_kept.clone(),
+                    leave: leave_artifact.clone(),
+                    parent: parent.clone(),
+                })?;
+                Ok((wrote_terminal, event_id))
             })();
             match resolve_savepoint(sp, "terminal subgroup exit", body_res) {
-                Ok(wrote_terminal) => Ok(wrote_terminal),
+                Ok(out) => Ok(out),
                 Err(err) => Err((err, reattach_slot)),
             }
         };
 
-        let wrote_terminal = match sp_res {
-            Ok(wrote_terminal) => wrote_terminal,
+        let (wrote_terminal, event_id) = match sp_res {
+            Ok(out) => out,
             Err((err, reattach_slot)) => {
                 st.events.truncate(saved_events_len);
                 st.carrier_out.truncate(saved_carrier_out_len);
@@ -552,7 +605,14 @@ impl Inner {
         if wrote_terminal {
             st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
         }
-        st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by: None, not_kept, leave: leave_artifact, parent });
+        st.events.push(Event::Removed {
+            event_id,
+            group: Bytes(gid.to_vec()),
+            by: None,
+            not_kept,
+            leave: leave_artifact,
+            parent,
+        });
         for child in children {
             self.work.send(Work::Duties(child)).ok();
         }

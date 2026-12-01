@@ -427,7 +427,7 @@ async fn v028_03_stale_outbox_past_past_epochs_fails_closed_live_and_on_startup(
     // Alice MUST emit `Event::SendFailed` for `live_stale_id` and clear `only_here`.
     tokio::time::timeout(WAIT, async {
         loop {
-            if let Some(Event::SendFailed { group, id, reason }) = alice_events.recv().await
+            if let Some(Event::SendFailed { group, id, reason, .. }) = alice_events.recv().await
                 && group == gid
                 && id == live_stale_id
             {
@@ -479,7 +479,7 @@ async fn v028_03_stale_outbox_past_past_epochs_fails_closed_live_and_on_startup(
     let (alice, mut alice_events) = world.open(&alice_db, 1).await;
     tokio::time::timeout(WAIT, async {
         loop {
-            if let Some(Event::SendFailed { group, id, reason }) = alice_events.recv().await
+            if let Some(Event::SendFailed { group, id, reason, .. }) = alice_events.recv().await
                 && group == gid
                 && id == startup_stale_id
             {

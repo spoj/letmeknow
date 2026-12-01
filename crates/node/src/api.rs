@@ -381,17 +381,18 @@ impl Node {
         Ok(())
     }
 
-    /// Marks a durable `SendFailed` notification as acknowledged by the consumer so it is not replayed on restart,
-    /// while keeping the record until `H` expiry or group removal so `Event::Removed { not_kept }` still reports it.
-    pub fn ack_send_failed(&self, gid: &[u8], id: &[u8]) -> Result<()> {
+    /// Deletes a durable group-independent notification (`Event::SendFailed` or `Event::Removed`) once the consumer
+    /// has durably persisted it (e.g. synced to `log.jsonl` and `held`), so it is not replayed on restart.
+    pub fn ack_notification(&self, event_id: u64) -> Result<()> {
+        if event_id == 0 {
+            return Ok(());
+        }
         let mut st = self.inner.lock();
         st.quiet = true;
-        let key = crate::carrier::send_failed_key(gid, id);
-        if let Some(mut entry) = crate::get::<crate::sending::PersistedSendFailed>(&st.provider, &key)?
-            && !entry.acked
-        {
-            entry.acked = true;
-            crate::put(&st.provider, &key, &entry)?;
+        let key = crate::carrier::notify_key(event_id);
+        if st.provider.get(&key)?.is_some() {
+            st.provider.delete(&key)?;
+            st.scrub = true;
         }
         Ok(())
     }

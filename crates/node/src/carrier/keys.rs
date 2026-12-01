@@ -167,16 +167,24 @@ pub(crate) fn terminal_outbox_wire_key(id: &[u8]) -> Vec<u8> {
     [b"node/terminal_outbox_wire/".as_slice(), id].concat()
 }
 
-pub(crate) fn send_failed_all_prefix() -> &'static [u8] {
-    b"node/send_failed/"
-}
-
 pub(crate) fn send_failed_prefix(gid: &[u8]) -> Vec<u8> {
-    [send_failed_all_prefix(), gid, b"/"].concat()
+    [b"node/send_failed/".as_slice(), gid, b"/"].concat()
 }
 
 pub(crate) fn send_failed_key(gid: &[u8], id: &[u8]) -> Vec<u8> {
     [send_failed_prefix(gid).as_slice(), id].concat()
+}
+
+pub(crate) fn notify_seq_key() -> &'static [u8] {
+    b"node/notify_seq"
+}
+
+pub(crate) fn notify_prefix() -> &'static [u8] {
+    b"node/notify/"
+}
+
+pub(crate) fn notify_key(event_id: u64) -> Vec<u8> {
+    [notify_prefix(), &event_id.to_be_bytes()].concat()
 }
 
 pub(crate) fn terminal_outbox_id(batch: u64, index: u32) -> [u8; 12] {

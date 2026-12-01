@@ -190,6 +190,8 @@ pub enum Event {
     /// the same step): `not_kept`, by id. Away past its log's retention, it signed its `leave`, by which its machine's
     /// other sessions in the group remove it.
     Removed {
+        /// Stable monotonic durable notification ID (`>= 1` when persisted in `node/notify/*`; `0` for synthetic test events).
+        event_id: u64,
         group: Bytes,
         by: Option<Member>,
         not_kept: Vec<Bytes>,
@@ -203,6 +205,8 @@ pub enum Event {
     /// An outbound held message could not be confirmed on the carrier before its epoch closed, or was rejected
     /// permanently by the carrier.
     SendFailed {
+        /// Stable monotonic durable notification ID (`>= 1` when persisted in `node/notify/*`; `0` for synthetic test events).
+        event_id: u64,
         group: Bytes,
         id: Bytes,
         reason: String,
@@ -494,6 +498,8 @@ pub(crate) struct State {
     pub(crate) pre_startup_outbox: HashSet<(Vec<u8>, u64, u64)>,
     /// Whether `State::open()` discovered any persisted `node/terminal_outbox/*` rows.
     pub(crate) has_startup_terminal_outbox: bool,
+    /// Whether startup replay of durable `node/notify/*` rows succeeded (retried by `polling()` on scan error).
+    pub(crate) notifications_replayed: bool,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
     /// The latest time a step saw, in milliseconds.

@@ -110,8 +110,12 @@ pub struct Session {
     /// `leaves` in the home this session's directory is in.
     leaves: PathBuf,
     config: Config,
-    /// What waits to be logged, and whether it also prints.
-    out: Vec<(Value, bool)>,
+    /// What waits to be logged, whether it also prints, and optional durable node `event_id` to ACK after durable write.
+    out: Vec<(Value, bool, Option<u64>)>,
+    /// Durable node `event_id`s already recorded in SQLite `acked_notify` (preventing duplicate `log.jsonl`/`held` on replay).
+    acked_event_ids: HashSet<u64>,
+    /// Durable node `event_id`s already present in `log.jsonl` (deduplicating crash between `log.jsonl` write and `acked_notify`).
+    logged_event_ids: HashSet<u64>,
     /// The reader attached to this detached session, while one is.
     reader: Option<ReaderSlot>,
     /// Signals attached readers that the session is shutting down.
@@ -125,6 +129,26 @@ pub struct Session {
 
 fn b64(bytes: &[u8]) -> String {
     serde_json::to_value(Bytes(bytes.to_vec())).expect("JSON").as_str().expect("a string").to_owned()
+}
+
+/// Scans `log.jsonl` for durable `event_id`s already appended to disk on `removed` / `send_failed` lines so a crash
+/// between `log.jsonl` append and `acked_notify` / `ack_notification` never produces duplicate log entries on replay.
+fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    let Ok(file) = std::fs::File::open(path) else {
+        return ids;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line)
+            && matches!(v["type"].as_str(), Some("removed" | "send_failed"))
+            && let Some(eid) = v["event_id"].as_u64()
+            && eid > 0
+        {
+            ids.insert(eid);
+        }
+    }
+    ids
 }
 
 /// Snapshot of per-group retention cutoffs and an optional removed group for one [`Session::prune`]
@@ -165,6 +189,12 @@ impl RetentionPolicy {
 impl Session {
     pub async fn open(config: Config, db: Connection, node: Node, held: Arc<SessionLock>, membership: Service) -> Result<Self> {
         let held_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM held", [], |row| row.get(0))?;
+        let acked_event_ids: HashSet<u64> = db
+            .prepare("SELECT event_id FROM acked_notify")?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .filter_map(|r| r.ok().and_then(|v| u64::try_from(v).ok()))
+            .collect();
+        let logged_event_ids = scan_logged_event_ids(&config.dir.join("log.jsonl"));
         let (closed, _) = watch::channel(false);
         let mut session = Self {
             db,
@@ -178,6 +208,8 @@ impl Session {
             forget_at: Instant::now() + FORGET,
             config,
             out: Vec::new(),
+            acked_event_ids,
+            logged_event_ids,
             reader: None,
             closed,
             held_seq,
@@ -325,26 +357,29 @@ impl Session {
         let at = short::iso(lmk_proto::clock::now());
         let items: Vec<Value> = out
             .iter()
-            .map(|(item, _)| {
+            .map(|(item, _, event_id)| {
                 let mut item = item.clone();
                 item["at"] = json!(at);
+                if let Some(eid) = event_id {
+                    item["event_id"] = json!(eid);
+                }
                 short::compact(&mut item);
                 item
             })
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
-        let mut lines: Vec<String> = out.iter().zip(items).filter(|((_, wake), _)| *wake).map(|(_, mut item)| {
+        let mut lines: Vec<String> = out.iter().zip(items).filter(|((_, wake, _), _)| *wake).map(|(_, mut item)| {
             short::cut(&mut item);
             short::line(&item)
         }).collect();
-        // A line is held before its message is marked shown: a session that stops in between shows the message again as
-        // it starts, where one that marked it first would hold nothing of it for a reader.
+        // A line is held before its message is marked shown or durable notification ACKed: a session that stops in
+        // between recovers cleanly without losing detached reader delivery.
         if self.config.detached {
             for line in lines.drain(..) {
                 self.hand(line).context("holding a line for a reader")?;
             }
         }
-        for (item, _) in &out {
+        for (item, _, event_id) in &out {
             if item["type"] == "message" {
                 let shown = || -> Result<()> {
                     let gid: Bytes = serde_json::from_value(item["group"].clone())?;
@@ -353,14 +388,16 @@ impl Session {
                 if let Err(error) = shown() {
                     self.warn(format!("marking a message shown: {error:#}"));
                 }
-            } else if item["type"] == "send_failed" {
-                let acked = || -> Result<()> {
-                    let gid: Bytes = serde_json::from_value(item["group"].clone())?;
-                    let id = message_id(item["id"].as_str().context("a send_failed has an id")?)?;
-                    self.node.ack_send_failed(&gid.0, &id)
+            }
+            if let Some(eid) = *event_id {
+                let mut acked = || -> Result<()> {
+                    self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
+                    self.acked_event_ids.insert(eid);
+                    self.logged_event_ids.insert(eid);
+                    self.node.ack_notification(eid)
                 };
                 if let Err(error) = acked() {
-                    self.warn(format!("acknowledging send_failed: {error:#}"));
+                    self.warn(format!("acknowledging notification: {error:#}"));
                 }
             }
         }
@@ -791,21 +828,31 @@ impl Session {
             return;
         }
         if let Err(error) = self.on(event) {
-            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true));
+            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
         }
     }
 
     fn on(&mut self, event: Event) -> Result<()> {
         let node = self.node.clone();
         let me = node.key();
+        let mut durable_event_id: Option<u64> = None;
         let mut item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
-            Event::Removed { group, by, not_kept, leave, parent } => {
+            Event::Removed { event_id, group, by, not_kept, leave, parent } => {
+                if event_id > 0 && self.acked_event_ids.contains(&event_id) {
+                    if let Err(error) = self.node.ack_notification(event_id) {
+                        self.warn(format!("acknowledging notification: {error:#}"));
+                    }
+                    return Ok(());
+                }
                 if let Some(leave) = leave
                     && let Err(error) = crate::keep_leave(&self.leaves, &leave)
                 {
                     self.warn(format!("keeping this session's leave: {error:#}"));
+                }
+                if event_id > 0 {
+                    durable_event_id = Some(event_id);
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
                 let mut item = json!({ "type": "removed", "group": group, "by": by.map(|by| describe(&me, &by)), "not_kept": not_kept });
@@ -837,12 +884,23 @@ impl Session {
                     json!({ "type": "lost", "group": lost.group, "member": member, "ids": ids })
                 }
             }
-            Event::SendFailed { group, id, reason } => json!({
-                "type": "send_failed",
-                "group": group,
-                "id": hex::encode(&id.0),
-                "reason": reason,
-            }),
+            Event::SendFailed { event_id, group, id, reason } => {
+                if event_id > 0 && self.acked_event_ids.contains(&event_id) {
+                    if let Err(error) = self.node.ack_notification(event_id) {
+                        self.warn(format!("acknowledging notification: {error:#}"));
+                    }
+                    return Ok(());
+                }
+                if event_id > 0 {
+                    durable_event_id = Some(event_id);
+                }
+                json!({
+                    "type": "send_failed",
+                    "group": group,
+                    "id": hex::encode(&id.0),
+                    "reason": reason,
+                })
+            }
             Event::Warning { group, text } => json!({ "type": "warning", "group": group, "text": text }),
         };
         if item.get("via_group").is_none()
@@ -853,8 +911,40 @@ impl Session {
             item["via_group"] = json!(b64(&sub.parent.0));
         }
         let wake = wakes(&item, |id| self.mine(id));
-        self.out.push((item, wake));
+        // Crash recovery between `log.jsonl` append and `acked_notify`/`ack_notification`: do not duplicate the
+        // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node!
+        if let Some(eid) = durable_event_id
+            && self.logged_event_ids.contains(&eid)
+        {
+            if self.config.detached && wake && !self.held_has_event_id(eid)? {
+                let mut held_item = item;
+                held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                held_item["event_id"] = json!(eid);
+                short::compact(&mut held_item);
+                short::cut(&mut held_item);
+                self.hand(short::line(&held_item)).context("holding a line for a reader")?;
+            }
+            self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
+            self.acked_event_ids.insert(eid);
+            if let Err(error) = self.node.ack_notification(eid) {
+                self.warn(format!("acknowledging notification: {error:#}"));
+            }
+            return Ok(());
+        }
+        self.out.push((item, wake, durable_event_id));
         Ok(())
+    }
+
+    fn held_has_event_id(&self, event_id: u64) -> Result<bool> {
+        let mut stmt = self.db.prepare("SELECT line FROM held")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let line: String = row.get(0)?;
+            if serde_json::from_str::<Value>(&line).ok().and_then(|v| v["event_id"].as_u64()) == Some(event_id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Persists a `pending_forget` record for a departed group before local cleanup or advancing `groups.json`.
@@ -874,7 +964,7 @@ impl Session {
         }
         self.record_pending_forget(gid)?;
         let group = json!(gid);
-        self.out.retain(|(item, _)| {
+        self.out.retain(|(item, _, _)| {
             item["group"] != group || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
         });
         self.complete_forget(gid)
@@ -967,7 +1057,7 @@ impl Session {
         }
         self.db.execute("INSERT OR IGNORE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)", params![id, gid.0, lmk_proto::clock::now(), path])?;
         let wakes = wakes(&item, |id| self.mine(id));
-        self.out.push((item, wakes));
+        self.out.push((item, wakes, None));
         Ok(())
     }
 
@@ -1085,7 +1175,7 @@ impl Session {
     }
 
     fn warn(&mut self, text: String) {
-        self.out.push((json!({ "type": "warning", "text": text }), true));
+        self.out.push((json!({ "type": "warning", "text": text }), true, None));
     }
 
     /// Registers the command-channel accept task so [`Session::shutdown`] aborts it.
@@ -1425,7 +1515,7 @@ pub async fn run(
                             // As it starts, once `delete_stopped` kept the leaves of the sessions it deleted.
                             session.deliver();
                             match warnings {
-                                Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), true))),
+                                Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), true, None))),
                                 Ok(_) => {}
                                 Err(error) => session.warn(format!("{error:#}")),
                             }
