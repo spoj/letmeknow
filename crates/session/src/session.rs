@@ -91,6 +91,10 @@ pub enum Inbound {
 /// print.
 pub struct Answered(Result<Value>, Option<oneshot::Sender<Value>>);
 
+/// Queued session output: JSON line, whether it wakes an attached reader, and optional `(event_id, ack_allowed)`
+/// for durable node notifications (`ack_allowed == false` keeps `node/notify/*` durable when `keep_leave` failed).
+type PendingOut = (Value, bool, Option<(u64, bool)>);
+
 pub struct Session {
     db: Connection,
     node: Node,
@@ -110,9 +114,7 @@ pub struct Session {
     /// `leaves` in the home this session's directory is in.
     leaves: PathBuf,
     config: Config,
-    /// What waits to be logged, whether it also prints, and optional `(event_id, ack_allowed)` for durable node
-    /// notifications (`ack_allowed == false` keeps `node/notify/*` durable when `keep_leave` failed, Astra R4-7).
-    out: Vec<(Value, bool, Option<(u64, bool)>)>,
+    out: Vec<PendingOut>,
     /// Durable node `event_id`s already recorded in SQLite `acked_notify` (preventing duplicate `log.jsonl`/`held` on replay).
     acked_event_ids: HashSet<u64>,
     /// Durable node `event_id`s already present in `log.jsonl` (deduplicating crash between `log.jsonl` write and `acked_notify`).
