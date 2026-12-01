@@ -314,6 +314,11 @@ struct Rec {
     /// Opus R6 L3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed_by: Option<Member>,
+    /// Durable catch-up fence persisted when an `EpochMoved` hint (verified or rate-limited) or ahead-of-local
+    /// `/heads` response marks this group behind, cleared once post-fence head verification succeeds. Survives
+    /// restart so offline `send()` fails closed while Plane 1 remains unavailable (Neon R10 H1 / Astra R10 H1).
+    #[serde(default)]
+    catchup_fenced: bool,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -396,6 +401,7 @@ pub(crate) struct G {
 
 impl G {
     fn new(mls: Group, rec: Rec) -> Self {
+        let catchup_fence_at = rec.catchup_fenced.then(tokio::time::Instant::now);
         G {
             mls,
             rec,
@@ -422,7 +428,7 @@ impl G {
             leave_reject_streak: 0,
             leave_retry_after: 0,
             deliver_retry_needed: false,
-            catchup_fence_at: None,
+            catchup_fence_at,
         }
     }
 

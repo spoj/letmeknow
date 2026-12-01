@@ -247,10 +247,20 @@ impl State {
                 return false;
             }
             let was_initial = g.initial_head_checked;
+            let was_fenced = g.rec.catchup_fenced;
             g.initial_head_checked = true;
             g.at_log_head = true;
             g.initial_heads_retry_step = 0;
             g.catchup_fence_at = None;
+            g.rec.catchup_fenced = false;
+            if was_fenced
+                && let Err(err) = self.save(gid)
+            {
+                tracing::warn!("clearing persisted catchup_fenced for {}: {err:#}", hex(gid));
+                if let Some(g) = self.groups.get_mut(gid) {
+                    g.rec.catchup_fenced = true;
+                }
+            }
             if !was_initial {
                 self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
                 self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
@@ -474,6 +484,10 @@ impl Inner {
                 && (g.at_log_head || is_new_longer)
             {
                 g.mark_log_catchup();
+                if !g.rec.catchup_fenced {
+                    g.rec.catchup_fenced = true;
+                    st.save(&gid)?;
+                }
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
@@ -483,6 +497,10 @@ impl Inner {
                 && g.at_log_head
             {
                 g.mark_log_catchup();
+                if !g.rec.catchup_fenced {
+                    g.rec.catchup_fenced = true;
+                    st.save(&gid)?;
+                }
             }
             Ok(HeadVerdict::CatchUp)
         } else if head.length == held {

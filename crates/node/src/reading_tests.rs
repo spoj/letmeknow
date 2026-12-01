@@ -4604,11 +4604,13 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
     }
     let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
 
+    let carol_tmp = tempfile::tempdir().unwrap();
+    let carol_db = carol_tmp.path().join("carol.db");
     let block_carol_p1 = Arc::new(AtomicBool::new(false));
     let block_carol_carrier = Arc::new(AtomicBool::new(false));
     let unblocked_carol_carrier = Arc::new(tokio::sync::Notify::new());
-    let mut carol_cfg = net.config(3);
-    {
+    let make_carol_cfg = || {
+        let mut carol_cfg = net.config(3);
         let base_post = net.post();
         let block_cl = block_carol_p1.clone();
         carol_cfg.post = Arc::new(move |domain, route, body| {
@@ -4628,9 +4630,10 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
             let inner = (base_carriers)(u)?;
             Ok(Arc::new(GatedCarrier { inner, blocked: cblock.clone(), unblocked: cunblock.clone() }))
         });
-    }
+        carol_cfg
+    };
     let (carol, mut carol_events) =
-        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap();
 
     let gid = alice.create(net.settings()).unwrap();
     bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
@@ -4823,6 +4826,43 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
         "Astra R8 H1: fenced send() MUST NOT enqueue any outbox row in the old epoch"
     );
 
+    // 2c. Neon R10 H1 / Astra R10 H1: Restart file-backed Carol while Plane 1 stays down — `rec.catchup_fenced`
+    //     MUST survive reload and keep `send()` failing closed instead of sealing under old-epoch keys!
+    assert!(
+        carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced,
+        "catchup_fenced must be persisted on Rec when rate-limited EpochMoved hint is consumed"
+    );
+    carol.shutdown().await.unwrap();
+    drop(carol_events);
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap();
+    {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.rec.catchup_fenced, "R10 H1: rec.catchup_fenced must survive restart");
+        assert!(g.catchup_fence_at.is_some(), "R10 H1: G::new must re-arm catchup_fence_at on reload");
+    }
+    let send_after_restart = carol
+        .send(
+            &gid.0,
+            &serde_json::json!({ "type": "message", "content": "secret-blocked-after-restart-r10-h1" }),
+            None,
+        )
+        .await;
+    assert!(
+        send_after_restart.is_err(),
+        "R10 H1: send() MUST still fail closed after restart while Plane 1 remains unavailable"
+    );
+    assert_eq!(
+        carol.inner.read_state().group(&gid.0).unwrap().rec.own_last,
+        carol_own_before,
+        "R10 H1: post-restart fenced send() MUST NOT seal any old-epoch message"
+    );
+    assert!(
+        carol.only_here(&gid.0).unwrap().is_empty(),
+        "R10 H1: post-restart fenced send() MUST NOT enqueue any old-epoch outbox row"
+    );
+
     // 3. Unblock Carol's Plane 1 (WITHOUT manually calling `read_group`!): automatic catch-up MUST advance Carol to
     //    `e_start + 1`, purge excluded seq 12, and deliver allowed seq 11!
     block_carol_p1.store(false, Ordering::SeqCst);
@@ -4835,6 +4875,10 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
     })
     .await
     .expect("Astra R7 H1: automatic catch-up must advance Carol to e_start + 1 once Plane 1 unblocks");
+    assert!(
+        !carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced,
+        "R10 H1: post-fence head verification must clear persisted rec.catchup_fenced"
+    );
 
     let mut emitted_after_p1 = Vec::new();
     while let Ok(ev) = carol_events.try_recv() {
@@ -5566,6 +5610,125 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
         carol_msgs.iter().any(|m| m.id == id_bob_cur_501),
         "Astra R9 H2: Bob's allowed 6 MiB ep_cur row on same URL MUST be delivered!"
     );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Round 10 Neon H1 / Astra H1: A verified `EpochMoved` hint consumed while Plane 1 is down MUST persist
+/// `rec.catchup_fenced = true` before advancing `durable_cursor`, so restarting Carol while Plane 1 remains down
+/// STILL fails `send()` closed (no old-epoch seal readable by removed Bob). Once Plane 1 recovers and verifies head,
+/// `rec.catchup_fenced` clears so a subsequent clean restart with Plane 1 down still permits normal offline sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_h1_verified_epoch_moved_hint_fence_survives_restart_and_clears_after_head_verify() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+    let block_carol_p1 = Arc::new(AtomicBool::new(false));
+    let make_carol_cfg = || {
+        let mut cfg = net.config(3);
+        let base_post = net.post();
+        let blocked = block_carol_p1.clone();
+        cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let is_blocked = blocked.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if is_blocked {
+                    anyhow::bail!("simulated Plane 1 outage for Carol");
+                }
+                base(domain, route, body).await
+            })
+        });
+        cfg
+    };
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    let e_start = carol.epoch(&gid.0).unwrap();
+    let bob_key = bob.key();
+
+    // Block Carol's Plane 1 (leaving carrier reachable), then Alice removes Bob and publishes a verified EpochMoved hint.
+    block_carol_p1.store(true, Ordering::SeqCst);
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    timeout(Duration::from_secs(10), async {
+        while !carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Carol must consume verified EpochMoved hint and persist rec.catchup_fenced = true");
+
+    // Pre-restart send must fail closed.
+    assert!(
+        carol
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "pre-restart-blocked" }), None)
+            .await
+            .is_err()
+    );
+
+    // Restart Carol with Plane 1 STILL down: durable_cursor already passed the hint, yet persisted catchup_fenced
+    // MUST keep `send()` failing closed!
+    carol.shutdown().await.unwrap();
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
+    {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.rec.catchup_fenced, "verified EpochMoved fence must survive reload");
+        assert!(g.catchup_fence_at.is_some(), "reloaded catchup_fenced group must arm catchup_fence_at");
+    }
+    assert!(
+        carol
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "post-restart-blocked" }), None)
+            .await
+            .is_err(),
+        "R10 H1: restarted Carol MUST fail send() closed while Plane 1 stays down"
+    );
+    assert!(carol.only_here(&gid.0).unwrap().is_empty());
+
+    // Unblock Plane 1 -> Carol catches up to e_start + 1 and clears persisted `rec.catchup_fenced`.
+    block_carol_p1.store(false, Ordering::SeqCst);
+    timeout(Duration::from_secs(15), async {
+        while carol.epoch(&gid.0).unwrap() <= e_start
+            || !carol.inner.read_state().group(&gid.0).unwrap().at_log_head
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must advance to e_start + 1 and verify head once Plane 1 recovers");
+    assert!(!carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
+
+    // Clean restart with Plane 1 down again (no removal hint): offline send within STALE MUST still work!
+    carol.shutdown().await.unwrap();
+    block_carol_p1.store(true, Ordering::SeqCst);
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
+    assert!(!carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
+    let ok_id = carol
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "clean-offline-send-ok" }), None)
+        .await
+        .expect("clean restart without removal fence must preserve offline sends within STALE");
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == ok_id) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must receive Carol's post-catchup offline send");
 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();

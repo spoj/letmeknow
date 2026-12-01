@@ -858,6 +858,12 @@ impl CarrierManager {
             }
             if let Some(g) = st.groups.get_mut(&gid) {
                 g.mark_log_catchup();
+                g.rec.catchup_fenced = true;
+            }
+            if let Err(err) = st.save(&gid) {
+                tracing::warn!("persisting catchup_fenced for {}: {err:#}", hex(&gid));
+                storage_error = true;
+                backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
             }
             verified_wakeups.push((gid, cur_epoch));
             ingested_any = true;
@@ -881,6 +887,12 @@ impl CarrierManager {
             }
             if let Some(g) = st.groups.get_mut(&gid) {
                 g.mark_log_catchup();
+                g.rec.catchup_fenced = true;
+            }
+            if let Err(err) = st.save(&gid) {
+                tracing::warn!("persisting catchup_fenced for {}: {err:#}", hex(&gid));
+                storage_error = true;
+                backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
             }
             let key = (gid, cur_epoch);
             if !verified_wakeups.contains(&key) {
