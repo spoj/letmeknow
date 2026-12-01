@@ -6107,12 +6107,37 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     bob.caught_up(&gid.0).await.unwrap();
     dave.caught_up(&gid.0).await.unwrap();
 
-    // Bring Carol up through `ep_prev -> ep_cur` cleanly (she buffers Bob's 6 MiB `ep_prev` row, then we pause Carol
-    // at `ep_cur` while Bob creates 28 MiB of live `ep_cur` rows).
+    // Bring Carol up through `ep_prev -> ep_cur`, wait for `tag_prev` cursor to pass Bob's 6 MiB `ep_prev` row
+    // (seq 501), then clear `seq 501` from Carol's local unopened buffer (keeping `tag_prev`'s cursor advanced)
+    // so Carol deterministically has the full 32 MiB budget available to buffer Bob's 4 × 7 MiB live `ep_cur` rows.
     let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap().0;
     carol.caught_up(&gid.0).await.unwrap();
     let ep_cur = carol.epoch(&gid.0).unwrap();
     assert_eq!(ep_cur, ep_prev + 1);
+    timeout(Duration::from_secs(15), async {
+        while !carol
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .unwrap()
+            .unopened_meta
+            .contains_key(&(bob_key.clone(), bob_joined, 501))
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Carol must first pull Bob's 6 MiB ep_prev row (seq 501)");
+    {
+        let mut st = carol.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.unopened_meta.remove(&(bob_key.clone(), bob_joined, 501));
+        if let Some(a) = g.author_mut(&bob_key.0, bob_joined) {
+            a.held.remove(501);
+        }
+        st.provider.delete(&crate::held::unopened_key(&gid.0, &bob_key.0, bob_joined, 501)).unwrap();
+        st.save(&gid.0).unwrap();
+    }
     let tag_cur = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_cur].keys.tag;
 
     // Shut Carol down while Bob sends gap `1..=500` + four 7 MiB rows (~28 MiB) in live `ep_cur`.
