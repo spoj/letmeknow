@@ -794,6 +794,11 @@ async fn v028_13_terminal_outbox_crash_recovery_and_ordinary_leave_stale_recover
                 || !bob.members(&sub_gid.0).unwrap().iter().any(|m| m.key == alice_key)
         })
         .await;
+        eventually("Alice retires terminal_outbox row in SQLite after upload", || {
+            let db = SqliteProvider::open(&alice_db).unwrap();
+            !has_pending_terminal_outbox(&db).unwrap()
+        })
+        .await;
         alice.shutdown().await.unwrap();
         {
             let db = SqliteProvider::open(&alice_db).unwrap();

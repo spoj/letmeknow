@@ -1154,14 +1154,12 @@ async fn r2_astra_h1_h2_neon_h1_l3_next_log_rollback_and_caught_up_retry() {
     assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep1_before + 1);
 
     let ep_part_b = alice2.epoch(&gid1.0).unwrap();
-    let dev3 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes().to_vec());
-    bob.change_settings(&gid1.0, |s| s.admitted.push(dev3.clone())).await.unwrap();
-
     let log_b = alice2.inner.read_state().group(&gid1.0).unwrap().rec.log.0.clone();
     let old_log_key_hex = crate::hex(&crate::logs::log_key(&log_b)).to_uppercase();
     let trig2 = rusqlite::Connection::open(&db_path).unwrap();
-    // Abort ONLY the new epoch's `node/log/` write inside `apply()` (allowing `take_entries` to persist the entry
-    // and updated head on `log_b` first!), stranding `position < held_to` cleanly with `apply_retry_at` armed!
+    // Install BEFORE Bob commits so `alice2`'s live background poller cannot apply `ep_part_b + 1` before the trigger
+    // exists! Abort ONLY the new epoch's `node/log/` write inside `apply()` (allowing `take_entries` to persist the
+    // entry and updated head on `log_b` first!), stranding `position < held_to` cleanly with `apply_retry_at` armed!
     trig2
         .execute_batch(&format!(
             "CREATE TRIGGER fail_apply_part_b
@@ -1172,6 +1170,9 @@ async fn r2_astra_h1_h2_neon_h1_l3_next_log_rollback_and_caught_up_retry() {
              END;"
         ))
         .unwrap();
+
+    let dev3 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid1.0, |s| s.admitted.push(dev3.clone())).await.unwrap();
     let _ = alice2.inner.read(&log_b).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
