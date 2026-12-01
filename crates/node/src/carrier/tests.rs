@@ -413,7 +413,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
 
     let before_items = fault.inner.item_count();
     fault.fail_puts.store(0, Ordering::SeqCst);
-    let (recovered, _) = alice.inner.carrier.record_success(&alice.inner, &url, None);
+    let (recovered, _) = alice.inner.carrier.record_success(&alice.inner, &url, None, None);
     assert!(recovered || !alice.inner.carrier.is_open(&url));
     alice.inner.carrier.on_url_recovered(&alice.inner, &url);
 
@@ -813,14 +813,14 @@ async fn f32_watch_url_loop_resets_ephemeral_cursors_when_put_handles_wipe() {
     let ec = alice.inner.lock().group(&gid.0).unwrap().epochs[&ep].clone();
     let dummy_wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, 99, b"probe").unwrap();
     let (wpk, psig) = sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &dummy_wire);
-    assert_eq!(
+    assert!(matches!(
         alice
             .inner
             .carrier
             .put_signed_once(&alice.inner, &url, &ec.keys.tag, &wpk, &psig, dummy_wire)
             .await,
-        PutOutcome::Ok
-    );
+        PutOutcome::Ok(_)
+    ));
 
     assert_eq!(bob.join(&invite, None).await.unwrap(), gid);
 
@@ -857,7 +857,8 @@ async fn f33_terminal_leave_survives_same_step_forget_and_group_tasks_abort() {
     let before = net.carrier.tag_item_count(&ec.keys.tag);
     {
         let st = alice.inner.lock();
-        let tid = terminal_outbox_id(now(), 0);
+        let batch = now();
+        let tid = terminal_outbox_id(batch, 0);
         let meta = TerminalOutboxMeta {
             tag: ec.keys.tag,
             write_pk,
@@ -865,6 +866,10 @@ async fn f33_terminal_leave_survives_same_step_forget_and_group_tasks_abort() {
             carrier_url: url,
             expires_at: now() + 60_000,
             is_leave: true,
+            batch,
+            attempt: 0,
+            next_attempt_at: 0,
+            leave_reserve_at: now(),
         };
         put(&st.provider, &terminal_outbox_key(&tid), &meta).unwrap();
         st.provider.put(&terminal_outbox_wire_key(&tid), &leave_wire).unwrap();
@@ -915,7 +920,7 @@ async fn f34_shutdown_aborts_outbox_workers_and_guards_callbacks() {
     let before_items = fault.inner.item_count();
     alice.shutdown().await.unwrap();
 
-    assert_eq!(alice.inner.carrier.record_success(&alice.inner, &url, Some("abcdef0123456789".into())), (false, None));
+    assert_eq!(alice.inner.carrier.record_success(&alice.inner, &url, Some("abcdef0123456789".into()), None), (false, None));
     alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Timeout);
     assert!(!alice.inner.carrier.handle_post_call_transitions(&alice.inner, &url, true, Some("abcdef0123456789".into())));
     assert_eq!(fault.inner.item_count(), before_items, "aborted outbox worker must not finish writing");
@@ -1757,6 +1762,10 @@ async fn astra_high1_terminal_leave_preserves_429_predecessor_and_skips_exhauste
                 carrier_url: url.clone(),
                 expires_at: t_now + 60_000,
                 is_leave: false,
+                batch,
+                attempt: 0,
+                next_attempt_at: 0,
+                leave_reserve_at: t_now + 30_000,
             },
         )
         .unwrap();
@@ -1771,6 +1780,10 @@ async fn astra_high1_terminal_leave_preserves_429_predecessor_and_skips_exhauste
                 carrier_url: url,
                 expires_at: t_now + 60_000,
                 is_leave: true,
+                batch,
+                attempt: 0,
+                next_attempt_at: 0,
+                leave_reserve_at: t_now + 30_000,
             },
         )
         .unwrap();
@@ -1784,10 +1797,24 @@ async fn astra_high1_terminal_leave_preserves_429_predecessor_and_skips_exhauste
         }
     })
     .await
-    .expect("Control::Leave must still upload after predecessor exhausts retries");
-    assert!(pred_attempts.load(Ordering::SeqCst) >= 8, "predecessor must retry before skipping");
-    assert_eq!(leave_attempts.load(Ordering::SeqCst), 1, "Control::Leave must upload cleanly once predecessor skips");
-    assert!(!crate::has_pending_terminal_outbox(&alice.inner.read_state().provider).unwrap());
+    .expect("Control::Leave must upload once predecessor backs off");
+    assert!(pred_attempts.load(Ordering::SeqCst) >= 1, "predecessor must be attempted before backing off");
+    assert_eq!(leave_attempts.load(Ordering::SeqCst), 1, "Control::Leave must upload cleanly without starving behind predecessor");
+    // Predecessor must NOT be dropped on transient errors before `expires_at` (Astra H9): once the transient
+    // rate-limit clears, it completes cleanly too.
+    assert!(
+        crate::has_pending_terminal_outbox(&alice.inner.read_state().provider).unwrap(),
+        "transiently failing predecessor must remain queued until TTL or recovery"
+    );
+    fault.set_put_hook(None);
+    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::DrainTerminalOutbox);
+    timeout(Duration::from_secs(10), async {
+        while crate::has_pending_terminal_outbox(&alice.inner.read_state().provider).unwrap() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("predecessor must upload once transient fault clears");
 
     // Verify `OutboxMeta` never serializes `write_sk`.
     let sample_meta = OutboxMeta {

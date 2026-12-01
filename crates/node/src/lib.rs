@@ -52,7 +52,7 @@ pub use carrier::{CarrierFactory, http_carriers};
 pub use lmk_carrier;
 pub use lmk_core;
 pub use lmk_proto::clock::now;
-pub use tasks::{create, groups, has_pending_terminal_outbox, leaves};
+pub use tasks::{create, groups, has_pending_outbox, has_pending_terminal_outbox, leaves};
 
 /// How long after a member was last seen it counts as recent (2 hours, in milliseconds).
 pub const RECENT: u64 = 7_200_000;

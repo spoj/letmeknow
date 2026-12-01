@@ -329,7 +329,7 @@ pub(crate) fn remove_empty_session(dir: &Path, held: Arc<lock::SessionLock>) -> 
     let empty = match SqliteProvider::open(&db_path) {
         Ok(provider) => {
             lmk_node::groups(&provider)?.is_empty()
-                && !lmk_node::has_pending_terminal_outbox(&provider)?
+                && !lmk_node::has_pending_outbox(&provider)?
         }
         Err(_) if !dir.exists() => return Ok(()),
         Err(error) => return Err(error),

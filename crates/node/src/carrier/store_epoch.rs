@@ -11,7 +11,7 @@ use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
 use super::CarrierManager;
-use crate::{Inner, State, Step, get, now, put};
+use crate::{Inner, State, Step, Work, get, now, put, rec_key, resolve_savepoint};
 
 /// High 32 bits of `StoreEpochGen`: count of store-epoch cursor resets currently in-flight between claiming the
 /// reset under `servers.lock()` and completing the cursor reset inside `inner.lock()`.
@@ -212,17 +212,7 @@ impl State {
             return RearmOutcome::NotAffected;
         }
         let current = g.mls.epoch();
-        let epochs: Vec<(u64, String)> = g.epochs.iter().map(|(&ep, ec)| (ep, ec.carrier_url.clone())).collect();
-        let mut uses_url = false;
-        for (ep, ep_url) in epochs {
-            if ep_url == url {
-                uses_url = true;
-                if why == Rearm::StoreEpochWipe {
-                    // Cursor reset itself is NEVER rate-limited.
-                    let _ = put(&self.provider, &cursor_key(gid, ep, url), &0u64);
-                }
-            }
-        }
+        let uses_url = g.epochs.values().any(|ec| ec.carrier_url == url);
         if !uses_url {
             return RearmOutcome::NotAffected;
         }
@@ -294,15 +284,17 @@ impl State {
 
 impl CarrierManager {
     /// Single post-success completion entry point for PUT, WATCH, and PULL: records success in the breaker registry
-    /// (hydrating persisted store-epoch if needed) and unconditionally runs store-epoch wipe & breaker-recovery
-    /// transitions in order (wipe before recovery).
+    /// (hydrating persisted store-epoch if needed, fenced against `token` so stale pre-wipe ACKs cannot revert
+    /// `last_store_epoch` backwards) and unconditionally runs store-epoch wipe & breaker-recovery transitions in order
+    /// (wipe before recovery).
     pub(super) fn complete_carrier_success(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         url: &str,
         store_epoch: Option<String>,
+        token: Option<GenToken>,
     ) -> CallCompletion {
-        let (recovered, epoch_changed) = self.record_success(inner, url, store_epoch);
+        let (recovered, epoch_changed) = self.record_success(inner, url, store_epoch, token);
         let wiped = self.handle_post_call_transitions(inner, url, recovered, epoch_changed);
         CallCompletion { recovered, wiped }
     }
@@ -313,11 +305,12 @@ impl CarrierManager {
         inner: &Arc<Inner>,
         url: &str,
         store_epoch: Option<String>,
+        token: Option<GenToken>,
     ) -> (bool, Option<String>) {
         if self.is_shutdown() {
             return (false, None);
         }
-        let outcome = self.registry.record_success(url, store_epoch);
+        let outcome = self.registry.record_success(url, store_epoch, token);
         let epoch_changed = match outcome.epoch_action {
             StoreEpochAction::Unchanged => None,
             StoreEpochAction::Changed(new_ep) => Some(new_ep),
@@ -327,7 +320,14 @@ impl CarrierManager {
                 }
                 let persisted = {
                     let st = inner.read_state();
-                    get::<String>(&st.provider, &store_epoch_key(url)).ok().flatten()
+                    match get::<String>(&st.provider, &store_epoch_key(url)) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            // Never treat a local SQLite read error as `None` (which would skip wipe detection).
+                            tracing::warn!("reading persisted store_epoch for {url} failed: {err:#}");
+                            return (outcome.recovered, None);
+                        }
+                    }
                 };
                 match self.registry.finish_hydration(url, persisted, new_ep) {
                     HydrationResult::Unchanged => None,
@@ -336,9 +336,20 @@ impl CarrierManager {
                         if self.is_shutdown() {
                             return (false, None);
                         }
-                        let mut st = inner.lock();
-                        st.quiet = true;
-                        let _ = put(&st.provider, &store_epoch_key(url), &ep);
+                        let persisted_ok = {
+                            let mut st = inner.lock();
+                            st.quiet = true;
+                            match put(&st.provider, &store_epoch_key(url), &ep) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    tracing::warn!("persisting initial store_epoch for {url} failed: {err:#}");
+                                    false
+                                }
+                            }
+                        };
+                        if !persisted_ok {
+                            self.registry.rollback_first_hydration(url, &ep);
+                        }
                         return (outcome.recovered, None);
                     }
                 }
@@ -370,15 +381,16 @@ impl CarrierManager {
     }
 
     /// Handles `X-Lmk-Store-Epoch` change (server wipe): NEVER rate-limits cursor reset itself; rate-limits ONLY
-    /// expensive re-enqueue (`Intro`, `pending_epoch_moved`, `PendingAdmission`, `PendingJoin`, <= 1 per 10 min per
-    /// URL). Raises the in-flight bit on `store_epoch_gen` while holding `servers.lock()`, then resets all durable
-    /// cursors and finishes the generation transition while holding `inner.lock()`.
+    /// expensive re-enqueue (`Intro`, `pending_epoch_moved`, `PendingAdmission`, `PendingJoin`, `Control::Leave`,
+    /// <= 1 per 10 min per URL). Persists `store_epoch_key(url)` and resets ALL affected durable cursors (plus own
+    /// `Control::Leave` recovery records) inside ONE checked SQLite savepoint; rolls back `last_store_epoch` on error
+    /// so the next RPC retries cleanly.
     pub(super) fn on_store_epoch_changed(self: &Arc<Self>, inner: &Arc<Inner>, url: &str, new_epoch: &str) -> bool {
         if self.is_shutdown() {
             return false;
         }
         let now_check = now();
-        let Some((reset_guard, allow_expensive_reenqueue)) =
+        let Some((reset_guard, allow_expensive_reenqueue, prev_epoch, prev_reenqueue_at)) =
             self.registry.try_begin_store_epoch_reset(url, new_epoch, now_check)
         else {
             return false;
@@ -386,21 +398,105 @@ impl CarrierManager {
         tracing::info!(
             "carrier {url} rotated store epoch to {new_epoch}; resetting cursors (reenqueue={allow_expensive_reenqueue})"
         );
-        {
+        let failed_guard = {
             let mut st = inner.lock();
             let now_ms = st.tick();
-            let _ = put(&st.provider, &store_epoch_key(url), &new_epoch.to_owned());
-            let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
-            for gid in gids {
-                let _ = st.rearm_for_url(&gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue, now_ms);
+            let me = st.me().to_vec();
+            let affected: Vec<(Vec<u8>, Vec<u64>, Option<u64>)> = st
+                .groups
+                .iter()
+                .filter_map(|(gid, g)| {
+                    if !g.mls.active() {
+                        return None;
+                    }
+                    let epochs: Vec<u64> = g
+                        .epochs
+                        .iter()
+                        .filter(|(_, ec)| ec.carrier_url == url)
+                        .map(|(&ep, _)| ep)
+                        .collect();
+                    if epochs.is_empty() {
+                        return None;
+                    }
+                    let leave_joined = if allow_expensive_reenqueue && g.rec.leaving && g.mls.members().len() > 1 {
+                        g.mls.joined(&me)
+                    } else {
+                        None
+                    };
+                    Some((gid.clone(), epochs, leave_joined))
+                })
+                .collect();
+            let saved_leaves: Vec<_> = affected
+                .iter()
+                .filter(|(_, _, lj)| lj.is_some())
+                .filter_map(|(gid, _, _)| st.groups.get(gid).map(|g| (gid.clone(), g.rec.leaves.clone())))
+                .collect();
+
+            let db_res = {
+                let State { provider, groups, .. } = &mut *st;
+                let sp = provider.begin_savepoint();
+                match sp {
+                    Ok(sp) => {
+                        let body = (|| -> anyhow::Result<Vec<Vec<u8>>> {
+                            put(provider, &store_epoch_key(url), &new_epoch.to_owned())?;
+                            let mut wake_duties = Vec::new();
+                            for (gid, epochs, leave_joined) in &affected {
+                                for &ep in epochs {
+                                    put(provider, &cursor_key(gid, ep, url), &0u64)?;
+                                }
+                                if let Some(joined) = leave_joined
+                                    && let Some(g) = groups.get_mut(gid)
+                                {
+                                    let before = g.rec.leaves.len();
+                                    g.rec.leaves.retain(|(by, at, _, _)| !(by.0 == me && *at == *joined));
+                                    if g.rec.leaves.len() != before {
+                                        put(provider, &rec_key(gid), &g.rec)?;
+                                    }
+                                    wake_duties.push(gid.clone());
+                                }
+                            }
+                            Ok(wake_duties)
+                        })();
+                        resolve_savepoint(sp, "store-epoch cursor reset", body)
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            match db_res {
+                Ok(wake_duties) => {
+                    for (gid, _, _) in &affected {
+                        let _ = st.rearm_for_url(gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue, now_ms);
+                    }
+                    for gid in wake_duties {
+                        inner.work.send(Work::Duties(gid)).ok();
+                    }
+                    if allow_expensive_reenqueue {
+                        let _ = st.reenqueue_admission_outbox_for_url(url);
+                    }
+                    reset_guard.finish(&mut st);
+                    st.carrier_out.push(CarrierOp::SyncSubscriptions);
+                    None
+                }
+                Err(err) => {
+                    for (gid, leaves) in saved_leaves {
+                        if let Some(g) = st.groups.get_mut(&gid) {
+                            g.rec.leaves = leaves;
+                        }
+                    }
+                    tracing::warn!("store-epoch reset savepoint for {url} failed; will retry on next RPC: {err:#}");
+                    Some(reset_guard)
+                }
             }
-            if allow_expensive_reenqueue {
-                let _ = st.reenqueue_admission_outbox_for_url(url);
-            }
-            reset_guard.finish(&mut st);
-            st.carrier_out.push(CarrierOp::SyncSubscriptions);
+        };
+        if let Some(guard) = failed_guard {
+            self.registry
+                .rollback_store_epoch_reset(url, new_epoch, prev_epoch, prev_reenqueue_at);
+            drop(guard);
+            return false;
         }
         self.notify_outbox_workers_for_url(url);
+        self.notify_terminal_outbox();
         true
     }
 

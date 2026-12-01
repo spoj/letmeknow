@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
 use crate::carrier::{
     CarrierManager, CarrierOp, SlidingWindowLimiter, outbox_meta_all_prefix, parse_outbox_meta_key,
-    terminal_outbox_prefix,
+    send_failed_all_prefix, terminal_outbox_prefix,
 };
-use crate::sending::{OutboxMeta, TerminalOutboxMeta};
+use crate::sending::{OutboxMeta, PersistedSendFailed, TerminalOutboxMeta};
 use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
@@ -97,6 +97,16 @@ pub fn has_pending_terminal_outbox(provider: &SqliteProvider) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Returns `true` if `provider` still holds any pending ordinary `node/outbox_meta/*` row OR any unexpired
+/// `node/terminal_outbox/*` row (used by `lmk-session` GC so a stopped session with queued outbound messages is
+/// never deleted).
+pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
+    if has_pending_terminal_outbox(provider)? {
+        return Ok(true);
+    }
+    Ok(!provider.list_prefix(outbox_meta_all_prefix())?.is_empty())
 }
 
 impl State {
@@ -239,11 +249,36 @@ impl Inner {
                 if !st.groups.get(gid).is_some_and(|g| g.mls.active()) {
                     continue;
                 }
-                if let Err(error) = st.evict_stale_outbox(gid) {
-                    tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
+                match st.evict_stale_outbox(gid) {
+                    Ok(true) => {
+                        self.work.send(Work::Duties(gid.clone())).ok();
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
+                    }
                 }
                 if let Err(error) = st.enqueue_pending_epoch_moved(gid) {
                     tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
+                }
+            }
+            // Replay any durable un-acked `SendFailed` entries from before crash/restart (deduplicating against
+            // `Event::SendFailed` already queued in this same step).
+            if let Ok(rows) = st.provider.list_prefix(send_failed_all_prefix()) {
+                for (_, val) in rows {
+                    if let Ok(entry) = serde_json::from_slice::<PersistedSendFailed>(&val)
+                        && !entry.acked
+                        && st.groups.contains_key(&entry.group.0)
+                        && !st.events.iter().any(|ev| {
+                            matches!(ev, Event::SendFailed { group, id, .. } if *group == entry.group && *id == entry.id)
+                        })
+                    {
+                        st.events.push(Event::SendFailed {
+                            group: entry.group,
+                            id: entry.id,
+                            reason: entry.reason,
+                        });
+                    }
                 }
             }
             if let Err(error) = st.resume_committed_admissions() {
@@ -275,7 +310,7 @@ impl Inner {
         while let Some(item) = work.recv().await {
             match item {
                 Work::Duties(gid) => self.duties(&gid),
-                Work::Gone(group) => self.gone(&mut self.lock(), &group, None, &[]),
+                Work::Gone(group) => self.gone(&mut self.lock(), &group, None),
             }
         }
     }

@@ -14,27 +14,31 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use super::keys::{
-    outbox_meta_key, outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
+    outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
     terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
+use super::store_epoch::GenToken;
 use super::sweep::EvictTarget;
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
 use crate::reading::EVICT_WAIT_FAST_MS;
-use crate::sending::{OutboxMeta, TerminalOutboxMeta};
-use crate::{Inner, Work, now};
+use crate::sending::{OutboxMeta, TERMINAL_LEAVE_RESERVE_MS, TerminalOutboxMeta};
+use crate::{Inner, Work, hex, now, put, resolve_savepoint};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
-const TERMINAL_UPLOAD_ATTEMPTS: u32 = 8;
 
 static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn sqlite_io_backoff_ms(err_count: u32) -> u64 {
+    1_000u64.saturating_mul(1u64 << err_count.min(2)).min(5_000)
+}
 
 /// Outcome of a single-URL carrier PUT (`put_signed_once`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PutOutcome {
-    /// Carrier returned `200 OK` with verified `seq > 0` and matching `sha256`.
-    Ok,
-    /// Skipped by local breaker / `Retry-After` admission (no RPC attempted).
+    /// Carrier returned `200 OK` with verified `seq > 0` and matching `sha256`, fenced by the pre-PUT `GenToken`.
+    Ok(GenToken),
+    /// Skipped by local breaker / `Retry-After` admission or in-flight store-epoch reset (no RPC attempted).
     AdmissionWait,
     /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
@@ -348,10 +352,10 @@ impl CarrierManager {
         let inner = inner.clone();
         let fut = async move {
             let (write_pk, put_sig) = sf::put_signature_bytes(&upload.write_sk, &upload.tag, &upload.wire);
-            let ok = mgr
+            let res = mgr
                 .put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire)
-                .await
-                == PutOutcome::Ok;
+                .await;
+            let ok = matches!(res, PutOutcome::Ok(tok) if mgr.store_epoch_gen(&upload.carrier_url).still(&tok));
             if mgr.is_shutdown() {
                 return;
             }
@@ -579,6 +583,7 @@ impl CarrierManager {
         }
         let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
         let mut attempt: u32 = 0;
+        let mut io_err: u32 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
         let mut consecutive_507: u32 = 0;
 
@@ -587,71 +592,146 @@ impl CarrierManager {
                 return;
             }
             // Peek smallest `(epoch, seq)` row for `(gid, carrier_url)` from SQLite.
+            enum PeekOutcome {
+                Exit,
+                IoErr(anyhow::Error),
+                Empty,
+                Row {
+                    meta: Box<OutboxMeta>,
+                    initial_head_checked: bool,
+                    applied_epoch: u64,
+                    current_carrier_url: String,
+                    at_head: bool,
+                    evict_waiting: bool,
+                    is_pre_startup: bool,
+                },
+            }
             let next_step = {
                 let st = inner.read_state();
                 let Some(g) = st.groups.get(&gid) else {
                     return;
                 };
                 if !g.mls.active() {
-                    return;
-                }
-                let initial_head_checked = g.initial_head_checked;
-                let applied_epoch = g.mls.epoch();
-                let current_carrier_url = g.mls.carrier().to_owned();
-                let evict_waiting = g.evict.is_waiting();
-                let at_head = st.at_head(&gid)
-                    && !st.logs.get(&g.rec.log.0).is_some_and(|l| l.behind_seen());
-                let mut found: Option<OutboxMeta> = None;
-                if let Ok(rows) = st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
-                    for (_, val) in rows {
-                        if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val)
-                            && meta.carrier_url == carrier_url
-                        {
-                            found = Some(meta);
-                            break;
+                    PeekOutcome::Exit
+                } else {
+                    let initial_head_checked = g.initial_head_checked;
+                    let applied_epoch = g.mls.epoch();
+                    let current_carrier_url = g.mls.carrier().to_owned();
+                    let evict_waiting = g.evict.is_waiting();
+                    let at_head = st.at_head(&gid)
+                        && !st.logs.get(&g.rec.log.0).is_some_and(|l| l.behind_seen());
+                    match st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
+                        Err(err) => PeekOutcome::IoErr(err),
+                        Ok(rows) => {
+                            let mut found: Option<OutboxMeta> = None;
+                            for (_, val) in rows {
+                                if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val)
+                                    && meta.carrier_url == carrier_url
+                                {
+                                    found = Some(meta);
+                                    break;
+                                }
+                            }
+                            match found {
+                                None => PeekOutcome::Empty,
+                                Some(meta) => {
+                                    let is_pre_startup = meta.created_at < inner.started_at
+                                        || st.pre_startup_outbox.contains(&(gid.clone(), meta.epoch, meta.seq));
+                                    PeekOutcome::Row {
+                                        meta: Box::new(meta),
+                                        initial_head_checked,
+                                        applied_epoch,
+                                        current_carrier_url,
+                                        at_head,
+                                        evict_waiting,
+                                        is_pre_startup,
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                let is_pre_startup = found.as_ref().is_some_and(|m| {
-                    m.created_at < inner.started_at
-                        || st.pre_startup_outbox.contains(&(gid.clone(), m.epoch, m.seq))
-                });
-                (found, initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup)
             };
 
-            let (Some(meta), initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup) =
-                next_step
-            else {
-                // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
-                let mut workers = self.outbox_workers.lock().unwrap();
-                if let Some(w) = workers.get_mut(&key)
-                    && w.worker_id == worker_id
-                {
-                    if w.dirty {
-                        w.dirty = false;
+            let (meta, initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup) =
+                match next_step {
+                    PeekOutcome::Exit => return,
+                    PeekOutcome::IoErr(err) => {
+                        tracing::warn!("reading outbox_meta for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
                         continue;
                     }
-                    workers.remove(&key);
-                }
-                return;
-            };
+                    PeekOutcome::Empty => {
+                        // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
+                        let mut workers = self.outbox_workers.lock().unwrap();
+                        if let Some(w) = workers.get_mut(&key)
+                            && w.worker_id == worker_id
+                        {
+                            if w.dirty {
+                                w.dirty = false;
+                                continue;
+                            }
+                            workers.remove(&key);
+                        }
+                        return;
+                    }
+                    PeekOutcome::Row {
+                        meta,
+                        initial_head_checked,
+                        applied_epoch,
+                        current_carrier_url,
+                        at_head,
+                        evict_waiting,
+                        is_pre_startup,
+                    } => {
+                        io_err = 0;
+                        (
+                            meta,
+                            initial_head_checked,
+                            applied_epoch,
+                            current_carrier_url,
+                            at_head,
+                            evict_waiting,
+                            is_pre_startup,
+                        )
+                    }
+                };
 
             if last_row_id != Some((meta.epoch, meta.seq)) {
                 last_row_id = Some((meta.epoch, meta.seq));
                 consecutive_507 = 0;
             }
 
-            // 1. Stale-epoch fail-closed eviction strictly against applied MLS epoch (`row.epoch + 1 < applied_epoch`).
-            if meta.epoch.saturating_add(1) < applied_epoch {
+            let fail_row_and_wake = |reason: &str| -> anyhow::Result<()> {
                 let mut st = inner.lock();
-                let _ = st.fail_outbox_row(
-                    &gid,
-                    meta.epoch,
-                    meta.seq,
-                    "upload unconfirmed before epoch closed",
-                );
+                let (_, wake_duties) = st.fail_outbox_row(&gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
+                if wake_duties {
+                    inner.work.send(Work::Duties(gid.clone())).ok();
+                }
                 if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
                     let _ = inner.advance(&mut st, &gid);
+                }
+                Ok(())
+            };
+
+            // 1. Stale-epoch fail-closed eviction strictly against applied MLS epoch (`row.epoch + 1 < applied_epoch`).
+            if meta.epoch.saturating_add(1) < applied_epoch {
+                if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed") {
+                    tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                    continue;
                 }
                 attempt = 0;
                 consecutive_507 = 0;
@@ -693,36 +773,57 @@ impl CarrierManager {
                     .open_since(&carrier_url)
                     .is_some_and(|opened| now().saturating_sub(opened) >= EVICT_WAIT_FAST_MS)
             {
-                let mut st = inner.lock();
-                let _ = st.fail_outbox_row(
-                    &gid,
-                    meta.epoch,
-                    meta.seq,
-                    "old carrier unreachable after failover",
-                );
-                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                    let _ = inner.advance(&mut st, &gid);
+                if let Err(err) = fail_row_and_wake("old carrier unreachable after failover") {
+                    tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                    continue;
                 }
                 attempt = 0;
                 consecutive_507 = 0;
                 continue;
             }
 
-            // 5. Load raw wire bytes from split `outbox_wire` keyspace.
-            let wire_opt = {
+            // 5. Load raw wire bytes from split `outbox_wire` keyspace (NEVER treat SQLite Err as missing payload!).
+            let wire_res = {
                 let st = inner.read_state();
-                st.provider.get(&outbox_wire_key(&gid, meta.epoch, meta.seq)).ok().flatten()
+                st.provider.get(&outbox_wire_key(&gid, meta.epoch, meta.seq))
             };
-            let Some(wire) = wire_opt else {
-                // Missing wire blob: clean up dangling meta row.
-                let mut st = inner.lock();
-                let _ = st.fail_outbox_row(&gid, meta.epoch, meta.seq, "outbox wire payload missing");
-                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                    let _ = inner.advance(&mut st, &gid);
+            let wire = match wire_res {
+                Ok(Some(wire)) => wire,
+                Ok(None) => {
+                    // Truly missing wire blob: clean up dangling meta row.
+                    if let Err(err) = fail_row_and_wake("outbox wire payload missing") {
+                        tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
+                        continue;
+                    }
+                    attempt = 0;
+                    consecutive_507 = 0;
+                    continue;
                 }
-                attempt = 0;
-                consecutive_507 = 0;
-                continue;
+                Err(err) => {
+                    tracing::warn!("reading outbox_wire for {} failed: {err:#}", hex(&gid));
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                    continue;
+                }
             };
 
             // 6. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
@@ -730,31 +831,48 @@ impl CarrierManager {
                 .put_signed_once(&inner, &carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
                 .await
             {
-                PutOutcome::Ok => {
-                    let mut st = inner.lock();
-                    let meta_k = outbox_meta_key(&gid, meta.epoch, meta.seq);
-                    if st.provider.get(&meta_k).ok().flatten().is_some() {
-                        let _ = st.provider.delete(&meta_k);
-                        let _ = st.provider.delete(&outbox_wire_key(&gid, meta.epoch, meta.seq));
-                        st.pre_startup_outbox.remove(&(gid.clone(), meta.epoch, meta.seq));
-                        st.scrub = true;
+                PutOutcome::Ok(token) => {
+                    let epoch_gen = self.store_epoch_gen(&carrier_url);
+                    let retire_res = {
+                        let mut st = inner.lock();
+                        if !epoch_gen.still(&token) {
+                            // A store-epoch wipe intervened during PUT: keep the row and retry exact wire bytes
+                            // onto the new store!
+                            Ok(false)
+                        } else {
+                            let res = st.retire_outbox_row_ok(&gid, meta.epoch, meta.seq, &meta.id);
+                            if res.is_ok() && st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                                let _ = inner.advance(&mut st, &gid);
+                            }
+                            res
+                        }
+                    };
+                    if let Err(err) = retire_res {
+                        tracing::warn!("retiring outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
+                        continue;
                     }
-                    if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                        let _ = inner.advance(&mut st, &gid);
-                    }
+                    io_err = 0;
                     attempt = 0;
                     consecutive_507 = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
-                    let mut st = inner.lock();
-                    let _ = st.fail_outbox_row(
-                        &gid,
-                        meta.epoch,
-                        meta.seq,
-                        &format!("carrier rejected upload: {reason}"),
-                    );
-                    if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                        let _ = inner.advance(&mut st, &gid);
+                    if let Err(err) = fail_row_and_wake(&format!("carrier rejected upload: {reason}")) {
+                        tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
+                        continue;
                     }
                     attempt = 0;
                     consecutive_507 = 0;
@@ -845,20 +963,61 @@ impl CarrierManager {
                 }
             }
         }
+        struct LiveTermRow {
+            row_id: Vec<u8>,
+            meta: TerminalOutboxMeta,
+            batch: u64,
+            ready_at: u64,
+            effective_reserve_at: u64,
+        }
+
+        let delete_rows = |rows: &[(Vec<u8>, Option<Vec<u8>>)]| -> anyhow::Result<()> {
+            let mut st = inner.lock();
+            st.quiet = true;
+            let sp = st.provider.begin_savepoint()?;
+            let res = (|| -> anyhow::Result<()> {
+                for (raw_key, parsed_id) in rows {
+                    st.provider.delete(raw_key)?;
+                    if let Some(id) = parsed_id {
+                        st.provider.delete(&terminal_outbox_wire_key(id))?;
+                    }
+                }
+                Ok(())
+            })();
+            resolve_savepoint(sp, "deleting terminal outbox rows", res)?;
+            st.scrub = true;
+            Ok(())
+        };
+
         let _guard = TermGuard { mgr: self.clone() };
+        let mut io_err: u32 = 0;
 
         loop {
             if self.is_shutdown() {
                 return;
             }
-            let next_row = {
+            let scan_res = {
                 let st = inner.read_state();
-                st.provider
-                    .list_prefix(terminal_outbox_prefix())
-                    .ok()
-                    .and_then(|rows| rows.into_iter().next())
+                st.provider.list_prefix(terminal_outbox_prefix())
             };
-            let Some((raw_key, val)) = next_row else {
+            let rows = match scan_res {
+                Ok(rows) => {
+                    io_err = 0;
+                    rows
+                }
+                Err(err) => {
+                    tracing::warn!("reading terminal_outbox failed: {err:#}");
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                    continue;
+                }
+            };
+            if rows.is_empty() {
                 let mut term = self.terminal_outbox.lock().unwrap();
                 if term.dirty {
                     term.dirty = false;
@@ -867,100 +1026,213 @@ impl CarrierManager {
                 term.running = false;
                 term.handle = None;
                 return;
-            };
-            let Some(row_id) = parse_terminal_outbox_key(&raw_key) else {
-                let mut st = inner.lock();
-                let _ = st.provider.delete(&raw_key);
-                st.scrub = true;
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&val) else {
-                let mut st = inner.lock();
-                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
-                st.scrub = true;
-                continue;
-            };
-            if now() >= meta.expires_at {
-                let mut st = inner.lock();
-                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
-                st.scrub = true;
+            }
+
+            let now_ms = now();
+            let mut to_drop: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let mut live: Vec<LiveTermRow> = Vec::new();
+            for (raw_key, val) in rows {
+                let Some(row_id) = parse_terminal_outbox_key(&raw_key) else {
+                    to_drop.push((raw_key, None));
+                    continue;
+                };
+                let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&val) else {
+                    to_drop.push((raw_key, Some(row_id)));
+                    continue;
+                };
+                if now_ms >= meta.expires_at {
+                    to_drop.push((raw_key, Some(row_id)));
+                    continue;
+                }
+                let batch = if meta.batch != 0 {
+                    meta.batch
+                } else if row_id.len() >= 8 {
+                    u64::from_be_bytes(row_id[..8].try_into().unwrap())
+                } else {
+                    0
+                };
+                let url_wait = self.next_open_wait(&meta.carrier_url, now_ms).unwrap_or(0);
+                let ready_at = meta.next_attempt_at.max(now_ms.saturating_add(url_wait));
+                let effective_reserve_at = if meta.leave_reserve_at > 0 {
+                    meta.leave_reserve_at
+                } else {
+                    meta.expires_at.saturating_sub(TERMINAL_LEAVE_RESERVE_MS)
+                };
+                live.push(LiveTermRow { row_id, meta, batch, ready_at, effective_reserve_at });
+            }
+
+            if !to_drop.is_empty()
+                && let Err(err) = delete_rows(&to_drop)
+            {
+                tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
+                let wait_ms = sqlite_io_backoff_ms(io_err);
+                io_err = io_err.saturating_add(1);
+                let notified = notify.notified();
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(wait_ms)) => {}
+                    _ = notified => {}
+                }
                 continue;
             }
-            let wire_opt = {
-                let st = inner.read_state();
-                st.provider.get(&terminal_outbox_wire_key(&row_id)).ok().flatten()
-            };
-            let Some(wire) = wire_opt else {
-                let mut st = inner.lock();
-                let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                st.scrub = true;
+            if live.is_empty() {
+                continue;
+            }
+
+            // Independent non-HOL-blocking selection across destinations/batches:
+            // 1. Any ready `Control::Leave` inside its `leave_reserve_at` tail window.
+            // 2. Any ready `Control::Leave` with no ready same-batch, same-URL non-leave predecessor having `attempt < 2`.
+            // 3. Earliest ready row across all batches/destinations (preserves message-before-Leave on healthy carriers).
+            let chosen_idx = live
+                .iter()
+                .position(|r| r.ready_at <= now_ms && r.meta.is_leave && now_ms >= r.effective_reserve_at)
+                .or_else(|| {
+                    live.iter().enumerate().find_map(|(i, r)| {
+                        if r.ready_at > now_ms || !r.meta.is_leave {
+                            return None;
+                        }
+                        let blocked_by_healthy_pred = live[..i].iter().any(|p| {
+                            !p.meta.is_leave
+                                && p.batch == r.batch
+                                && p.meta.carrier_url == r.meta.carrier_url
+                                && p.ready_at <= now_ms
+                                && p.meta.attempt < 2
+                        });
+                        (!blocked_by_healthy_pred).then_some(i)
+                    })
+                })
+                .or_else(|| live.iter().position(|r| r.ready_at <= now_ms));
+
+            let Some(idx) = chosen_idx else {
+                let wake_at = live
+                    .iter()
+                    .map(|r| r.ready_at.min(r.meta.expires_at))
+                    .min()
+                    .unwrap_or_else(|| now_ms.saturating_add(1_000));
+                let sleep_ms = wake_at.saturating_sub(now_ms).clamp(1, OUTBOX_RETRY_MAX_MS);
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
+                    _ = notified => {}
+                }
                 continue;
             };
 
-            let mut attempt: u32 = 0;
+            let LiveTermRow { row_id, mut meta, .. } = live.swap_remove(idx);
+            let wire_res = {
+                let st = inner.read_state();
+                st.provider.get(&terminal_outbox_wire_key(&row_id))
+            };
+            let wire = match wire_res {
+                Ok(Some(wire)) => wire,
+                Ok(None) => {
+                    if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
+                        tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                    continue;
+                }
+            };
+
             let mut idx_seed = 0u64;
             for b in row_id.iter().take(8) {
                 idx_seed = (idx_seed << 8) | u64::from(*b);
             }
-            loop {
-                if self.is_shutdown() {
-                    return;
-                }
-                if now() >= meta.expires_at {
-                    // Expired: drop row and continue so subsequent items (including Control::Leave) still run.
-                    let mut st = inner.lock();
-                    let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                    let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
-                    st.scrub = true;
-                    break;
-                }
-                match self
-                    .put_signed_once(&inner, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire.clone())
-                    .await
-                {
-                    PutOutcome::Ok | PutOutcome::SemanticRejected(_) => {
+            match self
+                .put_signed_once(&inner, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
+                .await
+            {
+                PutOutcome::Ok(token) => {
+                    let epoch_gen = self.store_epoch_gen(&meta.carrier_url);
+                    let retire_res = {
                         let mut st = inner.lock();
-                        let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                        let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
-                        st.scrub = true;
-                        break;
-                    }
-                    PutOutcome::AdmissionWait => {
-                        if self.is_shutdown() {
-                            return;
+                        st.quiet = true;
+                        if !epoch_gen.still(&token) {
+                            // A store-epoch wipe intervened during PUT: keep the row and retry exact wire bytes.
+                            Ok(())
+                        } else {
+                            let out = {
+                                let sp = st.provider.begin_savepoint();
+                                match sp {
+                                    Ok(sp) => {
+                                        let res = (|| -> anyhow::Result<()> {
+                                            st.provider.delete(&terminal_outbox_key(&row_id))?;
+                                            st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
+                                            Ok(())
+                                        })();
+                                        resolve_savepoint(sp, "retiring terminal outbox row", res)
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            };
+                            if out.is_ok() {
+                                st.scrub = true;
+                            }
+                            out
                         }
-                        let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, attempt);
-                        let rem = meta.expires_at.saturating_sub(now());
-                        if rem == 0 {
-                            continue;
-                        }
+                    };
+                    if let Err(err) = retire_res {
+                        tracing::warn!("retiring terminal_outbox row failed: {err:#}");
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
                         let notified = notify.notified();
                         tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms.min(rem))) => {}
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
                             _ = notified => {}
                         }
                     }
-                    PutOutcome::Retry | PutOutcome::StorageFull => {
-                        attempt = attempt.saturating_add(1);
-                        if attempt >= TERMINAL_UPLOAD_ATTEMPTS || now() >= meta.expires_at {
-                            // Exhausted retries on this row: drop it and SKIP to the next row so `Control::Leave`
-                            // ALWAYS still attempts upload even when a predecessor failed!
-                            let mut st = inner.lock();
-                            let _ = st.provider.delete(&terminal_outbox_key(&row_id));
-                            let _ = st.provider.delete(&terminal_outbox_wire_key(&row_id));
-                            st.scrub = true;
-                            break;
-                        }
-                        if self.is_shutdown() {
-                            return;
-                        }
-                        let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, attempt - 1);
-                        let rem = meta.expires_at.saturating_sub(now());
+                }
+                PutOutcome::SemanticRejected(_) => {
+                    if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), Some(row_id))]) {
+                        tracing::warn!("deleting rejected terminal_outbox row failed: {err:#}");
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
                         let notified = notify.notified();
                         tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms.min(rem.max(1)))) => {}
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
+                            _ = notified => {}
+                        }
+                    }
+                }
+                PutOutcome::AdmissionWait | PutOutcome::Retry | PutOutcome::StorageFull => {
+                    let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, meta.attempt);
+                    meta.attempt = meta.attempt.saturating_add(1);
+                    meta.next_attempt_at = now().saturating_add(wait_ms);
+                    let save_res = {
+                        let mut st = inner.lock();
+                        st.quiet = true;
+                        let key = terminal_outbox_key(&row_id);
+                        match st.provider.get(&key) {
+                            Ok(Some(_)) => put(&st.provider, &key, &meta),
+                            Ok(None) => Ok(()),
+                            Err(err) => Err(err),
+                        }
+                    };
+                    if let Err(err) = save_res {
+                        tracing::warn!("persisting terminal_outbox retry backoff failed: {err:#}");
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        let notified = notify.notified();
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(wait_ms)) => {}
                             _ = notified => {}
                         }
                     }
@@ -984,7 +1256,8 @@ impl CarrierManager {
         }
     }
 
-    /// Executes one single-URL `EnvelopeCarrier::put_signed` call under circuit-breaker / `Retry-After` admission.
+    /// Executes one single-URL `EnvelopeCarrier::put_signed` call under circuit-breaker / `Retry-After` admission
+    /// and fenced against `StoreEpochGen` so a store-epoch wipe during PUT never retires an outbox row.
     pub(super) async fn put_signed_once(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
@@ -997,6 +1270,10 @@ impl CarrierManager {
         if self.is_shutdown() {
             return PutOutcome::Retry;
         }
+        let epoch_gen = self.store_epoch_gen(url);
+        let Some(token) = epoch_gen.token() else {
+            return PutOutcome::AdmissionWait;
+        };
         let now_ms = now();
         let Some(_attempt) = self.try_acquire_attempt(url, now_ms) else {
             return PutOutcome::AdmissionWait;
@@ -1011,8 +1288,8 @@ impl CarrierManager {
         };
         match carrier.put_signed(tag, write_pk, put_sig, wire).await {
             Ok(store_epoch) => {
-                let _ = self.complete_carrier_success(inner, url, store_epoch);
-                PutOutcome::Ok
+                let _ = self.complete_carrier_success(inner, url, store_epoch, Some(token));
+                PutOutcome::Ok(token)
             }
             Err(err) => {
                 tracing::debug!("carrier put to {url} failed: {err}");

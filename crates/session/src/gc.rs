@@ -95,7 +95,7 @@ struct CandidateEvidence {
     groups_meta: MetadataRead<Vec<String>>,
     subgroups_meta: MetadataRead<Vec<String>>,
     actual_groups: Vec<String>,
-    has_pending_terminal_outbox: bool,
+    has_pending_outbox: bool,
 }
 
 /// Restores a file's modification time on drop unless disarmed.
@@ -156,18 +156,18 @@ impl LockedCandidate {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
-        let (actual_groups, has_pending_terminal_outbox): (Vec<String>, bool) = if db_path.exists() {
+        let (actual_groups, has_pending_outbox): (Vec<String>, bool) = if db_path.exists() {
             let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()).unwrap_or(actual_ran);
             let mut db_guard = MtimeGuard::new(db_path.clone(), db_mtime);
             // Reading recovers a WAL that a killed session left into its database: it did not run for that.
             let res = {
                 let provider = SqliteProvider::open(&db_path)?;
-                let pending_terminal = lmk_node::has_pending_terminal_outbox(&provider)?;
+                let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
                 let groups = lmk_node::groups(&provider)?
                     .into_iter()
                     .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
                     .collect();
-                (groups, pending_terminal)
+                (groups, pending_outbox)
             };
             db_guard.restore()?;
             res
@@ -186,7 +186,7 @@ impl LockedCandidate {
                 groups_meta,
                 subgroups_meta,
                 actual_groups,
-                has_pending_terminal_outbox,
+                has_pending_outbox,
             },
         }))
     }
@@ -209,7 +209,7 @@ impl LockedCandidate {
 
 /// Pure eligibility predicate for whether a locked stopped-session candidate may be renamed aside.
 fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, covering_others: &[OtherSession]) -> bool {
-    if candidate.has_pending_terminal_outbox
+    if candidate.has_pending_outbox
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
         || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
@@ -365,7 +365,7 @@ mod tests {
             groups_meta,
             subgroups_meta,
             actual_groups: actual_groups.iter().map(|g| (*g).to_owned()).collect(),
-            has_pending_terminal_outbox: false,
+            has_pending_outbox: false,
         }
     }
 
@@ -573,7 +573,7 @@ mod tests {
     #[tokio::test]
     async fn delete_stopped_preserves_sessions_with_pending_terminal_outbox() {
         let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
-        c.has_pending_terminal_outbox = true;
+        c.has_pending_outbox = true;
         assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
 
         let home = tempfile::tempdir().unwrap();

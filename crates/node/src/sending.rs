@@ -7,10 +7,12 @@
 //!   `events`/`carrier_out`/`work` until after `resolve_savepoint()` succeeds.
 //! - Durable group-independent `node/terminal_outbox/<id>` transfer for terminal subgroup leave.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, FRAMING, MAX_MESSAGE};
+use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::{Control, type_of};
 use lmk_proto::held::{self, Header, Ref};
@@ -21,13 +23,14 @@ use serde_json::Value;
 use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{
     CarrierOp, outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix, outbox_wire_key,
-    outbox_wire_prefix, sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
+    outbox_wire_prefix, send_failed_key, send_failed_prefix, sig64, terminal_outbox_id,
+    terminal_outbox_key, terminal_outbox_wire_key,
 };
 use crate::held::{
     CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
     MAX_AUTHOR_EPOCH_MSGS, Record, control_in_parts, deliver_in_parts, show_in, store_in,
 };
-use crate::{Event, Inner, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
+use crate::{Event, G, Inner, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
 /// Per-group durable outbox caps (non-control messages), checked BEFORE sealing / consuming an MLS generation.
 pub(crate) const MAX_OUTBOX_ITEMS: usize = 256;
@@ -43,8 +46,24 @@ pub(crate) const SELF_ROTATE_EPOCH_BYTES: u64 = 48 << 20;
 
 /// Persisted TTL for durable group-independent `node/terminal_outbox/*` entries (`15 min`).
 pub(crate) const TERMINAL_OUTBOX_TTL_MS: u64 = 15 * 60 * 1000;
+/// Reserved tail window (`5 min`) before `expires_at` during which terminal `Control::Leave` rows take priority over
+/// non-leave predecessors in the same batch.
+pub(crate) const TERMINAL_LEAVE_RESERVE_MS: u64 = 5 * 60 * 1000;
 
 static TERMINAL_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Durable non-control `SendFailed` record persisted at `node/send_failed/<gid>/<id>`.
+/// Un-acked entries replay on startup (`tasks.rs::resume`); acked entries remain until `H` expiry or `forget()` so
+/// `Event::Removed { not_kept }` still reports failed messages across restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PersistedSendFailed {
+    pub group: Bytes,
+    pub id: Bytes,
+    pub reason: String,
+    pub at: u64,
+    #[serde(default)]
+    pub acked: bool,
+}
 
 /// Lightweight metadata persisted at `node/outbox_meta/<gid>/<epoch_be>/<seq_be>` (NO `write_sk` stored).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,23 +92,23 @@ pub(crate) struct TerminalOutboxMeta {
     pub carrier_url: String,
     pub expires_at: u64,
     pub is_leave: bool,
+    #[serde(default)]
+    pub batch: u64,
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub next_attempt_at: u64,
+    #[serde(default)]
+    pub leave_reserve_at: u64,
 }
 
-/// Precomputed wire envelope produced by `UploadMode::Terminal` for atomic transfer into `node/terminal_outbox/*`.
+/// Precomputed wire envelope produced by `send_terminal_in` for atomic transfer into `node/terminal_outbox/*`.
 pub(crate) struct PreparedTerminalUpload {
     pub tag: [u8; 32],
     pub write_pk: [u8; 32],
     pub put_sig: [u8; 64],
     pub carrier_url: String,
     pub wire: Vec<u8>,
-}
-
-/// Whether a held message send writes to the group's durable `node/outbox_*` (`Queued`) or returns a prepared
-/// envelope for atomic transfer into group-independent `node/terminal_outbox/*` (`Terminal`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UploadMode {
-    Queued,
-    Terminal,
 }
 
 impl State {
@@ -106,9 +125,10 @@ impl State {
         Ok(urls)
     }
 
-    /// Snapshots non-control message IDs still pending in `node/outbox_meta/<gid>/*`, plus `failed_in_step`,
-    /// deduplicated in order (for `Event::Removed { not_kept }`).
-    pub(crate) fn not_kept(&self, gid: &[u8], failed_in_step: &[Bytes]) -> Result<Vec<Bytes>> {
+    /// Snapshots non-control message IDs still pending in `node/outbox_meta/<gid>/*`, durably persisted in
+    /// `node/send_failed/<gid>/*`, or queued as `Event::SendFailed` in the current step, deduplicated in order
+    /// (for `Event::Removed { not_kept }`).
+    pub(crate) fn not_kept(&self, gid: &[u8]) -> Result<Vec<Bytes>> {
         let mut ids: Vec<Bytes> = Vec::new();
         for (_, val) in self.provider.list_prefix(&outbox_meta_prefix(gid))? {
             if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val)
@@ -118,9 +138,11 @@ impl State {
                 ids.push(meta.id);
             }
         }
-        for id in failed_in_step {
-            if !ids.contains(id) {
-                ids.push(id.clone());
+        for (_, val) in self.provider.list_prefix(&send_failed_prefix(gid))? {
+            if let Ok(sf) = serde_json::from_slice::<PersistedSendFailed>(&val)
+                && !ids.contains(&sf.id)
+            {
+                ids.push(sf.id);
             }
         }
         for ev in &self.events {
@@ -134,129 +156,326 @@ impl State {
         Ok(ids)
     }
 
-    /// Fails and removes one durable outbox row `(gid, epoch, seq)` under lock (idempotent: returns `Ok(None)` if the
-    /// row was already retired or failed). Marks `record.send_failed = true`, emits `Event::SendFailed` once for
+    /// Atomically retires an uploaded outbox row `(gid, epoch, seq)` inside ONE checked SQLite savepoint after
+    /// verifying stored `OutboxMeta.id == expected_id`. Returns `Ok(true)` iff the matching row was retired.
+    pub(crate) fn retire_outbox_row_ok(
+        &mut self,
+        gid: &[u8],
+        epoch: u64,
+        seq: u64,
+        expected_id: &Bytes,
+    ) -> Result<bool> {
+        let meta_k = outbox_meta_key(gid, epoch, seq);
+        let wire_k = outbox_wire_key(gid, epoch, seq);
+        let sp = self.provider.begin_savepoint()?;
+        let res = (|| -> Result<bool> {
+            let Some(meta) = get::<OutboxMeta>(&self.provider, &meta_k)? else {
+                return Ok(false);
+            };
+            if meta.id != *expected_id {
+                return Ok(false);
+            }
+            self.provider.delete(&meta_k)?;
+            self.provider.delete(&wire_k)?;
+            Ok(true)
+        })();
+        let retired = resolve_savepoint(sp, "retiring outbox row", res)?;
+        if retired {
+            self.pre_startup_outbox.remove(&(gid.to_vec(), epoch, seq));
+            self.scrub = true;
+        }
+        Ok(retired)
+    }
+
+    /// Fails and removes one durable outbox row `(gid, epoch, seq)` inside ONE checked SQLite savepoint (idempotent:
+    /// returns `Ok((None, false))` if the row was already retired or its `id` does not match `expected_id`). Marks
+    /// `record.send_failed = true`, persists `node/send_failed/<gid>/<id>` and emits `Event::SendFailed` for
     /// non-control messages, and clears stale own `Control::Leave` entry so ordinary leave recovers in `current_epoch`.
-    /// Returns `Ok(Some(id))` iff a non-control message failed in this call.
+    /// Returns `Ok((failed_non_control_id, wake_duties_for_leave))`.
     pub(crate) fn fail_outbox_row(
         &mut self,
         gid: &[u8],
         epoch: u64,
         seq: u64,
+        expected_id: Option<&Bytes>,
         reason: &str,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<(Option<Bytes>, bool)> {
+        let now_ms = self.tick();
         let meta_k = outbox_meta_key(gid, epoch, seq);
-        let Some(meta) = get::<OutboxMeta>(&self.provider, &meta_k)? else {
-            return Ok(None);
-        };
-        self.provider.delete(&meta_k)?;
-        self.provider.delete(&outbox_wire_key(gid, epoch, seq))?;
-        self.scrub = true;
+        let wire_k = outbox_wire_key(gid, epoch, seq);
+        let me = self.me().to_vec();
+        let saved_leaves = self.groups.get(gid).map(|g| g.rec.leaves.clone());
 
-        if let Some(mut record) = self.record(gid, &meta.id.0)? {
-            record.send_failed = true;
-            self.store(gid, &record)?;
-        }
-
-        if meta.is_control {
-            // If our own ordinary `Control::Leave` failed closed, clear the stale `leaves` entry so `duties` / retry
-            // re-sends a fresh `Control::Leave` in `current_epoch`.
-            if meta.what == "leave" {
-                let me = self.me().to_vec();
-                if let Some(g) = self.groups.get_mut(gid)
-                    && let Some(joined) = g.mls.joined(&me)
-                {
-                    let before = g.rec.leaves.len();
-                    g.rec.leaves.retain(|(by, at, s, _)| !(by.0 == me && *at == joined && *s == seq));
-                    if g.rec.leaves.len() != before {
-                        self.save(gid)?;
-                    }
+        let sp_res = {
+            let State { provider, groups, .. } = self;
+            let sp = provider.begin_savepoint()?;
+            let body = (|| -> Result<Option<(OutboxMeta, bool)>> {
+                let Some(meta) = get::<OutboxMeta>(provider, &meta_k)? else {
+                    return Ok(None);
+                };
+                if expected_id.is_some_and(|exp| meta.id != *exp) {
+                    return Ok(None);
                 }
-            }
-            return Ok(None);
-        }
+                provider.delete(&meta_k)?;
+                provider.delete(&wire_k)?;
 
+                if let Some(mut record) = get::<Record>(provider, &crate::held::record_key(gid, &meta.id.0))? {
+                    record.send_failed = true;
+                    store_in(provider, gid, &record)?;
+                }
+
+                let mut wake_duties = false;
+                if meta.is_control {
+                    if meta.what == "leave"
+                        && let Some(g) = groups.get_mut(gid)
+                        && let Some(joined) = g.mls.joined(&me)
+                    {
+                        let before = g.rec.leaves.len();
+                        g.rec.leaves.retain(|(by, at, s, _)| !(by.0 == me && *at == joined && *s == seq));
+                        if g.rec.leaves.len() != before {
+                            put(provider, &rec_key(gid), &g.rec)?;
+                        }
+                        if g.rec.leaving && g.mls.members().len() > 1 {
+                            wake_duties = true;
+                        }
+                    }
+                } else {
+                    let persisted = PersistedSendFailed {
+                        group: Bytes(gid.to_vec()),
+                        id: meta.id.clone(),
+                        reason: reason.to_owned(),
+                        at: now_ms,
+                        acked: false,
+                    };
+                    put(provider, &send_failed_key(gid, &meta.id.0), &persisted)?;
+                }
+                Ok(Some((meta, wake_duties)))
+            })();
+            resolve_savepoint(sp, "failing outbox row", body)
+        };
+
+        let Some((meta, wake_duties)) = (match sp_res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(leaves) = saved_leaves
+                    && let Some(g) = self.groups.get_mut(gid)
+                {
+                    g.rec.leaves = leaves;
+                }
+                return Err(err);
+            }
+        }) else {
+            return Ok((None, false));
+        };
+
+        self.pre_startup_outbox.remove(&(gid.to_vec(), epoch, seq));
+        self.scrub = true;
+        if meta.is_control {
+            return Ok((None, wake_duties));
+        }
         self.events.push(Event::SendFailed {
             group: Bytes(gid.to_vec()),
             id: meta.id.clone(),
             reason: reason.to_owned(),
         });
-        Ok(Some(meta.id))
+        Ok((Some(meta.id), wake_duties))
     }
 
     /// Evicts every durable outbox row for `gid` whose `row.epoch + 1 < applied_epoch` (strictly against the
-    /// applied MLS epoch, never unjudged log entries).
-    pub(crate) fn evict_stale_outbox(&mut self, gid: &[u8]) -> Result<()> {
+    /// applied MLS epoch, never unjudged log entries). Returns `Ok(true)` iff own `Control::Leave` was cleared while
+    /// `g.rec.leaving`, signalling caller to wake `Work::Duties(gid)`.
+    pub(crate) fn evict_stale_outbox(&mut self, gid: &[u8]) -> Result<bool> {
         let applied_epoch = match self.groups.get(gid) {
             Some(g) => g.mls.epoch(),
-            None => return Ok(()),
+            None => return Ok(false),
         };
         if applied_epoch < 2 {
-            return Ok(());
+            return Ok(false);
         }
-        let stale: Vec<(u64, u64)> = self
+        let stale: Vec<(u64, u64, Bytes)> = self
             .provider
             .list_prefix(&outbox_meta_prefix(gid))?
             .into_iter()
             .filter_map(|(_, val)| serde_json::from_slice::<OutboxMeta>(&val).ok())
             .filter(|meta| meta.epoch.saturating_add(1) < applied_epoch)
-            .map(|meta| (meta.epoch, meta.seq))
+            .map(|meta| (meta.epoch, meta.seq, meta.id))
             .collect();
-        for (epoch, seq) in stale {
-            let _ = self.fail_outbox_row(gid, epoch, seq, "upload unconfirmed before epoch closed")?;
+        let mut wake_duties = false;
+        for (epoch, seq, id) in stale {
+            let (_, wake) =
+                self.fail_outbox_row(gid, epoch, seq, Some(&id), "upload unconfirmed before epoch closed")?;
+            wake_duties |= wake;
         }
-        Ok(())
+        Ok(wake_duties)
     }
+}
 
-    /// Atomically transfers all pending `node/outbox_meta/<gid>/*` + `node/outbox_wire/<gid>/*` rows (in ascending
-    /// `(epoch, seq)` order) followed by `leave` into durable group-independent `node/terminal_outbox/*` with
-    /// `expires_at = now + 15m`, deleting the group outbox rows inside the same `Step`.
-    pub(crate) fn transfer_to_terminal_outbox(
-        &mut self,
-        gid: &[u8],
-        leave: PreparedTerminalUpload,
-    ) -> Result<()> {
-        let now_ms = self.tick();
-        let expires_at = now_ms.saturating_add(TERMINAL_OUTBOX_TTL_MS);
-        let seq_tag = TERMINAL_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let batch = (now_ms << 16) ^ seq_tag;
-        let mut idx: u32 = 0;
+/// Transfers all pending `node/outbox_meta/<gid>/*` + `node/outbox_wire/<gid>/*` rows (in ascending `(epoch, seq)`
+/// order) followed by `leave` into durable group-independent `node/terminal_outbox/*` with `expires_at = now + 15m`
+/// and `leave_reserve_at = expires_at - 5m`, deleting the group outbox rows inside the caller's outer savepoint.
+pub(crate) fn transfer_to_terminal_outbox_in(
+    provider: &SqliteProvider,
+    now_ms: u64,
+    gid: &[u8],
+    leave: PreparedTerminalUpload,
+) -> Result<()> {
+    let expires_at = now_ms.saturating_add(TERMINAL_OUTBOX_TTL_MS);
+    let leave_reserve_at = expires_at.saturating_sub(TERMINAL_LEAVE_RESERVE_MS);
+    let seq_tag = TERMINAL_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let batch = (now_ms << 16) ^ seq_tag;
+    let mut idx: u32 = 0;
 
-        let rows = self.provider.list_prefix(&outbox_meta_prefix(gid))?;
-        for (_, val) in rows {
-            let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val) else { continue };
-            let Some(wire) = self.provider.get(&outbox_wire_key(gid, meta.epoch, meta.seq))? else { continue };
-            let id = terminal_outbox_id(batch, idx);
-            idx = idx.saturating_add(1);
-            let term_meta = TerminalOutboxMeta {
-                tag: meta.tag,
-                write_pk: meta.write_pk,
-                put_sig: meta.put_sig,
-                carrier_url: meta.carrier_url,
-                expires_at,
-                is_leave: false,
-            };
-            put(&self.provider, &terminal_outbox_key(&id), &term_meta)?;
-            self.provider.put(&terminal_outbox_wire_key(&id), &wire)?;
-        }
-
-        let leave_id = terminal_outbox_id(batch, idx);
-        let leave_meta = TerminalOutboxMeta {
-            tag: leave.tag,
-            write_pk: leave.write_pk,
-            put_sig: leave.put_sig,
-            carrier_url: leave.carrier_url,
+    let rows = provider.list_prefix(&outbox_meta_prefix(gid))?;
+    for (_, val) in rows {
+        let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val) else { continue };
+        let Some(wire) = provider.get(&outbox_wire_key(gid, meta.epoch, meta.seq))? else { continue };
+        let id = terminal_outbox_id(batch, idx);
+        idx = idx.saturating_add(1);
+        let term_meta = TerminalOutboxMeta {
+            tag: meta.tag,
+            write_pk: meta.write_pk,
+            put_sig: meta.put_sig,
+            carrier_url: meta.carrier_url,
             expires_at,
-            is_leave: true,
+            is_leave: false,
+            batch,
+            attempt: 0,
+            next_attempt_at: 0,
+            leave_reserve_at,
         };
-        put(&self.provider, &terminal_outbox_key(&leave_id), &leave_meta)?;
-        self.provider.put(&terminal_outbox_wire_key(&leave_id), &leave.wire)?;
-
-        self.provider.delete_prefix(&outbox_meta_prefix(gid))?;
-        self.provider.delete_prefix(&outbox_wire_prefix(gid))?;
-        self.scrub = true;
-        Ok(())
+        put(provider, &terminal_outbox_key(&id), &term_meta)?;
+        provider.put(&terminal_outbox_wire_key(&id), &wire)?;
     }
+
+    let leave_id = terminal_outbox_id(batch, idx);
+    let leave_meta = TerminalOutboxMeta {
+        tag: leave.tag,
+        write_pk: leave.write_pk,
+        put_sig: leave.put_sig,
+        carrier_url: leave.carrier_url,
+        expires_at,
+        is_leave: true,
+        batch,
+        attempt: 0,
+        next_attempt_at: 0,
+        leave_reserve_at,
+    };
+    put(provider, &terminal_outbox_key(&leave_id), &leave_meta)?;
+    provider.put(&terminal_outbox_wire_key(&leave_id), &leave.wire)?;
+
+    provider.delete_prefix(&outbox_meta_prefix(gid))?;
+    provider.delete_prefix(&outbox_wire_prefix(gid))?;
+    Ok(())
+}
+
+/// Seals and prepares a terminal `Control::Leave` envelope inside the caller's outer SQLite savepoint without writing
+/// to `node/outbox_*` or mutating `carrier_out` / `work`, so `Inner::terminal_exit` can atomically combine sealing,
+/// terminal handoff, and `forget()` under one savepoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_terminal_in(
+    provider: &SqliteProvider,
+    session: &core::Session,
+    groups: &mut BTreeMap<Vec<u8>, G>,
+    events: &mut Vec<Event>,
+    now: u64,
+    gid: &[u8],
+    payload: &Value,
+) -> Result<PreparedTerminalUpload> {
+    let me = session.key().to_vec();
+    let (joined, epoch, seq, epoch_seq, prior_epoch, prev_epoch_bytes, prev) = {
+        let g = groups.get(gid).context("this session is not in that group")?;
+        let joined = g.mls.joined(&me).context("a member of its group")?;
+        let epoch = g.mls.epoch();
+        let (seq, prev) = match &g.rec.own_last {
+            Some((last_seq, last_id, last_ep)) => (last_seq.saturating_add(1), Some((last_id.clone(), *last_ep))),
+            None => (1, None),
+        };
+        let (epoch_seq, prior_epoch, prev_epoch_bytes) =
+            if g.rec.own_epoch_state.0 == epoch && g.rec.own_epoch_state.1 > 0 {
+                (g.rec.own_epoch_state.1 + 1, g.rec.own_epoch_state.2, g.rec.own_epoch_state.3)
+            } else {
+                (1, g.rec.own_last.as_ref().map_or(0, |(_, _, ep)| *ep), 0)
+            };
+        (joined, epoch, seq, epoch_seq, prior_epoch, prev_epoch_bytes, prev)
+    };
+
+    let header = Header {
+        group: Bytes(gid.to_vec()),
+        author: Bytes(me.clone()),
+        joined,
+        seq,
+        epoch_seq,
+        prior_epoch,
+        epoch,
+        prev,
+        deps: Vec::new(),
+        reply_to: None,
+        payload: payload.clone(),
+    };
+    let plaintext = header.encode();
+    let size = plaintext.len() + FRAMING;
+    if size > MAX_MESSAGE {
+        return Err(SendError::Size(format!("the message is {size} bytes, over the 16 MiB members take")).into());
+    }
+    let est_epoch_bytes = prev_epoch_bytes.saturating_add(size as u64);
+    let max_seqs = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
+    let max_bytes = (MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES) as u64;
+    if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
+        return Err(SendError::Rate.into());
+    }
+    if !groups.get_mut(gid).context("this session is not in that group")?.sending.take(plaintext.len(), 1.0, now) {
+        return Err(SendError::Rate.into());
+    }
+
+    let id = Bytes(held::id(&plaintext).to_vec());
+    let (ciphertext, new_epoch_bytes) = {
+        let g = groups.get_mut(gid).context("this session is not in that group")?;
+        let ciphertext = g.mls.seal(provider, session, &plaintext)?;
+        let new_epoch_bytes = prev_epoch_bytes.saturating_add(ciphertext.len() as u64);
+        (ciphertext, new_epoch_bytes)
+    };
+    let (ec, _) = ensure_epoch_keys_in(provider, groups, gid)?;
+    let wire = sf::seal_v1(
+        &ec.keys.tag,
+        &ec.keys.outer_aead_key,
+        &ec.keys.nonce_key,
+        sf::SF_KIND_HELD_INLINE,
+        &ciphertext,
+    )?;
+    let (write_pk, put_sig) = sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
+    let carrier_url = ec.carrier_url.clone();
+
+    let g = groups.get_mut(gid).context("this session is not in that group")?;
+    {
+        let author = g.author_mut(&me, joined).context("its own membership")?;
+        let base_seq = seq - epoch_seq;
+        author.epoch_bases.entry(epoch).or_insert((base_seq, prior_epoch));
+        author.epoch_opened.entry(epoch).or_default().insert(epoch_seq);
+        author.held.insert(seq);
+        author.known = author.known.max(seq);
+        g.rec.own_last = Some((seq, id.clone(), epoch));
+        g.rec.own_epoch_state = (epoch, epoch_seq, prior_epoch, new_epoch_bytes);
+    }
+    let record = Record {
+        id,
+        header,
+        opened: now,
+        released_deps: Vec::new(),
+        send_failed: false,
+        delivered: None,
+    };
+    store_in(provider, gid, &record)?;
+    let _ = control_in_parts(provider, &me, g, events, gid, &record.header)?;
+    let _ = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
+    put(provider, &rec_key(gid), &g.rec)?;
+
+    Ok(PreparedTerminalUpload {
+        tag: ec.keys.tag,
+        write_pk,
+        put_sig,
+        carrier_url,
+        wire,
+    })
 }
 
 impl Inner {
@@ -271,22 +490,6 @@ impl Inner {
         reply_to: Option<&[u8]>,
         pinned: Option<&[Bytes]>,
     ) -> Result<Bytes> {
-        let (id, _) = self.send_with_mode(st, gid, payload, reply_to, pinned, UploadMode::Queued)?;
-        Ok(id)
-    }
-
-    /// Like [`Self::send`]; under `UploadMode::Terminal`, returns `Some(PreparedTerminalUpload)` instead of writing to
-    /// `node/outbox_*`, so the caller can atomically transfer pending outbox rows + `Control::Leave` into
-    /// `node/terminal_outbox/*` before `gone()`.
-    pub(crate) fn send_with_mode(
-        &self,
-        st: &mut State,
-        gid: &[u8],
-        payload: &Value,
-        reply_to: Option<&[u8]>,
-        pinned: Option<&[Bytes]>,
-        mode: UploadMode,
-    ) -> Result<(Bytes, Option<PreparedTerminalUpload>)> {
         let now = st.tick();
         let me = st.me().to_vec();
         let control = Control::TYPES.contains(&type_of(payload));
@@ -385,28 +588,26 @@ impl Inner {
         }
 
         // Check per-group durable outbox cap (`256` items / `64 MiB` wire bytes) BEFORE sealing / consuming MLS gen.
-        if mode == UploadMode::Queued {
-            let (max_items, max_bytes) = if control {
-                (MAX_OUTBOX_ITEMS + CONTROL_OUTBOX_HEADROOM_ITEMS, MAX_OUTBOX_BYTES + CONTROL_OUTBOX_HEADROOM_BYTES)
-            } else {
-                (MAX_OUTBOX_ITEMS, MAX_OUTBOX_BYTES)
-            };
-            let rows = st.provider.list_prefix(&outbox_meta_prefix(gid))?;
-            let mut count = 0usize;
-            let mut total_bytes = 0usize;
-            for (_, val) in &rows {
-                if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(val) {
-                    count += 1;
-                    total_bytes = total_bytes.saturating_add(meta.wire_len);
-                }
+        let (max_items, max_bytes) = if control {
+            (MAX_OUTBOX_ITEMS + CONTROL_OUTBOX_HEADROOM_ITEMS, MAX_OUTBOX_BYTES + CONTROL_OUTBOX_HEADROOM_BYTES)
+        } else {
+            (MAX_OUTBOX_ITEMS, MAX_OUTBOX_BYTES)
+        };
+        let rows = st.provider.list_prefix(&outbox_meta_prefix(gid))?;
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+        for (_, val) in &rows {
+            if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(val) {
+                count += 1;
+                total_bytes = total_bytes.saturating_add(meta.wire_len);
             }
-            let est_wire = sf::canonical_bucket(size + 64).unwrap_or(size);
-            if count >= max_items || total_bytes.saturating_add(est_wire) > max_bytes {
-                return Err(SendError::OutboxFull(format!(
-                    "group outbox cap reached ({count} items, {total_bytes} bytes)"
-                ))
-                .into());
-            }
+        }
+        let est_wire = sf::canonical_bucket(size + 64).unwrap_or(size);
+        if count >= max_items || total_bytes.saturating_add(est_wire) > max_bytes {
+            return Err(SendError::OutboxFull(format!(
+                "group outbox cap reached ({count} items, {total_bytes} bytes)"
+            ))
+            .into());
         }
 
         // 2. Snapshot `(g.rec, g.sending)` and output queue lengths BEFORE taking rate bucket or entering savepoint.
@@ -425,7 +626,7 @@ impl Inner {
         let savepoint_res = {
             let State { provider, session, groups, events, .. } = st;
             let sp = provider.begin_savepoint()?;
-            let body_res = (|| -> Result<(String, Option<PreparedTerminalUpload>, bool, bool, bool)> {
+            let body_res = (|| -> Result<(String, bool, bool, bool)> {
                 if let Some(target) = &reply_target {
                     let g = groups.get_mut(gid).context("this session is not in that group")?;
                     show_in(provider, &me, g, gid, target)?;
@@ -475,76 +676,62 @@ impl Inner {
                 let control_duties = control_in_parts(provider, &me, g, events, gid, &record.header)?;
                 let deliver_duties = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
 
-                let prepared_terminal = match mode {
-                    UploadMode::Queued => {
-                        let meta = OutboxMeta {
-                            id: id.clone(),
-                            seq,
-                            epoch,
-                            tag: ec.keys.tag,
-                            write_pk,
-                            put_sig,
-                            carrier_url: carrier_url.clone(),
-                            what,
-                            created_at: now,
-                            is_control: control,
-                            wire_len,
-                        };
-                        put(provider, &outbox_meta_key(gid, epoch, seq), &meta)?;
-                        provider.put(&outbox_wire_key(gid, epoch, seq), &wire)?;
-                        None
-                    }
-                    UploadMode::Terminal => Some(PreparedTerminalUpload {
-                        tag: ec.keys.tag,
-                        write_pk,
-                        put_sig,
-                        carrier_url: carrier_url.clone(),
-                        wire,
-                    }),
+                let meta = OutboxMeta {
+                    id: id.clone(),
+                    seq,
+                    epoch,
+                    tag: ec.keys.tag,
+                    write_pk,
+                    put_sig,
+                    carrier_url: carrier_url.clone(),
+                    what,
+                    created_at: now,
+                    is_control: control,
+                    wire_len,
                 };
+                put(provider, &outbox_meta_key(gid, epoch, seq), &meta)?;
+                provider.put(&outbox_wire_key(gid, epoch, seq), &wire)?;
 
                 put(provider, &rec_key(gid), &g.rec)?;
                 let needs_rotate =
                     epoch_seq >= SELF_ROTATE_EPOCH_SEQS || new_epoch_bytes >= SELF_ROTATE_EPOCH_BYTES;
-                Ok((carrier_url, prepared_terminal, scrubbed, control_duties || deliver_duties, needs_rotate))
+                Ok((carrier_url, scrubbed, control_duties || deliver_duties, needs_rotate))
             })();
             resolve_savepoint(sp, "sending a held message", body_res)
         };
 
-        let (carrier_url, prepared_terminal, scrubbed, wake_duties, needs_rotate) = match savepoint_res {
-                Ok(tuple) => tuple,
-                Err(err) => {
-                    st.events.truncate(saved_events_len);
-                    st.carrier_out.truncate(saved_carrier_out_len);
-                    reload_or_abort(
-                        "reloading group state after send rollback",
-                        (|| -> Result<()> {
-                            let reloaded = core::Group::load(&st.provider, gid)?;
-                            let g = st.group_mut(gid)?;
-                            g.mls = reloaded;
-                            g.rec = saved_rec;
-                            g.sending = saved_sending;
-                            st.load_epoch_keys(gid)?;
-                            Ok(())
-                        })(),
-                    );
-                    return Err(err);
-                }
-            };
+        let (carrier_url, scrubbed, wake_duties, needs_rotate) = match savepoint_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                st.events.truncate(saved_events_len);
+                st.carrier_out.truncate(saved_carrier_out_len);
+                reload_or_abort(
+                    "reloading group state after send rollback",
+                    (|| -> Result<()> {
+                        let reloaded = core::Group::load(&st.provider, gid)?;
+                        let g = st.group_mut(gid)?;
+                        g.mls = reloaded;
+                        g.rec = saved_rec;
+                        g.sending = saved_sending;
+                        st.load_epoch_keys(gid)?;
+                        Ok(())
+                    })(),
+                );
+                return Err(err);
+            }
+        };
 
         // 4. Deferred side effects emitted ONLY AFTER savepoint release succeeds.
         if scrubbed {
             st.scrub = true;
         }
-        if mode == UploadMode::Queued {
-            st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
-                gid: gid.to_vec(),
-                carrier_url,
-            });
-        }
+        st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+            gid: gid.to_vec(),
+            carrier_url,
+        });
         if wake_duties || needs_rotate {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
-        Ok((id, prepared_terminal))
+        Ok(id)
     }
 }

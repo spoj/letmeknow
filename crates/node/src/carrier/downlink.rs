@@ -355,13 +355,14 @@ impl CarrierManager {
                 if self.sub_version.load(Ordering::SeqCst) != ver {
                     break;
                 }
+                let watch_token = epoch_gen.token();
                 let res = tokio::select! {
                     r = carrier.watch(chunk, chunk_timeout) => r,
                     _ = &mut notified => break,
                 };
                 match res {
                     Ok(watch_res) => {
-                        let completion = self.complete_carrier_success(&inner, &url, watch_res.store_epoch);
+                        let completion = self.complete_carrier_success(&inner, &url, watch_res.store_epoch, watch_token);
                         let cur_gen = epoch_gen.completed();
                         if completion.wiped || cur_gen != last_gen {
                             last_gen = cur_gen;
@@ -488,7 +489,7 @@ impl CarrierManager {
                 }
                 continue;
             }
-            let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone());
+            let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone(), Some(token));
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
                 if explicit_cursor.is_some() {

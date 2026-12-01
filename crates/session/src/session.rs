@@ -353,6 +353,15 @@ impl Session {
                 if let Err(error) = shown() {
                     self.warn(format!("marking a message shown: {error:#}"));
                 }
+            } else if item["type"] == "send_failed" {
+                let acked = || -> Result<()> {
+                    let gid: Bytes = serde_json::from_value(item["group"].clone())?;
+                    let id = message_id(item["id"].as_str().context("a send_failed has an id")?)?;
+                    self.node.ack_send_failed(&gid.0, &id)
+                };
+                if let Err(error) = acked() {
+                    self.warn(format!("acknowledging send_failed: {error:#}"));
+                }
             }
         }
         for line in lines {

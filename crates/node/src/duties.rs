@@ -18,11 +18,11 @@ use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
 use crate::admission::{AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key};
-use crate::carrier::{CarrierOp, invite_sk_key, outbox_meta_key};
+use crate::carrier::{CarrierOp, invite_sk_key, outbox_meta_key, send_failed_prefix};
 use crate::held::delivered_key;
 use crate::logs::LAPSE_WAIT;
 use crate::reading::commit_key;
-use crate::sending::{SELF_ROTATE_EPOCH_BYTES, SELF_ROTATE_EPOCH_SEQS, UploadMode};
+use crate::sending::{PersistedSendFailed, SELF_ROTATE_EPOCH_BYTES, SELF_ROTATE_EPOCH_SEQS};
 use crate::{G, Inner, State, Work, days, get, hex, now};
 
 /// How soon a pass runs again after it failed, as while the service is down.
@@ -143,6 +143,16 @@ impl State {
         }
         let g = self.group_mut(gid)?;
         g.rec.first = first;
+        // Prune persisted `node/send_failed/<gid>/*` entries past H retention.
+        for (raw_key, val) in self.provider.list_prefix(&send_failed_prefix(gid))? {
+            if let Ok(entry) = serde_json::from_slice::<PersistedSendFailed>(&val)
+                && entry.at < before
+            {
+                self.provider.delete(&raw_key)?;
+                self.scrub = true;
+            }
+        }
+        let g = self.group_mut(gid)?;
         let unopened_authors: Vec<(Bytes, u64)> = g.unopened_meta.keys().map(|(k, j, _)| (k.clone(), *j)).collect();
         g.rec.authors.retain(|a| {
             !a.ended
@@ -273,7 +283,7 @@ impl Inner {
                 return Ok(());
             }
             if g.rec.leaving && g.mls.members().len() == 1 {
-                self.gone(&mut st, gid, None, &[]);
+                self.gone(&mut st, gid, None);
                 return Ok(());
             }
             if let Some(sub) = g.mls.settings().subgroup {
@@ -282,23 +292,7 @@ impl Inner {
                 let members_len = g.mls.members().len();
                 let local_exit = !parent_ok || (!departed.is_empty() && members_len.saturating_sub(departed.len()) <= 1);
                 if local_exit {
-                    if members_len > 1 {
-                        let sig = g.mls.leave(&st.session)?;
-                        let leave = serde_json::to_value(Control::Leave { sig })?;
-                        // Seal terminal Leave, atomically transfer all pending group outbox rows + Leave into
-                        // group-independent `node/terminal_outbox/*` (persisted `expires_at = now + 15m`), abort
-                        // `(gid, url)` outbox workers BEFORE `ForgetGroup`, then drain terminal outbox.
-                        let (_, prepared) =
-                            self.send_with_mode(&mut st, gid, &leave, None, None, UploadMode::Terminal)?;
-                        if let Some(prepared) = prepared {
-                            st.transfer_to_terminal_outbox(gid, prepared)?;
-                            st.carrier_out.push(CarrierOp::AbortOutboxWorkers(gid.to_vec()));
-                        }
-                    }
-                    self.gone(&mut st, gid, None, &[]);
-                    if members_len > 1 {
-                        st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
-                    }
+                    self.terminal_exit(&mut st, gid)?;
                     return Ok(());
                 }
             }
@@ -349,7 +343,7 @@ impl Inner {
                 }
                 let at = last_active.saturating_add(days(g.mls.settings().carry));
                 if last_active > 0 && now() >= at {
-                    self.gone(&mut st, gid, None, &[]);
+                    self.gone(&mut st, gid, None);
                     return Ok(());
                 }
                 sole_expire = at;

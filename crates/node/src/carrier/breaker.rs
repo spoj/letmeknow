@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use lmk_carrier::CarrierError;
 
-use super::store_epoch::{ResetInFlight, StoreEpochGen};
+use super::store_epoch::{GenToken, ResetInFlight, StoreEpochGen};
 use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_REENQUEUE_COOLDOWN_MS, jitter_ms, url_seed};
 use crate::now;
 
@@ -174,8 +174,14 @@ impl ServerRegistry {
     }
 
     /// Closes the breaker for `url` and determines whether `store_epoch` needs first-contact hydration or signals a
-    /// rotation.
-    pub(super) fn record_success(&self, url: &str, store_epoch: Option<String>) -> SuccessOutcome {
+    /// rotation. When `token` is provided and no longer matches `store_epoch_gen`, ignores `store_epoch` so a stale
+    /// pre-wipe ACK cannot revert `last_store_epoch` backwards or trigger a spurious wipe.
+    pub(super) fn record_success(
+        &self,
+        url: &str,
+        store_epoch: Option<String>,
+        token: Option<GenToken>,
+    ) -> SuccessOutcome {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
         let recovered = matches!(st.breaker, Breaker::Open { .. } | Breaker::HalfOpen { .. });
@@ -184,19 +190,34 @@ impl ServerRegistry {
         }
         st.breaker = Breaker::Closed { failures: 0 };
 
-        let epoch_action = match store_epoch {
-            None => StoreEpochAction::Unchanged,
-            Some(new_ep) => {
-                if st.last_store_epoch.is_none() {
-                    StoreEpochAction::NeedsHydration(new_ep)
-                } else if st.last_store_epoch.as_deref() != Some(new_ep.as_str()) {
-                    StoreEpochAction::Changed(new_ep)
-                } else {
-                    StoreEpochAction::Unchanged
+        let stale_token = token.is_some_and(|tok| !st.store_epoch_gen.still(&tok));
+        let epoch_action = if stale_token {
+            StoreEpochAction::Unchanged
+        } else {
+            match store_epoch {
+                None => StoreEpochAction::Unchanged,
+                Some(new_ep) => {
+                    if st.last_store_epoch.is_none() {
+                        StoreEpochAction::NeedsHydration(new_ep)
+                    } else if st.last_store_epoch.as_deref() != Some(new_ep.as_str()) {
+                        StoreEpochAction::Changed(new_ep)
+                    } else {
+                        StoreEpochAction::Unchanged
+                    }
                 }
             }
         };
         SuccessOutcome { recovered, epoch_action }
+    }
+
+    /// Reverts `last_store_epoch` when persisting first-contact hydration failed in SQLite so the next RPC retries.
+    pub(super) fn rollback_first_hydration(&self, url: &str, expected_ep: &str) {
+        let mut servers = self.servers.lock().unwrap();
+        if let Some(st) = servers.get_mut(url)
+            && st.last_store_epoch.as_deref() == Some(expected_ep)
+        {
+            st.last_store_epoch = None;
+        }
     }
 
     /// Re-checks `last_store_epoch` after the caller hydrated `persisted` from SQLite outside the `servers` lock.
@@ -280,21 +301,23 @@ impl ServerRegistry {
     /// Claims a store-epoch cursor reset under `servers.lock()`, raising the in-flight bit on `store_epoch_gen`
     /// BEFORE releasing `servers.lock()`.
     ///
-    /// NEVER rate-limits the cursor reset itself: returns `Some((reset_guard, allow_expensive_reenqueue))` whenever
-    /// `new_epoch` differs from `last_store_epoch`. Only `allow_expensive_reenqueue` (Intro / EpochMoved / Admission /
-    /// Join re-enqueue) is rate-limited (`<= 1 per 10 min`).
+    /// NEVER rate-limits the cursor reset itself: returns
+    /// `Some((reset_guard, allow_expensive_reenqueue, prev_epoch, prev_reenqueue_at))` whenever `new_epoch` differs
+    /// from `last_store_epoch`. Only `allow_expensive_reenqueue` (Intro / EpochMoved / Admission / Join re-enqueue) is
+    /// rate-limited (`<= 1 per 10 min`).
     pub(super) fn try_begin_store_epoch_reset(
         &self,
         url: &str,
         new_epoch: &str,
         now_ms: u64,
-    ) -> Option<(ResetInFlight, bool)> {
+    ) -> Option<(ResetInFlight, bool, Option<String>, Option<u64>)> {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
         if st.last_store_epoch.as_deref() == Some(new_epoch) {
             return None;
         }
-        st.last_store_epoch = Some(new_epoch.to_owned());
+        let prev_epoch = st.last_store_epoch.replace(new_epoch.to_owned());
+        let prev_reenqueue_at = st.last_store_epoch_reenqueue_at;
         let allow_expensive_reenqueue = st
             .last_store_epoch_reenqueue_at
             .is_none_or(|t| now_ms >= t.saturating_add(STORE_EPOCH_REENQUEUE_COOLDOWN_MS));
@@ -303,7 +326,25 @@ impl ServerRegistry {
         }
         // Mark reset in-flight BEFORE releasing `servers.lock()` so no concurrent pull can observe
         // `last_store_epoch == new_epoch` and commit a pre-wipe cursor before `inner.lock()` runs.
-        Some((st.store_epoch_gen.begin_reset(), allow_expensive_reenqueue))
+        Some((st.store_epoch_gen.begin_reset(), allow_expensive_reenqueue, prev_epoch, prev_reenqueue_at))
+    }
+
+    /// Reverts `last_store_epoch` and `last_store_epoch_reenqueue_at` if persisting the store-epoch reset savepoint
+    /// failed in SQLite so the next RPC retries the reset cleanly.
+    pub(super) fn rollback_store_epoch_reset(
+        &self,
+        url: &str,
+        expected_new_epoch: &str,
+        prev_epoch: Option<String>,
+        prev_reenqueue_at: Option<u64>,
+    ) {
+        let mut servers = self.servers.lock().unwrap();
+        if let Some(st) = servers.get_mut(url)
+            && st.last_store_epoch.as_deref() == Some(expected_new_epoch)
+        {
+            st.last_store_epoch = prev_epoch;
+            st.last_store_epoch_reenqueue_at = prev_reenqueue_at;
+        }
     }
 
     #[cfg(test)]

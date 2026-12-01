@@ -819,12 +819,14 @@ impl Inner {
         let core::Applied { added, removed, gone, .. } = committed.applied;
         if gone {
             self.deliver_ready(st, gid)?;
-            self.gone(st, gid, Some(committed.by), &[]);
+            self.gone(st, gid, Some(committed.by));
             return Ok(false);
         }
 
         self.deliver_ready(st, gid)?;
-        st.evict_stale_outbox(gid)?;
+        if st.evict_stale_outbox(gid)? {
+            self.work.send(Work::Duties(gid.to_vec())).ok();
+        }
         st.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
 
         let group = Bytes(gid.to_vec());

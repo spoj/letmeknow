@@ -262,7 +262,7 @@ impl Node {
         let g = st.group(gid)?;
         let me = st.me().to_vec();
         if g.mls.members().len() == 1 {
-            self.inner.forget(&mut st, gid)?;
+            self.inner.gone_checked(&mut st, gid, None)?;
             return Ok(None);
         }
         let joined = g.mls.joined(&me).context("a member of its group")?;
@@ -367,6 +367,21 @@ impl Node {
     /// Leaves in this session's files no copy of what it deleted.
     pub fn scrub(&self) -> Result<()> {
         self.inner.lock().scrub = true;
+        Ok(())
+    }
+
+    /// Marks a durable `SendFailed` notification as acknowledged by the consumer so it is not replayed on restart,
+    /// while keeping the record until `H` expiry or group removal so `Event::Removed { not_kept }` still reports it.
+    pub fn ack_send_failed(&self, gid: &[u8], id: &[u8]) -> Result<()> {
+        let mut st = self.inner.lock();
+        st.quiet = true;
+        let key = crate::carrier::send_failed_key(gid, id);
+        if let Some(mut entry) = crate::get::<crate::sending::PersistedSendFailed>(&st.provider, &key)?
+            && !entry.acked
+        {
+            entry.acked = true;
+            crate::put(&st.provider, &key, &entry)?;
+        }
         Ok(())
     }
 

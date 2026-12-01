@@ -1,19 +1,24 @@
 //! Changing a group: commits built on its current epoch with consensus-bound single carrier URL and per-removed-member
 //! `final_seqs`, retried until one wins (`commit`), and leaving the group behind with an atomic SQLite prefix scrub.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail, ensure};
-use lmk_core::group::Change;
+use lmk_core::group::{Change, Group};
+use lmk_core::provider::SqliteProvider;
 use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
 use lmk_proto::directory::{self, Directory};
-use lmk_proto::group::{Carrier, Service, Settings};
+use lmk_proto::group::{Carrier, Control, Service, Settings};
 
 use crate::admission::admitting_prefix;
 use crate::carrier::{
     CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, outbox_meta_prefix, outbox_wire_prefix,
-    quota_prefix,
+    quota_prefix, send_failed_prefix,
 };
 use crate::held::unopened_prefix;
+use crate::logs::Log;
+use crate::sending::{send_terminal_in, transfer_to_terminal_outbox_in};
 use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
@@ -263,91 +268,87 @@ impl Inner {
             }
         }
     }
+}
 
-    /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, outbox, carrier, admitting,
-    /// invite_sk, and matching joining keys are purged via prefix deletes, `scrub` is set, and `CarrierManager`
-    /// aborts/zeroizes all non-terminal tasks for `gid`. On any SQLite error, rolls back the savepoint and preserves
-    /// in-memory state.
-    pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        ensure!(st.groups.contains_key(gid), "this session is not in that group");
-        let logs = st.group_logs(gid);
-        let matching_joins: Vec<([u8; 32], Vec<u8>)> = st
-            .pending_joins
-            .iter()
-            .filter(|(_, p)| p.group.as_slice() == gid)
-            .map(|(h, p)| (*h, p.key_package.0.clone()))
-            .collect();
-        let remaining_logs: Vec<Bytes> = st
-            .logs
-            .keys()
-            .filter(|id| !logs.contains(id))
-            .map(|id| Bytes(id.clone()))
-            .collect();
-        let remaining_groups: Vec<Bytes> = st
-            .groups
-            .keys()
-            .filter(|id| id.as_slice() != gid)
-            .map(|id| Bytes(id.clone()))
-            .collect();
+struct ForgetPlan {
+    logs: Vec<Vec<u8>>,
+    matching_joins: Vec<([u8; 32], Vec<u8>)>,
+    remaining_logs: Vec<Bytes>,
+    remaining_groups: Vec<Bytes>,
+}
 
-        let sp = st.provider.begin_savepoint()?;
-        let (mls, reattach) = st
-            .groups
-            .remove(gid)
-            .context("this session is not in that group")?
-            .take_mls();
-        let db_res = (|| -> Result<()> {
-            for log_id in &logs {
-                if let Some(log) = st.logs.get(log_id) {
-                    for position in 1..=log.length() {
-                        st.provider.delete(&crate::logs::entry_key(log_id, position))?;
-                    }
-                    st.provider.delete(&crate::logs::log_key(log_id))?;
-                }
+fn prepare_forget(st: &State, gid: &[u8]) -> ForgetPlan {
+    let logs = st.group_logs(gid);
+    let matching_joins = st
+        .pending_joins
+        .iter()
+        .filter(|(_, p)| p.group.as_slice() == gid)
+        .map(|(h, p)| (*h, p.key_package.0.clone()))
+        .collect();
+    let remaining_logs = st
+        .logs
+        .keys()
+        .filter(|id| !logs.contains(id))
+        .map(|id| Bytes(id.clone()))
+        .collect();
+    let remaining_groups = st
+        .groups
+        .keys()
+        .filter(|id| id.as_slice() != gid)
+        .map(|id| Bytes(id.clone()))
+        .collect();
+    ForgetPlan { logs, matching_joins, remaining_logs, remaining_groups }
+}
+
+fn forget_db_in(
+    provider: &SqliteProvider,
+    logs_map: &BTreeMap<Vec<u8>, Log>,
+    gid: &[u8],
+    mls: Group,
+    plan: &ForgetPlan,
+) -> Result<()> {
+    for log_id in &plan.logs {
+        if let Some(log) = logs_map.get(log_id) {
+            for position in 1..=log.length() {
+                provider.delete(&crate::logs::entry_key(log_id, position))?;
             }
-            crate::put(&st.provider, b"node/logs", &remaining_logs)?;
-            // Atomic prefix purge of all message/seq/delivered/commit/outbox/carrier/admitting/invite_sk state.
-            st.provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
-            st.provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
-            st.provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
-            st.provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
-            st.provider.delete_prefix(&outbox_meta_prefix(gid))?;
-            st.provider.delete_prefix(&outbox_wire_prefix(gid))?;
-            st.provider.delete_prefix(&epoch_prefix(gid))?;
-            st.provider.delete_prefix(&cursor_prefix(gid))?;
-            st.provider.delete_prefix(&quota_prefix(gid))?;
-            st.provider.delete_prefix(&unopened_prefix(gid))?;
-            st.provider.delete_prefix(&admitting_prefix(gid))?;
-            st.provider.delete_prefix(&invite_sk_prefix(gid))?;
-            for (hash, kp) in &matching_joins {
-                let _ = lmk_core::group::delete_key_package(&st.provider, kp);
-                st.provider.delete(&crate::admission::joining_key(hash))?;
-            }
-            st.provider.delete(&rec_key(gid))?;
-            mls.delete(&st.provider)?;
-            crate::put(&st.provider, b"node/groups", &remaining_groups)?;
-            Ok(())
-        })();
-
-        if let Err(err) = resolve_savepoint(sp, "forgetting a group", db_res) {
-            reload_or_abort(
-                "reloading group state after forget rollback",
-                (|| -> Result<()> {
-                    let reloaded = lmk_core::group::Group::load(&st.provider, gid)?;
-                    st.groups.insert(gid.to_vec(), reattach(reloaded));
-                    Ok(())
-                })(),
-            );
-            return Err(err);
+            provider.delete(&crate::logs::log_key(log_id))?;
         }
+    }
+    crate::put(provider, b"node/logs", &plan.remaining_logs)?;
+    // Atomic prefix purge of all message/seq/delivered/commit/outbox/send_failed/carrier/admitting/invite_sk state.
+    provider.delete_prefix(&[b"node/message/".as_slice(), gid, b"/"].concat())?;
+    provider.delete_prefix(&[b"node/seq/".as_slice(), gid, b"/"].concat())?;
+    provider.delete_prefix(&[b"node/delivered/".as_slice(), gid, b"/"].concat())?;
+    provider.delete_prefix(&[b"node/commit/".as_slice(), gid, b"/"].concat())?;
+    provider.delete_prefix(&outbox_meta_prefix(gid))?;
+    provider.delete_prefix(&outbox_wire_prefix(gid))?;
+    provider.delete_prefix(&send_failed_prefix(gid))?;
+    provider.delete_prefix(&epoch_prefix(gid))?;
+    provider.delete_prefix(&cursor_prefix(gid))?;
+    provider.delete_prefix(&quota_prefix(gid))?;
+    provider.delete_prefix(&unopened_prefix(gid))?;
+    provider.delete_prefix(&admitting_prefix(gid))?;
+    provider.delete_prefix(&invite_sk_prefix(gid))?;
+    for (hash, kp) in &plan.matching_joins {
+        let _ = lmk_core::group::delete_key_package(provider, kp);
+        provider.delete(&crate::admission::joining_key(hash))?;
+    }
+    provider.delete(&rec_key(gid))?;
+    mls.delete(provider)?;
+    crate::put(provider, b"node/groups", &plan.remaining_groups)?;
+    Ok(())
+}
 
-        for log_id in &logs {
+impl Inner {
+    fn finish_forget_mem(&self, st: &mut State, gid: &[u8], plan: ForgetPlan) {
+        for log_id in &plan.logs {
             st.logs.remove(log_id);
         }
         st.invite_sks.retain(|(g, _), _| g != gid);
         st.admitting_retry.retain(|(g, _), _| g != gid);
         st.pre_startup_outbox.retain(|(g, _, _)| g != gid);
-        for (hash, _) in &matching_joins {
+        for (hash, _) in &plan.matching_joins {
             st.pending_joins.remove(hash);
             st.joining_retry.remove(hash);
         }
@@ -357,16 +358,44 @@ impl Inner {
         self.join_req_times.lock().unwrap().retain(|(g, _), _| g != gid);
         self.join_refusal_times.lock().unwrap().retain(|(g, _), _| g != gid);
         st.scrub = true;
-        st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
         self.advanced.notify_waiters();
+    }
+
+    /// Leaves a group behind in ONE atomic SQLite savepoint: all MLS, log, record, outbox, send_failed, carrier,
+    /// admitting, invite_sk, and matching joining keys are purged via prefix deletes, `scrub` is set, and
+    /// `CarrierManager` aborts/zeroizes all non-terminal tasks for `gid`. On any SQLite error, rolls back the
+    /// savepoint and preserves in-memory state.
+    pub(crate) fn forget(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        ensure!(st.groups.contains_key(gid), "this session is not in that group");
+        let plan = prepare_forget(st, gid);
+        let sp = st.provider.begin_savepoint()?;
+        let (mls, reattach) = st
+            .groups
+            .remove(gid)
+            .context("this session is not in that group")?
+            .take_mls();
+        let db_res = forget_db_in(&st.provider, &st.logs, gid, mls, &plan);
+        if let Err(err) = resolve_savepoint(sp, "forgetting a group", db_res) {
+            reload_or_abort(
+                "reloading group state after forget rollback",
+                (|| -> Result<()> {
+                    let reloaded = Group::load(&st.provider, gid)?;
+                    st.groups.insert(gid.to_vec(), reattach(reloaded));
+                    Ok(())
+                })(),
+            );
+            return Err(err);
+        }
+        self.finish_forget_mem(st, gid, plan);
+        st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
         Ok(())
     }
 
     /// Forgets a removed group and reports removal once that step is durable, with this session's non-control chat
-    /// messages still unconfirmed in the durable outbox (plus `failed_in_step` failed in the same step); and, where it
-    /// leaves by itself as its log was let go, its leave.
-    pub(crate) fn gone(&self, st: &mut State, gid: &[u8], by: Option<Member>, failed_in_step: &[Bytes]) {
-        let Some(g) = st.groups.get(gid) else { return };
+    /// messages still unconfirmed in the durable outbox or failed (`node/send_failed/<gid>/*`): `not_kept`, by id;
+    /// and, where it leaves by itself as its log was let go, its leave.
+    pub(crate) fn gone_checked(&self, st: &mut State, gid: &[u8], by: Option<Member>) -> Result<()> {
+        let Some(g) = st.groups.get(gid) else { return Ok(()) };
         let parent = g.mls.settings().subgroup.map(|s| s.parent);
         let leave = match g.mls.joined(st.me()) {
             Some(joined) if by.is_none() && st.logs[&g.rec.log.0].lapsed.is_some() => {
@@ -375,25 +404,128 @@ impl Inner {
             }
             _ => None,
         };
-        let not_kept = match st.not_kept(gid, failed_in_step) {
-            Ok(not_kept) => not_kept,
-            Err(error) => return st.warn(Some(gid), format!("{error:#}")),
-        };
+        let not_kept = st.not_kept(gid)?;
         let children: Vec<Vec<u8>> = st
             .groups
             .iter()
             .filter(|(_, other)| other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid))
             .map(|(child, _)| child.clone())
             .collect();
-        match self.forget(st, gid) {
-            Ok(()) => {
-                st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by, not_kept, leave, parent });
-                for child in children {
-                    self.work.send(Work::Duties(child)).ok();
-                }
-            }
-            Err(error) => st.warn(Some(gid), format!("{error:#}")),
+        self.forget(st, gid)?;
+        st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by, not_kept, leave, parent });
+        for child in children {
+            self.work.send(Work::Duties(child)).ok();
         }
+        Ok(())
+    }
+
+    pub(crate) fn gone(&self, st: &mut State, gid: &[u8], by: Option<Member>) {
+        if let Err(error) = self.gone_checked(st, gid, by) {
+            st.warn(Some(gid), format!("{error:#}"));
+        }
+    }
+
+    /// Atomically executes subgroup `local_exit` in ONE SQLite savepoint: snapshots `not_kept` BEFORE deleting
+    /// `outbox_meta`, seals terminal `Control::Leave` (when `members > 1`), transfers all pending outbox rows + Leave
+    /// into durable group-independent `node/terminal_outbox/*`, and runs `forget()` DB deletes. On ANY failure, rolls
+    /// back the entire savepoint and restores in-memory state cleanly without dispatching carrier ops or `Event::Removed`.
+    pub(crate) fn terminal_exit(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        let now_ms = st.tick();
+        let (members_len, parent, leave_artifact, leave_payload) = {
+            let g = st.group(gid)?;
+            let members_len = g.mls.members().len();
+            let parent = g.mls.settings().subgroup.map(|s| s.parent);
+            let leave_artifact = match g.mls.joined(st.me()) {
+                Some(joined) if st.logs[&g.rec.log.0].lapsed.is_some() => {
+                    let sig = g.mls.leave(&st.session).expect("a member signs its leave");
+                    Some(Leave { group: Bytes(gid.to_vec()), key: Bytes(st.me().to_vec()), joined, sig })
+                }
+                _ => None,
+            };
+            let leave_payload = if members_len > 1 {
+                let sig = g.mls.leave(&st.session)?;
+                Some(serde_json::to_value(Control::Leave { sig })?)
+            } else {
+                None
+            };
+            (members_len, parent, leave_artifact, leave_payload)
+        };
+
+        // Snapshot `not_kept` BEFORE `transfer_to_terminal_outbox_in` deletes `outbox_meta`!
+        let not_kept = st.not_kept(gid)?;
+        let children: Vec<Vec<u8>> = st
+            .groups
+            .iter()
+            .filter(|(_, other)| other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid))
+            .map(|(child, _)| child.clone())
+            .collect();
+        let plan = prepare_forget(st, gid);
+        let saved_rec = st.group(gid)?.rec.clone();
+        let saved_sending = st.group(gid)?.sending.clone();
+        let saved_events_len = st.events.len();
+        let saved_carrier_out_len = st.carrier_out.len();
+
+        let sp_res = {
+            let State { provider, session, groups, events, logs, .. } = st;
+            let sp = provider.begin_savepoint()?;
+            let mut reattach_slot: Option<Box<dyn FnOnce(Group) -> G>> = None;
+            let body_res = (|| -> Result<()> {
+                if let Some(payload) = &leave_payload {
+                    let prepared = send_terminal_in(provider, session, groups, events, now_ms, gid, payload)?;
+                    transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
+                }
+                let (mls, reattach) = groups
+                    .remove(gid)
+                    .context("this session is not in that group")?
+                    .take_mls();
+                reattach_slot = Some(Box::new(reattach));
+                forget_db_in(provider, logs, gid, mls, &plan)?;
+                Ok(())
+            })();
+            match resolve_savepoint(sp, "terminal subgroup exit", body_res) {
+                Ok(()) => Ok(()),
+                Err(err) => Err((err, reattach_slot)),
+            }
+        };
+
+        if let Err((err, reattach_slot)) = sp_res {
+            st.events.truncate(saved_events_len);
+            st.carrier_out.truncate(saved_carrier_out_len);
+            reload_or_abort(
+                "reloading group state after terminal_exit rollback",
+                (|| -> Result<()> {
+                    let reloaded = Group::load(&st.provider, gid)?;
+                    if let Some(reattach) = reattach_slot {
+                        let mut g = reattach(reloaded);
+                        g.rec = saved_rec;
+                        g.sending = saved_sending;
+                        st.groups.insert(gid.to_vec(), g);
+                    } else if let Some(g) = st.groups.get_mut(gid) {
+                        g.mls = reloaded;
+                        g.rec = saved_rec;
+                        g.sending = saved_sending;
+                    }
+                    st.load_epoch_keys(gid)?;
+                    Ok(())
+                })(),
+            );
+            return Err(err);
+        }
+
+        // Deferred side effects emitted ONLY AFTER the outer savepoint committed cleanly.
+        self.finish_forget_mem(st, gid, plan);
+        if members_len > 1 {
+            st.carrier_out.push(CarrierOp::AbortOutboxWorkers(gid.to_vec()));
+        }
+        st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
+        if members_len > 1 {
+            st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
+        }
+        st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by: None, not_kept, leave: leave_artifact, parent });
+        for child in children {
+            self.work.send(Work::Duties(child)).ok();
+        }
+        Ok(())
     }
 }
 
