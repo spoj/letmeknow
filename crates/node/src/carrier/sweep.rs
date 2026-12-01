@@ -10,7 +10,7 @@ use lmk_proto::Bytes;
 use zeroize::Zeroize;
 
 use super::downlink::{PullResult, TagRole};
-use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
+use super::store_epoch::{GenToken, WatchCursors};
 use super::uplink::advance_backoff;
 use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
 use crate::held::OverflowTarget;
@@ -146,14 +146,13 @@ pub(crate) fn reconcile_overflow_cursors(
 
 impl CarrierManager {
     /// Updates per-epoch `last_pull_started_at` and single-URL `carrier_healthy` after a watcher pull completes,
-    /// fenced on `epoch_gen.still(&token)` INSIDE `inner.lock()` (Astra H5).
+    /// fenced on `fence_still_settled(url, &token)` INSIDE `inner.lock()` (Astra H5 / Neon R8 L2).
     pub(super) fn note_group_pull_completed(
         &self,
         inner: &Arc<Inner>,
         url: &str,
         roles: &[TagRole],
         sweep_started: u64,
-        epoch_gen: &StoreEpochGen,
         token: GenToken,
     ) {
         if self.is_shutdown() {
@@ -161,7 +160,7 @@ impl CarrierManager {
         }
         let healthy = self.registry.is_healthy(url);
         let mut st = inner.lock();
-        if !epoch_gen.still(&token) {
+        if !self.registry.fence_still_settled(url, &token) {
             st.quiet = true;
             return;
         }
@@ -301,7 +300,7 @@ impl CarrierManager {
                 let mut st = inner.lock();
                 if let Some(res) = pull_res
                     && let Some(token) = res.token
-                    && epoch_gen.still(&token)
+                    && self.registry.fence_still_settled(&carrier_url, &token)
                 {
                     if let Some(g) = st.groups.get_mut(&gid) {
                         if g.epochs.contains_key(&epoch) {
@@ -363,10 +362,9 @@ impl CarrierManager {
         }
 
         let mut cursors = WatchCursors::default();
-        let mut pulled: Vec<(u64, u64, String, StoreEpochGen, GenToken)> = Vec::with_capacity(retained.len());
+        let mut pulled: Vec<(u64, u64, String, GenToken)> = Vec::with_capacity(retained.len());
         let mut all_ok = true;
         for (ep, ec) in &retained {
-            let epoch_gen = self.store_epoch_gen(&ec.carrier_url);
             let roles = vec![TagRole::GroupEpoch {
                 gid: gid.to_vec(),
                 epoch: *ep,
@@ -387,7 +385,7 @@ impl CarrierManager {
                 .await
                 && let Some(token) = res.token
             {
-                pulled.push((*ep, res.sweep_started, ec.carrier_url.clone(), epoch_gen, token));
+                pulled.push((*ep, res.sweep_started, ec.carrier_url.clone(), token));
             } else {
                 all_ok = false;
             }
@@ -405,8 +403,8 @@ impl CarrierManager {
                 if let Some(cur_ec) = g.epochs.get(&cur_ep) {
                     g.carrier_healthy = self.registry.is_healthy(&cur_ec.carrier_url);
                 }
-                for (ep, ts, url, epoch_gen, token) in &pulled {
-                    if !epoch_gen.still(token) {
+                for (ep, ts, url, token) in &pulled {
+                    if !self.registry.fence_still_settled(url, token) {
                         all_valid = false;
                         continue;
                     }
@@ -459,7 +457,6 @@ impl CarrierManager {
 
         struct RawEvictOutcome {
             outcome: EvictOutcome,
-            epoch_gen: StoreEpochGen,
             token: Option<GenToken>,
             from_cursor: Option<u64>,
             overflow_authors: Vec<OverflowTarget>,
@@ -513,7 +510,11 @@ impl CarrierManager {
                         "EvictPull",
                     )
                     .await;
-                let Some(res) = pull_res.filter(|r| r.token.as_ref().is_some_and(|t| epoch_gen.still(t))) else {
+                let Some(res) = pull_res.filter(|r| {
+                    r.token
+                        .as_ref()
+                        .is_some_and(|t| self.registry.fence_still_settled(&target.carrier_url, t))
+                }) else {
                     ok = false;
                     token = None;
                     overflows.clear();
@@ -555,7 +556,9 @@ impl CarrierManager {
                 // `ok = false` (retryable backoff) if a quiescence error occurs or unresolved overflow still remains.
                 let next_step = {
                     let mut st = inner.lock();
-                    if !token.as_ref().is_some_and(|t| epoch_gen.still(t))
+                    if !token
+                        .as_ref()
+                        .is_some_and(|t| self.registry.fence_still_settled(&target.carrier_url, t))
                         || !st
                             .groups
                             .get(&gid)
@@ -723,7 +726,6 @@ impl CarrierManager {
             }
             raw_outcomes.push(RawEvictOutcome {
                 outcome: EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
-                epoch_gen,
                 token,
                 from_cursor: final_from_cursor,
                 overflow_authors: final_overflow_authors,
@@ -746,13 +748,19 @@ impl CarrierManager {
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
                 let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
-                // Re-verify store-epoch generation AND check for any concurrent newer overflow recorded for a
+                // Re-verify store-epoch settlement (`fence_still_settled`, rejecting both wipes and in-flight
+                // `Hydrating` — Astra R8 H3 / Neon R8 L2) AND check for any concurrent newer overflow recorded for a
                 // matching author while this pull was in flight (Astra R5 Med #3) strictly under `inner.lock()`
                 // BEFORE marking any epoch drained or recording `overflow_pulled`.
                 let mut outcomes = Vec::with_capacity(raw_outcomes.len());
                 let mut completed_overflows: Vec<(u64, String, u64)> = Vec::new();
                 for mut raw in raw_outcomes {
-                    if raw.outcome.ok && !raw.token.as_ref().is_some_and(|t| raw.epoch_gen.still(t)) {
+                    if raw.outcome.ok
+                        && !raw
+                            .token
+                            .as_ref()
+                            .is_some_and(|t| self.registry.fence_still_settled(&raw.outcome.carrier_url, t))
+                    {
                         raw.outcome.ok = false;
                         if !failed_urls.contains(&raw.outcome.carrier_url) {
                             failed_urls.push(raw.outcome.carrier_url.clone());

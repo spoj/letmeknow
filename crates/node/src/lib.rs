@@ -782,6 +782,7 @@ impl State {
                 added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base)?);
                 if let Some(g) = groups.get_mut(&gid) {
                     g.at_log_head = true;
+                    g.catchup_fence_at = None;
                 }
                 let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
                 put(provider, b"node/groups", &gids)?;

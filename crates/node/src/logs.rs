@@ -493,6 +493,14 @@ impl Inner {
                 Ok(HeadVerdict::LapsedOrExpired)
             } else {
                 st.read_as_of(log_id, head.time)?;
+                let fenced = st
+                    .logs
+                    .get(log_id)
+                    .and_then(|l| st.groups.get(&l.group.0))
+                    .is_some_and(|g| g.rec.log.0 == log_id && g.catchup_fence_at.is_some_and(|f| asked < f));
+                if fenced {
+                    return Ok(HeadVerdict::CatchUp);
+                }
                 if let Some(checked_gid) = st.mark_verified(log_id, asked) {
                     self.on_initial_head_checked(st, &checked_gid);
                 }
@@ -517,9 +525,11 @@ impl Inner {
         loop {
             let (id, service, capability, cache_hit, at_head) = {
                 let st = self.read_state();
-                let id = st.group(gid)?.rec.log.0.clone();
+                let g = st.group(gid)?;
+                let id = g.rec.log.0.clone();
                 let log = st.log(&id)?;
-                let cache_hit = check == Check::Cached && log.fresh(Instant::now()) && !log.stale();
+                let fenced = g.catchup_fence_at.is_some();
+                let cache_hit = !fenced && check == Check::Cached && log.fresh(Instant::now()) && !log.stale();
                 (id.clone(), log.service.clone(), st.capability(&id)?, cache_hit, st.at_head(gid))
             };
             if cache_hit {
@@ -547,11 +557,19 @@ impl Inner {
                         };
                         return Err(SendError::Unverified(message).into());
                     }
-                    let (moved, lapsed, stale, contradicted, behind) = {
+                    let (moved, lapsed, stale, contradicted, behind, fenced) = {
                         let st = self.read_state();
-                        let cur = st.group(gid)?.rec.log.0.clone();
+                        let g = st.group(gid)?;
+                        let cur = g.rec.log.0.clone();
                         let log = st.log(&cur)?;
-                        (cur != id, log.lapsed.is_some(), log.stale(), log.contradicted, !st.at_head(gid) || log.behind_seen())
+                        (
+                            cur != id,
+                            log.lapsed.is_some(),
+                            log.stale(),
+                            log.contradicted,
+                            !st.at_head(gid) || log.behind_seen(),
+                            g.catchup_fence_at.is_some(),
+                        )
                     };
                     if moved {
                         continue;
@@ -565,7 +583,7 @@ impl Inner {
                             None => Err(anyhow::anyhow!("the membership service did not answer")),
                         };
                     }
-                    if behind {
+                    if behind || fenced {
                         self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
                         continue;
                     }
@@ -584,7 +602,10 @@ impl Inner {
                 } else {
                     match self.evaluate_head_answer(&mut st, &id, asked, answer, false)? {
                         HeadVerdict::VerifiedCurrent => {
-                            if st.at_head(gid) && !st.log(&id)?.behind_seen() {
+                            if st.at_head(gid)
+                                && st.group(gid)?.catchup_fence_at.is_none()
+                                && !st.log(&id)?.behind_seen()
+                            {
                                 Outcome::Cleared(Cleared { log: id, direct: true })
                             } else {
                                 Outcome::CatchUp
@@ -602,9 +623,11 @@ impl Inner {
                     self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
                     let cleared = {
                         let st = self.read_state();
-                        let cur = st.group(gid)?.rec.log.0.clone();
+                        let g = st.group(gid)?;
+                        let cur = g.rec.log.0.clone();
                         let log = st.log(&cur)?;
                         (st.at_head(gid)
+                            && g.catchup_fence_at.is_none()
                             && !log.stale()
                             && log.lapsed.is_none()
                             && !log.behind_seen()

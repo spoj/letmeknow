@@ -4742,18 +4742,48 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
         "Astra R7 H1: excluded seq 12 in same page as rate-limited EpochMoved hint MUST NEVER be delivered"
     );
 
-    // 2. Older pre-hint `/heads` answer arriving AFTER the rate-limited hint MUST NOT flip `at_log_head` back to true!
+    // 2. Older pre-hint `/heads` answer arriving AFTER the rate-limited hint MUST return `HeadVerdict::CatchUp`
+    //    (Neon R8 L3) and MUST NOT flip `at_log_head` back to true!
     {
         let mut st = carol.inner.lock();
-        let _ = carol
+        let verdict = carol
             .inner
             .evaluate_head_answer(&mut st, &log_e_id, asked_before_hint, stale_head_answer, true)
             .unwrap();
+        assert_eq!(
+            verdict,
+            crate::logs::HeadVerdict::CatchUp,
+            "Neon R8 L3: pre-fence /heads answer rejected by catchup_fence_at MUST return HeadVerdict::CatchUp"
+        );
         assert!(
             !st.group(&gid.0).unwrap().at_log_head,
             "Astra R7 H1: pre-hint /heads response MUST NOT bypass catchup_fence_at to re-enable at_log_head"
         );
     }
+
+    // 2b. Astra R8 H1: While Plane 1 is STILL unavailable after Carol consumed the rate-limited removal hint,
+    //     Carol calling `send()` MUST fail closed (NOT seal a new message with old-epoch keys that Bob can read)!
+    let carol_own_before = carol.inner.read_state().group(&gid.0).unwrap().rec.own_last.clone();
+    let send_res = carol
+        .send(
+            &gid.0,
+            &serde_json::json!({ "type": "message", "content": "secret-blocked-while-fenced-h1" }),
+            None,
+        )
+        .await;
+    assert!(
+        send_res.is_err(),
+        "Astra R8 H1: send() MUST fail closed while catchup_fence_at is active and Plane 1 is down"
+    );
+    assert_eq!(
+        carol.inner.read_state().group(&gid.0).unwrap().rec.own_last,
+        carol_own_before,
+        "Astra R8 H1: fenced send() MUST NOT seal or persist any new message in the old epoch"
+    );
+    assert!(
+        carol.only_here(&gid.0).unwrap().is_empty(),
+        "Astra R8 H1: fenced send() MUST NOT enqueue any outbox row in the old epoch"
+    );
 
     // 3. Unblock Carol's Plane 1 (WITHOUT manually calling `read_group`!): automatic catch-up MUST advance Carol to
     //    `e_start + 1`, purge excluded seq 12, and deliver allowed seq 11!
@@ -4780,6 +4810,28 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
         "Astra R7 H1: excluded seq 12 must NEVER be delivered after catch-up"
     );
     assert!(stored_ids.contains(&id11), "allowed seq 11 must be delivered once catch-up completes");
+
+    // 4. Astra R8 H1 (post-catchup): Once Carol advanced to `e_start + 1` (removing Bob), Carol's `send()` now
+    //    succeeds in `e_start + 1` and delivers to Alice while removed Bob NEVER receives it!
+    let post_id = carol
+        .send(
+            &gid.0,
+            &serde_json::json!({ "type": "message", "content": "secret-after-catchup-h1" }),
+            None,
+        )
+        .await
+        .expect("send() must succeed once Carol catches up past the removal fence");
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == post_id) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must receive Carol's post-catchup message in e_start + 1");
+    assert!(
+        !bob.messages(&gid.0).unwrap_or_default().iter().any(|m| m.id == post_id),
+        "removed Bob must never receive Carol's post-catchup message"
+    );
 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();

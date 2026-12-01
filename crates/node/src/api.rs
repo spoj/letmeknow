@@ -340,20 +340,23 @@ impl Node {
             let cleared = self.inner.refresh(gid, check).await?;
             let retry_behind = {
                 let mut st = self.inner.lock();
-                let id = st.group(gid)?.rec.log.0.clone();
+                let g = st.group(gid)?;
+                let id = g.rec.log.0.clone();
+                let fenced = g.catchup_fence_at.is_some();
                 let log = st.log(&id)?;
                 if log.lapsed.is_some() {
                     return Err(SendError::LetGo.into());
                 }
                 if id == cleared.log
                     && st.at_head(gid)
+                    && !fenced
                     && !log.stale()
                     && !log.behind_seen()
                     && (cleared.direct || !log.contradicted)
                 {
                     return self.inner.send(&mut st, gid, payload, reply_to, pinned);
                 }
-                id == cleared.log && (!st.at_head(gid) || log.behind_seen())
+                id == cleared.log && (!st.at_head(gid) || fenced || log.behind_seen())
             };
             if retry_behind {
                 self.inner.caught_up(gid).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;

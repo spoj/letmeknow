@@ -325,7 +325,7 @@ impl CarrierManager {
                         } else {
                             cursors.mark_pulled(tag);
                             if let Some(tok) = res.token {
-                                self.note_group_pull_completed(&inner, &url, roles, res.sweep_started, &epoch_gen, tok);
+                                self.note_group_pull_completed(&inner, &url, roles, res.sweep_started, tok);
                             }
                         }
                     }
@@ -434,7 +434,6 @@ impl CarrierManager {
                                             &url,
                                             roles,
                                             res.sweep_started,
-                                            &epoch_gen,
                                             tok,
                                         );
                                     }

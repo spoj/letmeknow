@@ -3234,13 +3234,12 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         st.admitting_retry.entry((gid.0.clone(), ep)).or_default().begin();
         st.quiet = true;
     }
-    let epoch_gen = mgr.registry.store_epoch_gen(&url);
     let role = TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: [0; 32] };
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
         .apply(&alice.inner, mgr, &url, Some(tok_url_a));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
         .apply(&alice.inner, mgr, &url, Some(tok_url_a));
-    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_a);
+    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), tok_url_a);
 
     {
         let st = alice.inner.read_state();
@@ -3263,7 +3262,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         .apply(&alice.inner, mgr, &url, Some(tok_url_b));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
         .apply(&alice.inner, mgr, &url, Some(tok_url_b));
-    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_b);
+    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), tok_url_b);
     {
         let st = alice.inner.read_state();
         assert!(st.group(&gid.0).unwrap().rec.pending_epoch_moved.is_none());
@@ -5556,5 +5555,315 @@ async fn r7_astra_m2_headerless_carrier_full_old_tag_fails_and_delivers_new_epoc
     .expect("Astra R7 M2: new-epoch message on headerless carrier must deliver to Bob without stranding");
 
     alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 8 Astra H3 + Neon L2: A headerless empty eviction pull (against store A's persisted cursor above
+/// replacement store B's allowed row) that finishes `ingest_pull_page` under `Unhydrated` and pauses BEFORE
+/// `run_evict_pull` acquires `inner.lock()` MUST NOT mark the epoch drained once a tagged `B` response has
+/// claimed `Hydrating` (and `note_group_pull_completed` MUST also reject while `Hydrating`)! Once hydration
+/// completes and resets the cursor `5 -> 0`, the subsequent eviction pull recovers store B's allowed row.
+#[tokio::test(flavor = "multi_thread")]
+async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_not_mark_drained() {
+    use super::breaker::StoreEpochAction;
+    use super::keys::{cursor_key, store_epoch_key};
+    use super::sweep::EvictTarget;
+    use lmk_proto::sf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct EvictHydrationRaceCarrier {
+        tag_prev: [u8; 32],
+        tag_cur: [u8; 32],
+        store_b: Arc<MemoryCarrier>,
+        switched_to_b: Arc<AtomicBool>,
+        target1_entered: Arc<Notify>,
+        allow_target1_return: Arc<Notify>,
+    }
+
+    impl EnvelopeCarrier for EvictHydrationRaceCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let store_b = self.store_b.clone();
+            Box::pin(async move {
+                let _ = store_b.put_signed(tag, write_pk, put_sig, wire).await?;
+                Ok(Some("ep-B".to_owned()))
+            })
+        }
+
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let tag_prev = self.tag_prev;
+            let tag_cur = self.tag_cur;
+            let store_b = self.store_b.clone();
+            let switched = self.switched_to_b.load(Ordering::SeqCst);
+            let entered = self.target1_entered.clone();
+            let allow = self.allow_target1_return.clone();
+            let tag_copy = *tag;
+            let cur_copy = cursor.clone();
+            Box::pin(async move {
+                if switched {
+                    let mut page = store_b.pull(&tag_copy, &cur_copy, limit).await?;
+                    page.store_epoch = Some("ep-B".to_owned());
+                    return Ok(page);
+                }
+                if tag_copy == tag_prev {
+                    // Headerless empty response from store A at cursor 5 (above B's seq 1!).
+                    return Ok(PullPage {
+                        items: Vec::new(),
+                        next_cursor: cur_copy,
+                        has_more: false,
+                        store_epoch: None,
+                    });
+                }
+                if tag_copy == tag_cur {
+                    // Pause Target 1 AFTER Target 0 passed `ingest_pull_page` under `Unhydrated`!
+                    entered.notify_one();
+                    allow.notified().await;
+                    return Err(CarrierError::Transport("paused target1 abort".into()));
+                }
+                Ok(PullPage { items: Vec::new(), next_cursor: cur_copy, has_more: false, store_epoch: None })
+            })
+        }
+
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let store_b = self.store_b.clone();
+            Box::pin(async move {
+                let mut res = store_b.watch(tags, timeout).await?;
+                res.store_epoch = None;
+                Ok(res)
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    // Advance one epoch so `{ep_prev, ep_cur}` both exist in `g.epochs`.
+    alice.change_settings(&gid.0, |s| s.admitted.push(Bytes(vec![0x11; 32]))).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_cur = alice.epoch(&gid.0).unwrap();
+    let ep_prev = ep_cur - 1;
+    let (ec_prev, ec_cur) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        (g.epochs[&ep_prev].clone(), g.epochs[&ep_cur].clone())
+    };
+
+    // Stop Alice's background carrier tasks BEFORE Bob sends so Alice does NOT pull Bob's message from `net.carrier`!
+    alice.inner.carrier.shutdown();
+    for task in alice.inner.tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+
+    let bob_msg_id = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "allowed-on-store-b-h3" }), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg_id),
+        "Alice must not have received Bob's message yet"
+    );
+
+    // Copy Bob's sealed wire item from `net.carrier` onto replacement store B at seq 1!
+    let store_b = Arc::new(MemoryCarrier::new());
+    let bob_items = net
+        .carrier
+        .pull(&ec_cur.keys.tag, &Cursor::from_u64(0), 64)
+        .await
+        .unwrap()
+        .items;
+    assert!(!bob_items.is_empty(), "Bob must have uploaded wire item to ep_cur tag");
+    for item in &bob_items {
+        let (wpk, psig) = sf::put_signature_bytes(&ec_cur.keys.write_sk, &ec_cur.keys.tag, &item.wire);
+        store_b.put_signed(&ec_cur.keys.tag, &wpk, &psig, item.wire.clone()).await.unwrap();
+    }
+
+    // Create a fresh CarrierManager on Alice using `EvictHydrationRaceCarrier` (starting `Unhydrated`, with
+    // persisted `store_epoch = "ep-A"` and cursor `5` > store B's seq `1`!).
+    let switched_to_b = Arc::new(AtomicBool::new(false));
+    let target1_entered = Arc::new(Notify::new());
+    let allow_target1_return = Arc::new(Notify::new());
+    let race_carrier = Arc::new(EvictHydrationRaceCarrier {
+        tag_prev: ec_cur.keys.tag,
+        tag_cur: ec_prev.keys.tag,
+        store_b: store_b.clone(),
+        switched_to_b: switched_to_b.clone(),
+        target1_entered: target1_entered.clone(),
+        allow_target1_return: allow_target1_return.clone(),
+    });
+    let race_url = "https://r8-h3-evict-race.example".to_owned();
+    let mgr = {
+        let rc = race_carrier.clone();
+        Arc::new(CarrierManager::new(Arc::new(move |_| Ok(rc.clone()))))
+    };
+
+    let position = 99u64;
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.epochs.get_mut(&ep_cur).unwrap().carrier_url = race_url.clone();
+        g.epochs.get_mut(&ep_prev).unwrap().carrier_url = race_url.clone();
+        g.evict.arm(now(), 30_000, position, std::slice::from_ref(&race_url), &[]);
+        put(&st.provider, &store_epoch_key(&race_url), &"ep-A".to_owned()).unwrap();
+        put(&st.provider, &cursor_key(&gid.0, ep_cur, &race_url), &5u64).unwrap();
+        put(&st.provider, &cursor_key(&gid.0, ep_prev, &race_url), &5u64).unwrap();
+    }
+
+    let targets = vec![
+        EvictTarget {
+            epoch: ep_cur,
+            tag: ec_cur.keys.tag,
+            outer_aead_key: ec_cur.keys.outer_aead_key,
+            carrier_url: race_url.clone(),
+            from_cursor: None,
+            from_cursor_token: None,
+            overflow_authors: Vec::new(),
+            only_authors: None,
+            extra_retiring: Vec::new(),
+        },
+        EvictTarget {
+            epoch: ep_prev,
+            tag: ec_prev.keys.tag,
+            outer_aead_key: ec_prev.keys.outer_aead_key,
+            carrier_url: race_url.clone(),
+            from_cursor: None,
+            from_cursor_token: None,
+            overflow_authors: Vec::new(),
+            only_authors: None,
+            extra_retiring: Vec::new(),
+        },
+    ];
+    let tok_before_hydrating = mgr.store_epoch_gen(&race_url).token().unwrap();
+    let mgr_cl = mgr.clone();
+    let inner_cl = alice.inner.clone();
+    let gid_cl = gid.0.clone();
+    let evict_task = tokio::spawn(async move {
+        mgr_cl.run_evict_pull(&inner_cl, gid_cl, position, targets).await;
+    });
+
+    // Wait until Target 0 (`ep_cur`) passed headerless empty `ingest_pull_page` under `Unhydrated` and Target 1 paused!
+    tokio::time::timeout(Duration::from_secs(5), target1_entered.notified()).await.unwrap();
+
+    // Claim `Hydrating` for replacement store B while Target 0's `raw_outcomes[0]` sits pending with `ok = true`!
+    let guard_b = match mgr
+        .registry
+        .record_success(&race_url, Some("ep-B".into()), tok_before_hydrating, now())
+        .epoch_action
+    {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration for ep-B"),
+    };
+
+    // Neon R8 L2: `note_group_pull_completed` MUST ALSO reject `tok_before_hydrating` while `Hydrating`!
+    let role_cur = TagRole::GroupEpoch {
+        gid: gid.0.clone(),
+        epoch: ep_cur,
+        outer_aead_key: ec_cur.keys.outer_aead_key,
+    };
+    let prev_ts = alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_at.get(&ep_cur).copied();
+    mgr.note_group_pull_completed(
+        &alice.inner,
+        &race_url,
+        std::slice::from_ref(&role_cur),
+        now() + 999,
+        tok_before_hydrating,
+    );
+    assert_eq!(
+        alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_at.get(&ep_cur).copied(),
+        prev_ts,
+        "Neon R8 L2: note_group_pull_completed must NOT commit while Hydrating is in flight"
+    );
+
+    // Release Target 1 -> `run_evict_pull` enters `inner.lock()` at `sweep.rs:755` while `guard_b` STILL holds `Hydrating`!
+    allow_target1_return.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), evict_task).await.unwrap().unwrap();
+
+    assert!(
+        !alice.inner.read_state().group(&gid.0).unwrap().evict.is_drained(position, ep_cur),
+        "Astra R8 H3: headerless empty eviction pull paused while B holds Hydrating MUST NOT mark epoch drained!"
+    );
+
+    // Finish B's hydration -> resets persisted cursor `5 -> 0`!
+    switched_to_b.store(true, Ordering::SeqCst);
+    let tok_finish = mgr.store_epoch_gen(&race_url).token().unwrap();
+    let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&race_url)).unwrap();
+    match mgr.registry.finish_hydration(guard_b, persisted, tok_finish, now()) {
+        super::breaker::HydrationResult::ResetClaimed(claimed) => {
+            mgr.execute_store_epoch_reset(&alice.inner, &race_url, claimed);
+        }
+        _ => panic!("expected ResetClaimed for A -> B"),
+    }
+    assert_eq!(
+        get::<u64>(&alice.inner.read_state().provider, &cursor_key(&gid.0, ep_cur, &race_url))
+            .unwrap()
+            .unwrap_or(0),
+        0,
+        "hydration reset must clear stale cursor 5 -> 0"
+    );
+
+    // Re-run eviction pull against store B -> recovers Bob's allowed message at seq 1 AND drains `ep_cur` cleanly!
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().evict.clear_retry_backoff();
+        st.group_mut(&gid.0)
+            .unwrap()
+            .evict
+            .arm(now(), 30_000, position, std::slice::from_ref(&race_url), &[]);
+    }
+    mgr.run_evict_pull(
+        &alice.inner,
+        gid.0.clone(),
+        position,
+        vec![EvictTarget {
+            epoch: ep_cur,
+            tag: ec_cur.keys.tag,
+            outer_aead_key: ec_cur.keys.outer_aead_key,
+            carrier_url: race_url.clone(),
+            from_cursor: None,
+            from_cursor_token: None,
+            overflow_authors: Vec::new(),
+            only_authors: None,
+            extra_retiring: Vec::new(),
+        }],
+    )
+    .await;
+    assert!(
+        alice.inner.read_state().group(&gid.0).unwrap().evict.is_drained(position, ep_cur),
+        "post-reset eviction pull against store B must mark ep_cur drained"
+    );
+    assert!(
+        alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg_id),
+        "Astra R8 H3: allowed message at seq 1 on replacement store B MUST be recovered after hydration reset"
+    );
+
+    mgr.shutdown();
     bob.shutdown().await.unwrap();
 }
