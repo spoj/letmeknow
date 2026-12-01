@@ -31,7 +31,7 @@ for required in [
     "--mib-at-once-in-all 64",
     "--sources 32768",
     "--max-connections 1024",
-    "--sf-disk 2048",
+    "--sf-disk 3072",
     "--sf-min-free 1024",
     "--sf-mib-at-once 48",
     "--sf-mib-at-once-in-all 128",
