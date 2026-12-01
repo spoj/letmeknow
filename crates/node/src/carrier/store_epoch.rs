@@ -27,6 +27,13 @@ pub(crate) struct StoreEpochGen(Arc<AtomicU64>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GenToken(u64);
 
+#[cfg(test)]
+impl GenToken {
+    pub(crate) fn test_dummy() -> Self {
+        Self(0)
+    }
+}
+
 impl StoreEpochGen {
     /// Samples a [`GenToken`] iff no reset is currently in flight; returns `None` while a reset is in flight.
     pub(crate) fn token(&self) -> Option<GenToken> {

@@ -2039,8 +2039,13 @@ async fn r1_neon_c1_evict_pull_transient_error_retries_promptly_and_partial_back
         let any_drained = evict.merge_outcomes(
             5,
             vec![
-                crate::reading::EvictOutcome { epoch: 1, carrier_url: url_ok, ok: true },
-                crate::reading::EvictOutcome { epoch: 2, carrier_url: url_bad, ok: false },
+                crate::reading::EvictOutcome {
+                    epoch: 1,
+                    carrier_url: url_ok,
+                    ok: true,
+                    token: Some(super::GenToken::test_dummy()),
+                },
+                crate::reading::EvictOutcome { epoch: 2, carrier_url: url_bad, ok: false, token: None },
             ],
             t0 + 10,
         );
@@ -5867,5 +5872,293 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
     );
 
     mgr.shutdown();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 9 Astra H3: With TWO eviction URLs (`url_1` for `ep_cur`, `url_2` for `ep_prev`), if Pass 1 marks `ep_cur`
+/// drained at saved cursor 5 on `url_1` (while `ep_prev` on `url_2` fails), and `url_1` enters replacement-store
+/// `Hydrating` BEFORE Pass 2 drains `ep_prev` on `url_2`, `cleared()` MUST NOT trust the earlier `ep_cur` drained
+/// marker while `url_1` is `Hydrating` (preventing removal from applying before the wipe resets cursor 5 -> 0 and
+/// recovers the allowed row below cursor 5)!
+#[tokio::test(flavor = "multi_thread")]
+async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydrating() {
+    use super::breaker::StoreEpochAction;
+    use super::keys::store_epoch_key;
+    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SwitchCarrier {
+        store_b: Arc<MemoryCarrier>,
+        switched_to_b: Arc<AtomicBool>,
+    }
+    impl EnvelopeCarrier for SwitchCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let store_b = self.store_b.clone();
+            Box::pin(async move { store_b.put_signed(tag, write_pk, put_sig, wire).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let store_b = self.store_b.clone();
+            let switched = self.switched_to_b.load(Ordering::SeqCst);
+            let cur_copy = cursor.clone();
+            Box::pin(async move {
+                if !switched {
+                    return Ok(PullPage {
+                        items: Vec::new(),
+                        next_cursor: cur_copy,
+                        has_more: false,
+                        store_epoch: None,
+                    });
+                }
+                let mut page = store_b.pull(tag, &cur_copy, limit).await?;
+                page.store_epoch = Some("ep-B".into());
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let store_b = self.store_b.clone();
+            Box::pin(async move { store_b.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url_1 = "https://r9-h3-url1.example".to_owned();
+    let url_2 = "https://r9-h3-url2.example".to_owned();
+    let store_b = Arc::new(MemoryCarrier::new());
+    let switched_to_b = Arc::new(AtomicBool::new(false));
+    let c1: Arc<dyn EnvelopeCarrier> = Arc::new(SwitchCarrier {
+        store_b: store_b.clone(),
+        switched_to_b: switched_to_b.clone(),
+    });
+    let c2: Arc<dyn EnvelopeCarrier> = Arc::new(MemoryCarrier::new());
+
+    let mut cfg1 = net.config(1);
+    {
+        let u1 = url_1.clone();
+        let u2 = url_2.clone();
+        let c1_cl = c1.clone();
+        let c2_cl = c2.clone();
+        let base = cfg1.carriers.clone();
+        cfg1.carriers = Arc::new(move |u: &str| {
+            if u == u1 {
+                Ok(c1_cl.clone())
+            } else if u == u2 {
+                Ok(c2_cl.clone())
+            } else {
+                (base)(u)
+            }
+        });
+    }
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg1).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Advance one epoch so both `ep_prev` and `ep_cur` exist.
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let dummy_dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(dummy_dev.clone())).await.unwrap());
+    bob.caught_up(&gid.0).await.unwrap();
+    let ep_cur = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+
+    let ec_cur = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_cur].clone();
+
+    // Reassign Alice's carrier URLs to `url_1` (`ep_cur`) and `url_2` (`ep_prev`) AND stop Alice's background
+    // watchers/tasks BEFORE Bob sends to `net.carrier` so Alice does NOT pull Bob's message from `net.carrier`.
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.epochs.get_mut(&ep_cur).unwrap().carrier_url = url_1.clone();
+        g.epochs.get_mut(&ep_prev).unwrap().carrier_url = url_2.clone();
+    }
+    let watchers: Vec<_> = alice.inner.carrier.watchers.lock().unwrap().drain().collect();
+    for (_, handle) in watchers {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+
+    // Bob sends an allowed message on `ep_cur` (uploads to `net.carrier`) -> copy its wire item to replacement
+    // `store_b` at seq 1 (below Alice's saved cursor 5 on `url_1`!).
+    let bob_msg_id = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r9-h3-below-cursor-allowed" }), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg_id),
+        "Alice must not have received Bob's message yet"
+    );
+    let bob_items = net
+        .carrier
+        .pull(&ec_cur.keys.tag, &Cursor::from_u64(0), 64)
+        .await
+        .unwrap()
+        .items;
+    assert!(!bob_items.is_empty(), "Bob must have uploaded wire item to ep_cur tag");
+    for item in &bob_items {
+        let (wpk, psig) = sf::put_signature_bytes(&ec_cur.keys.write_sk, &ec_cur.keys.tag, &item.wire);
+        store_b.put_signed(&ec_cur.keys.tag, &wpk, &psig, item.wire.clone()).await.unwrap();
+    }
+
+    let position = alice.inner.read_state().group(&gid.0).unwrap().rec.position + 1;
+    let tok_url1 = alice.inner.carrier.store_epoch_gen(&url_1).token().unwrap();
+    let tok_url2 = alice.inner.carrier.store_epoch_gen(&url_2).token().unwrap();
+
+    // Seed persisted `store_epoch = "ep-A"` and saved cursor `5` on `url_1`.
+    // Pass 1 marks `ep_cur` drained at `(url_1, tok_url1)` while `ep_prev` on `url_2` fails.
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(&url_1), &"ep-A".to_owned()).unwrap();
+        put(&st.provider, &cursor_key(&gid.0, ep_cur, &url_1), &5u64).unwrap();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.arm(now(), 30_000, position, &[url_1.clone(), url_2.clone()], &[]);
+        assert!(g.evict.merge_outcomes(
+            position,
+            vec![
+                crate::reading::EvictOutcome {
+                    epoch: ep_cur,
+                    carrier_url: url_1.clone(),
+                    ok: true,
+                    token: Some(tok_url1),
+                },
+                crate::reading::EvictOutcome {
+                    epoch: ep_prev,
+                    carrier_url: url_2.clone(),
+                    ok: false,
+                    token: None,
+                },
+            ],
+            now(),
+        ));
+        g.evict.pull_done(position);
+    }
+
+    // Start replacement-store hydration on `url_1` (`ep-B`) BEFORE Pass 2 finishes `url_2`!
+    let guard_b = match alice
+        .inner
+        .carrier
+        .registry
+        .record_success(&url_1, Some("ep-B".into()), tok_url1, now())
+        .epoch_action
+    {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration for ep-B on url_1"),
+    };
+
+    // Pass 2 completes `ep_prev` on `url_2` while `url_1` is STILL `Hydrating` (so `invalidate_url(url_1)` has NOT
+    // run yet, and BOTH `ep_cur` and `ep_prev` are present in `g.evict.drained`!).
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert!(g.evict.merge_outcomes(
+            position,
+            vec![crate::reading::EvictOutcome {
+                epoch: ep_prev,
+                carrier_url: url_2.clone(),
+                ok: true,
+                token: Some(tok_url2),
+            }],
+            now(),
+        ));
+        g.evict.pull_done(position);
+        assert!(g.evict.is_drained(position, ep_cur) && g.evict.is_drained(position, ep_prev));
+
+        // Astra R9 H3: `cleared()` MUST reject the earlier `ep_cur` drained marker because `url_1` is `Hydrating`,
+        // returning `Ok(false)` instead of applying removal!
+        st.carrier_out.clear();
+        let can_apply = alice.inner.cleared(&mut st, &gid.0, position, true, false, false, &[]).unwrap();
+        assert!(
+            !can_apply,
+            "Astra R9 H3: cleared() MUST NOT accept earlier drained marker while url_1 is Hydrating!"
+        );
+        let re_pulled_ep_cur = st.carrier_out.iter().any(|op| {
+            matches!(op, CarrierOp::EvictPull { targets, .. } if targets.iter().any(|t| t.epoch == ep_cur && t.carrier_url == url_1))
+        });
+        assert!(re_pulled_ep_cur, "cleared() must schedule re-pull of ep_cur while url_1 is Hydrating");
+        // Reset in_flight so we can drive the post-hydration pull synchronously below.
+        st.group_mut(&gid.0).unwrap().evict.pull_done(position);
+    }
+
+    // Finish hydration on `url_1` -> wipe resets cursor `5 -> 0` and invalidates `url_1` markers.
+    switched_to_b.store(true, Ordering::SeqCst);
+    let tok_finish = alice.inner.carrier.store_epoch_gen(&url_1).token().unwrap();
+    let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&url_1)).unwrap();
+    match alice.inner.carrier.registry.finish_hydration(guard_b, persisted, tok_finish, now()) {
+        super::breaker::HydrationResult::ResetClaimed(claimed) => {
+            alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url_1, claimed);
+        }
+        _ => panic!("expected ResetClaimed for ep-A -> ep-B on url_1"),
+    }
+
+    // Re-pull `ep_cur` against replacement store B from cursor 0 -> recovers Bob's allowed message at seq 1!
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.clear_retry_backoff();
+        g.evict.arm(now(), 30_000, position, std::slice::from_ref(&url_1), &[]);
+    }
+    alice
+        .inner
+        .carrier
+        .run_evict_pull(
+            &alice.inner,
+            gid.0.clone(),
+            position,
+            vec![EvictTarget {
+                epoch: ep_cur,
+                tag: ec_cur.keys.tag,
+                outer_aead_key: ec_cur.keys.outer_aead_key,
+                carrier_url: url_1.clone(),
+                from_cursor: None,
+                from_cursor_token: None,
+                overflow_authors: Vec::new(),
+                only_authors: None,
+                extra_retiring: Vec::new(),
+            }],
+        )
+        .await;
+
+    // Now BOTH `ep_cur` (freshly settled on store B) AND `ep_prev` (settled on url_2) clear cleanly, AND Bob's
+    // allowed message below cursor 5 was recovered!
+    {
+        let mut st = alice.inner.lock();
+        let can_apply = alice.inner.cleared(&mut st, &gid.0, position, true, false, false, &[]).unwrap();
+        assert!(can_apply, "post-hydration settled drain of ep_cur + ep_prev must clear cleanly");
+    }
+    assert!(
+        alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg_id),
+        "Astra R9 H3: allowed message below saved cursor on replacement store B MUST be recovered before removal!"
+    );
+
+    alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }

@@ -765,7 +765,7 @@ mod tests {
             // `forget()` rollback preserves the full `G` rather than rebuilding a blank `G::new(...)`.
             {
                 let g = st.group_mut(&gid.0).unwrap();
-                g.evict.mark_drained(1, 0, "https://test.example");
+                g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
                 g.intro.mark_dirty();
                 g.last_pull_started_at.insert(0, 77_777);
                 g.next_heads_check_at = 99_999;

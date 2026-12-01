@@ -8,7 +8,7 @@
 //! child subgroups on removals or `carrier_changed`, and bumps `Intro.shown`/`Intro.version` at head so silent readers
 //! stay fresh in `last_seen`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
@@ -18,7 +18,7 @@ use lmk_proto::ranges::Ranges;
 
 use crate::admission::PendingAdmission;
 use crate::carrier::peer::{ensure_epoch_keys_in, unhear_in};
-use crate::carrier::{CarrierOp, EvictTarget, OUTBOX_RETRY_BACKOFF_MS, jitter_ms};
+use crate::carrier::{CarrierOp, EvictTarget, GenToken, OUTBOX_RETRY_BACKOFF_MS, jitter_ms};
 use crate::held::{Author, unopened_key};
 use crate::logs::next_log_in;
 use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, rec_key, reload_or_abort, resolve_savepoint};
@@ -38,6 +38,7 @@ pub(crate) struct EvictOutcome {
     pub(crate) epoch: u64,
     pub(crate) carrier_url: String,
     pub(crate) ok: bool,
+    pub(crate) token: Option<GenToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +74,16 @@ pub(crate) struct Evict {
     /// Preserved across `on_epoch_applied()`, cleared only on a real successful pull on `url`, breaker recovery,
     /// or verified remote head with non-backed-off carrier.
     catchup_since: HashMap<String, (u64, bool)>,
-    /// Epochs drained for the active waiting `position`: `epoch -> carrier_url`.
-    /// Cleared on every `on_epoch_applied()` and invalidated per-URL on `StoreEpochWipe`.
-    drained: HashMap<u64, String>,
-    /// Active commit `position` that `drained` belongs to (late completions for older positions are discarded).
+    /// Epochs drained for the active waiting `position`: `epoch -> (carrier_url, GenToken)`.
+    /// Cleared on every `on_epoch_applied()`, invalidated per-URL on `StoreEpochWipe`, and verified against
+    /// `CarrierManager::fence_still_settled(url, &token)` before skipping an epoch so an earlier drain marker is
+    /// never reused while a replacement store on `url` is hydrating (Astra R9 H3).
+    drained: HashMap<u64, (String, GenToken)>,
+    /// Epochs that suffered a failed `EvictPull` for the active waiting `position`: `epoch -> carrier_url`.
+    /// Cleared on success, `on_epoch_applied()`, position change, or `StoreEpochWipe` for that URL (Astra R9 H2).
+    failed_epochs: HashMap<u64, String>,
+    /// Active commit `position` that `drained` and `failed_epochs` belong to (late completions for older positions
+    /// are discarded).
     drained_position: Option<u64>,
     /// Minimum overflow cursor already cleanly pulled during `EvictPull` for `(drained_position, epoch)`:
     /// `epoch -> (min_cursor, carrier_url)`. Prevents 0 ms `EvictPull` spin loops when `CapFull` recurs at the
@@ -115,7 +122,8 @@ impl Evict {
     }
 
     pub(crate) fn invalidate_url(&mut self, url: &str) {
-        self.drained.retain(|_, u| u != url);
+        self.drained.retain(|_, (u, _)| u != url);
+        self.failed_epochs.retain(|_, u| u != url);
         self.overflow_pulled.retain(|_, (_, u)| u != url);
     }
 
@@ -164,8 +172,20 @@ impl Evict {
             .is_some_and(|&max_seq| seq > max_seq)
     }
 
+    pub(crate) fn drained_entry(&self, position: u64, epoch: u64) -> Option<(&str, GenToken)> {
+        if self.drained_position != Some(position) {
+            return None;
+        }
+        self.drained.get(&epoch).map(|(url, tok)| (url.as_str(), *tok))
+    }
+
+    pub(crate) fn has_failed_epoch(&self, position: u64, epoch: u64) -> bool {
+        self.drained_position == Some(position) && self.failed_epochs.contains_key(&epoch)
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_drained(&self, position: u64, epoch: u64) -> bool {
-        self.drained_position == Some(position) && self.drained.contains_key(&epoch)
+        self.drained_entry(position, epoch).is_some()
     }
 
     /// Returns `true` iff `url` already recorded a pull/eviction failure in `catchup_since`.
@@ -200,6 +220,7 @@ impl Evict {
         }
         if self.drained_position != Some(position) {
             self.drained.clear();
+            self.failed_epochs.clear();
             self.overflow_pulled.clear();
             self.drained_position = Some(position);
         }
@@ -329,19 +350,30 @@ impl Evict {
         if !self.is_waiting_at(position) || self.drained_position != Some(position) {
             return false;
         }
-        let all_ok = !outcomes.is_empty() && outcomes.iter().all(|o| o.ok);
+        let all_ok = !outcomes.is_empty() && outcomes.iter().all(|o| o.ok && o.token.is_some());
         if all_ok {
             self.clear_retry_backoff();
         }
+        let failed_urls: HashSet<String> = outcomes
+            .iter()
+            .filter(|o| !o.ok || o.token.is_none())
+            .map(|o| o.carrier_url.clone())
+            .collect();
         let mut any_epoch_drained = false;
         for outcome in outcomes {
-            if outcome.ok {
-                self.catchup_since.remove(&outcome.carrier_url);
-                self.drained.insert(outcome.epoch, outcome.carrier_url);
+            if outcome.ok
+                && let Some(tok) = outcome.token
+            {
+                if !failed_urls.contains(&outcome.carrier_url) {
+                    self.catchup_since.remove(&outcome.carrier_url);
+                }
+                self.failed_epochs.remove(&outcome.epoch);
+                self.drained.insert(outcome.epoch, (outcome.carrier_url, tok));
                 any_epoch_drained = true;
             } else {
-                let entry = self.catchup_since.entry(outcome.carrier_url).or_insert((now_ms, true));
+                let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
                 entry.1 = true;
+                self.failed_epochs.insert(outcome.epoch, outcome.carrier_url);
             }
         }
         any_epoch_drained
@@ -354,6 +386,7 @@ impl Evict {
         self.gate = EvictGate::Idle;
         self.active_final_seqs.clear();
         self.drained.clear();
+        self.failed_epochs.clear();
         self.overflow_pulled.clear();
         self.drained_position = None;
         self.catchup_since.retain(|_, &mut (_, had_failure)| had_failure);
@@ -404,9 +437,9 @@ impl Evict {
     }
 
     #[cfg(test)]
-    pub(crate) fn mark_drained(&mut self, position: u64, epoch: u64, url: &str) {
+    pub(crate) fn mark_drained(&mut self, position: u64, epoch: u64, url: &str, token: GenToken) {
         self.drained_position = Some(position);
-        self.drained.insert(epoch, url.to_owned());
+        self.drained.insert(epoch, (url.to_owned(), token));
     }
 }
 
@@ -675,7 +708,14 @@ impl Inner {
             {
                 st.group_mut(gid)?.evict.unmark_drained(ep);
             }
-            if !st.group(gid)?.evict.is_drained(position, ep)
+            // Astra R9 H3: re-verify `fence_still_settled(url, &tok)` before trusting any earlier `drained` marker
+            // so a commit/removal can never skip an epoch whose replacement store entered `Hydrating` since that pass.
+            let drained_settled = st
+                .group(gid)?
+                .evict
+                .drained_entry(position, ep)
+                .is_some_and(|(url, tok)| self.carrier.fence_still_settled(url, &tok));
+            if !drained_settled
                 && let Some(ec) = st.group(gid)?.epochs.get(&ep)
             {
                 let from_cursor_token = overflow_cursor

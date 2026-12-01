@@ -457,7 +457,6 @@ impl CarrierManager {
 
         struct RawEvictOutcome {
             outcome: EvictOutcome,
-            token: Option<GenToken>,
             from_cursor: Option<u64>,
             overflow_authors: Vec<OverflowTarget>,
             overflows: HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
@@ -567,13 +566,13 @@ impl CarrierManager {
                         st.quiet = true;
                         EvictOverflowStep::Unresolved
                     } else {
-                        // Astra R6 H2 / Neon R7 M1 / Astra R7 H2 / Astra R8 H2: On self-removal OR peer removal,
-                        // BOTH `e - 1` and `e` are permanently retiring for the removed authors (`None` = all authors
-                        // on self-removal, `Some(removed_bounds)` on peer removal). Include any other retiring epoch
-                        // that has already been pulled cleanly in this eviction OR whose distinct carrier URL has
-                        // already failed (so a dead prior carrier cannot trap 28 MiB of buffered rows and discard an
-                        // allowed row on the healthy current carrier), strictly scoped to the overflowing retiring
-                        // authors so surviving peers' live `e` (or non-overflowing `e - 1`) rows are never touched.
+                        // Astra R6 H2 / Neon R7 M1 / Astra R7 H2 / Astra R8 H2 / Astra R9 H2: On self-removal OR peer
+                        // removal, BOTH `e - 1` and `e` are permanently retiring for the removed authors (`None` = all
+                        // authors on self-removal, `Some(removed_bounds)` on peer removal). Include any other retiring
+                        // epoch that has already been pulled cleanly (and remains settled) in this eviction OR whose
+                        // pull itself failed (even on the same carrier URL, e.g. prior-tag-only failure) OR whose
+                        // distinct carrier URL has failed, strictly scoped to the overflowing retiring authors so
+                        // surviving peers' live `e` (or non-overflowing `e - 1`) rows are never touched.
                         let extra_quiesce: Vec<(u64, BTreeMap<Bytes, Option<u64>>)> = st
                             .groups
                             .get(&gid)
@@ -582,19 +581,31 @@ impl CarrierManager {
                                     .extra_retiring
                                     .iter()
                                     .filter_map(|(other_ep, scope)| {
-                                        let other_carrier_failed = g.epochs.get(other_ep).is_some_and(|other_ec| {
-                                            other_ec.carrier_url != target.carrier_url
-                                                && (failed_urls.contains(&other_ec.carrier_url)
-                                                    || g.evict.has_failed_url(&other_ec.carrier_url)
-                                                    || !self.registry.is_healthy(&other_ec.carrier_url))
-                                        });
+                                        let other_drained_settled = g
+                                            .evict
+                                            .drained_entry(position, *other_ep)
+                                            .is_some_and(|(url, tok)| self.registry.fence_still_settled(url, &tok))
+                                            || raw_outcomes.iter().any(|r| {
+                                                r.outcome.epoch == *other_ep
+                                                    && r.outcome.ok
+                                                    && r.outcome.token.as_ref().is_some_and(|tok| {
+                                                        self.registry.fence_still_settled(&r.outcome.carrier_url, tok)
+                                                    })
+                                            });
+                                        let other_epoch_failed = raw_outcomes
+                                            .iter()
+                                            .any(|r| r.outcome.epoch == *other_ep && !r.outcome.ok)
+                                            || g.evict.has_failed_epoch(position, *other_ep);
+                                        let other_carrier_failed = other_epoch_failed
+                                            || g.epochs.get(other_ep).is_some_and(|other_ec| {
+                                                other_ec.carrier_url != target.carrier_url
+                                                    && (failed_urls.contains(&other_ec.carrier_url)
+                                                        || g.evict.has_failed_url(&other_ec.carrier_url)
+                                                        || !self.registry.is_healthy(&other_ec.carrier_url))
+                                            });
                                         if *other_ep == target.epoch
                                             || !g.epochs.contains_key(other_ep)
-                                            || !(g.evict.is_drained(position, *other_ep)
-                                                || raw_outcomes
-                                                    .iter()
-                                                    .any(|r| r.outcome.epoch == *other_ep && r.outcome.ok)
-                                                || other_carrier_failed)
+                                            || !(other_drained_settled || other_carrier_failed)
                                         {
                                             return None;
                                         }
@@ -733,8 +744,12 @@ impl CarrierManager {
                 failed_urls.push(target.carrier_url.clone());
             }
             raw_outcomes.push(RawEvictOutcome {
-                outcome: EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
-                token,
+                outcome: EvictOutcome {
+                    epoch: target.epoch,
+                    carrier_url: target.carrier_url.clone(),
+                    ok,
+                    token: if ok { token } else { None },
+                },
                 from_cursor: final_from_cursor,
                 overflow_authors: final_overflow_authors,
                 overflows,
@@ -765,11 +780,13 @@ impl CarrierManager {
                 for mut raw in raw_outcomes {
                     if raw.outcome.ok
                         && !raw
+                            .outcome
                             .token
                             .as_ref()
                             .is_some_and(|t| self.registry.fence_still_settled(&raw.outcome.carrier_url, t))
                     {
                         raw.outcome.ok = false;
+                        raw.outcome.token = None;
                         if !failed_urls.contains(&raw.outcome.carrier_url) {
                             failed_urls.push(raw.outcome.carrier_url.clone());
                         }
@@ -796,6 +813,7 @@ impl CarrierManager {
                             // while this clean pull was in flight: refuse to mark the epoch drained or record
                             // `overflow_pulled` so the next retry drains the newly recorded suffix!
                             raw.outcome.ok = false;
+                            raw.outcome.token = None;
                             g.evict.clear_overflow_pulled(raw.outcome.epoch);
                             g.evict.unmark_drained(raw.outcome.epoch);
                             if !failed_urls.contains(&raw.outcome.carrier_url) {

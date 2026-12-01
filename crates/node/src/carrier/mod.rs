@@ -41,6 +41,7 @@ pub(crate) use keys::{
     terminal_outbox_id, terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
+pub(crate) use store_epoch::GenToken;
 pub(crate) use sweep::EvictTarget;
 pub(crate) use uplink::{CarrierOp, IntroLane, OutboxLane, Upload, UploadCompletion};
 
@@ -286,6 +287,10 @@ impl CarrierManager {
 
     pub(crate) fn store_epoch_gen(&self, url: &str) -> StoreEpochGen {
         self.registry.store_epoch_gen(url)
+    }
+
+    pub(crate) fn fence_still_settled(&self, url: &str, token: &GenToken) -> bool {
+        self.registry.fence_still_settled(url, token)
     }
 
     fn breaker_recovery_gen(&self, url: &str) -> u64 {
