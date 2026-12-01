@@ -7,39 +7,37 @@ Its domain, directory (`key` and advertised `carriers`), and public key are in `
 
 ## Backups and state files
 
-- **Back up only Plane 1 state:** `membership.db` (online consistent snapshot via `sqlite3 /var/lib/letmeknow/membership.db ".backup ..."`), offline encrypted `membership.key`, and `membership.ready`.
-- **Exclude `carrier.db*`:** Plane 2 (`carrier.db`, `carrier.db-wal`, `carrier.db-shm`) is a 100% disposable, untrusted ciphertext cache with uniform TTL and fair-share-prioritized eviction. Clients hold custody of messages until peer `Summary` confirmation and repair post-wipe gaps via `Want`.
+- **Back up both Plane 1 and Plane 2 disk state:**
+  - **Plane 1 (`membership.db`):** online consistent snapshot via `sqlite3 /var/lib/letmeknow/membership.db ".backup ..."`, plus offline encrypted `membership.key`, and `membership.ready`.
+  - **Plane 2 (`carrier.db`):** online consistent snapshot via `sqlite3 /var/lib/letmeknow/carrier.db ".backup ..."`. Under `0.28`'s publish-once model, disk `carrier.db` runs with `PRAGMA synchronous = FULL` and TTL-only expiry (7 days by default; never silently evicting unexpired rows, returning `507 Insufficient Storage` if over budget), holding the authoritative 7-day ciphertext window for offline members. Note that `--sf-ram-only` is strictly best-effort / ephemeral (a restart or reboot loses the RAM store).
 
 ## A release
 
 `deploy/release.sh X.Y.Z <notes file>` publishes the release, and a release that failed after its tag is run again; it then prints two commands. The backend's takes the release run's artifacts and checks them against its tag and commit, and rebuilds nothing. A new minor (`X.Y.0`) also moves the `@letmeknow/cli@` pins in `README.md`, `SKILL.md`, `site/index.html` and `AGENTS.md` to it, in the release commit, and prints the `pi-letmeknow` `MINOR` and the `claude-letmeknow` pin to set by hand.
 
-1. Backend: `deploy/deploy.sh root@129.212.227.207 relay.letmeknow.dev spoj/letmeknow <run> vX.Y.Z <sha>` installs the Linux binary and systemd unit while the service runs, then enables and restarts it, and checks that `/health` reports the version, key, and roles, that `/.well-known/letmeknow.json` matches `deploy/backend.json`, and that every advertised carrier answers `400` to `POST /sf/1/watch` with `{}`. A first start may still be getting its certificate: rerun the check with `deploy/check-backend.py deploy/backend.json vX.Y.Z`.
+1. Backend: `deploy/deploy.sh root@129.212.227.207 relay.letmeknow.dev spoj/letmeknow <run> vX.Y.Z <sha>` installs the Linux binary and systemd unit while the service runs, then enables and restarts it, and checks that `/health` reports the version, key, and roles, that `/.well-known/letmeknow.json` matches `deploy/backend.json`, and that the advertised carrier answers `400` to `POST /sf/1/watch` with `{}`. A first start may still be getting its certificate: rerun the check with `deploy/check-backend.py deploy/backend.json vX.Y.Z`.
 2. Site: `gh workflow run pages.yml --repo spoj/letmeknow -f release_tag=vX.Y.Z` publishes the tag's `site/`; approve its `github-pages` deployment.
 
 ## A new minor
 
-Its sessions share no group with the previous minor's: links, groups and homes (`letmeknow-v16`) are each minor's own, while `<data_local_dir>/letmeknow/device.json` is shared across minors so device fingerprints stay unchanged. A minor that keeps the membership routes (`/membership/6/`) keeps `membership.db` (`FORMAT = 8`) and `membership.key`.
+Its sessions share no group with the previous minor's: links (`#17.`), groups and homes (`letmeknow-v17`) are each minor's own, while `<data_local_dir>/letmeknow/device.json` is shared across minors so device fingerprints stay unchanged. A minor that keeps the membership routes (`/membership/6/`) and carrier routes (`/sf/1/*`) keeps `membership.db` (`FORMAT = 8`), `membership.key`, and `carrier.db` (`FORMAT = 1`) untouched on disk.
 
-### Hard `0.26 -> 0.27` cutover (M0–M2) and emergency rollback
+### `0.27 -> 0.28` server upgrade & client migration
 
-`0.27.0` (`PROTOCOL = 16`, `#16.` invites) removes `iroh`, `iroh-relay`, `/relay`, and UDP 7842 cleanly without a `0.26` coexistence bridge. `membership.db` (`FORMAT = 8`) and `membership.key` remain untouched on disk.
+`0.28.0` (`PROTOCOL = 17`, `#17.` invites, `letmeknow-v17/`) is 100% wire-compatible with `0.27` on all server HTTP routes (`/membership/6/*`, `/sf/1/{put,pull,watch}`, `/.well-known/letmeknow.json`). Existing `0.27` (`letmeknow-v16/`) clients continue running normally against the upgraded `0.28` server, and `site/index.html` dispatches `#16.` links to `@letmeknow/cli@0.27` and `#17.` links to `@letmeknow/cli@0.28`.
 
-- **M0 (Pre-flight backup & gates):**
+- **Pre-flight backup:**
   ```sh
-  ssh root@129.212.227.207 'set -eu; umask 077; bk="/root/lmk-backup-0.26.7-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$bk"; sqlite3 /var/lib/letmeknow/membership.db ".backup '\''$bk/membership.db'\''"; cp -p /var/lib/letmeknow/membership.{key,ready} /etc/systemd/system/letmeknow.service "$bk/"; cp -p /usr/local/bin/letmeknow "$bk/letmeknow-0.26.7"; sha256sum "$bk"/* > "$bk/SHA256SUMS"; ls -lh /var/lib/letmeknow/membership.db*; df -h /var/lib/letmeknow'
+  ssh root@129.212.227.207 'set -eu; umask 077; bk="/root/lmk-backup-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$bk"; sqlite3 /var/lib/letmeknow/membership.db ".backup '\''$bk/membership.db'\''"; [ ! -f /var/lib/letmeknow/carrier.db ] || sqlite3 /var/lib/letmeknow/carrier.db ".backup '\''$bk/carrier.db'\''"; cp -p /var/lib/letmeknow/membership.{key,ready} /etc/systemd/system/letmeknow.service "$bk/"; cp -p /usr/local/bin/letmeknow "$bk/letmeknow.prev"; sha256sum "$bk"/* > "$bk/SHA256SUMS"; ls -lh /var/lib/letmeknow/{membership,carrier}.db*; df -h /var/lib/letmeknow'
   ```
-  Copy `$bk/membership.key` offline to encrypted personal storage. Verify `membership.db` is under `1.5 GiB` before using `--disk 2048` (if larger, keep `--disk 3072 --sf-disk 1536`) and `>= 4.5 GiB` free on `/var/lib/letmeknow`.
-- **M1 (Server cutover, `<= 2 s` restart):**
-  1. Run `deploy/release.sh 0.27.0 notes-0.27.0.md`.
-  2. Deploy: `deploy/deploy.sh root@129.212.227.207 relay.letmeknow.dev spoj/letmeknow <run> v0.27.0 <sha>`.
-  3. Close legacy UDP port: `ssh root@129.212.227.207 'ufw delete allow 7842/udp && ! ss -ulnp | grep -q 7842'`.
-  4. Verify: `deploy/check-backend.py deploy/backend.json v0.27.0` and `curl --http2 -fsS https://relay.letmeknow.dev/health`.
-- **M2 (Clients & fresh `#16.` groups):**
-  1. Publish `site/` (`gh workflow run pages.yml --repo spoj/letmeknow -f release_tag=v0.27.0`) and bump external pins (`pi-letmeknow`, `claude-letmeknow`, `hc-letmeknow`).
-  2. Start fresh `0.27` sessions (`letmeknow-v16/`, sharing `device.json`) and create fresh `#16.` groups.
-- **Emergency rollback (server):**
-  Re-open UDP 7842 (`ssh root@129.212.227.207 'ufw allow 7842/udp'`) and redeploy `v0.26.7` via `deploy/deploy.sh` (or restore `/root/lmk-backup-0.26.7-*/{letmeknow-0.26.7,letmeknow.service}` and `systemctl daemon-reload && systemctl restart letmeknow`). `membership.db` stays `FORMAT = 8`, `membership.key` is untouched, and `0.26.7` ignores `carrier.db*`. `deploy/check-backend.py` handles `v0.26.7`'s `backend.json` (no `carriers` field) safely.
+  Copy `$bk/membership.key` offline to encrypted personal storage.
+- **Server cutover:**
+  1. Run `deploy/release.sh 0.28.0 notes-0.28.0.md`.
+  2. Deploy: `deploy/deploy.sh root@129.212.227.207 relay.letmeknow.dev spoj/letmeknow <run> v0.28.0 <sha>`.
+  3. Verify: `deploy/check-backend.py deploy/backend.json v0.28.0` and `curl --http2 -fsS https://relay.letmeknow.dev/health`.
+- **Site & fresh `#17.` groups:**
+  1. Publish `site/` (`gh workflow run pages.yml --repo spoj/letmeknow -f release_tag=v0.28.0`) and bump external pins (`pi-letmeknow`, `claude-letmeknow`).
+  2. Start fresh `0.28` sessions (`letmeknow-v17/`, sharing `device.json`) and create fresh `#17.` groups.
 
 ## A new service
 
@@ -50,18 +48,16 @@ A new service's state is made before its release, which names its key, by a bina
 
 It prints the new domain and public key: put the key in `deploy/backend.json`'s `directory` and in `crates/proto/src/links.rs`, and release. The directory is what the service publishes at `/.well-known/letmeknow.json` once it runs. A new key is a new service: groups of the old one do not move to it.
 
-## Split-host migration (zero-partition, 3-phase)
+## Split-host carrier migration (single-URL consensus cutover)
 
-Plane 1 (membership) and Plane 2 (carrier) run in the same binary by default (`--membership=true --carrier=true`) with separate SQLite files, worker semaphores, and in-flight/rate budgets. To move Plane 2 onto a separate host without partitioning clients or bumping the protocol:
+Plane 1 (membership) and Plane 2 (carrier) run in the same binary by default (`--membership=true --carrier=true`) with separate SQLite files, worker semaphores, and in-flight/rate budgets. Under `0.28`, every group commits a single consensus-bound carrier URL per epoch (`Aad.carrier`), and `--advertise-carrier <URL>` publishes one canonical `https://` URL in `/.well-known/letmeknow.json`. To move Plane 2 onto a separate host without partitioning clients or losing offline messages:
 
 1. **Boot Host B (carrier-only):**
-   `letmeknow serve --domain sf1.letmeknow.dev --state /var/lib/letmeknow-sf1 --membership=false --carrier=true --sf-disk 65536` (or `--sf-ram-only`).
-2. **Phase 1 (24 h dual-advertised drain):**
-   Update Host A with `--carrier=true --advertise-carrier https://sf1.letmeknow.dev --advertise-carrier https://relay.letmeknow.dev` and matching `deploy/backend.json`. Refreshed clients write to both URLs and read both; unrefreshed clients (`FRESH = 10 min`) still see every message on `relay`.
-3. **Phase 2 (24 h single-advertised drain):**
-   Drop `https://relay.letmeknow.dev` from `--advertise-carrier` while keeping `--carrier=true` on Host A so stragglers finish pulling.
-4. **Phase 3 (cutover):**
-   Flip Host A to `--carrier=false` and remove `/var/lib/letmeknow/carrier.db*`.
+   `letmeknow serve --domain sf1.letmeknow.dev --state /var/lib/letmeknow-sf1 --membership=false --carrier=true --sf-disk 65536`.
+2. **Phase 1 (advertise Host B while keeping Host A carrier online for drain):**
+   Update Host A with `--carrier=true --advertise-carrier https://sf1.letmeknow.dev` and matching `deploy/backend.json` (`"carriers": ["https://sf1.letmeknow.dev"]`). `Carrier::Directory` groups refresh the directory (`FRESH = 10 min`) and commit `Aad.carrier = https://sf1.letmeknow.dev` on their next epoch (or admins can switch immediately with `letmeknow carrier https://sf1.letmeknow.dev` / `letmeknow carrier directory`). Keeping `--carrier=true` on Host A lets offline members drain prior-epoch messages from Host A via `EvictPull` for the full retention window (`7 days` / `--sf-ttl-hours`).
+3. **Phase 2 (retire Host A carrier after the drain window):**
+   Once the retention window has passed (7 days default), flip Host A to `--carrier=false` and remove `/var/lib/letmeknow/carrier.db*`.
 
 ## Optional reverse proxy and zero-leak monitoring
 
@@ -83,7 +79,7 @@ The protocol's limits (entry and page sizes, the 30 days a log let go is remembe
 | --- | --- | --- |
 | `--membership[=BOOL]` | `true` | enable Plane 1 membership authority (`/membership/6/*`, `/.well-known/letmeknow.json`) |
 | `--carrier[=BOOL]` | `true` | enable Plane 2 blind store-and-forward carrier (`/sf/1/*`) |
-| `--advertise-carrier <URL>` | `https://<domain>` (if `--carrier=true`) | 1–4 canonical `https://` carrier base URLs published in `/.well-known/letmeknow.json` |
+| `--advertise-carrier <URL>` | `https://<domain>` (if `--carrier=true`) | single canonical `https://` carrier base URL published in `/.well-known/letmeknow.json` |
 | `--carrier-state <PATH>` | `--state` | directory holding `carrier.db` |
 | `--disk <MiB>` | 4096 | `membership.db` pages and WAL; appends past it are refused as quota |
 | `--retention <days>` | 7 | days a membership log is kept after its first entry, 7 to 25 |
@@ -97,16 +93,16 @@ The protocol's limits (entry and page sizes, the 30 days a log let go is remembe
 | `--mib-at-once-in-all` | 256 | membership bytes in flight over all sources |
 | `--db-work` | 4 | membership requests working on `membership.db` at once |
 | `--sources` | 1048576 | sources each rate limit tracks; new ones past it are refused |
-| `--sf-disk <MiB>` | 16384 (512 with `--sf-ram-only`) | logical storage cap for `carrier.db` (evicts by TTL, then fair-share whales, then global FIFO) |
-| `--sf-min-free <MiB>` | `max(1024, fs_total/10)` | soft OS partition free-space floor for `carrier.db` (hard floor `max(512, soft/2)` refuses `507`) |
+| `--sf-disk <MiB>` | 16384 (512 with `--sf-ram-only`) | logical storage cap for `carrier.db` (TTL-only expiry; returns `507 Insufficient Storage` when still over cap, never evicting unexpired rows) |
+| `--sf-min-free <MiB>` | `max(1024, fs_total/10)` | OS partition free-space floor for `carrier.db` (TTL-only expiry; hard floor `max(512, soft/2)` refuses `507`, never evicting unexpired rows) |
 | `--sf-ttl-hours <H>` | 168 | uniform blob retention TTL in hours (1 to 720) |
-| `--sf-ram-only` | `false` | keep `carrier.db` in SQLite `:memory:` |
+| `--sf-ram-only` | `false` | keep `carrier.db` in SQLite `:memory:` (best-effort / ephemeral; reboot loses RAM store) |
 | `--sf-mib-at-once <MiB>` | 64 | carrier bytes in flight from each source (keep `>= 48` so one client can run 2 concurrent `16 MiB` ops) |
 | `--sf-mib-at-once-in-all <MiB>` | 512 | carrier bytes in flight over all sources |
 | `--sf-watches-total` | 16384 | concurrent `/sf/1/watch` long-polls over all sources |
 | `--sf-put-mib-per-day <MiB>` | 2048 | carrier bytes each source may PUT per day |
 | `--max-connections` | 4096 | concurrent TLS connections over all clients |
-| `--max-connections-per-ip` | 64 | concurrent TLS connections per client IP or IPv6 `/64` (IPv6 `/48` gets 16x) |
+| `--max-connections-per-ip` | 32 | concurrent TLS connections per client IP or IPv6 `/64` (IPv6 `/48` gets 16x) |
 
 Per address means an IPv4 address or an IPv6 `/64`, and a `/48` gets 16 times as much.
 
