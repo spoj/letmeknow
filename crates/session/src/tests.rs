@@ -4953,3 +4953,200 @@ fn r8_astra_m3_departed_group_final_attachment_and_taken_cleaned_after_retention
     });
 }
 
+/// Round 9 Astra H4 / Opus L1 / Neon L2: If writing `groups.json` fails during removal (leaving the departed group
+/// in the stale on-disk `groups.json` baseline even after `complete_forget` succeeds), `Event::Removed` MUST NOT
+/// deliver `final_messages`, log `"removed"`, or ACK `node/notify/*`. Once `groups.json` is writable again and the
+/// session restarts, `groups.json` updates cleanly and the final chat is delivered and NOT pruned!
+#[test]
+fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
+    local(async {
+        let world = world("r9-astra-h4-groups-json").await;
+        let (alice, mut bob, group1) = pair(&world).await;
+        // Bob is in a second group so `groups.json` remains non-empty after departure from `group1`.
+        bob.cmd(&["invite"]).await.unwrap();
+        alice.cmd(&["send", "--group", &group1, "before-removal-h4"]).await.unwrap();
+        until(|| async { json!(bob.log()) }, |v| v.to_string().contains("before-removal-h4")).await;
+        bob.stop().await;
+
+        let final_text = "final-urgent-survives-write-groups-fail-h4";
+        alice.cmd(&["send", "--group", &group1, "--urgent", final_text]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group1, &bob.fp]).await.unwrap();
+
+        // Let Bob's node commit forget() and persist `node/notify/*` without consuming it in `Session`.
+        let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let removed_gid = loop {
+            if let lmk_node::Event::Removed { group: g, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                break g;
+            }
+        };
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let groups_json = bob_dir.join("groups.json");
+        let stale_groups_bytes = std::fs::read(&groups_json).unwrap();
+        assert!(
+            String::from_utf8_lossy(&stale_groups_bytes).contains(&group1),
+            "precondition: stale groups.json still lists departed group1"
+        );
+
+        // Open detached session (loads stale `groups.json` into memory), then inject a fault specifically on
+        // replacing `groups.json` (a directory at `groups.json` makes `rename` fail with EISDIR while
+        // `complete_forget`, `log.jsonl`, and SQLite all succeed).
+        {
+            let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
+            let (mut s, mut evs) = world.open_session(detached_cfg).await;
+
+            std::fs::remove_file(&groups_json).unwrap();
+            std::fs::create_dir(&groups_json).unwrap();
+
+            // `publish()` completes `complete_forget(&removed_gid)` (clearing `pending_forget`) but fails
+            // `write_groups()`, leaving `groups_dirty == true`.
+            s.publish();
+            let ev = loop {
+                let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
+                if matches!(e, lmk_node::Event::Removed { .. }) {
+                    break e;
+                }
+            };
+            s.event(ev);
+            assert!(s.emit(&mut |_| Ok(())).unwrap());
+            s.shutdown().await;
+        }
+
+        // Restore the pre-failure stale `groups.json` file (simulating a failed rename leaving the old file intact).
+        std::fs::remove_dir(&groups_json).unwrap();
+        std::fs::write(&groups_json, &stale_groups_bytes).unwrap();
+
+        // `Event::Removed` MUST NOT have been ACKed or delivered while `groups.json` failed to persist!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let pf_count: i64 = conn
+                .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pf_count, 0, "complete_forget succeeded; only groups.json persistence failed");
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                lmk_node::has_pending_notifications(&prov).unwrap(),
+                "Astra R9 H4 / Neon L2: Event::Removed MUST NOT be ACKed when write_groups() fails"
+            );
+            let held_count: i64 = conn
+                .query_row("SELECT count(*) FROM held WHERE line LIKE ?", [format!("%{final_text}%")], |r| r.get(0))
+                .unwrap();
+            assert_eq!(held_count, 0, "final chat must not be held before groups.json is durable");
+        }
+
+        // Restart detached with `groups.json` writable again: stale `groups.json` triggers cleanup FIRST,
+        // durably updates `groups.json`, THEN replays `Event::Removed` and delivers `final_text` cleanly!
+        let detached_cfg2 = Config { detached: true, ..world.config("bob", "bob") };
+        let mut bob2 = world.launch(detached_cfg2, usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+        bob2.stop().await;
+
+        let updated_groups = std::fs::read_to_string(&groups_json).unwrap();
+        assert!(
+            !updated_groups.contains(&group1),
+            "groups.json must have dropped departed group1 before ACK: {updated_groups}"
+        );
+
+        // Restart a second time before any reader attaches: final chat MUST survive in both `log.jsonl` and `held`!
+        let detached_cfg3 = Config { detached: true, ..world.config("bob", "bob") };
+        let bob3 = world.launch(detached_cfg3, usize::MAX).await;
+        let log_entries: Vec<Value> = bob3
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        assert!(
+            log_entries.iter().any(|v| v["type"] == "message" && v["content"] == final_text),
+            "Astra R9 H4: final chat must survive restart in log.jsonl: {log_entries:?}"
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let held_has_final: i64 = conn
+            .query_row("SELECT count(*) FROM held WHERE line LIKE ?", [format!("%{final_text}%")], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held_has_final, 1, "Astra R9 H4: final chat must survive restart in detached held");
+        drop(bob3);
+    });
+}
+
+/// Round 9 Astra M6: `forget_old()` orphan attachment cleanup MUST NOT follow directory or file symlinks under
+/// `attachments/` into unrelated directories!
+#[cfg(unix)]
+#[test]
+fn r9_astra_m6_forget_old_does_not_follow_attachment_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    local(async {
+        let world = world("r9-astra-m6-symlink").await;
+        let (_alice, mut bob, _group) = pair(&world).await;
+        bob.stop().await;
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let attachments_root = bob_dir.join("attachments");
+        std::fs::create_dir_all(&attachments_root).unwrap();
+
+        let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+
+        // External target directory containing an aged file older than `KEEP` (7 days).
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim_file = victim_dir.path().join("important-aged.txt");
+        std::fs::write(&victim_file, b"must-not-be-deleted-via-dir-symlink").unwrap();
+        std::fs::File::options().write(true).open(&victim_file).unwrap().set_modified(eight_days_ago).unwrap();
+
+        // External target file for a file symlink inside a real departed-group subdir.
+        let victim_single = victim_dir.path().join("single-aged.txt");
+        std::fs::write(&victim_single, b"must-not-be-deleted-via-file-symlink").unwrap();
+        std::fs::File::options().write(true).open(&victim_single).unwrap().set_modified(eight_days_ago).unwrap();
+
+        // Directory symlink under `attachments/` pointing at `victim_dir`.
+        let dir_link = attachments_root.join("deadbeef00112233");
+        symlink(victim_dir.path(), &dir_link).unwrap();
+
+        // Real departed-group directory containing both a file symlink and a genuine aged orphan file.
+        let departed_real = attachments_root.join("cafebabe44556677");
+        std::fs::create_dir_all(&departed_real).unwrap();
+        let file_link = departed_real.join("linked.bin");
+        symlink(&victim_single, &file_link).unwrap();
+        let real_orphan = departed_real.join("aged-orphan.bin");
+        std::fs::write(&real_orphan, b"real-orphan").unwrap();
+        std::fs::File::options().write(true).open(&real_orphan).unwrap().set_modified(eight_days_ago).unwrap();
+
+        // Reopening runs `forget_old()` immediately.
+        let bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+
+        assert!(
+            victim_file.exists(),
+            "Astra R9 M6: aged file inside symlinked target directory MUST NOT be deleted"
+        );
+        assert!(
+            victim_single.exists(),
+            "Astra R9 M6: aged target of file symlink MUST NOT be deleted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dir_link).is_ok(),
+            "directory symlink itself must be skipped untouched"
+        );
+        assert!(
+            std::fs::symlink_metadata(&file_link).is_ok(),
+            "file symlink itself must be skipped untouched"
+        );
+        assert!(
+            !real_orphan.exists(),
+            "real aged orphan file inside departed-group dir must still be cleaned up"
+        );
+        drop(bob2);
+    });
+}
+

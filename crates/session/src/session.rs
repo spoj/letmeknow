@@ -110,6 +110,8 @@ pub struct Session {
     forget_at: Instant,
     /// The groups as last written to `groups.json`.
     groups: Vec<Bytes>,
+    /// Whether `self.groups` has not yet been durably written to `groups.json` on disk.
+    groups_dirty: bool,
     /// The machine's leaves, which its sessions hand their nodes, and bring as they join a group they left by themselves:
     /// `leaves` in the home this session's directory is in.
     leaves: PathBuf,
@@ -222,6 +224,7 @@ impl Session {
         let mut session = Self {
             db,
             groups: Vec::new(),
+            groups_dirty: false,
             leaves: config.dir.parent().and_then(Path::parent).expect("a session's directory is in its home's sessions").join("leaves"),
             node,
             membership,
@@ -242,7 +245,12 @@ impl Session {
         session.held.heartbeat()?;
         match std::fs::read(session.config.dir.join("groups.json")) {
             Ok(groups) => session.groups = serde_json::from_slice(&groups)?,
-            Err(_) => session.write_groups(),
+            Err(_) => {
+                session.groups_dirty = true;
+                if let Err(error) = session.write_groups() {
+                    session.warn(format!("writing this session's groups: {error:#}"));
+                }
+            }
         }
         let me = session.node.key();
         for gid in session.node.groups() {
@@ -260,9 +268,18 @@ impl Session {
     /// in a group it was not, and writes its groups, by id, to `groups.json` in its directory, for `sessions`, when they
     /// changed.
     pub(crate) fn publish(&mut self) {
+        if let Err(error) = self.publish_strict() {
+            self.warn(format!("writing this session's groups: {error:#}"));
+        }
+    }
+
+    fn publish_strict(&mut self) -> Result<()> {
         let groups = self.node.groups();
         if groups == self.groups {
-            return;
+            if self.groups_dirty {
+                self.write_groups()?;
+            }
+            return Ok(());
         }
         let joined = groups.iter().any(|gid| !self.groups.contains(gid));
         let gone: Vec<Bytes> = self.groups.iter().filter(|gid| !groups.contains(gid)).cloned().collect();
@@ -281,6 +298,9 @@ impl Session {
         next_groups.extend(kept_gone);
         let baseline_changed = next_groups != self.groups;
         self.groups = next_groups;
+        if baseline_changed {
+            self.groups_dirty = true;
+        }
         for gid in recorded_gone {
             if let Err(error) = self.forget(&gid) {
                 self.warn(format!("letting go of a group: {error:#}"));
@@ -292,9 +312,10 @@ impl Session {
             }
             self.deliver();
         }
-        if baseline_changed {
-            self.write_groups();
+        if self.groups_dirty {
+            self.write_groups()?;
         }
+        Ok(())
     }
 
     /// Hands the node the machine's leaves (`crate::keep_leave`), and deletes those of its groups that name a membership
@@ -324,11 +345,10 @@ impl Session {
         }
     }
 
-    fn write_groups(&mut self) {
+    fn write_groups(&mut self) -> Result<()> {
         let groups: Vec<String> = self.groups.iter().map(|gid| b64(&gid.0)).collect();
-        if let Err(error) = private_file(&self.config.dir.join("groups.json"), serde_json::to_string(&groups).expect("JSON").as_bytes()) {
-            self.warn(format!("writing this session's groups: {error:#}"));
-        }
+        private_file(&self.config.dir.join("groups.json"), serde_json::to_string(&groups).expect("JSON").as_bytes())?;
+        self.groups_dirty = false;
         // Track subgroups separately so `groups.json` keeps the full restart baseline while `delete_stopped` ignores
         // subgroups when checking whether a stopped session ran last of a group.
         let subgroups: Vec<String> = self
@@ -343,6 +363,7 @@ impl Session {
         } else if let Err(error) = private_file(&path, serde_json::to_string(&subgroups).expect("JSON").as_bytes()) {
             self.warn(format!("writing this session's subgroups: {error:#}"));
         }
+        Ok(())
     }
 
     pub fn tick(&mut self) {
@@ -884,13 +905,14 @@ impl Session {
                 let has_final_chat = final_messages
                     .iter()
                     .any(|m| m.payload["type"] == "message" && m.sender.key != me);
-                // Astra R8 H5 / Neon R8 L1: complete any pre-removal cleanup (`publish` / `pending_forget`) BEFORE
-                // delivering `final_messages`. If cleanup fails, abort `Event::Removed` WITHOUT delivering any final
-                // message, logging `"removed"`, or ACKing `event_id` so a later `retry_pending_forgets()` can NEVER
-                // prune delivered final chat after `node/notify/*` was ACKed!
+                // Astra R8 H5 / Neon R8 L1 / Astra R9 H4 / Opus R9 L1 / Neon R9 L2: complete any pre-removal cleanup
+                // (`publish_strict` / `pending_forget` / durable `groups.json` update) BEFORE delivering
+                // `final_messages`. If cleanup or `groups.json` persistence fails, abort `Event::Removed` WITHOUT
+                // delivering any final message, logging `"removed"`, or ACKing `event_id` so neither
+                // `retry_pending_forgets()` nor a stale `groups.json` on restart can prune delivered final chat!
                 if has_final_chat && !self.node.groups().contains(&group) {
-                    if self.groups.contains(&group) {
-                        self.publish();
+                    if self.groups.contains(&group) || self.groups_dirty {
+                        self.publish_strict()?;
                     }
                     ensure!(
                         !self.groups.contains(&group),
@@ -908,6 +930,10 @@ impl Session {
                         });
                         self.complete_forget(&group)?;
                     }
+                    ensure!(
+                        !self.groups_dirty,
+                        "departed group baseline must be written to groups.json before delivering final messages"
+                    );
                 }
                 // Astra R7 H3 / R8 M1 / R8 M8 / Neon R8 M1 / Opus R8 L2: deliver any unshown final incoming user chat
                 // messages carried atomically inside `PersistedNotification::Removed` BEFORE emitting `"removed"` or
@@ -1271,27 +1297,31 @@ impl Session {
             self.db.execute("DELETE FROM taken WHERE id = ?1", params![id])?;
         }
         let attachments_root = self.config.dir.join("attachments");
-        if let Ok(dirs) = std::fs::read_dir(&attachments_root) {
+        if std::fs::symlink_metadata(&attachments_root).is_ok_and(|m| m.file_type().is_dir())
+            && let Ok(dirs) = std::fs::read_dir(&attachments_root)
+        {
             let keep_dur = Duration::from_millis(keep_ms);
             for entry in dirs.flatten() {
                 let name = entry.file_name();
                 if active_hex_dirs.contains(name.to_string_lossy().as_ref()) {
                     continue;
                 }
-                let subdir = entry.path();
-                if !subdir.is_dir() {
+                // Astra R9 M6: never follow directory or file symlinks under `attachments/`.
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                     continue;
                 }
+                let subdir = entry.path();
                 if let Ok(files) = std::fs::read_dir(&subdir) {
                     for file in files.flatten() {
+                        if !file.file_type().is_ok_and(|ft| ft.is_file()) {
+                            continue;
+                        }
                         let path = file.path();
-                        if path.is_file()
-                            && file
-                                .metadata()
-                                .ok()
-                                .and_then(|m| m.modified().ok())
-                                .and_then(|t| t.elapsed().ok())
-                                .is_some_and(|age| age >= keep_dur)
+                        if std::fs::symlink_metadata(&path)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age >= keep_dur)
                         {
                             match std::fs::remove_file(&path) {
                                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
