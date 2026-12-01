@@ -99,14 +99,24 @@ pub fn has_pending_terminal_outbox(provider: &SqliteProvider) -> Result<bool> {
     Ok(false)
 }
 
-/// Returns `true` if `provider` still holds any pending ordinary `node/outbox_meta/*` row OR any unexpired
-/// `node/terminal_outbox/*` row (used by `lmk-session` GC so a stopped session with queued outbound messages is
-/// never deleted).
+/// Returns `true` if `provider` still holds any fresh ordinary `node/outbox_meta/*` row (created within
+/// `SF_TTL + 1 day`, i.e. 8 days) OR any unexpired `node/terminal_outbox/*` row (used by `lmk-session` GC so a
+/// stopped session with live queued outbound messages is never deleted, while stale abandoned rows do not retain
+/// MLS secrets forever).
 pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
     if has_pending_terminal_outbox(provider)? {
         return Ok(true);
     }
-    Ok(!provider.list_prefix(outbox_meta_all_prefix())?.is_empty())
+    const OUTBOX_GC_MAX_AGE_MS: u64 = (lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000;
+    let now_ms = now();
+    for (_, value) in provider.list_prefix(outbox_meta_all_prefix())? {
+        if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&value)
+            && now_ms.saturating_sub(meta.created_at) < OUTBOX_GC_MAX_AGE_MS
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl State {

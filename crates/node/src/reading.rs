@@ -724,6 +724,8 @@ impl Inner {
             saved_last_pull,
             saved_intro_verify,
             saved_self_rotate,
+            saved_leave_reject_streak,
+            saved_leave_retry_after,
         ) = {
             let g = st.group(gid)?;
             (
@@ -734,6 +736,8 @@ impl Inner {
                 g.last_pull_started_at.clone(),
                 g.intro_verify_times.clone(),
                 g.self_rotate,
+                g.leave_reject_streak,
+                g.leave_retry_after,
             )
         };
         let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
@@ -776,6 +780,8 @@ impl Inner {
 
                 g.evict.on_epoch_applied();
                 g.self_rotate = false;
+                g.leave_reject_streak = 0;
+                g.leave_retry_after = 0;
                 g.rec.prev_epoch_ended_at = corrected();
                 let new_carrier = g.mls.carrier().to_owned();
                 if new_carrier != prev_carrier {
@@ -878,6 +884,8 @@ impl Inner {
                         g.last_pull_started_at = saved_last_pull;
                         g.intro_verify_times = saved_intro_verify;
                         g.self_rotate = saved_self_rotate;
+                        g.leave_reject_streak = saved_leave_reject_streak;
+                        g.leave_retry_after = saved_leave_retry_after;
                         st.load_epoch_keys(gid)?;
                         Ok(())
                     })(),

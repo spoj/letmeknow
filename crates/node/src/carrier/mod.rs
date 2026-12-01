@@ -241,7 +241,7 @@ impl CarrierManager {
                 h.abort();
                 handles.push(h);
             }
-            term.running = false;
+            term.worker_id = None;
         }
         for (_, group_handles) in self.group_tasks.lock().unwrap().drain() {
             for h in group_handles {

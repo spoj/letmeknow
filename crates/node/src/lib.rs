@@ -354,6 +354,11 @@ pub(crate) struct G {
     /// `apply()` failure (`1s -> 2s -> 5s -> 15s`).
     pub(crate) apply_retry_at: Option<u64>,
     pub(crate) apply_retry_step: u32,
+    /// Consecutive carrier semantic-rejection streak for own `Control::Leave` (cleared on Leave upload success or
+    /// epoch advance; persists across ephemeral outbox worker exits).
+    pub(crate) leave_reject_streak: u32,
+    /// Earliest local timestamp (ms) before `duties::pass` may re-send a replacement `Control::Leave` after rejection.
+    pub(crate) leave_retry_after: u64,
 }
 
 impl G {
@@ -380,6 +385,8 @@ impl G {
             self_rotate: false,
             apply_retry_at: None,
             apply_retry_step: 0,
+            leave_reject_streak: 0,
+            leave_retry_after: 0,
         }
     }
 
@@ -425,6 +432,8 @@ impl G {
             self_rotate,
             apply_retry_at,
             apply_retry_step,
+            leave_reject_streak,
+            leave_retry_after,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -448,6 +457,8 @@ impl G {
             self_rotate,
             apply_retry_at,
             apply_retry_step,
+            leave_reject_streak,
+            leave_retry_after,
         })
     }
 }

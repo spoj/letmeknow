@@ -2,15 +2,16 @@
 //! (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), SQLite-authoritative `(gid, carrier_url)` outbox
 //! workers, durable group-independent `node/terminal_outbox/*` drainer, and single-URL `put_signed_once`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use lmk_carrier::CarrierError;
+use lmk_carrier::{CarrierError, StorageFullScope};
 use lmk_proto::sf;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::sleep;
 
 use super::keys::{
@@ -26,6 +27,10 @@ use crate::{Inner, Work, hex, now, put, resolve_savepoint};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
+/// Bounded concurrent destinations in `terminal_outbox_loop`: 4 general slots + 4 additional slots reserved for
+/// unattempted or reserve-window `Control::Leave` rows so slow destinations never starve healthy Leaves (Astra H11).
+const TERMINAL_MAX_CONCURRENT_GENERAL: usize = 4;
+const TERMINAL_MAX_CONCURRENT_TOTAL: usize = 8;
 
 static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -42,8 +47,11 @@ pub(super) enum PutOutcome {
     AdmissionWait,
     /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
-    /// Carrier returned `507 Insufficient Storage` (retryable; repeated on current epoch triggers rotation).
-    StorageFull,
+    /// Carrier returned `507 Insufficient Storage` (scoped by `X-Lmk-Full`; never trips breaker or URL rate limit).
+    StorageFull {
+        scope: StorageFullScope,
+        retry_after: Option<Duration>,
+    },
     /// Semantic client rejection (`400`, `413`, `415`, `422`): fail permanently.
     SemanticRejected(String),
 }
@@ -330,9 +338,10 @@ pub(super) struct OutboxWorkerState {
     pub(super) handle: JoinHandle<()>,
 }
 
-/// Single-flight node-scoped worker draining `node/terminal_outbox/*`.
+/// Single-flight node-scoped worker draining `node/terminal_outbox/*`, owned by a monotonic `worker_id` so an
+/// exiting worker can never clear a successor's ownership slot (Astra M8).
 pub(super) struct TerminalOutboxState {
-    pub(super) running: bool,
+    pub(super) worker_id: Option<u64>,
     pub(super) dirty: bool,
     pub(super) notify: Arc<Notify>,
     pub(super) handle: Option<JoinHandle<()>>,
@@ -341,7 +350,7 @@ pub(super) struct TerminalOutboxState {
 impl Default for TerminalOutboxState {
     fn default() -> Self {
         TerminalOutboxState {
-            running: false,
+            worker_id: None,
             dirty: false,
             notify: Arc::new(Notify::new()),
             handle: None,
@@ -621,29 +630,58 @@ impl CarrierManager {
         let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
         let mut attempt: u32 = 0;
         let mut io_err: u32 = 0;
+        let mut next_io_retry_at: u64 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
-        let mut consecutive_507: u32 = 0;
-        let mut leave_reject_streak: u32 = 0;
+        // Per-epoch `Tag`-scoped `507 StorageFull` backoff (`epoch -> retry_at_ms`).
+        // Also marks epochs whose tag returned `Tag`-scoped `507` so past-epoch rows fail closed immediately.
+        let mut tag_full_until: HashMap<u64, u64> = HashMap::new();
+        // Worker-local backoff for `Other`-scoped `507 StorageFull` (global disk / source cap; never triggers rotation).
+        let mut other_full_until: u64 = 0;
+
+        const LEAVE_REJECT_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
 
         loop {
             if self.is_shutdown() {
                 return;
             }
-            // Peek smallest `(epoch, seq)` row for `(gid, carrier_url)` from SQLite.
+            // Honor SQLite I/O error backoff without shortening on ordinary notifications (Astra Low #1).
+            let now_ms = now();
+            if now_ms < next_io_retry_at {
+                sleep(Duration::from_millis(next_io_retry_at - now_ms)).await;
+                continue;
+            }
+
+            // Select the FIRST actionable or upload-eligible row for `(gid, carrier_url)` (Opus N2 + N3 + Astra M1):
+            // - Immediate fail-closed rows (stale epoch, past epoch with known full tag, dead old carrier) run first.
+            // - Held pre-startup rows (while `!initial_head_checked`), held old-epoch rows (while `!at_head && !evict_waiting`),
+            //   and epochs currently backed off on `Tag`-scoped `507` are skipped instead of head-of-line blocking later
+            //   eligible rows (fresh sends and post-rotation `e+1` rows upload immediately; within-epoch reordering is
+            //   strictly bounded by `MAX_OUTBOX_ITEMS + CONTROL_HEADROOM = 288 < WINDOW = 500 < OpenMLS 1000`).
+            enum RowAction {
+                FailStale,
+                FailPastTagFull,
+                FailDeadOldCarrier,
+                Upload,
+            }
             enum PeekOutcome {
                 Exit,
                 IoErr(anyhow::Error),
                 Empty,
+                Deferred {
+                    wake_at: Option<u64>,
+                    wait_for_head: bool,
+                },
                 Row {
                     meta: Box<OutboxMeta>,
-                    initial_head_checked: bool,
                     applied_epoch: u64,
-                    current_carrier_url: String,
-                    at_head: bool,
-                    evict_waiting: bool,
-                    is_pre_startup: bool,
+                    action: RowAction,
                 },
             }
+
+            let dead_old_carrier = self
+                .open_since(&carrier_url)
+                .is_some_and(|opened| now_ms.saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
+
             let next_step = {
                 let st = inner.read_state();
                 let Some(g) = st.groups.get(&gid) else {
@@ -661,96 +699,151 @@ impl CarrierManager {
                     match st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
                         Err(err) => PeekOutcome::IoErr(err),
                         Ok(rows) => {
-                            let mut found: Option<OutboxMeta> = None;
+                            let mut any_matching = false;
+                            let mut present_epochs: HashSet<u64> = HashSet::new();
+                            let mut immediate_fail: Option<(OutboxMeta, RowAction)> = None;
+                            let mut eligible_upload: Option<OutboxMeta> = None;
+                            let mut wait_for_head = false;
+                            let mut min_backoff_until: Option<u64> = None;
+
                             for (_, val) in rows {
-                                if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val)
-                                    && meta.carrier_url == carrier_url
-                                {
-                                    found = Some(meta);
-                                    break;
+                                let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val) else { continue };
+                                if meta.carrier_url != carrier_url {
+                                    continue;
                                 }
-                            }
-                            match found {
-                                None => PeekOutcome::Empty,
-                                Some(meta) => {
-                                    let is_pre_startup = meta.created_at < inner.started_at
-                                        || st.pre_startup_outbox.contains(&(gid.clone(), meta.epoch, meta.seq));
-                                    PeekOutcome::Row {
-                                        meta: Box::new(meta),
-                                        initial_head_checked,
-                                        applied_epoch,
-                                        current_carrier_url,
-                                        at_head,
-                                        evict_waiting,
-                                        is_pre_startup,
+                                any_matching = true;
+                                present_epochs.insert(meta.epoch);
+
+                                if immediate_fail.is_none() {
+                                    if meta.epoch.saturating_add(1) < applied_epoch {
+                                        immediate_fail = Some((meta, RowAction::FailStale));
+                                        break;
+                                    }
+                                    if meta.epoch < applied_epoch && tag_full_until.contains_key(&meta.epoch) {
+                                        immediate_fail = Some((meta, RowAction::FailPastTagFull));
+                                        break;
+                                    }
+                                    if meta.carrier_url != current_carrier_url && dead_old_carrier {
+                                        immediate_fail = Some((meta, RowAction::FailDeadOldCarrier));
+                                        break;
                                     }
                                 }
+                                if eligible_upload.is_some() {
+                                    continue;
+                                }
+                                let is_pre_startup = meta.created_at < inner.started_at
+                                    || st.pre_startup_outbox.contains(&(gid.clone(), meta.epoch, meta.seq));
+                                if !initial_head_checked && is_pre_startup {
+                                    wait_for_head = true;
+                                    continue;
+                                }
+                                if !at_head && !evict_waiting && meta.epoch < applied_epoch {
+                                    wait_for_head = true;
+                                    continue;
+                                }
+                                if let Some(&until) = tag_full_until.get(&meta.epoch)
+                                    && now_ms < until
+                                {
+                                    min_backoff_until = Some(min_backoff_until.map_or(until, |m| m.min(until)));
+                                    continue;
+                                }
+                                if now_ms < other_full_until {
+                                    min_backoff_until =
+                                        Some(min_backoff_until.map_or(other_full_until, |m| m.min(other_full_until)));
+                                    continue;
+                                }
+                                eligible_upload = Some(meta);
+                            }
+
+                            tag_full_until.retain(|&ep, &mut until| {
+                                present_epochs.contains(&ep) || (ep.saturating_add(1) >= applied_epoch && until > now_ms)
+                            });
+
+                            if let Some((meta, action)) = immediate_fail {
+                                PeekOutcome::Row { meta: Box::new(meta), applied_epoch, action }
+                            } else if let Some(meta) = eligible_upload {
+                                PeekOutcome::Row { meta: Box::new(meta), applied_epoch, action: RowAction::Upload }
+                            } else if !any_matching {
+                                PeekOutcome::Empty
+                            } else {
+                                PeekOutcome::Deferred { wake_at: min_backoff_until, wait_for_head }
                             }
                         }
                     }
                 }
             };
 
-            let (meta, initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup) =
-                match next_step {
-                    PeekOutcome::Exit => return,
-                    PeekOutcome::IoErr(err) => {
-                        tracing::warn!("reading outbox_meta for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
+            let (meta, applied_epoch, action) = match next_step {
+                PeekOutcome::Exit => return,
+                PeekOutcome::IoErr(err) => {
+                    tracing::warn!("reading outbox_meta for {} failed: {err:#}", hex(&gid));
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    next_io_retry_at = now().saturating_add(wait_ms);
+                    continue;
+                }
+                PeekOutcome::Empty => {
+                    io_err = 0;
+                    next_io_retry_at = 0;
+                    // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
+                    let mut workers = self.outbox_workers.lock().unwrap();
+                    if let Some(w) = workers.get_mut(&key)
+                        && w.worker_id == worker_id
+                    {
+                        if w.dirty {
+                            w.dirty = false;
+                            continue;
                         }
-                        continue;
+                        workers.remove(&key);
                     }
-                    PeekOutcome::Empty => {
-                        // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
-                        let mut workers = self.outbox_workers.lock().unwrap();
-                        if let Some(w) = workers.get_mut(&key)
-                            && w.worker_id == worker_id
-                        {
-                            if w.dirty {
-                                w.dirty = false;
-                                continue;
-                            }
-                            workers.remove(&key);
-                        }
-                        return;
+                    return;
+                }
+                PeekOutcome::Deferred { wake_at, wait_for_head } => {
+                    let sleep_ms = match (wake_at, wait_for_head) {
+                        (Some(at), true) => at.saturating_sub(now()).clamp(10, 500),
+                        (Some(at), false) => at.saturating_sub(now()).clamp(10, OUTBOX_RETRY_MAX_MS),
+                        (None, _) => 500,
+                    };
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(sleep_ms)) => {}
+                        _ = notified => {}
                     }
-                    PeekOutcome::Row {
-                        meta,
-                        initial_head_checked,
-                        applied_epoch,
-                        current_carrier_url,
-                        at_head,
-                        evict_waiting,
-                        is_pre_startup,
-                    } => {
-                        io_err = 0;
-                        (
-                            meta,
-                            initial_head_checked,
-                            applied_epoch,
-                            current_carrier_url,
-                            at_head,
-                            evict_waiting,
-                            is_pre_startup,
-                        )
-                    }
-                };
+                    continue;
+                }
+                PeekOutcome::Row { meta, applied_epoch, action } => (meta, applied_epoch, action),
+            };
 
             if last_row_id != Some((meta.epoch, meta.seq)) {
                 last_row_id = Some((meta.epoch, meta.seq));
-                consecutive_507 = 0;
+                attempt = 0;
             }
 
-            let fail_row_and_wake = |reason: &str, defer_leave_wake: bool| -> anyhow::Result<bool> {
+            let fail_row_and_wake = |reason: &str, apply_leave_backoff: bool| -> anyhow::Result<bool> {
                 let mut st = inner.lock();
+                let now_ms = st.tick();
                 let (_, wake_duties) = st.fail_outbox_row(&gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
-                if wake_duties && !defer_leave_wake {
-                    inner.work.send(Work::Duties(gid.clone())).ok();
+                if wake_duties {
+                    if apply_leave_backoff {
+                        if let Some(g) = st.groups.get_mut(&gid) {
+                            g.leave_reject_streak = g.leave_reject_streak.saturating_add(1);
+                            let idx = (g.leave_reject_streak.saturating_sub(1) as usize)
+                                .min(LEAVE_REJECT_LADDER_MS.len() - 1);
+                            let wait_ms = LEAVE_REJECT_LADDER_MS[idx];
+                            if wait_ms == 0 {
+                                g.leave_retry_after = 0;
+                                inner.work.send(Work::Duties(gid.clone())).ok();
+                            } else {
+                                let at = now_ms.saturating_add(wait_ms);
+                                g.leave_retry_after = at;
+                                inner.time(&gid, at);
+                            }
+                        }
+                    } else {
+                        inner.work.send(Work::Duties(gid.clone())).ok();
+                    }
                 }
                 if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
                     let _ = inner.advance(&mut st, &gid);
@@ -758,78 +851,51 @@ impl CarrierManager {
                 Ok(wake_duties)
             };
 
-            // 1. Stale-epoch fail-closed eviction strictly against applied MLS epoch (`row.epoch + 1 < applied_epoch`).
-            if meta.epoch.saturating_add(1) < applied_epoch {
-                if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false) {
-                    tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
+            // 1. Immediate fail-closed actions (stale epoch, past epoch with confirmed full tag, dead old carrier).
+            match action {
+                RowAction::FailStale => {
+                    if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false) {
+                        tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        next_io_retry_at = now().saturating_add(wait_ms);
+                        continue;
                     }
+                    io_err = 0;
+                    next_io_retry_at = 0;
+                    attempt = 0;
                     continue;
                 }
-                attempt = 0;
-                consecutive_507 = 0;
-                leave_reject_streak = 0;
-                continue;
-            }
-
-            // 2. Startup `/heads` gate: hold ONLY pre-startup outbox rows until initial `/heads` verification completes
-            // so brand-new sends upload immediately even during a Plane 1 outage (fail-open).
-            if !initial_head_checked && is_pre_startup {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if inner.read_state().groups.get(&gid).is_some_and(|g| !g.initial_head_checked) {
-                    tokio::select! {
-                        _ = notified => {}
-                        _ = sleep(Duration::from_millis(500)) => {}
+                RowAction::FailPastTagFull => {
+                    if let Err(err) = fail_row_and_wake("carrier tag full in past epoch", false) {
+                        tracing::warn!("failing tag-full past-epoch outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        next_io_retry_at = now().saturating_add(wait_ms);
+                        continue;
                     }
-                }
-                continue;
-            }
-
-            // 3. Hold old-epoch (`e - 1`) uploads while `!at_head && !evict_waiting` (unresolved log entries /
-            // catch-up in progress; never irreversibly fail before `judge()` validates an epoch advance!).
-            if !at_head && !evict_waiting && meta.epoch < applied_epoch {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                tokio::select! {
-                    _ = notified => {}
-                    _ = sleep(Duration::from_millis(500)) => {}
-                }
-                continue;
-            }
-
-            // 4. Dead-carrier failover fast failure (Opus L5): once the group moved away from `carrier_url` and this
-            // old carrier's breaker has been Open past `EVICT_WAIT_FAST_MS` (`30 s`), fail closed with `SendFailed`.
-            if meta.carrier_url != current_carrier_url
-                && self
-                    .open_since(&carrier_url)
-                    .is_some_and(|opened| now().saturating_sub(opened) >= EVICT_WAIT_FAST_MS)
-            {
-                if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false) {
-                    tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
+                    io_err = 0;
+                    next_io_retry_at = 0;
+                    attempt = 0;
                     continue;
                 }
-                attempt = 0;
-                consecutive_507 = 0;
-                leave_reject_streak = 0;
-                continue;
+                RowAction::FailDeadOldCarrier => {
+                    if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false) {
+                        tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        next_io_retry_at = now().saturating_add(wait_ms);
+                        continue;
+                    }
+                    io_err = 0;
+                    next_io_retry_at = 0;
+                    attempt = 0;
+                    continue;
+                }
+                RowAction::Upload => {}
             }
 
-            // 5. Load raw wire bytes from split `outbox_wire` keyspace (NEVER treat SQLite Err as missing payload!).
+            // 2. Load raw wire bytes from split `outbox_wire` keyspace (NEVER treat SQLite Err as missing payload!).
             let wire_res = {
                 let st = inner.read_state();
                 st.provider.get(&outbox_wire_key(&gid, meta.epoch, meta.seq))
@@ -842,32 +908,24 @@ impl CarrierManager {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
-                        }
+                        next_io_retry_at = now().saturating_add(wait_ms);
                         continue;
                     }
+                    io_err = 0;
+                    next_io_retry_at = 0;
                     attempt = 0;
-                    consecutive_507 = 0;
-                    leave_reject_streak = 0;
                     continue;
                 }
                 Err(err) => {
                     tracing::warn!("reading outbox_wire for {} failed: {err:#}", hex(&gid));
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
+                    next_io_retry_at = now().saturating_add(wait_ms);
                     continue;
                 }
             };
 
-            // 6. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
+            // 3. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
             match self
                 .put_signed_once(&inner, &carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
                 .await
@@ -882,8 +940,17 @@ impl CarrierManager {
                             Ok(false)
                         } else {
                             let res = st.retire_outbox_row_ok(&gid, meta.epoch, meta.seq, &meta.id);
-                            if res.is_ok() && st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                                let _ = inner.advance(&mut st, &gid);
+                            if matches!(res, Ok(true)) {
+                                if meta.is_control
+                                    && meta.what == "leave"
+                                    && let Some(g) = st.groups.get_mut(&gid)
+                                {
+                                    g.leave_reject_streak = 0;
+                                    g.leave_retry_after = 0;
+                                }
+                                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                                    let _ = inner.advance(&mut st, &gid);
+                                }
                             }
                             res
                         }
@@ -892,55 +959,26 @@ impl CarrierManager {
                         tracing::warn!("retiring outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
-                        }
+                        next_io_retry_at = now().saturating_add(wait_ms);
                         continue;
                     }
                     io_err = 0;
+                    next_io_retry_at = 0;
                     attempt = 0;
-                    consecutive_507 = 0;
-                    leave_reject_streak = 0;
+                    tag_full_until.remove(&meta.epoch);
+                    other_full_until = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
-                    const LEAVE_RETRY_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
-                    let defer = leave_reject_streak > 0;
-                    match fail_row_and_wake(&format!("carrier rejected upload: {reason}"), defer) {
-                        Err(err) => {
-                            tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
-                            let wait_ms = sqlite_io_backoff_ms(io_err);
-                            io_err = io_err.saturating_add(1);
-                            let notified = notify.notified();
-                            tokio::select! {
-                                _ = sleep(Duration::from_millis(wait_ms)) => {}
-                                _ = notified => {}
-                            }
-                            continue;
-                        }
-                        Ok(wake_duties) => {
-                            if wake_duties {
-                                if defer {
-                                    let idx = (leave_reject_streak as usize).min(LEAVE_RETRY_LADDER_MS.len() - 1);
-                                    let wait_ms = LEAVE_RETRY_LADDER_MS[idx];
-                                    let notified = notify.notified();
-                                    tokio::select! {
-                                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                                        _ = notified => {}
-                                    }
-                                    if !self.is_shutdown() {
-                                        inner.work.send(Work::Duties(gid.clone())).ok();
-                                    }
-                                }
-                                leave_reject_streak = leave_reject_streak.saturating_add(1);
-                            } else {
-                                leave_reject_streak = 0;
-                            }
-                        }
+                    if let Err(err) = fail_row_and_wake(&format!("carrier rejected upload: {reason}"), true) {
+                        tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        next_io_retry_at = now().saturating_add(wait_ms);
+                        continue;
                     }
+                    io_err = 0;
+                    next_io_retry_at = 0;
                     attempt = 0;
-                    consecutive_507 = 0;
                 }
                 PutOutcome::AdmissionWait => {
                     if self.is_shutdown() {
@@ -953,36 +991,64 @@ impl CarrierManager {
                         _ = notified => {}
                     }
                 }
-                PutOutcome::StorageFull => {
+                PutOutcome::StorageFull { scope, retry_after } => {
                     if self.is_shutdown() {
                         return;
                     }
-                    if meta.epoch == applied_epoch {
-                        consecutive_507 = consecutive_507.saturating_add(1);
-                        if consecutive_507 >= 2 {
-                            let mut st = inner.lock();
-                            if let Some(g) = st.groups.get_mut(&gid)
-                                && g.mls.epoch() == meta.epoch
-                                && !g.self_rotate
-                            {
-                                g.self_rotate = true;
-                                inner.work.send(Work::Duties(gid.clone())).ok();
+                    let wait_ms = retry_after
+                        .map(|d| d.as_millis().clamp(10, OUTBOX_RETRY_MAX_MS as u128) as u64)
+                        .unwrap_or_else(|| self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt));
+                    match scope {
+                        StorageFullScope::Tag => {
+                            let live_epoch = inner
+                                .read_state()
+                                .groups
+                                .get(&gid)
+                                .map_or(applied_epoch, |g| g.mls.epoch());
+                            if meta.epoch < live_epoch {
+                                // A full past tag stays full until TTL: fail closed immediately (Opus N2).
+                                if let Err(err) = fail_row_and_wake("carrier tag full in past epoch", false) {
+                                    tracing::warn!(
+                                        "failing past-epoch tag-full row for {} failed: {err:#}",
+                                        hex(&gid)
+                                    );
+                                    let io_wait = sqlite_io_backoff_ms(io_err);
+                                    io_err = io_err.saturating_add(1);
+                                    next_io_retry_at = now().saturating_add(io_wait);
+                                    continue;
+                                }
+                                io_err = 0;
+                                next_io_retry_at = 0;
+                                attempt = 0;
+                            } else {
+                                // Current epoch tag is full: back off ONLY this epoch so post-rotation `e+1` rows
+                                // upload immediately, and trigger self-rotation!
+                                tag_full_until.insert(meta.epoch, now().saturating_add(wait_ms));
+                                {
+                                    let mut st = inner.lock();
+                                    if let Some(g) = st.groups.get_mut(&gid)
+                                        && g.mls.epoch() == meta.epoch
+                                        && !g.self_rotate
+                                    {
+                                        g.self_rotate = true;
+                                        inner.work.send(Work::Duties(gid.clone())).ok();
+                                    }
+                                }
+                                attempt = attempt.saturating_add(1);
                             }
                         }
-                    }
-                    let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
-                    attempt = attempt.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
+                        StorageFullScope::Other => {
+                            // Source cap / global disk 507: NEVER trigger epoch-churn rotation; honor `retry_after`
+                            // locally without touching URL-wide `rate_limited_until` (Opus N2).
+                            other_full_until = now().saturating_add(wait_ms);
+                            attempt = attempt.saturating_add(1);
+                        }
                     }
                 }
                 PutOutcome::Retry => {
                     if self.is_shutdown() {
                         return;
                     }
-                    consecutive_507 = 0;
                     let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
                     attempt = attempt.saturating_add(1);
                     let notified = notify.notified();
@@ -996,35 +1062,41 @@ impl CarrierManager {
     }
 
     /// Spawns (or wakes) the single-flight node-scoped worker draining `node/terminal_outbox/*`.
-    /// Survives `ForgetGroup` and crashes; skips exhausted predecessors so `Control::Leave` always attempts upload.
+    /// Survives `ForgetGroup` and crashes; dispatches concurrently across destinations while preserving per-destination
+    /// predecessor order and reserving dispatch slots for unattempted `Control::Leave` rows (Astra H11 + M8).
     pub(crate) fn drain_terminal_outbox(self: &Arc<Self>, inner: &Arc<Inner>) {
         if self.is_shutdown() {
             return;
         }
         let mut term = self.terminal_outbox.lock().unwrap();
-        if term.running && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+        if term.worker_id.is_some() && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {
             term.dirty = true;
             term.notify.notify_one();
             return;
         }
-        term.running = true;
+        let worker_id = NEXT_OUTBOX_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+        term.worker_id = Some(worker_id);
         term.dirty = false;
         let notify = term.notify.clone();
         let mgr = self.clone();
         let inner = inner.clone();
         term.handle = Some(tokio::spawn(async move {
-            mgr.terminal_outbox_loop(inner, notify).await;
+            mgr.terminal_outbox_loop(inner, worker_id, notify).await;
         }));
     }
 
-    async fn terminal_outbox_loop(self: Arc<Self>, inner: Arc<Inner>, notify: Arc<Notify>) {
+    async fn terminal_outbox_loop(self: Arc<Self>, inner: Arc<Inner>, worker_id: u64, notify: Arc<Notify>) {
         struct TermGuard {
             mgr: Arc<CarrierManager>,
+            worker_id: u64,
         }
         impl Drop for TermGuard {
             fn drop(&mut self) {
-                if let Ok(mut term) = self.mgr.terminal_outbox.lock() {
-                    term.running = false;
+                if let Ok(mut term) = self.mgr.terminal_outbox.lock()
+                    && term.worker_id == Some(self.worker_id)
+                {
+                    term.worker_id = None;
+                    term.handle = None;
                 }
             }
         }
@@ -1034,6 +1106,12 @@ impl CarrierManager {
             batch: u64,
             ready_at: u64,
             effective_reserve_at: u64,
+        }
+        struct TermTaskDone {
+            url: String,
+            row_id: Vec<u8>,
+            io_err: bool,
+            progressed: bool,
         }
 
         let delete_rows = |rows: &[(Vec<u8>, Option<Vec<u8>>)]| -> anyhow::Result<()> {
@@ -1054,42 +1132,92 @@ impl CarrierManager {
             Ok(())
         };
 
-        let _guard = TermGuard { mgr: self.clone() };
+        let _guard = TermGuard { mgr: self.clone(), worker_id };
         let mut io_err: u32 = 0;
+        let mut next_io_retry_at: u64 = 0;
+        let mut in_flight: JoinSet<TermTaskDone> = JoinSet::new();
+        let mut in_flight_urls: HashSet<String> = HashSet::new();
+        let mut in_flight_rows: HashSet<Vec<u8>> = HashSet::new();
+
+        let apply_done = |done: TermTaskDone,
+                          in_flight_urls: &mut HashSet<String>,
+                          in_flight_rows: &mut HashSet<Vec<u8>>,
+                          io_err: &mut u32,
+                          next_io_retry_at: &mut u64| {
+            in_flight_urls.remove(&done.url);
+            in_flight_rows.remove(&done.row_id);
+            if done.io_err {
+                let wait_ms = sqlite_io_backoff_ms(*io_err);
+                *io_err = io_err.saturating_add(1);
+                *next_io_retry_at = now().saturating_add(wait_ms);
+            } else if done.progressed {
+                *io_err = 0;
+                *next_io_retry_at = 0;
+            }
+        };
 
         loop {
             if self.is_shutdown() {
+                in_flight.abort_all();
                 return;
             }
+            // Drain any already-completed destination tasks without blocking.
+            while let Some(res) = in_flight.try_join_next() {
+                if let Ok(done) = res {
+                    apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                }
+            }
+            // Honor SQLite I/O backoff without shortening on ordinary notifications (Astra Low #1).
+            let now_ms = now();
+            if now_ms < next_io_retry_at {
+                let wait = Duration::from_millis(next_io_retry_at - now_ms);
+                if in_flight.is_empty() {
+                    sleep(wait).await;
+                } else {
+                    tokio::select! {
+                        Some(res) = in_flight.join_next() => {
+                            if let Ok(done) = res {
+                                apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                            }
+                        }
+                        _ = sleep(wait) => {}
+                    }
+                }
+                continue;
+            }
+
             let scan_res = {
                 let st = inner.read_state();
                 st.provider.list_prefix(terminal_outbox_prefix())
             };
             let rows = match scan_res {
-                Ok(rows) => {
-                    io_err = 0;
-                    rows
-                }
+                Ok(rows) => rows,
                 Err(err) => {
                     tracing::warn!("reading terminal_outbox failed: {err:#}");
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
+                    next_io_retry_at = now().saturating_add(wait_ms);
                     continue;
                 }
             };
             if rows.is_empty() {
-                let mut term = self.terminal_outbox.lock().unwrap();
-                if term.dirty {
-                    term.dirty = false;
+                if !in_flight.is_empty() {
+                    if let Some(Ok(done)) = in_flight.join_next().await {
+                        apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                    }
                     continue;
                 }
-                term.running = false;
-                term.handle = None;
+                io_err = 0;
+                next_io_retry_at = 0;
+                let mut term = self.terminal_outbox.lock().unwrap();
+                if term.worker_id == Some(worker_id) {
+                    if term.dirty {
+                        term.dirty = false;
+                        continue;
+                    }
+                    term.worker_id = None;
+                    term.handle = None;
+                }
                 return;
             }
 
@@ -1101,6 +1229,11 @@ impl CarrierManager {
                     to_drop.push((raw_key, None));
                     continue;
                 };
+                if in_flight_rows.contains(&row_id) {
+                    // Still include in `live`? No — its `carrier_url` is already in `in_flight_urls`, so no second
+                    // row for the same destination can be dispatched while it runs.
+                    continue;
+                }
                 let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&val) else {
                     to_drop.push((raw_key, Some(row_id)));
                     continue;
@@ -1126,181 +1259,270 @@ impl CarrierManager {
                 live.push(LiveTermRow { row_id, meta, batch, ready_at, effective_reserve_at });
             }
 
-            if !to_drop.is_empty()
-                && let Err(err) = delete_rows(&to_drop)
-            {
-                tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
-                let wait_ms = sqlite_io_backoff_ms(io_err);
-                io_err = io_err.saturating_add(1);
-                let notified = notify.notified();
-                tokio::select! {
-                    _ = sleep(Duration::from_millis(wait_ms)) => {}
-                    _ = notified => {}
+            if !to_drop.is_empty() {
+                if let Err(err) = delete_rows(&to_drop) {
+                    tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
+                    let wait_ms = sqlite_io_backoff_ms(io_err);
+                    io_err = io_err.saturating_add(1);
+                    next_io_retry_at = now().saturating_add(wait_ms);
+                    continue;
                 }
-                continue;
-            }
-            if live.is_empty() {
-                continue;
+                io_err = 0;
+                next_io_retry_at = 0;
             }
 
-            // Independent non-HOL-blocking selection across destinations/batches:
-            // 1. Any ready `Control::Leave` inside its `leave_reserve_at` tail window.
-            // 2. Any ready `Control::Leave` with no ready same-batch, same-URL non-leave predecessor having `attempt < 2`.
-            // 3. Earliest ready row across all batches/destinations (preserves message-before-Leave on healthy carriers).
-            let chosen_idx = live
-                .iter()
-                .position(|r| r.ready_at <= now_ms && r.meta.is_leave && now_ms >= r.effective_reserve_at)
-                .or_else(|| {
-                    live.iter().enumerate().find_map(|(i, r)| {
-                        if r.ready_at > now_ms || !r.meta.is_leave {
+            // Spawn bounded concurrent per-destination tasks (at most 1 in-flight per destination URL to preserve
+            // predecessor order within a destination; slots 4..8 reserved for unattempted / tail-window Leaves).
+            let mut had_sqlite_err = false;
+            while in_flight.len() < TERMINAL_MAX_CONCURRENT_TOTAL {
+                let leave_reserve_slot_only = in_flight.len() >= TERMINAL_MAX_CONCURRENT_GENERAL;
+                let eligible_url = |r: &LiveTermRow| !in_flight_urls.contains(&r.meta.carrier_url);
+                let blocked_pred = |i: usize, r: &LiveTermRow| {
+                    // Neon L1: do NOT filter by `p.ready_at <= now_ms` so a same-batch, same-URL predecessor gets
+                    // its intended 2 attempts (`attempt < 2`) before Leave jumps ahead outside the tail reserve window.
+                    live[..i].iter().any(|p| {
+                        !p.meta.is_leave
+                            && p.batch == r.batch
+                            && p.meta.carrier_url == r.meta.carrier_url
+                            && p.meta.attempt < 2
+                    })
+                };
+
+                let chosen_idx = live
+                    .iter()
+                    .position(|r| {
+                        eligible_url(r)
+                            && r.ready_at <= now_ms
+                            && r.meta.is_leave
+                            && now_ms >= r.effective_reserve_at
+                            && r.meta.attempt == 0
+                    })
+                    .or_else(|| {
+                        live.iter().position(|r| {
+                            eligible_url(r)
+                                && r.ready_at <= now_ms
+                                && r.meta.is_leave
+                                && now_ms >= r.effective_reserve_at
+                        })
+                    })
+                    .or_else(|| {
+                        live.iter().enumerate().find_map(|(i, r)| {
+                            (eligible_url(r)
+                                && r.ready_at <= now_ms
+                                && r.meta.is_leave
+                                && r.meta.attempt == 0
+                                && !blocked_pred(i, r))
+                            .then_some(i)
+                        })
+                    })
+                    .or_else(|| {
+                        if leave_reserve_slot_only {
                             return None;
                         }
-                        let blocked_by_healthy_pred = live[..i].iter().any(|p| {
-                            !p.meta.is_leave
-                                && p.batch == r.batch
-                                && p.meta.carrier_url == r.meta.carrier_url
-                                && p.ready_at <= now_ms
-                                && p.meta.attempt < 2
-                        });
-                        (!blocked_by_healthy_pred).then_some(i)
+                        live.iter().enumerate().find_map(|(i, r)| {
+                            (eligible_url(r)
+                                && r.ready_at <= now_ms
+                                && r.meta.is_leave
+                                && !blocked_pred(i, r))
+                            .then_some(i)
+                        })
                     })
-                })
-                .or_else(|| live.iter().position(|r| r.ready_at <= now_ms));
+                    .or_else(|| {
+                        if leave_reserve_slot_only {
+                            return None;
+                        }
+                        live.iter().position(|r| eligible_url(r) && r.ready_at <= now_ms)
+                    });
 
-            let Some(idx) = chosen_idx else {
-                let wake_at = live
-                    .iter()
-                    .map(|r| r.ready_at.min(r.meta.expires_at))
-                    .min()
-                    .unwrap_or_else(|| now_ms.saturating_add(1_000));
-                let sleep_ms = wake_at.saturating_sub(now_ms).clamp(1, OUTBOX_RETRY_MAX_MS);
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+                let Some(idx) = chosen_idx else {
+                    break;
+                };
+                let LiveTermRow { row_id, mut meta, .. } = live.remove(idx);
+                let wire_res = {
+                    let st = inner.read_state();
+                    st.provider.get(&terminal_outbox_wire_key(&row_id))
+                };
+                let wire = match wire_res {
+                    Ok(Some(wire)) => wire,
+                    Ok(None) => {
+                        if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
+                            tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
+                            let wait_ms = sqlite_io_backoff_ms(io_err);
+                            io_err = io_err.saturating_add(1);
+                            next_io_retry_at = now().saturating_add(wait_ms);
+                            had_sqlite_err = true;
+                            break;
+                        }
+                        io_err = 0;
+                        next_io_retry_at = 0;
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
+                        let wait_ms = sqlite_io_backoff_ms(io_err);
+                        io_err = io_err.saturating_add(1);
+                        next_io_retry_at = now().saturating_add(wait_ms);
+                        had_sqlite_err = true;
+                        break;
+                    }
+                };
+
+                let dest_url = meta.carrier_url.clone();
+                in_flight_urls.insert(dest_url.clone());
+                in_flight_rows.insert(row_id.clone());
+
+                let mgr = self.clone();
+                let inner_task = inner.clone();
+                in_flight.spawn(async move {
+                    let mut idx_seed = 0u64;
+                    for b in row_id.iter().take(8) {
+                        idx_seed = (idx_seed << 8) | u64::from(*b);
+                    }
+                    let outcome = mgr
+                        .put_signed_once(&inner_task, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
+                        .await;
+                    if mgr.is_shutdown() {
+                        return TermTaskDone { url: dest_url, row_id, io_err: false, progressed: false };
+                    }
+                    match outcome {
+                        PutOutcome::Ok(token) => {
+                            let epoch_gen = mgr.store_epoch_gen(&meta.carrier_url);
+                            let retire_res = {
+                                let mut st = inner_task.lock();
+                                st.quiet = true;
+                                if !epoch_gen.still(&token) {
+                                    Ok(false)
+                                } else {
+                                    let out = {
+                                        let sp = st.provider.begin_savepoint();
+                                        match sp {
+                                            Ok(sp) => {
+                                                let res = (|| -> anyhow::Result<bool> {
+                                                    st.provider.delete(&terminal_outbox_key(&row_id))?;
+                                                    st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
+                                                    Ok(true)
+                                                })();
+                                                resolve_savepoint(sp, "retiring terminal outbox row", res)
+                                            }
+                                            Err(err) => Err(err),
+                                        }
+                                    };
+                                    if matches!(out, Ok(true)) {
+                                        st.scrub = true;
+                                    }
+                                    out
+                                }
+                            };
+                            match retire_res {
+                                Ok(progressed) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed },
+                                Err(err) => {
+                                    tracing::warn!("retiring terminal_outbox row failed: {err:#}");
+                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
+                                }
+                            }
+                        }
+                        PutOutcome::SemanticRejected(_) => {
+                            let del_res = {
+                                let mut st = inner_task.lock();
+                                st.quiet = true;
+                                let out = {
+                                    let sp = st.provider.begin_savepoint();
+                                    match sp {
+                                        Ok(sp) => {
+                                            let res = (|| -> anyhow::Result<()> {
+                                                st.provider.delete(&terminal_outbox_key(&row_id))?;
+                                                st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
+                                                Ok(())
+                                            })();
+                                            resolve_savepoint(sp, "deleting rejected terminal outbox row", res)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                };
+                                if out.is_ok() {
+                                    st.scrub = true;
+                                }
+                                out
+                            };
+                            match del_res {
+                                Ok(()) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed: true },
+                                Err(err) => {
+                                    tracing::warn!("deleting rejected terminal_outbox row failed: {err:#}");
+                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
+                                }
+                            }
+                        }
+                        PutOutcome::AdmissionWait | PutOutcome::Retry | PutOutcome::StorageFull { .. } => {
+                            let wait_ms = match outcome {
+                                PutOutcome::StorageFull { retry_after: Some(d), .. } => {
+                                    d.as_millis().clamp(10, OUTBOX_RETRY_MAX_MS as u128) as u64
+                                }
+                                _ => mgr.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, meta.attempt),
+                            };
+                            meta.attempt = meta.attempt.saturating_add(1);
+                            meta.next_attempt_at = now().saturating_add(wait_ms);
+                            let save_res = {
+                                let mut st = inner_task.lock();
+                                st.quiet = true;
+                                let key = terminal_outbox_key(&row_id);
+                                match st.provider.get(&key) {
+                                    Ok(Some(_)) => put(&st.provider, &key, &meta),
+                                    Ok(None) => Ok(()),
+                                    Err(err) => Err(err),
+                                }
+                            };
+                            match save_res {
+                                Ok(()) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed: true },
+                                Err(err) => {
+                                    tracing::warn!("persisting terminal_outbox retry backoff failed: {err:#}");
+                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            if had_sqlite_err {
+                continue;
+            }
+
+            // Compute next wakeup for remaining non-in-flight live rows.
+            let wake_at = live
+                .iter()
+                .filter(|r| !in_flight_urls.contains(&r.meta.carrier_url))
+                .map(|r| r.ready_at.min(r.meta.expires_at))
+                .min();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if in_flight.is_empty() {
+                let sleep_ms = wake_at
+                    .map(|at| at.saturating_sub(now()).clamp(1, OUTBOX_RETRY_MAX_MS))
+                    .unwrap_or(1_000);
                 tokio::select! {
                     _ = sleep(Duration::from_millis(sleep_ms)) => {}
                     _ = notified => {}
                 }
-                continue;
-            };
-
-            let LiveTermRow { row_id, mut meta, .. } = live.swap_remove(idx);
-            let wire_res = {
-                let st = inner.read_state();
-                st.provider.get(&terminal_outbox_wire_key(&row_id))
-            };
-            let wire = match wire_res {
-                Ok(Some(wire)) => wire,
-                Ok(None) => {
-                    if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
-                        tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
+            } else if let Some(at) = wake_at {
+                let sleep_ms = at.saturating_sub(now()).clamp(1, OUTBOX_RETRY_MAX_MS);
+                tokio::select! {
+                    Some(res) = in_flight.join_next() => {
+                        if let Ok(done) = res {
+                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
                         }
                     }
-                    continue;
+                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
+                    _ = notified => {}
                 }
-                Err(err) => {
-                    tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
-                    continue;
-                }
-            };
-
-            let mut idx_seed = 0u64;
-            for b in row_id.iter().take(8) {
-                idx_seed = (idx_seed << 8) | u64::from(*b);
-            }
-            match self
-                .put_signed_once(&inner, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
-                .await
-            {
-                PutOutcome::Ok(token) => {
-                    let epoch_gen = self.store_epoch_gen(&meta.carrier_url);
-                    let retire_res = {
-                        let mut st = inner.lock();
-                        st.quiet = true;
-                        if !epoch_gen.still(&token) {
-                            // A store-epoch wipe intervened during PUT: keep the row and retry exact wire bytes.
-                            Ok(())
-                        } else {
-                            let out = {
-                                let sp = st.provider.begin_savepoint();
-                                match sp {
-                                    Ok(sp) => {
-                                        let res = (|| -> anyhow::Result<()> {
-                                            st.provider.delete(&terminal_outbox_key(&row_id))?;
-                                            st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
-                                            Ok(())
-                                        })();
-                                        resolve_savepoint(sp, "retiring terminal outbox row", res)
-                                    }
-                                    Err(err) => Err(err),
-                                }
-                            };
-                            if out.is_ok() {
-                                st.scrub = true;
-                            }
-                            out
-                        }
-                    };
-                    if let Err(err) = retire_res {
-                        tracing::warn!("retiring terminal_outbox row failed: {err:#}");
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
+            } else {
+                tokio::select! {
+                    Some(res) = in_flight.join_next() => {
+                        if let Ok(done) = res {
+                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
                         }
                     }
-                }
-                PutOutcome::SemanticRejected(_) => {
-                    if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), Some(row_id))]) {
-                        tracing::warn!("deleting rejected terminal_outbox row failed: {err:#}");
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
-                        }
-                    }
-                }
-                PutOutcome::AdmissionWait | PutOutcome::Retry | PutOutcome::StorageFull => {
-                    let wait_ms = self.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, meta.attempt);
-                    meta.attempt = meta.attempt.saturating_add(1);
-                    meta.next_attempt_at = now().saturating_add(wait_ms);
-                    let save_res = {
-                        let mut st = inner.lock();
-                        st.quiet = true;
-                        let key = terminal_outbox_key(&row_id);
-                        match st.provider.get(&key) {
-                            Ok(Some(_)) => put(&st.provider, &key, &meta),
-                            Ok(None) => Ok(()),
-                            Err(err) => Err(err),
-                        }
-                    };
-                    if let Err(err) = save_res {
-                        tracing::warn!("persisting terminal_outbox retry backoff failed: {err:#}");
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        let notified = notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_millis(wait_ms)) => {}
-                            _ = notified => {}
-                        }
-                    }
+                    _ = notified => {}
                 }
             }
         }
@@ -1365,8 +1587,8 @@ impl CarrierManager {
                 self.record_error(inner, url, &err);
                 if is_semantic_put_rejection(&err) {
                     PutOutcome::SemanticRejected(err.to_string())
-                } else if matches!(err, CarrierError::StorageFull { .. }) {
-                    PutOutcome::StorageFull
+                } else if let CarrierError::StorageFull { scope, retry_after } = err {
+                    PutOutcome::StorageFull { scope, retry_after }
                 } else {
                     PutOutcome::Retry
                 }

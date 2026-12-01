@@ -315,12 +315,18 @@ impl Inner {
                     None
                 }
             };
+            let mut leave_wait_at = u64::MAX;
             if let Some(joined) = resend_leave {
-                let sig = st.group(gid)?.mls.leave(&st.session)?;
-                let leave = serde_json::to_value(Control::Leave { sig })?;
-                st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
-                self.send(&mut st, gid, &leave, None, None)?;
-                st.save(gid)?;
+                let retry_after = st.group(gid)?.leave_retry_after;
+                if retry_after > now() {
+                    leave_wait_at = retry_after;
+                } else {
+                    let sig = st.group(gid)?.mls.leave(&st.session)?;
+                    let leave = serde_json::to_value(Control::Leave { sig })?;
+                    st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
+                    self.send(&mut st, gid, &leave, None, None)?;
+                    st.save(gid)?;
+                }
             }
 
             let g = st.group(gid)?;
@@ -360,7 +366,8 @@ impl Inner {
             let g = st.group(gid)?;
             let next_at = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }
                 .min(sole_expire)
-                .min(invite_sk_expire);
+                .min(invite_sk_expire)
+                .min(leave_wait_at);
             let pending = due(&st, g)?;
             let commit_kind = pending.map(|change| {
                 let removing = !change.remove.is_empty();
@@ -400,7 +407,7 @@ impl Inner {
     }
 
     /// Runs the group's duties again at `at`, unless a run is timed sooner.
-    fn time(self: &Arc<Self>, gid: &[u8], at: u64) {
+    pub(crate) fn time(self: &Arc<Self>, gid: &[u8], at: u64) {
         let wait = at.saturating_sub(now());
         if wait == 0 || at == u64::MAX {
             return;
