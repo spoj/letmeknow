@@ -198,7 +198,7 @@ pub(crate) fn next_log_in(
     }
     put(provider, b"node/logs", &ids)?;
     let g = groups.get_mut(gid).context("this session is not in that group")?;
-    g.at_log_head = false;
+    g.mark_log_catchup();
     let rec = &mut g.rec;
     (rec.log, rec.base) = (Bytes(id.clone()), base);
     put(provider, &crate::rec_key(gid), rec)?;
@@ -269,9 +269,11 @@ impl State {
         if let Some(gid) = group
             && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
         {
-            self.reset_heads_timer(&gid);
             if self.mark_initial_head_checked(&gid) {
                 return Some(gid);
+            }
+            if self.groups.get(&gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) {
+                self.reset_heads_timer(&gid);
             }
         }
         None
@@ -348,7 +350,7 @@ impl State {
 
 /// Outcome of evaluating a `/heads` answer against a log's frontier, `seen_heads`, and staleness/lapse state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeadVerdict {
+pub(crate) enum HeadVerdict {
     /// `head.length == held`, clean and live: `read_as_of` and `mark_verified` have been updated.
     VerifiedCurrent,
     /// Service reported a longer head (now recorded in `seen_heads`) or `seen_heads` already holds a longer head.
@@ -402,7 +404,7 @@ impl Inner {
     }
 
     /// Evaluates one `/heads` answer against `log_id`'s frontier, `seen_heads`, and staleness/lapse state.
-    fn evaluate_head_answer(
+    pub(crate) fn evaluate_head_answer(
         &self,
         st: &mut State,
         log_id: &[u8],
@@ -439,23 +441,29 @@ impl Inner {
         let has_longer = self.check_seen_heads(st, log_id, asked, &head)?;
         if head.length > held {
             let observed = Instant::now();
+            let mut is_new_longer = false;
             if let Some(log) = st.logs.get_mut(log_id) {
-                log.seen_heads.entry(head.length).or_insert((head, observed));
+                log.seen_heads.entry(head.length).or_insert_with(|| {
+                    is_new_longer = true;
+                    (head, observed)
+                });
                 log.verified = None;
             }
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
                 && let Some(g) = st.groups.get_mut(&gid)
                 && g.rec.log.0 == log_id
+                && (g.at_log_head || is_new_longer)
             {
-                g.at_log_head = false;
+                g.mark_log_catchup();
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
                 && let Some(g) = st.groups.get_mut(&gid)
                 && g.rec.log.0 == log_id
+                && g.at_log_head
             {
-                g.at_log_head = false;
+                g.mark_log_catchup();
             }
             Ok(HeadVerdict::CatchUp)
         } else if head.length == held {
@@ -768,7 +776,7 @@ impl Inner {
             // the final log actually reaches verified head, preventing intermediate commits from publishing
             // sequences above a subsequent removal's `final_seq`.
             if let Some(g) = st.groups.get_mut(&group) {
-                g.at_log_head = false;
+                g.mark_log_catchup();
             }
             self.advance(st, &group)?;
         }

@@ -171,7 +171,7 @@ impl Inner {
         // 2. Re-check waiting EvictPull ONLY when backoff elapsed or deadline expired (no 1 Hz polling storm),
         //    and retry durable unapplied log entries after a clean `apply()` rollback (Astra H2).
         if evict_due || apply_due {
-            self.advance(st, gid)?;
+            self.advance_and_follow(st, gid)?;
         }
         if !st.groups.contains_key(gid) {
             return Ok(());

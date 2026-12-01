@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, PullPage};
+use lmk_membership::Contradiction;
 use lmk_proto::clock::corrected;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Signed};
 use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroize;
 
 use super::keys::cursor_key;
@@ -98,7 +99,15 @@ struct DecodedGroupItem {
 struct WakeupCandidate {
     gid: Vec<u8>,
     cur_epoch: u64,
+    moved_epoch: u64,
     auth: [u8; 32],
+    head: lmk_proto::head::Head,
+}
+
+struct VerifiedEpochMoved {
+    gid: Vec<u8>,
+    cur_epoch: u64,
+    moved_epoch: u64,
     head: lmk_proto::head::Head,
 }
 
@@ -122,7 +131,7 @@ struct CommittedPage {
     backpressure_cursors: HashMap<(Vec<u8>, u64), u64>,
     overflows: OverflowMap,
     storage_error: bool,
-    wakeup_candidates: Vec<WakeupCandidate>,
+    verified_wakeups: Vec<(Vec<u8>, u64)>,
 }
 
 impl CarrierManager {
@@ -723,7 +732,63 @@ impl CarrierManager {
         DecodedPage { group_items, join_reqs, join_resps }
     }
 
-    /// Phase 2 (inside `Step`): ingests all decoded group items and advances `durable_cursor` monotonically.
+    /// Phase 1.5 (outside `inner.lock()`): rate-limit and Ed25519-verify any `EpochMoved` hints in `group_items`
+    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1).
+    fn verify_epoch_moved_hints(
+        &self,
+        inner: &Arc<Inner>,
+        group_items: &[DecodedGroupItem],
+    ) -> Vec<VerifiedEpochMoved> {
+        if !group_items.iter().any(|it| matches!(it.payload, DecodedGroupPayload::EpochMoved(_))) {
+            return Vec::new();
+        }
+        let candidates: Vec<WakeupCandidate> = {
+            let st = inner.read_state();
+            let mut out = Vec::new();
+            for decoded in group_items {
+                let DecodedGroupPayload::EpochMoved(moved) = &decoded.payload else { continue };
+                let Some(g) = st.groups.get(&decoded.gid) else { continue };
+                let cur_epoch = g.mls.epoch();
+                let log_id = &g.rec.log.0;
+                let cur_len = st.logs.get(log_id).map_or(0, |l| l.length());
+                if moved.epoch > cur_epoch
+                    && moved.head.log_ref.as_slice() == log_id.as_slice()
+                    && moved.head.length > cur_len
+                    && let Ok(auth) = authority(&g.mls.settings().membership)
+                {
+                    out.push(WakeupCandidate {
+                        gid: decoded.gid.clone(),
+                        cur_epoch,
+                        moved_epoch: moved.epoch,
+                        auth,
+                        head: moved.head.clone(),
+                    });
+                }
+            }
+            out
+        };
+        let mut verified_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
+        let mut verified = Vec::new();
+        for WakeupCandidate { gid, cur_epoch, moved_epoch, auth, head } in candidates {
+            if verified_groups.contains(&(gid.clone(), cur_epoch)) {
+                continue;
+            }
+            if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), now()) {
+                continue;
+            }
+            if let Ok(vk) = VerifyingKey::from_bytes(&auth)
+                && head.verify(&vk)
+            {
+                verified_groups.insert((gid.clone(), cur_epoch));
+                verified.push(VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head });
+            }
+        }
+        verified
+    }
+
+    /// Phase 2 (inside `Step`): applies verified `EpochMoved` hints (fencing `at_log_head = false` and recording
+    /// `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1), ingests all decoded group
+    /// items, and advances `durable_cursor` monotonically.
     /// Distinguishes storage errors (`Err(err)` -> abort further page ingestion for `(gid, epoch)`, cap cursor before
     /// the failing item so it remains retryable) from invalid wire items (`Ok(false)` -> skip item).
     #[allow(clippy::too_many_arguments)]
@@ -736,12 +801,52 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         group_items: Vec<DecodedGroupItem>,
+        verified_hints: Vec<VerifiedEpochMoved>,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         let mut storage_error = false;
-        let mut wakeup_candidates: Vec<WakeupCandidate> = Vec::new();
+        let mut verified_wakeups: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut ingested_any = false;
+
+        // Astra R6 H1: fence `at_log_head = false`, clear `log.verified`, and record verified signed `Head` into
+        // `log.seen_heads` BEFORE ingesting ANY `HeldInline` / `Intro` item from this page so neither a same-page
+        // excluded message nor an older in-flight `/heads` response at the pre-hint length can deliver above a
+        // pending removal's `final_seq`.
+        for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in verified_hints {
+            let Some(log_id) = st
+                .groups
+                .get(&gid)
+                .filter(|g| g.mls.epoch() == cur_epoch && moved_epoch > cur_epoch)
+                .map(|g| g.rec.log.0.clone())
+            else {
+                continue;
+            };
+            if head.log_ref.as_slice() != log_id.as_slice() {
+                continue;
+            }
+            let cur_len = st.logs.get(&log_id).map_or(0, |l| l.length());
+            if head.length <= cur_len {
+                continue;
+            }
+            let conflict = st
+                .logs
+                .get(&log_id)
+                .and_then(|l| l.seen_heads.get(&head.length))
+                .and_then(|(seen, _)| (seen.hash != head.hash).then(|| seen.clone()));
+            if let Some(ours) = conflict {
+                let contradiction = Contradiction { ours, theirs: head };
+                inner.contradicted(st, &log_id, &contradiction, "the carrier");
+            } else if let Some(log) = st.logs.get_mut(&log_id) {
+                log.seen_heads.entry(head.length).or_insert((head, Instant::now()));
+                log.verified = None;
+            }
+            if let Some(g) = st.groups.get_mut(&gid) {
+                g.mark_log_catchup();
+            }
+            verified_wakeups.push((gid, cur_epoch));
+            ingested_any = true;
+        }
 
         for decoded in group_items {
             if !st.groups.contains_key(&decoded.gid) {
@@ -792,25 +897,9 @@ impl CarrierManager {
                         }
                     }
                 }
-                DecodedGroupPayload::EpochMoved(moved) => {
+                DecodedGroupPayload::EpochMoved(_) => {
+                    // Already verified and fenced before page ingestion above.
                     ingested_any = true;
-                    if let Some(g) = st.groups.get(&decoded.gid) {
-                        let cur_epoch = g.mls.epoch();
-                        let log_id = g.rec.log.0.clone();
-                        let cur_len = st.logs.get(&log_id).map_or(0, |l| l.length());
-                        if moved.epoch > cur_epoch
-                            && moved.head.log_ref.as_slice() == log_id.as_slice()
-                            && moved.head.length > cur_len
-                            && let Ok(auth) = authority(&g.mls.settings().membership)
-                        {
-                            wakeup_candidates.push(WakeupCandidate {
-                                gid: decoded.gid,
-                                cur_epoch,
-                                auth,
-                                head: moved.head,
-                            });
-                        }
-                    }
                 }
             }
         }
@@ -840,11 +929,11 @@ impl CarrierManager {
         if !ingested_any {
             st.quiet = true;
         }
-        CommittedPage { backpressure_cursors, overflows, storage_error, wakeup_candidates }
+        CommittedPage { backpressure_cursors, overflows, storage_error, verified_wakeups }
     }
 
-    /// Phase 3 (outside `Step`): verify `EpochMoved` wakeups, dispatch bounded join requests, update ephemeral
-    /// cursors (L1 empty-page skips), and spawn join-response handlers.
+    /// Phase 3 (outside `Step`): trigger verified `EpochMoved` wakeups, dispatch bounded join requests, update
+    /// ephemeral cursors (L1 empty-page skips), and spawn join-response handlers.
     #[allow(clippy::too_many_arguments)]
     fn post_commit(
         self: &Arc<Self>,
@@ -858,29 +947,8 @@ impl CarrierManager {
         join_reqs: Vec<DecodedJoinReq>,
         join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
     ) -> IngestOutcome {
-        let mut woke_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
-        for WakeupCandidate { gid, cur_epoch, auth, head } in committed.wakeup_candidates {
-            if woke_groups.contains(&(gid.clone(), cur_epoch)) {
-                continue;
-            }
-            if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), now()) {
-                continue;
-            }
-            if let Ok(vk) = VerifyingKey::from_bytes(&auth)
-                && head.verify(&vk)
-            {
-                woke_groups.insert((gid.clone(), cur_epoch));
-                {
-                    let mut st = inner.lock();
-                    st.quiet = true;
-                    if let Some(g) = st.groups.get_mut(&gid)
-                        && g.mls.epoch() == cur_epoch
-                    {
-                        g.at_log_head = false;
-                    }
-                }
-                self.trigger_wakeup(inner, gid, cur_epoch);
-            }
+        for (gid, cur_epoch) in committed.verified_wakeups {
+            self.trigger_wakeup(inner, gid, cur_epoch);
         }
 
         let mut join_backpressure_cursor: Option<u64> = None;
@@ -959,6 +1027,7 @@ impl CarrierManager {
             return (IngestOutcome::Ok, HashMap::new());
         }
         let decoded = self.decode_page(tag, roles, page);
+        let verified_hints = self.verify_epoch_moved_hints(inner, &decoded.group_items);
 
         let mut committed = {
             if self.is_shutdown() {
@@ -969,7 +1038,16 @@ impl CarrierManager {
                 st.quiet = true;
                 return (IngestOutcome::Wiped, HashMap::new());
             }
-            self.commit_items(inner, &mut st, url, roles, page, next_seq, decoded.group_items)
+            self.commit_items(
+                inner,
+                &mut st,
+                url,
+                roles,
+                page,
+                next_seq,
+                decoded.group_items,
+                verified_hints,
+            )
         };
         let overflows = std::mem::take(&mut committed.overflows);
 

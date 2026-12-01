@@ -427,6 +427,15 @@ impl G {
         *entry = (*entry).max(at);
     }
 
+    /// Marks this group as needing membership-log head verification and resets the `/heads` safety timer so
+    /// `heads_safety_loop` retries immediately on the fast backoff ladder (`5s -> 10s -> 30s -> 60s`) instead of
+    /// waiting up to 18 minutes for a prior healthy timer (Opus R6 M1 / Neon R6 M1 / Astra R6 M7).
+    pub(crate) fn mark_log_catchup(&mut self) {
+        self.at_log_head = false;
+        self.next_heads_check_at = 0;
+        self.initial_heads_retry_step = 0;
+    }
+
     /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `buckets`, `evict`, outbox lanes,
     /// etc.) so a savepoint rollback can reattach a reloaded `Group` without losing any in-memory state.
     pub(crate) fn take_mls(self) -> (Group, impl FnOnce(Group) -> G) {

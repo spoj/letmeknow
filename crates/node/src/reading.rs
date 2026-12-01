@@ -479,6 +479,20 @@ impl Inner {
         Ok(())
     }
 
+    /// Calls [`Self::advance`] and, if an active group moved to a new epoch, queues [`CarrierOp::ReadGroup`] so
+    /// callers outside `read_group()` / `caught_up_with()` immediately verify the new log head instead of waiting
+    /// for `heads_safety_loop` (Opus R6 M1 / Neon R6 M1).
+    pub(crate) fn advance_and_follow(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        let before_epoch = st.groups.get(gid).map(|g| g.mls.epoch());
+        let res = self.advance(st, gid);
+        if let Some(before) = before_epoch
+            && st.groups.get(gid).is_some_and(|g| g.mls.active() && g.mls.epoch() != before)
+        {
+            st.carrier_out.push(CarrierOp::ReadGroup(gid.to_vec()));
+        }
+        res
+    }
+
     /// Judges and applies the entry at the next position; false if it waits on `EvictPull`, or the group is gone.
     fn judge(&self, st: &mut State, gid: &[u8], position: u64, entry: &[u8]) -> Result<bool> {
         let g = st.groups.get_mut(gid).unwrap();
@@ -810,6 +824,8 @@ impl Inner {
             saved_leave_reject_streak,
             saved_leave_retry_after,
             saved_at_log_head,
+            saved_next_heads_check_at,
+            saved_initial_heads_retry_step,
         ) = {
             let g = st.group(gid)?;
             (
@@ -823,6 +839,8 @@ impl Inner {
                 g.leave_reject_streak,
                 g.leave_retry_after,
                 g.at_log_head,
+                g.next_heads_check_at,
+                g.initial_heads_retry_step,
             )
         };
         let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
@@ -990,6 +1008,8 @@ impl Inner {
                         g.leave_reject_streak = saved_leave_reject_streak;
                         g.leave_retry_after = saved_leave_retry_after;
                         g.at_log_head = saved_at_log_head;
+                        g.next_heads_check_at = saved_next_heads_check_at;
+                        g.initial_heads_retry_step = saved_initial_heads_retry_step;
                         st.load_epoch_keys(gid)?;
                         Ok(())
                     })(),

@@ -303,6 +303,14 @@ impl Inner {
                 tracing::debug!("reading the log {}: {error:#}", hex(&log));
                 return Ok(());
             }
+            let switched_log = self.read_state().groups.get(gid).is_some_and(|g| g.rec.log.0 != log);
+            if switched_log
+                && let Err(error) = self.read_group(gid).await
+            {
+                self.time(gid, now() + RETRY);
+                tracing::debug!("reading group log after switch: {error:#}");
+                return Ok(());
+            }
             let stale = {
                 let st = self.read_state();
                 st.groups.get(gid).map(|g| st.logs[&g.rec.log.0].stale_at())

@@ -633,7 +633,7 @@ impl CarrierManager {
                     RearmOutcome::AdvanceWaiting => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);
                         self.targeted_pulls.lock().unwrap().cooldowns.retain(|(g, _), _| g != &gid);
-                        let _ = inner.advance(&mut st, &gid);
+                        let _ = inner.advance_and_follow(&mut st, &gid);
                     }
                 }
             }

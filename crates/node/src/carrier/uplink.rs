@@ -335,6 +335,8 @@ pub(crate) enum CarrierOp {
         authors: Vec<OverflowTarget>,
     },
     SyncSubscriptions,
+    /// Reads a group's current (and any subsequent) membership log after an epoch advance outside `read_group()`.
+    ReadGroup(Vec<u8>),
     ForgetGroup(Vec<u8>),
 }
 
@@ -516,6 +518,13 @@ impl CarrierManager {
             }
             CarrierOp::SyncSubscriptions => {
                 self.sync_subscriptions(inner);
+            }
+            CarrierOp::ReadGroup(gid) => {
+                let inner = inner.clone();
+                let gid_task = gid.clone();
+                self.spawn_group_task(gid, async move {
+                    let _ = inner.read_group(&gid_task).await;
+                });
             }
             CarrierOp::ForgetGroup(gid) => {
                 self.abort_outbox_workers(&gid);
@@ -1009,7 +1018,7 @@ impl CarrierManager {
                                     g.leave_retry_after = 0;
                                 }
                                 if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                                    let _ = inner.advance(&mut st, &gid);
+                                    let _ = inner.advance_and_follow(&mut st, &gid);
                                 }
                             }
                             res
@@ -1731,7 +1740,7 @@ pub(super) fn fail_outbox_row_fenced(
         }
     }
     if st.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
-        let _ = inner.advance(&mut st, gid);
+        let _ = inner.advance_and_follow(&mut st, gid);
     }
     Ok(failed_id.is_some())
 }
