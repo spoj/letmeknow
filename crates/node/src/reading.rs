@@ -168,6 +168,11 @@ impl Evict {
         self.drained_position == Some(position) && self.drained.contains_key(&epoch)
     }
 
+    /// Returns `true` iff `url` already recorded a pull/eviction failure in `catchup_since`.
+    pub(crate) fn has_failed_url(&self, url: &str) -> bool {
+        self.catchup_since.get(url).is_some_and(|&(_, had_failure)| had_failure)
+    }
+
     /// Returns `true` iff `url` already suffered an earlier failed/timed-out attempt whose shared catch-up budget
     /// (`limit`) has elapsed at `now`.
     pub(crate) fn url_budget_exceeded(&self, url: &str, now: u64, limit: u64) -> bool {
