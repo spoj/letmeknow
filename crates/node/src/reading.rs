@@ -848,6 +848,7 @@ impl Inner {
             saved_at_log_head,
             saved_next_heads_check_at,
             saved_initial_heads_retry_step,
+            saved_catchup_fence_at,
         ) = {
             let g = st.group(gid)?;
             (
@@ -863,6 +864,7 @@ impl Inner {
                 g.at_log_head,
                 g.next_heads_check_at,
                 g.initial_heads_retry_step,
+                g.catchup_fence_at,
             )
         };
         let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
@@ -1033,6 +1035,7 @@ impl Inner {
                         g.at_log_head = saved_at_log_head;
                         g.next_heads_check_at = saved_next_heads_check_at;
                         g.initial_heads_retry_step = saved_initial_heads_retry_step;
+                        g.catchup_fence_at = saved_catchup_fence_at;
                         st.load_epoch_keys(gid)?;
                         Ok(())
                     })(),

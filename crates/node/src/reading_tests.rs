@@ -4460,3 +4460,324 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
     bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Round 7 Astra H1: Even when Carol's per-group `EpochMoved` Ed25519 verification rate limiter is at capacity,
+/// a carrier page containing a genuine `EpochMoved` hint + Bob's excluded seq 12 (`final_seq = 11`) MUST fence
+/// delivery BEFORE ingesting items on that page (`at_log_head = false`, `log.verified = None`, short heads retry
+/// bound), block any older pre-hint `/heads` answer from re-enabling `at_log_head`, and automatically trigger
+/// catch-up once Plane 1 is reachable — NEVER delivering excluded seq 12!
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and_wakes_catchup() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, WatchResult};
+    use tokio::time::{Instant, sleep, timeout};
+
+    struct GatedCarrier {
+        inner: Arc<dyn EnvelopeCarrier>,
+        blocked: Arc<AtomicBool>,
+        unblocked: Arc<tokio::sync::Notify>,
+    }
+    impl GatedCarrier {
+        async fn wait_unblocked(blocked: Arc<AtomicBool>, unblocked: Arc<tokio::sync::Notify>) {
+            while blocked.load(Ordering::SeqCst) {
+                unblocked.notified().await;
+            }
+        }
+    }
+    impl EnvelopeCarrier for GatedCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.put_signed(tag, write_pk, put_sig, wire).await
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.watch(tags, timeout).await
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+
+    let block_bob_p1 = Arc::new(AtomicBool::new(false));
+    let block_bob_carrier = Arc::new(AtomicBool::new(false));
+    let unblocked_bob_carrier = Arc::new(tokio::sync::Notify::new());
+    let mut bob_cfg = net.config(2);
+    {
+        let base_post = net.post();
+        let block_cl = block_bob_p1.clone();
+        bob_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Bob");
+                }
+                base(domain, route, body).await
+            })
+        });
+        let base_carriers = bob_cfg.carriers.clone();
+        let bblock = block_bob_carrier.clone();
+        let bunblock = unblocked_bob_carrier.clone();
+        bob_cfg.carriers = Arc::new(move |u: &str| {
+            let inner = (base_carriers)(u)?;
+            Ok(Arc::new(GatedCarrier { inner, blocked: bblock.clone(), unblocked: bunblock.clone() }))
+        });
+    }
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+
+    let block_carol_p1 = Arc::new(AtomicBool::new(false));
+    let block_carol_carrier = Arc::new(AtomicBool::new(false));
+    let unblocked_carol_carrier = Arc::new(tokio::sync::Notify::new());
+    let mut carol_cfg = net.config(3);
+    {
+        let base_post = net.post();
+        let block_cl = block_carol_p1.clone();
+        carol_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Carol");
+                }
+                base(domain, route, body).await
+            })
+        });
+        let base_carriers = carol_cfg.carriers.clone();
+        let cblock = block_carol_carrier.clone();
+        let cunblock = unblocked_carol_carrier.clone();
+        carol_cfg.carriers = Arc::new(move |u: &str| {
+            let inner = (base_carriers)(u)?;
+            Ok(Arc::new(GatedCarrier { inner, blocked: cblock.clone(), unblocked: cunblock.clone() }))
+        });
+    }
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().at_log_head);
+
+    let bob_key = bob.key();
+    for i in 1..=10u64 {
+        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("rl-{i}") }), None)
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(&gid.0).unwrap().len() < 10 || carol.messages(&gid.0).unwrap().len() < 10 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    while carol_events.try_recv().is_ok() {}
+
+    // Capture a pre-hint `/heads` answer at length 0 before suspending Carol.
+    let e_start = carol.epoch(&gid.0).unwrap();
+    let (log_e_id, log_e_service, log_e_cap) = {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        let log_id = g.rec.log.0.clone();
+        let cap = st.capability(&log_id).unwrap();
+        (log_id, g.mls.settings().membership, cap)
+    };
+    let asked_before_hint = Instant::now();
+    let stale_head_answer = carol
+        .inner
+        .clients
+        .client(&log_e_service)
+        .unwrap()
+        .heads(&[log_e_cap])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Suspend Carol on BOTH Plane 1 and carrier, and fill Carol's per-group hint verification limiter to capacity!
+    block_carol_p1.store(true, Ordering::SeqCst);
+    block_carol_carrier.store(true, Ordering::SeqCst);
+    sleep(Duration::from_millis(5)).await;
+    carol.inner.carrier.epoch_moved_verify_times.lock().unwrap().fill_for_test(gid.0.clone(), crate::now());
+
+    // Bob sends allowed seq 11 -> Alice delivers it -> Bob partitioned -> Alice removes Bob (`final_seq = 11`) ->
+    // Alice posts genuine `EpochMoved` hint onto `tag_e` -> Bob uploads excluded seq 12 onto the SAME `tag_e` page!
+    let id11 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "rl-bob-11-allowed" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11)
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    block_bob_p1.store(true, Ordering::SeqCst);
+    block_bob_carrier.store(true, Ordering::SeqCst);
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    timeout(Duration::from_secs(5), async {
+        while alice.inner.read_state().group(&gid.0).unwrap().rec.pending_epoch_moved.is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must upload EpochMoved onto tag_e");
+
+    let id12 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "rl-bob-12-excluded" }), None)
+        .await
+        .unwrap();
+    block_bob_carrier.store(false, Ordering::SeqCst);
+    unblocked_bob_carrier.notify_waiters();
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Push Carol's `next_heads_check_at` far out, then release Carol's CARRIER FIRST while Plane 1 stays blocked!
+    {
+        let mut st = carol.inner.lock();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = crate::now() + 900_000;
+        st.quiet = true;
+    }
+    block_carol_carrier.store(false, Ordering::SeqCst);
+    unblocked_carol_carrier.notify_waiters();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let pulled = {
+                let st = carol.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                let bob_held_12 = g
+                    .rec
+                    .authors
+                    .iter()
+                    .find(|a| a.key == bob_key)
+                    .is_some_and(|a| a.held.contains(12));
+                bob_held_12 && !g.at_log_head
+            };
+            if pulled {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Astra R7 H1: Carol must pull the page and fence at_log_head = false even when hint limiter is full");
+
+    // 1. Seq 12 MUST NOT be delivered while Plane 1 is blocked, and heads retry timer must be on the short ladder!
+    {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.at_log_head, "Astra R7 H1: rate-limited hint must clear at_log_head BEFORE opening page messages");
+        assert!(
+            g.next_heads_check_at <= crate::now() + 60_000,
+            "Astra R7 H1: rate-limited hint must reset next_heads_check_at onto short retry ladder (got {})",
+            g.next_heads_check_at
+        );
+        assert!(
+            st.logs.get(&log_e_id).is_some_and(|l| l.verified.is_none()),
+            "Astra R7 H1: rate-limited hint must clear log.verified"
+        );
+    }
+    let mut emitted_before_p1 = Vec::new();
+    while let Ok(ev) = carol_events.try_recv() {
+        if let crate::Event::Message(m) = ev {
+            emitted_before_p1.push(m.id);
+        }
+    }
+    assert!(
+        !emitted_before_p1.contains(&id12) && !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id12),
+        "Astra R7 H1: excluded seq 12 in same page as rate-limited EpochMoved hint MUST NEVER be delivered"
+    );
+
+    // 2. Older pre-hint `/heads` answer arriving AFTER the rate-limited hint MUST NOT flip `at_log_head` back to true!
+    {
+        let mut st = carol.inner.lock();
+        let _ = carol
+            .inner
+            .evaluate_head_answer(&mut st, &log_e_id, asked_before_hint, stale_head_answer, true)
+            .unwrap();
+        assert!(
+            !st.group(&gid.0).unwrap().at_log_head,
+            "Astra R7 H1: pre-hint /heads response MUST NOT bypass catchup_fence_at to re-enable at_log_head"
+        );
+    }
+
+    // 3. Unblock Carol's Plane 1 (WITHOUT manually calling `read_group`!): automatic catch-up MUST advance Carol to
+    //    `e_start + 1`, purge excluded seq 12, and deliver allowed seq 11!
+    block_carol_p1.store(false, Ordering::SeqCst);
+    timeout(Duration::from_secs(15), async {
+        while carol.epoch(&gid.0).unwrap() <= e_start
+            || !carol.inner.read_state().group(&gid.0).unwrap().at_log_head
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R7 H1: automatic catch-up must advance Carol to e_start + 1 once Plane 1 unblocks");
+
+    let mut emitted_after_p1 = Vec::new();
+    while let Ok(ev) = carol_events.try_recv() {
+        if let crate::Event::Message(m) = ev {
+            emitted_after_p1.push(m.id);
+        }
+    }
+    let stored_ids: Vec<Bytes> = carol.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
+    assert!(
+        !emitted_after_p1.contains(&id12) && !stored_ids.contains(&id12),
+        "Astra R7 H1: excluded seq 12 must NEVER be delivered after catch-up"
+    );
+    assert!(stored_ids.contains(&id11), "allowed seq 11 must be delivered once catch-up completes");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

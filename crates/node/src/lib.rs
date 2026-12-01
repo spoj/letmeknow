@@ -386,6 +386,9 @@ pub(crate) struct G {
     /// Set when `deliver_ready_unconditional` returned an error so `poll_group` retries delivery without causing
     /// redundant per-second SQLite rewrites during normal gap waits (Opus R6 L1 / Astra R5 Med #7).
     pub(crate) deliver_retry_needed: bool,
+    /// Monotonic timestamp stamped by `mark_log_catchup()`; any `/heads` or `read_log` request started BEFORE this
+    /// fence (`asked < catchup_fence_at`) cannot re-enable `at_log_head = true` (Astra R7 H1).
+    pub(crate) catchup_fence_at: Option<tokio::time::Instant>,
 }
 
 impl G {
@@ -416,6 +419,7 @@ impl G {
             leave_reject_streak: 0,
             leave_retry_after: 0,
             deliver_retry_needed: false,
+            catchup_fence_at: None,
         }
     }
 
@@ -438,11 +442,12 @@ impl G {
 
     /// Marks this group as needing membership-log head verification and resets the `/heads` safety timer so
     /// `heads_safety_loop` retries immediately on the fast backoff ladder (`5s -> 10s -> 30s -> 60s`) instead of
-    /// waiting up to 18 minutes for a prior healthy timer (Opus R6 M1 / Neon R6 M1 / Astra R6 M7).
+    /// waiting up to 18 minutes for a prior healthy timer (Opus R6 M1 / Neon R6 M1 / Astra R6 M7 / Astra R7 H1).
     pub(crate) fn mark_log_catchup(&mut self) {
         self.at_log_head = false;
         self.next_heads_check_at = 0;
         self.initial_heads_retry_step = 0;
+        self.catchup_fence_at = Some(tokio::time::Instant::now());
     }
 
     /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `buckets`, `evict`, outbox lanes,
@@ -474,6 +479,7 @@ impl G {
             leave_reject_streak,
             leave_retry_after,
             deliver_retry_needed,
+            catchup_fence_at,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -501,6 +507,7 @@ impl G {
             leave_reject_streak,
             leave_retry_after,
             deliver_retry_needed,
+            catchup_fence_at,
         })
     }
 }

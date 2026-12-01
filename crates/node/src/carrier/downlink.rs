@@ -111,6 +111,15 @@ struct VerifiedEpochMoved {
     head: lmk_proto::head::Head,
 }
 
+#[derive(Default)]
+struct HintCheckResult {
+    verified: Vec<VerifiedEpochMoved>,
+    /// `(gid, cur_epoch)` for which a candidate `EpochMoved` hint was skipped because the per-group verification
+    /// rate limiter was at capacity; page delivery MUST still be fenced (`mark_log_catchup`) before opening
+    /// messages on this page (Astra R7 H1).
+    rate_limited: Vec<(Vec<u8>, u64)>,
+}
+
 struct DecodedPage {
     group_items: Vec<DecodedGroupItem>,
     join_reqs: Vec<DecodedJoinReq>,
@@ -734,14 +743,14 @@ impl CarrierManager {
     }
 
     /// Phase 1.5 (outside `inner.lock()`): rate-limit and Ed25519-verify any `EpochMoved` hints in `group_items`
-    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1).
+    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1 / R7 H1).
     fn verify_epoch_moved_hints(
         &self,
         inner: &Arc<Inner>,
         group_items: &[DecodedGroupItem],
-    ) -> Vec<VerifiedEpochMoved> {
+    ) -> HintCheckResult {
         if !group_items.iter().any(|it| matches!(it.payload, DecodedGroupPayload::EpochMoved(_))) {
-            return Vec::new();
+            return HintCheckResult::default();
         }
         let candidates: Vec<WakeupCandidate> = {
             let st = inner.read_state();
@@ -770,26 +779,32 @@ impl CarrierManager {
         };
         let mut verified_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
         let mut verified = Vec::new();
+        let mut rate_limited: Vec<(Vec<u8>, u64)> = Vec::new();
         for WakeupCandidate { gid, cur_epoch, moved_epoch, auth, head } in candidates {
-            if verified_groups.contains(&(gid.clone(), cur_epoch)) {
+            let key = (gid.clone(), cur_epoch);
+            if verified_groups.contains(&key) {
                 continue;
             }
             if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), now()) {
+                if !rate_limited.contains(&key) {
+                    rate_limited.push(key);
+                }
                 continue;
             }
             if let Ok(vk) = VerifyingKey::from_bytes(&auth)
                 && head.verify(&vk)
             {
-                verified_groups.insert((gid.clone(), cur_epoch));
+                verified_groups.insert(key.clone());
+                rate_limited.retain(|k| k != &key);
                 verified.push(VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head });
             }
         }
-        verified
+        HintCheckResult { verified, rate_limited }
     }
 
-    /// Phase 2 (inside `Step`): applies verified `EpochMoved` hints (fencing `at_log_head = false` and recording
-    /// `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1), ingests all decoded group
-    /// items, and advances `durable_cursor` monotonically.
+    /// Phase 2 (inside `Step`): applies verified AND rate-limited `EpochMoved` hints (fencing `at_log_head = false`
+    /// and recording verified `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1 / R7 H1),
+    /// ingests all decoded group items, and advances `durable_cursor` monotonically.
     /// Distinguishes storage errors (`Err(err)` -> abort further page ingestion for `(gid, epoch)`, cap cursor before
     /// the failing item so it remains retryable) from invalid wire items (`Ok(false)` -> skip item).
     #[allow(clippy::too_many_arguments)]
@@ -802,7 +817,7 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         group_items: Vec<DecodedGroupItem>,
-        verified_hints: Vec<VerifiedEpochMoved>,
+        hints: HintCheckResult,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
@@ -814,7 +829,7 @@ impl CarrierManager {
         // `log.seen_heads` BEFORE ingesting ANY `HeldInline` / `Intro` item from this page so neither a same-page
         // excluded message nor an older in-flight `/heads` response at the pre-hint length can deliver above a
         // pending removal's `final_seq`.
-        for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in verified_hints {
+        for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in hints.verified {
             let Some(log_id) = st
                 .groups
                 .get(&gid)
@@ -846,6 +861,32 @@ impl CarrierManager {
                 g.mark_log_catchup();
             }
             verified_wakeups.push((gid, cur_epoch));
+            ingested_any = true;
+        }
+
+        // Astra R7 H1: if a candidate `EpochMoved` hint on this page was skipped because the per-group verification
+        // rate limiter was at capacity, do NOT treat the page as verified-at-head: clear `at_log_head`, `log.verified`,
+        // reset `next_heads_check_at = 0` (`mark_log_catchup()`), and wake bounded catch-up BEFORE opening/delivering
+        // ANY message from this page.
+        for (gid, cur_epoch) in hints.rate_limited {
+            let Some(log_id) = st
+                .groups
+                .get(&gid)
+                .filter(|g| g.mls.epoch() == cur_epoch)
+                .map(|g| g.rec.log.0.clone())
+            else {
+                continue;
+            };
+            if let Some(log) = st.logs.get_mut(&log_id) {
+                log.verified = None;
+            }
+            if let Some(g) = st.groups.get_mut(&gid) {
+                g.mark_log_catchup();
+            }
+            let key = (gid, cur_epoch);
+            if !verified_wakeups.contains(&key) {
+                verified_wakeups.push(key);
+            }
             ingested_any = true;
         }
 

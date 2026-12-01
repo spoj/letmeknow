@@ -174,7 +174,7 @@ pub(crate) struct CarrierManager {
     /// Concurrency bound on inbound `handle_join_request` tasks.
     join_handler_sem: Arc<Semaphore>,
     /// Per-group sliding-window timestamps for `EpochMoved` signature verification rate limiting.
-    epoch_moved_verify_times: Mutex<SlidingWindowLimiter<Vec<u8>>>,
+    pub(crate) epoch_moved_verify_times: Mutex<SlidingWindowLimiter<Vec<u8>>>,
     /// Per-group non-terminal tasks (aborted on `ForgetGroup` and on `shutdown`).
     group_tasks: Mutex<HashMap<Vec<u8>, Vec<JoinHandle<()>>>>,
     /// Group-independent background tasks spawned by `CarrierManager` (aborted on shutdown).

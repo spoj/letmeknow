@@ -231,15 +231,26 @@ impl State {
     /// Marks `gid`'s current log verified at head (and initial startup `/heads` check complete if still false),
     /// wakes any waiting durable outbox workers on first check, and triggers `SyncSubscriptions`. Returns `true`
     /// iff either `initial_head_checked` or `at_log_head` transitioned `false -> true`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) -> bool {
+        self.mark_initial_head_checked_at(gid, None)
+    }
+
+    pub(crate) fn mark_initial_head_checked_at(&mut self, gid: &[u8], asked: Option<Instant>) -> bool {
         if self.at_head(gid)
             && let Some(g) = self.groups.get_mut(gid)
             && (!g.initial_head_checked || !g.at_log_head)
         {
+            if let (Some(asked), Some(fence)) = (asked, g.catchup_fence_at)
+                && asked < fence
+            {
+                return false;
+            }
             let was_initial = g.initial_head_checked;
             g.initial_head_checked = true;
             g.at_log_head = true;
             g.initial_heads_retry_step = 0;
+            g.catchup_fence_at = None;
             if !was_initial {
                 self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
                 self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
@@ -256,6 +267,14 @@ impl State {
     /// the startup outbox `/heads` hold when `id` is the group's current log at head. Returns `Some(gid)` iff
     /// `initial_head_checked` transitioned `false -> true`.
     pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) -> Option<Vec<u8>> {
+        let fenced = self
+            .logs
+            .get(id)
+            .and_then(|l| self.groups.get(&l.group.0))
+            .is_some_and(|g| g.rec.log.0 == id && g.catchup_fence_at.is_some_and(|f| asked < f));
+        if fenced {
+            return None;
+        }
         let group = if let Some(log) = self.logs.get_mut(id)
             && !log.contradicted
             && !log.behind_seen()
@@ -269,7 +288,7 @@ impl State {
         if let Some(gid) = group
             && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
         {
-            if self.mark_initial_head_checked(&gid) {
+            if self.mark_initial_head_checked_at(&gid, Some(asked)) {
                 return Some(gid);
             }
             if self.groups.get(&gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) {
@@ -700,7 +719,7 @@ impl Inner {
                     let newly_checked = if verify {
                         st.mark_verified(id, asked).is_some()
                     } else {
-                        st.mark_initial_head_checked(&gid)
+                        st.mark_initial_head_checked_at(&gid, Some(asked))
                     };
                     if newly_checked {
                         self.on_initial_head_checked(&mut st, &gid);
