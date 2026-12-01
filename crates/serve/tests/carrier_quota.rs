@@ -1300,3 +1300,148 @@ async fn slow_trickle_put_body_aborts_quickly_with_408_and_charges_quota() {
 
     server.abort();
 }
+
+/// Opus H2: Over live HTTPS, per-source live-byte cap returns `507` for one source once it hits
+/// `max_source_bytes` while idempotent dedup still succeeds (`200`), a distinct source (`::1`)
+/// still succeeds (`200`), and `carrier.db` stores only 32-byte keyed source hashes (never raw IPs).
+#[tokio::test(flavor = "multi_thread")]
+async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_ips() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (config, cert) = configure_with(
+        &state,
+        CarrierPolicy {
+            disk: 16 << 20,
+            min_free: Some(0),
+            max_source_bytes: Some(2 << 20),
+            ..CarrierPolicy::default()
+        },
+    );
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let v4_client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (Ipv4Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
+    let v6_client = reqwest::Client::builder()
+        .tls_backend_preconfigured(client_tls_h2(&cert))
+        .no_proxy()
+        .resolve("localhost", (std::net::Ipv6Addr::LOCALHOST, https).into())
+        .build()
+        .unwrap();
+    let put_url = format!("https://localhost:{https}/sf/1/put");
+
+    let make_1mib = |seed: u8| {
+        let keys = CarrierKeys::from_ikm(&[seed; 32]);
+        let wire = seal_v1(
+            &keys.tag,
+            &keys.outer_aead_key,
+            &keys.nonce_key,
+            SF_KIND_HELD_INLINE,
+            &vec![seed; 512 << 10],
+        )
+        .unwrap();
+        assert_eq!(wire.len(), SF_BUCKETS[4]); // 1 MiB
+        let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
+        (keys, wire, sig)
+    };
+
+    // 127.0.0.1 uploads 2 x 1 MiB -> both succeed (200 OK).
+    let (k1, w1, s1) = make_1mib(0xa1);
+    let r1 = v4_client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(k1.tag))
+        .header(HEADER_PK, hex::encode(k1.write_pk))
+        .header(HEADER_SIG, hex::encode(s1))
+        .body(w1.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let r1_json: lmk_proto::sf::PutResponse =
+        serde_json::from_slice(&r1.bytes().await.unwrap()).unwrap();
+
+    let (k2, w2, s2) = make_1mib(0xa2);
+    let r2 = v4_client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(k2.tag))
+        .header(HEADER_PK, hex::encode(k2.write_pk))
+        .header(HEADER_SIG, hex::encode(s2))
+        .body(w2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+
+    // 3rd MiB from 127.0.0.1 hits per-source cap -> 507 Insufficient Storage.
+    let (k3, w3, s3) = make_1mib(0xa3);
+    let r3 = v4_client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(k3.tag))
+        .header(HEADER_PK, hex::encode(k3.write_pk))
+        .header(HEADER_SIG, hex::encode(s3))
+        .body(w3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 507);
+    assert!(r3.headers().contains_key("retry-after"));
+
+    // Idempotent dedup of k1 from 127.0.0.1 still succeeds (200 OK, identical seq).
+    let dedup = v4_client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(k1.tag))
+        .header(HEADER_PK, hex::encode(k1.write_pk))
+        .header(HEADER_SIG, hex::encode(s1))
+        .body(w1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dedup.status(), 200);
+    let dedup_json: lmk_proto::sf::PutResponse =
+        serde_json::from_slice(&dedup.bytes().await.unwrap()).unwrap();
+    assert_eq!(dedup_json, r1_json);
+
+    // Distinct source (::1) still succeeds cleanly (200 OK).
+    let (k4, w4, s4) = make_1mib(0xa4);
+    let r4 = v6_client
+        .post(&put_url)
+        .header(HEADER_TAG, hex::encode(k4.tag))
+        .header(HEADER_PK, hex::encode(k4.write_pk))
+        .header(HEADER_SIG, hex::encode(s4))
+        .body(w4)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), 200);
+
+    // Verify carrier.db stores only 32-byte keyed source hashes (never raw IPs) in source_meta.
+    let conn = rusqlite::Connection::open_with_flags(
+        state.join("carrier.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let rows: Vec<(Vec<u8>, i64)> = conn
+        .prepare("SELECT source_key, total_bytes FROM source_meta ORDER BY total_bytes DESC")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1 as u64, 2 << 20);
+    assert_eq!(rows[1].1 as u64, 1 << 20);
+    for (src_key, _) in &rows {
+        assert_eq!(src_key.len(), 32);
+        assert!(
+            !src_key.windows(4).any(|w| w == [127, 0, 0, 1]),
+            "raw IPv4 octets must never appear in source_key"
+        );
+    }
+
+    server.abort();
+}

@@ -50,6 +50,8 @@ use crate::{
 /// Internal tuning constants.
 pub const SF_TAG_BYTES: u64 = 128 << 20;
 pub const SF_TAG_ITEMS: u64 = 8_192;
+/// Default divisor applied to `sf_disk` for the per-source live-byte cap (`sf_disk / 8`).
+pub const SF_SOURCE_DISK_DIVISOR: u64 = 8;
 pub const SF_PUT_MIB_PER_HOUR: u64 = 512;
 pub const SF_PUTS_PER_MIN: u32 = 600;
 pub const SF_PULLS_PER_MIN: u32 = 600;
@@ -127,6 +129,11 @@ pub struct CarrierPolicy {
     pub tag_bytes: u64,
     /// Per-tag item count ceiling (default 8192).
     pub tag_items: u64,
+    /// Per-source maximum live payload bytes held across all tags.
+    /// When `None`, defaults to `max(1, disk / 8)` (`2 GiB` at default `16 GiB`, `256 MiB` at
+    /// `2 GiB`, `64 MiB` at `512 MiB` RAM-only) so a single IPv4 or IPv6 `/64` cannot monopolize
+    /// the carrier for the full TTL window.
+    pub max_source_bytes: Option<u64>,
     /// Maximum tracked sources per short-window quota (day-window quotas are capped at 65,536).
     pub sources: usize,
     /// Background maintenance cadence (default `10 s`).
@@ -146,6 +153,7 @@ impl fmt::Debug for CarrierPolicy {
             .field("min_free", &self.min_free)
             .field("ttl", &self.ttl)
             .field("ram_only", &self.ram_only)
+            .field("max_source_bytes", &self.max_source_bytes)
             .field("bytes_at_once", &self.bytes_at_once)
             .field("bytes_at_once_in_all", &self.bytes_at_once_in_all)
             .field("watches_total", &self.watches_total)
@@ -175,6 +183,7 @@ impl Default for CarrierPolicy {
             new_tags_per_day: SF_NEW_TAGS_PER_DAY,
             tag_bytes: SF_TAG_BYTES,
             tag_items: SF_TAG_ITEMS,
+            max_source_bytes: None,
             sources: 1 << 20,
             maintain_interval: MAINTAIN_INTERVAL,
             pull_resp_timeout: SF_PULL_RESP_TIMEOUT,
@@ -194,6 +203,18 @@ impl CarrierPolicy {
         }
     }
 
+    /// Resolves the effective per-source live-byte cap (`max_source_bytes`, defaulting to
+    /// `max(1, disk / 8)`).
+    pub fn resolved_max_source_bytes(&self) -> u64 {
+        let disk = if self.ram_only && self.disk == SF_DISK_DEFAULT {
+            SF_RAM_DISK_DEFAULT
+        } else {
+            self.disk
+        };
+        self.max_source_bytes
+            .unwrap_or_else(|| (disk / SF_SOURCE_DISK_DIVISOR).max(1))
+    }
+
     /// Builds a [`StoreConfig`] from this policy.
     pub fn store_config(&self) -> StoreConfig {
         let disk = if self.ram_only && self.disk == SF_DISK_DEFAULT {
@@ -208,6 +229,7 @@ impl CarrierPolicy {
             ram_only: self.ram_only,
             tag_bytes: self.tag_bytes,
             tag_items: self.tag_items,
+            max_source_bytes: Some(self.resolved_max_source_bytes()),
             space_probe: self.space_probe.clone(),
         }
     }
@@ -604,21 +626,37 @@ impl CarrierService {
             return self.retry_response(StatusCode::SERVICE_UNAVAILABLE, 1);
         };
 
+        let source_key = self.0.store.source_key_for_ip(peer);
         let inner = self.0.clone();
         let put_outcome = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let res = inner.store.put(&tag, &sha256, &body_bytes, at, || {
-                inner.budgets.lock().unwrap().new_tags.take(at, &sources, 1)
-            })?;
-            // Notify watchers & maintenance inside the blocking commit task so HTTP cancellation
-            // post-commit can never drop a wakeup or defer urgent vacuum.
-            if !res.deduplicated {
-                inner.watch_hub.notify(&tag, res.seq);
+            match inner.store.put_for_source(
+                Some(&source_key),
+                &tag,
+                &sha256,
+                &body_bytes,
+                at,
+                || inner.budgets.lock().unwrap().new_tags.take(at, &sources, 1),
+            ) {
+                Ok(res) => {
+                    // Notify watchers & maintenance inside the blocking commit task so HTTP
+                    // cancellation post-commit can never drop a wakeup or defer urgent vacuum.
+                    if !res.deduplicated {
+                        inner.watch_hub.notify(&tag, res.seq);
+                    }
+                    if res.trigger_maintain {
+                        inner.maintain_notify.notify_one();
+                    }
+                    Ok(res)
+                }
+                Err(PutError::StorageFull { trigger_maintain }) => {
+                    if trigger_maintain {
+                        inner.maintain_notify.notify_one();
+                    }
+                    Err(PutError::StorageFull { trigger_maintain })
+                }
+                Err(err) => Err(err),
             }
-            if res.trigger_maintain {
-                inner.maintain_notify.notify_one();
-            }
-            Ok::<_, PutError>(res)
         })
         .await;
 
@@ -628,7 +666,7 @@ impl CarrierService {
                 let retry_after = self.0.budgets.lock().unwrap().new_tags.retry_after_secs(at);
                 return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
             }
-            Ok(Err(PutError::StorageFull)) => return self.storage_full_response(deadline_tx),
+            Ok(Err(PutError::StorageFull { .. })) => return self.storage_full_response(deadline_tx),
             Ok(Err(PutError::TooLarge)) => return self.empty_response(StatusCode::BAD_REQUEST),
             Ok(Err(PutError::Db(_))) | Err(_) => {
                 return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1122,6 +1160,29 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
+
+    #[test]
+    fn carrier_policy_max_source_bytes_defaults_to_one_eighth_of_disk() {
+        let def = CarrierPolicy::default();
+        assert_eq!(def.resolved_max_source_bytes(), SF_DISK_DEFAULT / 8); // 2 GiB
+        assert_eq!(def.store_config().max_source_bytes, Some(2 << 30));
+
+        let vps = CarrierPolicy {
+            disk: 2_048 << 20,
+            ..CarrierPolicy::default()
+        };
+        assert_eq!(vps.resolved_max_source_bytes(), 256 << 20);
+        assert_eq!(vps.store_config().max_source_bytes, Some(256 << 20));
+
+        let ram = CarrierPolicy::ram_only_default();
+        assert_eq!(ram.resolved_max_source_bytes(), 64 << 20);
+
+        let custom = CarrierPolicy {
+            max_source_bytes: Some(128 << 20),
+            ..CarrierPolicy::default()
+        };
+        assert_eq!(custom.resolved_max_source_bytes(), 128 << 20);
+    }
 
     #[test]
     fn carrier_long_window_quotas_are_capped_at_65536() {
