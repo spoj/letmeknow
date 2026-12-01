@@ -68,6 +68,7 @@ pub(crate) struct PersistedSendFailed {
 /// until the consumer durably persists it and calls `Node::ack_notification(event_id)` (Astra H10 / M2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PersistedNotification {
     SendFailed {
         event_id: u64,

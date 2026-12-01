@@ -419,6 +419,12 @@ struct RemovedNotificationData {
     parent: Option<Bytes>,
 }
 
+struct PersistedRemoved {
+    event_id: u64,
+    final_messages: Vec<crate::Message>,
+    final_reply_to_me: Vec<Bytes>,
+}
+
 impl Inner {
     fn finish_forget_mem(&self, st: &mut State, gid: &[u8], plan: ForgetPlan) {
         for log_id in &plan.logs {
@@ -454,7 +460,7 @@ impl Inner {
         st: &mut State,
         gid: &[u8],
         removed: Option<&RemovedNotificationData>,
-    ) -> Result<Option<(u64, Vec<crate::Message>, Vec<Bytes>)>> {
+    ) -> Result<Option<PersistedRemoved>> {
         ensure!(st.groups.contains_key(gid), "this session is not in that group");
         let me = st.me().to_vec();
         let plan = prepare_forget(st, gid);
@@ -470,11 +476,11 @@ impl Inner {
             .remove(gid)
             .context("this session is not in that group")?
             .take_mls();
-        let db_res = (|| -> Result<Option<(u64, Vec<crate::Message>, Vec<Bytes>)>> {
+        let db_res = (|| -> Result<Option<PersistedRemoved>> {
             let (final_messages, final_reply_to_me) = final_messages_res?;
             forget_db_in(&st.provider, &st.logs, gid, mls, &plan)?;
             if let Some(rm) = removed {
-                let eid = persist_notification_in(&st.provider, |event_id| PersistedNotification::Removed {
+                let event_id = persist_notification_in(&st.provider, |event_id| PersistedNotification::Removed {
                     event_id,
                     group: Bytes(gid.to_vec()),
                     by: rm.by.clone(),
@@ -484,7 +490,7 @@ impl Inner {
                     final_messages: final_messages.clone(),
                     final_reply_to_me: final_reply_to_me.clone(),
                 })?;
-                return Ok(Some((eid, final_messages, final_reply_to_me)));
+                return Ok(Some(PersistedRemoved { event_id, final_messages, final_reply_to_me }));
             }
             Ok(None)
         })();
@@ -536,7 +542,7 @@ impl Inner {
             .map(|(child, _)| child.clone())
             .collect();
         let rm = RemovedNotificationData { by, not_kept, leave, parent };
-        let (event_id, final_messages, final_reply_to_me) = self
+        let PersistedRemoved { event_id, final_messages, final_reply_to_me } = self
             .forget_with_removed(st, gid, Some(&rm))?
             .expect("Removed notification allocates event_id");
         st.events.push(Event::Removed {
