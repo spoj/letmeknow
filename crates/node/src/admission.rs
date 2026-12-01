@@ -44,7 +44,7 @@ use crate::{G, Inner, Node, Rec, Rule, State, get, now, put, resolve_savepoint};
 /// watching in the background until expiry or `cancel_join`).
 const JOIN_WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Default retention of a joiner's `PendingJoin` record when the link carries no explicit expiry (24 hours).
-const JOIN_PENDING_TTL_MS: u64 = 24 * 3600 * 1000;
+pub(crate) const JOIN_PENDING_TTL_MS: u64 = 24 * 3600 * 1000;
 /// Short grace period after `rule.expires` during which the inviter keeps `invite_sk` subscribed so late-arriving
 /// joiners receive an immediate inviter-authenticated `unknown, used or expired` refusal instead of timing out,
 /// after which `sweep_expired_invite_sks()` scrubs `node/invite_sk/*` at runtime.
@@ -211,6 +211,10 @@ pub(crate) struct PendingJoin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave: Option<Bytes>,
     pub expires: u64,
+    /// Machine-local wall-clock creation timestamp (`clock::now()`), used by stopped-session GC (`has_pending_joins`)
+    /// so cross-process `clock::READING` offset differences never prematurely delete an unexpired pending join.
+    #[serde(default)]
+    pub created_local_ms: u64,
 }
 
 impl Drop for PendingJoin {
@@ -918,6 +922,7 @@ impl Inner {
                                 join_resp_tag: resp_ch.tag,
                                 leave,
                                 expires: now_corrected + JOIN_PENDING_TTL_MS,
+                                created_local_ms: now(),
                             }
                         }
                     };
@@ -1735,6 +1740,7 @@ mod tests {
                 join_resp_tag: [0x99; 32],
                 leave: None,
                 expires: corrected() + 60_000,
+                created_local_ms: now(),
             };
             put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);

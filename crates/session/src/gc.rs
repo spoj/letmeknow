@@ -826,8 +826,9 @@ mod tests {
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
 
+        let now_local = lmk_proto::clock::now();
         let now_ms = lmk_proto::clock::corrected();
-        let make_pending_join = |expires: u64| {
+        let make_pending_join = |expires: u64, created_local_ms: u64| {
             serde_json::json!({
                 "secret": vec![1u8; 16],
                 "domain": "relay.example.com",
@@ -844,6 +845,7 @@ mod tests {
                 "join_req_tag": vec![10u8; 32],
                 "join_resp_tag": vec![11u8; 32],
                 "expires": expires,
+                "created_local_ms": created_local_ms,
             })
         };
 
@@ -857,7 +859,10 @@ mod tests {
             let mut k = b"node/joining/".to_vec();
             k.extend_from_slice(&[0x11u8; 32]);
             provider
-                .put(&k, &serde_json::to_vec(&make_pending_join(now_ms.saturating_add(600_000))).unwrap())
+                .put(
+                    &k,
+                    &serde_json::to_vec(&make_pending_join(now_ms.saturating_add(600_000), now_local)).unwrap(),
+                )
                 .unwrap();
             assert!(lmk_node::has_pending_joins(&provider).unwrap());
         }
@@ -873,7 +878,14 @@ mod tests {
             let mut k = b"node/joining/".to_vec();
             k.extend_from_slice(&[0x22u8; 32]);
             provider
-                .put(&k, &serde_json::to_vec(&make_pending_join(now_ms.saturating_sub(60_000))).unwrap())
+                .put(
+                    &k,
+                    &serde_json::to_vec(&make_pending_join(
+                        now_ms.saturating_sub(60_000),
+                        now_local.saturating_sub(25 * 3600 * 1000),
+                    ))
+                    .unwrap(),
+                )
                 .unwrap();
             assert!(!lmk_node::has_pending_joins(&provider).unwrap());
         }
@@ -897,5 +909,96 @@ mod tests {
             active_join_dir.exists(),
             "Astra R4-8: remove_empty_session must NOT delete a session with an unexpired PendingJoin"
         );
+    }
+
+    /// Round 5 Astra Med #6: A 5-minute `clock::heard()` offset difference between the creator of a `PendingJoin`
+    /// and the GC collector process MUST NOT prematurely classify an unexpired `PendingJoin` as expired (neither
+    /// for rows carrying machine-local `created_local_ms` nor for legacy rows lacking `created_local_ms`).
+    #[tokio::test]
+    async fn r5_astra_m6_pending_join_gc_immune_to_clock_offset_mismatch() {
+        struct ResetClockOffset;
+        impl Drop for ResetClockOffset {
+            fn drop(&mut self) {
+                let t = lmk_proto::clock::now();
+                lmk_proto::clock::heard(t, t, t);
+            }
+        }
+        let _reset = ResetClockOffset;
+
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let t_local = lmk_proto::clock::now();
+        // Creator process observed server clock at `-5 min` relative to local clock (`offset = -300_000 ms`)
+        // and created a join nearly 24 hours ago with 3 minutes still remaining in creator's time basis:
+        // `expires = (t_local - 300_000) + 180_000 = t_local - 120_000`, `created_local_ms = t_local - 24h + 180_000`.
+        let creator_expires = t_local.saturating_sub(120_000);
+        let creator_local_ms = t_local.saturating_sub(24 * 3600 * 1000 - 180_000);
+
+        let write_session = |name: &str, row: serde_json::Value| {
+            let dir = sessions.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/joining/".to_vec();
+            k.extend_from_slice(&[0x33u8; 32]);
+            provider.put(&k, &serde_json::to_vec(&row).unwrap()).unwrap();
+            std::fs::write(dir.join("groups.json"), "[]").unwrap();
+            dir
+        };
+
+        let base_row = |expires: u64, created_local_ms: Option<u64>| {
+            let mut v = serde_json::json!({
+                "secret": vec![1u8; 16],
+                "domain": "relay.example.com",
+                "service_key": vec![2u8; 32],
+                "group": vec![3u8; 16],
+                "by": vec![4u8; 32],
+                "joined": 1u64,
+                "invite_pk": vec![5u8; 32],
+                "carrier_url": "https://relay.example.com",
+                "key_package": lmk_proto::Bytes(vec![6u8; 32]),
+                "key_package_ref": vec![7u8; 32],
+                "joiner_eph_sk": vec![8u8; 32],
+                "joiner_eph_pk": vec![9u8; 32],
+                "join_req_tag": vec![10u8; 32],
+                "join_resp_tag": vec![11u8; 32],
+                "expires": expires,
+            });
+            if let Some(ts) = created_local_ms {
+                v["created_local_ms"] = serde_json::json!(ts);
+            }
+            v
+        };
+
+        let local_ts_dir = write_session("joining-skewed", base_row(creator_expires, Some(creator_local_ms)));
+        let legacy_dir = write_session("joining-legacy", base_row(creator_expires, None));
+
+        // Collector process runs with `+5 min` offset (`clock::corrected() = t_local + 300_000`, which is 7 minutes
+        // PAST `creator_expires`!). Both sessions MUST be preserved by `has_pending_joins` and `delete_stopped`!
+        let t_gc = lmk_proto::clock::now();
+        lmk_proto::clock::heard(t_gc, t_gc, t_gc.saturating_add(300_000));
+        assert!(lmk_proto::clock::corrected() > creator_expires);
+
+        {
+            let p1 = SqliteProvider::open(&local_ts_dir.join("session.db")).unwrap();
+            assert!(
+                lmk_node::has_pending_joins(&p1).unwrap(),
+                "Astra R5 Med #6: machine-local created_local_ms must protect unexpired PendingJoin despite 5m offset mismatch"
+            );
+            let p2 = SqliteProvider::open(&legacy_dir.join("session.db")).unwrap();
+            assert!(
+                lmk_node::has_pending_joins(&p2).unwrap(),
+                "Astra R5 Med #6: legacy grace must protect PendingJoin despite 5m offset mismatch"
+            );
+        }
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(local_ts_dir.exists(), "GC must preserve PendingJoin with valid created_local_ms");
+        assert!(legacy_dir.exists(), "GC must preserve legacy PendingJoin within grace");
     }
 }

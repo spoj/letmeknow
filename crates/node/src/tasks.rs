@@ -110,16 +110,28 @@ pub fn has_pending_notifications(provider: &SqliteProvider) -> Result<bool> {
     Ok(false)
 }
 
+/// Local wall-clock GC retention window for `PendingJoin` (`JOIN_PENDING_TTL_MS + 10 min` safety margin),
+/// immune to cross-process `clock::READING` offset differences (Astra R5 Med #6).
+const JOIN_GC_GRACE_MS: u64 = crate::admission::JOIN_PENDING_TTL_MS + 600_000;
+/// Fallback safety margin above `pending.expires` for legacy `PendingJoin` rows lacking `created_local_ms`.
+const LEGACY_JOIN_GC_GRACE_MS: u64 = 3_600_000;
+
 /// Returns `true` if `provider` still holds any unexpired `node/joining/*` pending join waiting for Welcome
-/// admission or local retry (Astra R4-8), so teardown and stopped-session GC preserve the joiner's private
-/// KeyPackage while expired abandoned joins still GC cleanly.
+/// admission or local retry (Astra R4-8 / R5 Med #6), so teardown and stopped-session GC preserve the joiner's
+/// private KeyPackage while expired abandoned joins still GC cleanly regardless of cross-process clock offset.
 pub fn has_pending_joins(provider: &SqliteProvider) -> Result<bool> {
+    let now_local = lmk_proto::clock::now();
     let now_corrected = lmk_proto::clock::corrected();
     for (_, value) in provider.list_prefix(crate::admission::joining_prefix())? {
-        if let Ok(pending) = serde_json::from_slice::<crate::admission::PendingJoin>(&value)
-            && now_corrected < pending.expires
-        {
-            return Ok(true);
+        if let Ok(pending) = serde_json::from_slice::<crate::admission::PendingJoin>(&value) {
+            let unexpired = if pending.created_local_ms > 0 {
+                now_local < pending.created_local_ms.saturating_add(JOIN_GC_GRACE_MS)
+            } else {
+                now_corrected < pending.expires.saturating_add(LEGACY_JOIN_GC_GRACE_MS)
+            };
+            if unexpired {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

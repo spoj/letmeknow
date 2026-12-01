@@ -739,6 +739,7 @@ mod tests {
                 join_resp_tag: [0x99; 32],
                 leave: None,
                 expires: lmk_proto::clock::corrected() + 600_000,
+                created_local_ms: crate::now(),
             };
             crate::put(&st.provider, &crate::admission::joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);

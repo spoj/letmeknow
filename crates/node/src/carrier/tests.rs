@@ -381,6 +381,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
             join_resp_tag: resp_ch.tag,
             leave: None,
             expires: corrected() + 60_000,
+            created_local_ms: now(),
         };
         put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
         st.pending_joins.insert(secret_hash, pj.clone());
