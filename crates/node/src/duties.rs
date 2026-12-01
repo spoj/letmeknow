@@ -290,7 +290,7 @@ impl Inner {
         });
     }
 
-    async fn pass(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
+    pub(crate) async fn pass(self: &Arc<Self>, gid: &[u8]) -> Result<()> {
         let (log, at) = {
             let st = self.read_state();
             let Some(g) = st.groups.get(gid) else { return Ok(()) };
@@ -430,12 +430,12 @@ impl Inner {
                 sole_expire = at;
             }
             let now_local = now();
-            let now_corr = corrected();
+            let now_corr = lmk_proto::clock::correct_if_synced(now_local);
             let invite_sk_expire = st
                 .invite_sks
                 .iter()
-                .filter(|((g_id, _), _)| g_id.as_slice() == gid)
-                .map(|(_, sk)| now_local.saturating_add(sk.expires.saturating_sub(now_corr)))
+                .filter(|((g_id, _), sk)| g_id.as_slice() == gid && !sk.is_expired(now_local, now_corr))
+                .map(|(_, sk)| sk.next_expiry_local(now_local, now_corr))
                 .min()
                 .unwrap_or(u64::MAX);
             let g = st.group(gid)?;

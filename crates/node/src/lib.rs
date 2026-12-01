@@ -1205,4 +1205,32 @@ mod tests {
 
         node.shutdown().await.unwrap();
     }
+
+    /// Round 9 Opus L2: When a group's log is both `contradicted` (service equivocated) AND `catchup_fence_at` is
+    /// set, `refresh()` MUST fail closed immediately with `SendError::Unverified` instead of looping endlessly between
+    /// `/heads` and `caught_up_with`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r9_opus_l2_refresh_fails_closed_when_contradicted_and_fenced() {
+        let net = TestNet::new();
+        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let gid = alice.create(net.settings()).unwrap();
+        {
+            let mut st = alice.inner.lock();
+            let log_id = st.group(&gid.0).unwrap().rec.log.0.clone();
+            st.logs.get_mut(&log_id).unwrap().contradicted = true;
+            st.group_mut(&gid.0).unwrap().catchup_fence_at = Some(tokio::time::Instant::now());
+        }
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            alice.inner.refresh(&gid.0, logs::Check::Cached),
+        )
+        .await
+        .expect("Opus R9 L2: refresh() must not loop endlessly when contradicted and fenced")
+        .expect_err("refresh() must fail closed on contradicted+fenced log");
+        assert!(
+            matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))),
+            "expected SendError::Unverified, got: {err:#}"
+        );
+        alice.shutdown().await.unwrap();
+    }
 }

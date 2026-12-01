@@ -433,10 +433,37 @@ impl Node {
     }
 }
 
+/// Whether an invite `Rule` has expired, honoring the inviter's local `SavedInviteSk.expires_local_ms` deadline
+/// (minus refusal grace) or an atomic `correct_if_synced` + `MAX_OFFSET` guard so an unsynced cold-start inviter on
+/// a foreign-service group never issues a false authenticated expiry refusal (Astra R9 M4).
+fn rule_expired(
+    rule_expires: u64,
+    saved_sk_expires_local_ms: u64,
+    now_local: u64,
+    now_corrected: Option<u64>,
+) -> bool {
+    if saved_sk_expires_local_ms > 0 {
+        now_local >= saved_sk_expires_local_ms.saturating_sub(INVITE_SK_REFUSAL_GRACE_MS)
+    } else {
+        match now_corrected {
+            Some(corrected) => corrected >= rule_expires,
+            None => now_local >= rule_expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+        }
+    }
+}
+
 /// Whether `g`, as it stands, admits a joiner by its key and leaf data, by an invite, as the inviter `me`.
-fn admits(g: &G, me: &[u8], (joiner, leaf): &(Vec<u8>, Leaf), rule: &Rule) -> std::result::Result<(), AdmitRefusal> {
+fn admits(
+    g: &G,
+    me: &[u8],
+    (joiner, leaf): &(Vec<u8>, Leaf),
+    rule: &Rule,
+    saved_sk_expires_local_ms: u64,
+) -> std::result::Result<(), AdmitRefusal> {
     let members = g.mls.members();
-    if !(corrected() < rule.expires && !g.mls.used(&rule.hash.0)) {
+    let now_local = now();
+    let now_corr = lmk_proto::clock::correct_if_synced(now_local);
+    if rule_expired(rule.expires, saved_sk_expires_local_ms, now_local, now_corr) || g.mls.used(&rule.hash.0) {
         return Err(AdmitRefusal::Unknown);
     }
     if !(g.mls.joined(&rule.by.0) == Some(rule.joined) && g.left(&rule.by.0).is_none()) {
@@ -683,7 +710,9 @@ impl State {
             return Ok(None);
         }
         pending.committed = true;
+        let now_local = now();
         pending.expires = pending.expires.max(corrected().saturating_add(JOIN_PENDING_TTL_MS));
+        pending.expires_local_ms = pending.expires_local_ms.max(now_local.saturating_add(JOIN_PENDING_TTL_MS));
         put(provider, &key, &pending)?;
         Ok(Some((pending, admitted.clone())))
     }
@@ -1392,7 +1421,7 @@ impl Inner {
             return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
 
-        let (rule, joiner, kp_ref, carrier_url) = {
+        let (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms) = {
             let st = self.read_state();
             let me = st.me();
             if invited.by.0 != me {
@@ -1410,12 +1439,12 @@ impl Inner {
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
             let kp_ref = key_package_reference(&st.provider, &key_package.0)
                 .map_err(|e| AdmitError::Refused(format!("{e:#}")))?;
-            let carrier_url = st
-                .invite_sks
-                .get(&(gid.clone(), expected_hash))
+            let saved_sk = st.invite_sks.get(&(gid.clone(), expected_hash));
+            let saved_sk_expires_local_ms = saved_sk.map(|sk| sk.expires_local_ms).unwrap_or(0);
+            let carrier_url = saved_sk
                 .map(|sk| sk.carrier_url.clone())
                 .unwrap_or_else(|| g.mls.carrier().to_owned());
-            (rule, joiner, kp_ref, carrier_url)
+            (rule, joiner, kp_ref, carrier_url, saved_sk_expires_local_ms)
         };
 
         let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
@@ -1450,7 +1479,7 @@ impl Inner {
         {
             let st = self.read_state();
             let g = st.group(&gid).map_err(|_| AdmitError::Policy(AdmitRefusal::InviterLeft))?;
-            admits(g, st.me(), &joiner, &rule).map_err(AdmitError::Policy)?;
+            admits(g, st.me(), &joiner, &rule, saved_sk_expires_local_ms).map_err(AdmitError::Policy)?;
         }
 
         let add = Change { add: vec![key_package.0.clone()], invite: Some(invited), ..Change::default() };
@@ -1472,7 +1501,7 @@ impl Inner {
             .commit_with(
                 &gid,
                 move |st, g| {
-                    admits(g, st.me(), &joiner_for_change, &rule_for_change)?;
+                    admits(g, st.me(), &joiner_for_change, &rule_for_change, saved_sk_expires_local_ms)?;
                     Ok(Some(add.clone()))
                 },
                 Some(move |st: &mut State, epoch: u64| {
@@ -2389,5 +2418,188 @@ mod tests {
         }
 
         alice.shutdown().await.unwrap();
+    }
+
+    /// Round 9 Astra M4 + Neon L1: On a cold-started inviter whose home clock has not synced yet (e.g. a foreign-service
+    /// group with home clock 5 min behind local time and 3 min of validity left), `admits()` MUST honor the local invite
+    /// deadline instead of issuing a false authenticated expiry refusal, MUST still refuse once the local deadline passes
+    /// inside the refusal grace window, and `duties::pass` MUST schedule `invite_sk_expire` using `next_expiry_local`
+    /// without clamping to `now_local`!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r9_astra_m4_admits_unsynced_cold_start_and_duties_timer() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let t_local = now();
+        let rule_expires = t_local.saturating_sub(120_000); // looks 2 min expired under zero-offset
+        let live_local_sk_exp = t_local.saturating_add(180_000).saturating_add(INVITE_SK_REFUSAL_GRACE_MS);
+        let expired_local_sk_exp = t_local.saturating_add(INVITE_SK_REFUSAL_GRACE_MS).saturating_sub(1_000);
+
+        // Unit truth table for `rule_expired`:
+        assert!(
+            !rule_expired(rule_expires, live_local_sk_exp, t_local, None),
+            "Astra R9 M4: unsynced current invite with 3 min local validity left must not be treated as expired"
+        );
+        assert!(
+            rule_expired(rule_expires, expired_local_sk_exp, t_local, None),
+            "current invite past local validity (inside 60s refusal grace) must still be refused"
+        );
+        assert!(
+            !rule_expired(rule_expires, 0, t_local, None),
+            "Astra R9 M4: unsynced legacy invite within MAX_OFFSET must not receive a false expiry refusal"
+        );
+        assert!(
+            !rule_expired(rule_expires, 0, t_local, Some(t_local.saturating_sub(300_000))),
+            "legacy invite with synced -5m offset must still be valid"
+        );
+        assert!(
+            rule_expired(rule_expires, 0, t_local, Some(t_local)),
+            "legacy invite synced past rule.expires must be refused"
+        );
+
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+
+        let (bob_key, bob_leaf) = {
+            let st = bob.inner.read_state();
+            (st.me().to_vec(), st.session.leaf.clone())
+        };
+        let rule = {
+            let st = alice.inner.read_state();
+            let me = st.me().to_vec();
+            let g = st.group(&gid.0).unwrap();
+            let joined = g.mls.joined(&me).unwrap();
+            Rule {
+                hash: Bytes(vec![0x77; 32]),
+                expires: rule_expires,
+                by: Bytes(me),
+                joined,
+                to: None,
+            }
+        };
+
+        // Call `admits()` directly: live local deadline passes, expired local deadline refuses with `Unknown`.
+        {
+            let st = alice.inner.read_state();
+            let g = st.group(&gid.0).unwrap();
+            assert!(
+                admits(g, st.me(), &(bob_key.clone(), bob_leaf.clone()), &rule, live_local_sk_exp).is_ok(),
+                "Astra R9 M4: admits() must accept live invite even when raw corrected() >= rule.expires"
+            );
+            assert!(
+                matches!(
+                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, expired_local_sk_exp),
+                    Err(AdmitRefusal::Unknown)
+                ),
+                "admits() must still refuse once local validity window elapses"
+            );
+        }
+
+        // Neon R9 L1: `duties::pass` with a live `SavedInviteSk` whose `sk.expires <= now_corr` must still schedule
+        // a future timer in `alice.inner.timers` instead of clamping to `now_local` (`wait == 0`).
+        {
+            let mut st = alice.inner.lock();
+            let hash = [0x88; 32];
+            let sk = SavedInviteSk {
+                sk: [0x11; 32],
+                pk: [0x22; 32],
+                carrier_url: url,
+                expires: t_local.saturating_sub(60_000),
+                expires_local_ms: live_local_sk_exp,
+            };
+            put(&st.provider, &invite_sk_key(&gid.0, &hash), &sk).unwrap();
+            st.invite_sks.insert((gid.0.clone(), hash), sk);
+        }
+        alice.inner.timers.lock().unwrap().remove(&gid.0);
+        alice.inner.pass(&gid.0).await.unwrap();
+        let scheduled = alice.inner.timers.lock().unwrap().get(&gid.0).copied();
+        assert_eq!(
+            scheduled,
+            Some(live_local_sk_exp),
+            "Neon R9 L1: duties::pass must schedule exact invite_sk local expiry instead of clamping to now_local"
+        );
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 9 Astra Low: When `commit_admission_db` applies a staged Add commit and extends `pending.expires` by 24h
+    /// (`JOIN_PENDING_TTL_MS`), it MUST also extend `pending.expires_local_ms` by 24h so local-clock retry expiry honors
+    /// the extension after a failed Welcome upload!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r9_astra_low_commit_admission_db_extends_expires_local_ms() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+
+        // Bob joins via a real invite so Alice's MLS group has a genuine `added` record at epoch 1.
+        let inv = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        bob.join(&inv, None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+
+        let (ending, kp_ref) = {
+            let st = alice.inner.read_state();
+            let g = st.group(&gid.0).unwrap();
+            let added = g.mls.added().iter().find(|a| a.epoch >= 1).expect("bob added record").clone();
+            (added.epoch - 1, added.key_package_ref)
+        };
+
+        // Seed a staged `PendingAdmission` whose original `expires_local_ms` has ALREADY elapsed (simulating delayed
+        // local Add application past the original invite expiry), then run `commit_admission_db`.
+        let before_local = now();
+        let stale_pending = PendingAdmission {
+            epoch: ending,
+            key_package_ref: kp_ref,
+            joiner_eph_pk: [0x22; 32],
+            invite_sk: [0x11; 32],
+            join_resp_tag: [0x33; 32],
+            join_resp_write_sk: [0x44; 32],
+            carrier_url: url.clone(),
+            committed: false,
+            created_at: before_local.saturating_sub(3_600_000),
+            expires: before_local.saturating_sub(60_000),
+            expires_local_ms: before_local.saturating_sub(60_000),
+        };
+        let admitted = Admitted {
+            commit: Bytes(b"c".to_vec()),
+            welcome: Bytes(b"w".to_vec()),
+            memberships: Vec::new(),
+            added: Vec::new(),
+            carrier: url,
+            sig: Bytes(vec![0; 64]),
+        };
+
+        {
+            let st = alice.inner.lock();
+            let g = st.group(&gid.0).unwrap();
+            put(&st.provider, &admitting_key(&gid.0, ending), &stale_pending).unwrap();
+            let (updated, _) = State::commit_admission_db(&st.provider, g, &gid.0, ending, Some(&admitted))
+                .unwrap()
+                .expect("matching Add must commit PendingAdmission");
+            assert!(updated.committed);
+            assert!(
+                updated.expires_local_ms >= before_local.saturating_add(JOIN_PENDING_TTL_MS),
+                "Astra R9 Low: commit_admission_db must extend expires_local_ms by JOIN_PENDING_TTL_MS: {}",
+                updated.expires_local_ms
+            );
+            assert!(
+                !updated.is_expired(now(), None),
+                "extended PendingAdmission must not immediately expire on local-clock check"
+            );
+            let persisted: PendingAdmission =
+                get(&st.provider, &admitting_key(&gid.0, ending)).unwrap().expect("row persisted");
+            assert_eq!(persisted.expires_local_ms, updated.expires_local_ms);
+        }
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
     }
 }

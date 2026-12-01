@@ -523,15 +523,27 @@ impl Inner {
     /// log cleared for sending.
     pub(crate) async fn refresh(self: &Arc<Self>, gid: &[u8], check: Check) -> Result<Cleared> {
         loop {
-            let (id, service, capability, cache_hit, at_head) = {
+            let (id, service, capability, cache_hit, at_head, contradicted_fenced) = {
                 let st = self.read_state();
                 let g = st.group(gid)?;
                 let id = g.rec.log.0.clone();
                 let log = st.log(&id)?;
                 let fenced = g.catchup_fence_at.is_some();
                 let cache_hit = !fenced && check == Check::Cached && log.fresh(Instant::now()) && !log.stale();
-                (id.clone(), log.service.clone(), st.capability(&id)?, cache_hit, st.at_head(gid))
+                (
+                    id.clone(),
+                    log.service.clone(),
+                    st.capability(&id)?,
+                    cache_hit,
+                    st.at_head(gid),
+                    log.contradicted && fenced,
+                )
             };
+            // Opus R9 L2: a contradicted log cannot clear `catchup_fence_at`, so fail closed immediately instead of
+            // cycling endlessly between `/heads` and `caught_up_with`.
+            if contradicted_fenced {
+                return Err(SendError::Unverified("the membership service contradicted the group's log".into()).into());
+            }
             if cache_hit {
                 if at_head {
                     return Ok(Cleared { log: id, direct: false });
