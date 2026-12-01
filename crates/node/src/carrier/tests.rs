@@ -3075,8 +3075,16 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     let net = TestNet::new();
     let url = format!("https://{}", net.domain);
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    // Abort background tasks (including `send_out`) BEFORE `create()` so no background carrier watcher races
+    // synthetic `"url-ep-B"` store-epoch assertions while keeping `carrier` manager ACTIVE (`!is_shutdown()`).
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
     let gid = alice.create(net.settings()).unwrap();
-    // Abort background tasks while keeping `carrier` manager ACTIVE (`!is_shutdown()`, fixing Astra Low 1!).
     let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
     for t in &tasks {
         t.abort();
