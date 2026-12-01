@@ -143,14 +143,29 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Pluggable blind Store-and-Forward carrier for stepped-bucket encrypted envelopes.
 pub trait EnvelopeCarrier: Send + Sync + 'static {
+    /// Uploads one stepped-bucket `wire` envelope to `tag` using precomputed Ed25519 write
+    /// authentication `(write_pk, put_sig)` (from [`lmk_proto::sf::put_signature_bytes`]).
+    /// Returns the server's `X-Lmk-Store-Epoch` value if present.
+    fn put_signed<'a>(
+        &'a self,
+        tag: &'a [u8; 32],
+        write_pk: &'a [u8; 32],
+        put_sig: &'a [u8; 64],
+        wire: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Option<String>, CarrierError>>;
+
     /// Uploads one stepped-bucket `wire` envelope to `tag`, authenticated by `auth`.
+    /// Thin wrapper over [`EnvelopeCarrier::put_signed`].
     /// Returns the server's `X-Lmk-Store-Epoch` value if present.
     fn put<'a>(
         &'a self,
         tag: &'a [u8; 32],
         auth: &'a SigningKey,
         wire: Vec<u8>,
-    ) -> BoxFuture<'a, Result<Option<String>, CarrierError>>;
+    ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+        let (write_pk, put_sig) = lmk_proto::sf::put_signature_bytes(auth, tag, &wire);
+        Box::pin(async move { self.put_signed(tag, &write_pk, &put_sig, wire).await })
+    }
 
     /// Pulls up to `limit` envelopes strictly after `cursor` for `tag`.
     fn pull<'a>(

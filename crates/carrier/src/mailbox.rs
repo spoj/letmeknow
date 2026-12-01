@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::Result;
-use ed25519_dalek::SigningKey;
 use lmk_proto::sf;
 use reqwest::{StatusCode, header::HeaderMap};
 use sha2::{Digest, Sha256};
@@ -87,10 +86,11 @@ impl HttpMailboxCarrier {
         self
     }
 
-    async fn put_inner(
+    async fn put_signed_inner(
         &self,
         tag: &[u8; 32],
-        auth: &SigningKey,
+        write_pk: &[u8; 32],
+        put_sig: &[u8; 64],
         wire: Vec<u8>,
     ) -> Result<Option<String>, CarrierError> {
         if !sf::is_valid_bucket(wire.len()) {
@@ -99,8 +99,7 @@ impl HttpMailboxCarrier {
                 wire.len()
             )));
         }
-        let pk = auth.verifying_key().to_bytes();
-        if sf::tag_from_pk(&pk) != *tag {
+        if sf::tag_from_pk(write_pk) != *tag {
             return Err(CarrierError::Protocol(
                 "signing key public key does not match mailbox tag".into(),
             ));
@@ -108,15 +107,14 @@ impl HttpMailboxCarrier {
 
         let expected_sha256: [u8; 32] = Sha256::digest(&wire).into();
         let expected_sha256_hex = hex::encode(expected_sha256);
-        let sig = sf::sign_put(auth, tag, &wire);
 
         let url = format!("{}/sf/1/put", self.base_url);
         let mut resp = self
             .client
             .post(&url)
             .header(sf::HEADER_TAG, hex::encode(tag))
-            .header(sf::HEADER_PK, hex::encode(pk))
-            .header(sf::HEADER_SIG, hex::encode(sig))
+            .header(sf::HEADER_PK, hex::encode(write_pk))
+            .header(sf::HEADER_SIG, hex::encode(put_sig))
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(wire)
             .timeout(self.put_timeout)
@@ -324,13 +322,14 @@ impl HttpMailboxCarrier {
 }
 
 impl EnvelopeCarrier for HttpMailboxCarrier {
-    fn put<'a>(
+    fn put_signed<'a>(
         &'a self,
         tag: &'a [u8; 32],
-        auth: &'a SigningKey,
+        write_pk: &'a [u8; 32],
+        put_sig: &'a [u8; 64],
         wire: Vec<u8>,
     ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-        Box::pin(async move { self.put_inner(tag, auth, wire).await })
+        Box::pin(async move { self.put_signed_inner(tag, write_pk, put_sig, wire).await })
     }
 
     fn pull<'a>(
@@ -663,13 +662,22 @@ mod tests {
             &keys.tag,
             &keys.outer_aead_key,
             &keys.nonce_key,
-            sf::SF_KIND_SUMMARY,
-            b"summary",
+            sf::SF_KIND_INTRO,
+            b"intro",
         )
         .unwrap();
 
-        let epoch1 = carrier.put(&keys.tag, &keys.write_sk, wire1.clone()).await.unwrap();
+        let (pre_pk, pre_sig) = sf::put_signature_bytes(&keys.write_sk, &keys.tag, &wire1);
+        let epoch1 = carrier.put_signed(&keys.tag, &pre_pk, &pre_sig, wire1.clone()).await.unwrap();
         assert_eq!(epoch1.as_deref(), Some(mem.store_epoch().as_str()));
+
+        // Invalid precomputed signature is rejected by the server with 403.
+        let mut bad_sig = pre_sig;
+        bad_sig[0] ^= 1;
+        assert!(matches!(
+            carrier.put_signed(&keys.tag, &pre_pk, &bad_sig, wire1.clone()).await,
+            Err(CarrierError::Rejected(403, _))
+        ));
 
         // Start a watch on cursor 1, then upload wire2 concurrently to verify live wakeup.
         let carrier_w = carrier.clone();

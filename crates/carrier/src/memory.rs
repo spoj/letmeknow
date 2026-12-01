@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use ed25519_dalek::SigningKey;
 use lmk_proto::sf;
 use sha2::{Digest, Sha256};
 use tokio::{sync::Notify, time::Instant};
@@ -197,10 +196,11 @@ impl MemoryCarrier {
         (seq, epoch)
     }
 
-    fn put_sync(
+    fn put_signed_sync(
         &self,
         tag: &[u8; 32],
-        auth: &SigningKey,
+        write_pk: &[u8; 32],
+        put_sig: &[u8; 64],
         wire: Vec<u8>,
     ) -> Result<Option<String>, CarrierError> {
         if !sf::is_valid_bucket(wire.len()) {
@@ -209,10 +209,8 @@ impl MemoryCarrier {
                 wire.len()
             )));
         }
-        let pk = auth.verifying_key().to_bytes();
         let sha256: [u8; 32] = Sha256::digest(&wire).into();
-        let sig = sf::sign_put(auth, tag, &wire);
-        if !sf::verify_put(&pk, tag, &sha256, &sig) {
+        if !sf::verify_put(write_pk, tag, &sha256, put_sig) {
             return Err(CarrierError::Rejected(403, "write auth failed".into()));
         }
 
@@ -383,13 +381,14 @@ impl MemoryCarrier {
 }
 
 impl EnvelopeCarrier for MemoryCarrier {
-    fn put<'a>(
+    fn put_signed<'a>(
         &'a self,
         tag: &'a [u8; 32],
-        auth: &'a SigningKey,
+        write_pk: &'a [u8; 32],
+        put_sig: &'a [u8; 64],
         wire: Vec<u8>,
     ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-        Box::pin(async move { self.put_sync(tag, auth, wire) })
+        Box::pin(async move { self.put_signed_sync(tag, write_pk, put_sig, wire) })
     }
 
     fn pull<'a>(
@@ -425,10 +424,18 @@ mod tests {
         let w3 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m3").unwrap();
 
         let e0 = mem.store_epoch();
-        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0.clone()));
-        // Idempotent duplicate on same tag does not increment seq or item_count.
+        let (pk1, sig1) = sf::put_signature_bytes(&k1.write_sk, &k1.tag, &w1);
+        assert_eq!(mem.put_signed(&k1.tag, &pk1, &sig1, w1.clone()).await.unwrap(), Some(e0.clone()));
+        // Idempotent duplicate on same tag (via `put` wrapper) does not increment seq or item_count.
         assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0.clone()));
         assert_eq!(mem.item_count(), 1);
+        // Tampered precomputed signature is rejected 403.
+        let mut bad_sig = sig1;
+        bad_sig[0] ^= 1;
+        assert!(matches!(
+            mem.put_signed(&k1.tag, &pk1, &bad_sig, w1.clone()).await,
+            Err(CarrierError::Rejected(403, _))
+        ));
 
         // Interleaved tag bumps global monotonic seq: k2 gets seq 2, k1's second message gets seq 3.
         mem.put(&k2.tag, &k2.write_sk, w2.clone()).await.unwrap();
