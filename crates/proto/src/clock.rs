@@ -12,7 +12,7 @@ const KEEP: u64 = 10 * 60 * 1000;
 
 /// How far the service's clock may stand from this one before its reading is ignored: 7 days, so a service cannot move
 /// corrected times by years.
-const MAX_OFFSET: u64 = 7 * 86_400_000;
+pub const MAX_OFFSET: u64 = 7 * 86_400_000;
 
 thread_local! {
     static CLOCK: Cell<Option<fn() -> u64>> = const { Cell::new(None) };

@@ -152,16 +152,14 @@ impl Drop for HydrationGuard {
         }
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && let StoreEpochState::Hydrating { claim_id, conflict_ep, .. } = &mut st.store_epoch
+            && let StoreEpochState::Hydrating { claim_id, .. } = &mut st.store_epoch
             && *claim_id == self.claim_id
         {
-            let had_conflict = conflict_ep.is_some();
             st.store_epoch = StoreEpochState::Unhydrated;
-            if had_conflict {
-                // A conflicting epoch was already observed on this URL before hydration aborted: bump
-                // `store_epoch_gen` so pre-conflict tokens (PUTs, pulls, delayed `507 Tag`) are immediately fenced.
-                drop(st.store_epoch_gen.begin_reset());
-            }
+            // Astra R6 M1: ALWAYS bump `store_epoch_gen` when aborting a hydration claim (even before any
+            // competing tagged response arrived), invalidating all pre-abort tokens (`tok = 0`) so a delayed
+            // old-epoch PUT or `507 Tag` cannot slip past an aborted replacement-store observation.
+            drop(st.store_epoch_gen.begin_reset());
         }
     }
 }
@@ -255,15 +253,16 @@ impl ServerRegistry {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().store_epoch_gen.clone()
     }
 
-    /// Returns `true` iff `url`'s `store_epoch_gen` still matches `token` AND `url` is NOT currently
-    /// `StoreEpochState::Hydrating` (atomically under `servers.lock()` so a delayed `507 Tag` cannot fail an
-    /// outbox row while a replacement store epoch is hydrating or transitioning into `ResetInFlight`).
+    /// Returns `true` iff `url`'s `store_epoch_gen` still matches `token` AND `url` has settled into
+    /// `StoreEpochState::Known(_)` (atomically under `servers.lock()`, rejecting both `Unhydrated` and `Hydrating`
+    /// so a delayed `507 Tag` cannot fail an outbox row before hydration settles or across an aborted hydration,
+    /// Astra R6 M1).
     pub(super) fn fence_still_settled(&self, url: &str, token: &GenToken) -> bool {
         let servers = self.servers.lock().unwrap();
         let Some(st) = servers.get(url) else {
-            return true;
+            return false;
         };
-        st.store_epoch_gen.still(token) && !matches!(st.store_epoch, StoreEpochState::Hydrating { .. })
+        st.store_epoch_gen.still(token) && matches!(st.store_epoch, StoreEpochState::Known(_))
     }
 
     pub(super) fn breaker_recovery_gen(&self, url: &str) -> u64 {
@@ -343,7 +342,12 @@ impl ServerRegistry {
             StoreEpochAction::Unchanged
         } else {
             match store_epoch {
-                None => StoreEpochAction::Unchanged,
+                None => match &st.store_epoch {
+                    // Astra R6 M1: a headerless pre-wipe ACK arriving while a replacement store is hydrating
+                    // MUST NOT return `Unchanged` and retire the outbox row before hydration settles.
+                    StoreEpochState::Hydrating { .. } => StoreEpochAction::HydrationPending,
+                    StoreEpochState::Unhydrated | StoreEpochState::Known(_) => StoreEpochAction::Unchanged,
+                },
                 Some(new_ep) => match &mut st.store_epoch {
                     StoreEpochState::Unhydrated => {
                         // Astra R4-5: claim `Hydrating` atomically under `servers.lock()` BEFORE reading SQLite

@@ -73,7 +73,7 @@ impl State {
             }
         }
         for pending in self.pending_joins.values() {
-            bump(now.saturating_add(pending.expires.saturating_sub(now_corrected)));
+            bump(pending.next_expiry_local(now, now_corrected));
         }
         for sk in self.invite_sks.values() {
             bump(now.saturating_add(sk.expires.saturating_sub(now_corrected)));

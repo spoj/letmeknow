@@ -212,9 +212,32 @@ pub(crate) struct PendingJoin {
     pub leave: Option<Bytes>,
     pub expires: u64,
     /// Machine-local wall-clock creation timestamp (`clock::now()`), used by stopped-session GC (`has_pending_joins`)
-    /// so cross-process `clock::READING` offset differences never prematurely delete an unexpired pending join.
+    /// and owner expiry checks so cross-process or post-restart `clock::READING` offset differences never expire
+    /// unexpired joins prematurely (Astra R5 Med #6 / R6 M3).
     #[serde(default)]
     pub created_local_ms: u64,
+}
+
+impl PendingJoin {
+    /// Returns `true` iff this pending join has reached its 24 h TTL, using machine-local `created_local_ms`
+    /// whenever present (`> 0`) so restart with zero offset cannot cancel a join created under a negative clock
+    /// offset (Astra R6 M3); falls back to `expires` only for legacy rows (`created_local_ms == 0`).
+    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: u64) -> bool {
+        if self.created_local_ms > 0 {
+            now_local >= self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
+        } else {
+            now_corrected >= self.expires
+        }
+    }
+
+    /// Machine-local timestamp (ms) at which this pending join next expires (used by `State::next_poll`).
+    pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: u64) -> u64 {
+        if self.created_local_ms > 0 {
+            self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
+        } else {
+            now_local.saturating_add(self.expires.saturating_sub(now_corrected))
+        }
+    }
 }
 
 impl Drop for PendingJoin {
@@ -442,11 +465,12 @@ impl State {
 
     /// Sweeps expired `node/joining/*` records at runtime and scrubs their `KeyPackage`s.
     pub(crate) fn sweep_expired_joins(&mut self) -> Result<()> {
+        let now_local = now();
         let now_corrected = corrected();
         let expired: Vec<[u8; 32]> = self
             .pending_joins
             .iter()
-            .filter(|(_, p)| now_corrected >= p.expires)
+            .filter(|(_, p)| p.is_expired(now_local, now_corrected))
             .map(|(h, _)| *h)
             .collect();
         for hash in expired {
@@ -477,6 +501,7 @@ impl State {
 
     /// Re-enqueues `Upload` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs expired ones.
     pub(crate) fn resume_pending_joins(&mut self) -> Result<()> {
+        let now_local = now();
         let now_corrected = corrected();
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
         for secret_hash in keys {
@@ -488,7 +513,7 @@ impl State {
                 self.scrub = true;
                 continue;
             }
-            if now_corrected >= pending.expires {
+            if pending.is_expired(now_local, now_corrected) {
                 self.cancel_pending_join(&secret_hash)?;
                 continue;
             }
@@ -877,9 +902,10 @@ impl Inner {
             let mut st = self.lock();
             ensure!(!st.groups.contains_key(link.group.as_slice()), "this session is in that group already");
             self.join_refusals.lock().unwrap().remove(&secret_hash);
+            let now_local = now();
             let now_corrected = corrected();
             let reusable = match st.pending_joins.get(&secret_hash).cloned() {
-                Some(existing) if now_corrected < existing.expires => Some(existing),
+                Some(existing) if !existing.is_expired(now_local, now_corrected) => Some(existing),
                 Some(_) => {
                     st.cancel_pending_join(&secret_hash)?;
                     None
@@ -2044,6 +2070,86 @@ mod tests {
         assert!(bob.inner.read_state().pending_joins.is_empty());
 
         alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 6 Astra M3: A `PendingJoin` created under a `-5 min` corrected clock offset with 3 minutes left on its
+    /// 24-hour lifetime (`expires < local_now`, `created_local_ms + 24h > local_now`) MUST survive restart with zero
+    /// clock offset through `sweep_expired_joins()` and `resume_pending_joins()`, preserving its private KeyPackage!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r6_astra_m3_pending_join_restart_with_negative_clock_offset_preserved() {
+        use lmk_core::provider::SqliteProvider;
+        use crate::test_support::TestNet;
+
+        struct ResetClockOffset;
+        impl Drop for ResetClockOffset {
+            fn drop(&mut self) {
+                let t = now();
+                lmk_proto::clock::heard(t, t, t);
+            }
+        }
+        let _reset = ResetClockOffset;
+
+        let net = TestNet::new();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let t_local = now();
+        // Zero clock offset on restart (`corrected() == now()`).
+        lmk_proto::clock::heard(t_local, t_local, t_local);
+
+        let secret_hash = [0x91u8; 32];
+        let kp_bytes = {
+            let st = bob.inner.read_state();
+            st.session.key_package(&st.provider).unwrap()
+        };
+        let kp_ref = key_package_reference(&bob.inner.read_state().provider, &kp_bytes).unwrap();
+        let pj = PendingJoin {
+            secret: [0x11; 16],
+            domain: net.domain.clone(),
+            service_key: [0x22; 32],
+            group: [0x33; 16],
+            by: [0x44; 32],
+            joined: 0,
+            invite_pk: [0x55; 32],
+            carrier_url: format!("https://{}", net.domain),
+            key_package: Bytes(kp_bytes),
+            key_package_ref: kp_ref,
+            joiner_eph_sk: [0x66; 32],
+            joiner_eph_pk: [0x77; 32],
+            join_req_tag: [0x88; 32],
+            join_resp_tag: [0x99; 32],
+            leave: None,
+            // Created under `-5 min` offset with 3 min left: `expires = t_local - 2 min` (PAST zero-offset clock!),
+            // while `created_local_ms = t_local - 24h + 3 min` (3 min remaining locally!).
+            expires: t_local.saturating_sub(120_000),
+            created_local_ms: t_local.saturating_sub(JOIN_PENDING_TTL_MS - 180_000),
+        };
+        {
+            let mut st = bob.inner.lock();
+            put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
+            st.pending_joins.insert(secret_hash, pj.clone());
+            st.sweep_expired_joins().unwrap();
+            assert!(
+                st.pending_joins.contains_key(&secret_hash),
+                "Astra R6 M3: sweep_expired_joins must use created_local_ms and preserve unexpired PendingJoin"
+            );
+            st.resume_pending_joins().unwrap();
+            assert!(
+                st.pending_joins.contains_key(&secret_hash),
+                "Astra R6 M3: resume_pending_joins must use created_local_ms and preserve unexpired PendingJoin"
+            );
+            assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_some());
+
+            // Once `created_local_ms` is actually >= 24h old, sweep cancels and deletes it cleanly!
+            st.pending_joins.get_mut(&secret_hash).unwrap().created_local_ms =
+                t_local.saturating_sub(JOIN_PENDING_TTL_MS + 1_000);
+            st.sweep_expired_joins().unwrap();
+            assert!(
+                !st.pending_joins.contains_key(&secret_hash),
+                "genuinely expired PendingJoin (> 24h local) must be swept cleanly"
+            );
+            assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
+        }
+
         bob.shutdown().await.unwrap();
     }
 }

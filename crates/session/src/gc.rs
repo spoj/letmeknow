@@ -1000,5 +1000,31 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(local_ts_dir.exists(), "GC must preserve PendingJoin with valid created_local_ms");
         assert!(legacy_dir.exists(), "GC must preserve legacy PendingJoin within grace");
+
+        // Astra R6 M3: A legacy PendingJoin (`created_local_ms == 0`) created under a large negative offset
+        // (e.g., `-2 hours`, or up to `-MAX_OFFSET`) while collector runs with `+2 hours` offset MUST STILL be
+        // preserved by `LEGACY_JOIN_GC_GRACE_MS = MAX_OFFSET + 1h`!
+        let legacy_2h_dir = write_session("joining-legacy-2h", base_row(t_local.saturating_sub(2 * 3600 * 1000), None));
+        let t_gc2 = lmk_proto::clock::now();
+        lmk_proto::clock::heard(t_gc2, t_gc2, t_gc2.saturating_add(2 * 3600 * 1000));
+        {
+            let p3 = SqliteProvider::open(&legacy_2h_dir.join("session.db")).unwrap();
+            assert!(
+                lmk_node::has_pending_joins(&p3).unwrap(),
+                "Astra R6 M3: legacy PendingJoin must survive supported multi-hour clock offset mismatch"
+            );
+        }
+        // Once past `MAX_OFFSET + 1h`, an abandoned legacy row DOES expire cleanly!
+        let legacy_ancient_dir = write_session(
+            "joining-legacy-ancient",
+            base_row(t_local.saturating_sub(lmk_proto::clock::MAX_OFFSET + 2 * 3600 * 1000), None),
+        );
+        {
+            let p4 = SqliteProvider::open(&legacy_ancient_dir.join("session.db")).unwrap();
+            assert!(
+                !lmk_node::has_pending_joins(&p4).unwrap(),
+                "abandoned legacy PendingJoin older than MAX_OFFSET + 1h must expire cleanly"
+            );
+        }
     }
 }

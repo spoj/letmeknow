@@ -1086,24 +1086,42 @@ impl CarrierManager {
                                 // Only fail THIS attempted row in the past epoch — verifying `epoch_gen.still(&token)`
                                 // strictly INSIDE `inner.lock()` before deleting the row (Astra R4-4), while smaller
                                 // queued rows in `meta.epoch` still get their own PUT attempt (Astra H5 + Opus L1).
-                                if let Err(err) = fail_row_and_wake(
+                                match fail_row_and_wake(
                                     "carrier tag full in past epoch",
                                     false,
                                     Some((&epoch_gen, token)),
                                 ) {
-                                    tracing::warn!(
-                                        "failing past-epoch tag-full row for {} failed: {err:#}",
-                                        hex(&gid)
-                                    );
-                                    let io_wait = sqlite_io_backoff_ms(io_err);
-                                    io_err = io_err.saturating_add(1);
-                                    next_io_retry_at = now().saturating_add(io_wait);
-                                    continue;
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "failing past-epoch tag-full row for {} failed: {err:#}",
+                                            hex(&gid)
+                                        );
+                                        let io_wait = sqlite_io_backoff_ms(io_err);
+                                        io_err = io_err.saturating_add(1);
+                                        next_io_retry_at = now().saturating_add(io_wait);
+                                        continue;
+                                    }
+                                    Ok(false) => {
+                                        row_tag_full_until.remove(&(meta.epoch, meta.seq));
+                                        if epoch_gen.still(&token) {
+                                            let notified = notify.notified();
+                                            tokio::select! {
+                                                _ = sleep(Duration::from_millis(wait_ms)) => {}
+                                                _ = notified => {}
+                                            }
+                                            attempt = attempt.saturating_add(1);
+                                        } else {
+                                            attempt = 0;
+                                        }
+                                        continue;
+                                    }
+                                    Ok(true) => {
+                                        row_tag_full_until.remove(&(meta.epoch, meta.seq));
+                                        io_err = 0;
+                                        next_io_retry_at = 0;
+                                        attempt = 0;
+                                    }
                                 }
-                                row_tag_full_until.remove(&(meta.epoch, meta.seq));
-                                io_err = 0;
-                                next_io_retry_at = 0;
-                                attempt = 0;
                             } else {
                                 // Current epoch tag rejected THIS row: back off ONLY `(meta.epoch, meta.seq)` fenced
                                 // by `token` so smaller rows in the same epoch and post-rotation `e+1` rows upload

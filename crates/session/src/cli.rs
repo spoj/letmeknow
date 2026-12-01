@@ -780,7 +780,27 @@ pub async fn exchange((stream, token): (TcpStream, String), request: Request) ->
 #[cfg(unix)]
 pub fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    Ok(std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?)
+    // Collect missing ancestor components BEFORE creating them so every newly created directory entry has its
+    // parent directory fsynced on Unix (Astra R6 M6: ensures `<home>/leaves` itself is durable before returning).
+    let mut created = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        created.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    for path in &created {
+        if let Err(err) = sync_parent_dir(path) {
+            for undo in &created {
+                let _ = std::fs::remove_dir(undo);
+            }
+            return Err(err.into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -1226,5 +1246,36 @@ mod tests {
                 "Astra R5 Med #8: private_file must propagate parent-dir open/sync_all errors on Unix"
             );
         }
+    }
+
+    /// Round 6 Astra M6: On Unix, creating a new directory (such as `<home>/leaves` for the first signed Leave) via
+    /// `private_dir` MUST also fsync the newly created directory's parent (`<home>`) and propagate sync errors so the
+    /// directory entry itself is durable before `keep_leave` / `ack_notification` succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn r6_astra_m6_private_dir_syncs_parent_of_created_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("wx_home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let parent_open_fails = std::fs::File::open(&home).is_err();
+        let leaves = home.join("leaves");
+        let res = super::private_dir(&leaves);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if parent_open_fails {
+            assert!(
+                res.is_err(),
+                "Astra R6 M6: private_dir must fsync newly created directory's parent and propagate sync errors on Unix"
+            );
+            assert!(
+                !leaves.exists(),
+                "empty newly created directory should be rolled back on parent sync failure so retry re-syncs it"
+            );
+        }
+        // With normal `0o700` permissions, `private_dir` succeeds cleanly.
+        super::private_dir(&leaves).unwrap();
+        assert!(leaves.is_dir());
     }
 }

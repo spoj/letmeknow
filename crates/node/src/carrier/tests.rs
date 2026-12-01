@@ -4479,8 +4479,7 @@ async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
     let tok_before_wipe = epoch_gen.token().unwrap();
     // Simulate a wipe completing AFTER the `507 Tag` refusal arrived and BEFORE `fail_outbox_row_fenced` acquires
     // `inner.lock()`!
-    let rg = epoch_gen.begin_reset();
-    drop(rg);
+    assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-after"));
     let tok_after_wipe = epoch_gen.token().unwrap();
 
     // 1. Stale pre-wipe token MUST NOT delete `outbox_meta`/`outbox_wire`!
@@ -5015,6 +5014,124 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
         assert!(g.evict.is_waiting_at(pos), "Astra R5 Med #3(a): evict gate must remain waiting for retry");
         assert!(g.evict.next_wakeup().is_some(), "Astra R5 Med #3(a): retry backoff wakeup must be armed");
     }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 6 Astra M1:
+/// 1. Dropping an unresolved `HydrationGuard` (e.g. SQLite read failure on first observation of replacement store `"ep-B"`
+///    BEFORE any competing tagged response arrives) MUST STILL bump `store_epoch_gen`, invalidating pre-abort tokens
+///    (`tok_0`) so a delayed `"ep-A"` PUT or `"ep-A"` `507 Tag` cannot slip through!
+/// 2. `ServerRegistry::fence_still_settled` MUST reject `StoreEpochState::Unhydrated` (even with a fresh token) so a
+///    delayed `507 Tag` cannot delete an outbox row before hydration settles into `Known(_)`.
+/// 3. A headerless `record_success(None)` arriving while `StoreEpochState::Hydrating` is in flight MUST return
+///    `StoreEpochAction::HydrationPending` (`complete_carrier_success` sets `hydration_failed = true`), NOT `Unchanged`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
+    use super::breaker::StoreEpochAction;
+    use super::keys::store_epoch_key;
+    use super::uplink::fail_outbox_row_fenced;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let ep = alice.epoch(&gid.0).unwrap();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let meta = OutboxMeta {
+        id: Bytes(vec![0x61; 16]),
+        epoch: ep,
+        seq: 11,
+        tag: ec.keys.tag,
+        carrier_url: url.clone(),
+        write_pk: [0x11; 32],
+        put_sig: [0x22; 64],
+        wire_len: 10,
+        created_at: now(),
+        is_control: false,
+        what: "message".into(),
+    };
+    // Persist prior `"ep-A"` in SQLite and queue an outbox row (simulating startup with `"ep-A"` persisted,
+    // `StoreEpochState::Unhydrated` in memory).
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(&url), &"ep-A".to_owned()).unwrap();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, 11), &meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, 11), b"wire-m1").unwrap();
+        st.quiet = true;
+    }
+
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
+    let tok_a = epoch_gen.token().unwrap();
+
+    // Subcase A: While `StoreEpochState::Unhydrated`, `fence_still_settled` MUST refuse `507 Tag`!
+    assert!(
+        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_a),
+        "Astra R6 M1: fence_still_settled must reject Unhydrated"
+    );
+    assert!(
+        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "507 tag while unhydrated", false, Some((&epoch_gen, tok_a)))
+            .unwrap(),
+        "Astra R6 M1: delayed 507 Tag must NOT delete outbox row while store_epoch is Unhydrated"
+    );
+
+    // Subcase B: Replacement store `"ep-B"` claims hydration (`NeedsHydration(guard_b)`).
+    // While `guard_b` is held (`Hydrating`), a headerless ACK (`store_epoch = None`) MUST get `HydrationPending`!
+    let tok_b = epoch_gen.token().unwrap();
+    let guard_b = match alice
+        .inner
+        .carrier
+        .registry
+        .record_success(&url, Some("ep-B".into()), tok_b, now())
+        .epoch_action
+    {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration for first observation of ep-B"),
+    };
+    let headerless_out = alice.inner.carrier.registry.record_success(&url, None, tok_a, now());
+    assert!(
+        matches!(headerless_out.epoch_action, StoreEpochAction::HydrationPending),
+        "Astra R6 M1: headerless record_success(None) during Hydrating MUST return HydrationPending, not Unchanged"
+    );
+    let headerless_comp = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, None, tok_a);
+    assert!(
+        headerless_comp.hydration_failed && !headerless_comp.wiped,
+        "Astra R6 M1: headerless complete_carrier_success(None) during Hydrating must set hydration_failed = true"
+    );
+
+    // Subcase C: Abort `guard_b` (simulating SQLite read failure BEFORE any competing tagged response arrived)!
+    // Dropping `guard_b` MUST STILL bump `store_epoch_gen`, invalidating `tok_a` so delayed `"ep-A"` PUT and
+    // `"ep-A"` `507 Tag` are BOTH rejected!
+    drop(guard_b);
+    assert!(
+        !epoch_gen.still(&tok_a),
+        "Astra R6 M1: dropping aborted HydrationGuard (even with conflict_ep == None) MUST bump store_epoch_gen"
+    );
+    assert!(
+        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "delayed 507 after aborted B", false, Some((&epoch_gen, tok_a)))
+            .unwrap(),
+        "Astra R6 M1: delayed 507 Tag after aborted hydration must remain fenced"
+    );
+
+    // Even with a fresh token sampled while still `Unhydrated`, `fence_still_settled` STILL refuses `507 Tag`
+    // until hydration actually settles into `Known(_)`!
+    let tok_fresh_unhyd = epoch_gen.token().unwrap();
+    assert!(
+        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_fresh_unhyd),
+        "Astra R6 M1: fence_still_settled must keep rejecting until hydration settles into Known(_)"
+    );
+    assert!(
+        alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 11)).unwrap().is_some(),
+        "outbox row must remain intact through all fenced attempts"
+    );
 
     alice.shutdown().await.unwrap();
 }
