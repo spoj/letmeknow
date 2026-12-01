@@ -924,6 +924,9 @@ impl Inner {
                             let next = prev.map_or(from_cursor, |c| c.min(from_cursor));
                             if prev != Some(next) {
                                 author.overflow_retry_cursor.insert(claim.epoch, next);
+                                // Clear any earlier `overflow_pulled` mark for `claim.epoch` so a brand-new or
+                                // strictly earlier overflow recorded while waiting on another target reopens drain.
+                                g.evict.clear_overflow_pulled(claim.epoch);
                                 st.save(gid)?;
                             }
                         }

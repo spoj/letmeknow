@@ -4745,3 +4745,245 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
 
     alice.shutdown().await.unwrap();
 }
+
+/// Round 5 Astra Med #3: While a clean `EvictPull` starting at cursor `40` is in flight, a concurrent pull observes
+/// a newly appended item at cursor `50` and records `CapFull` (`overflow_retry_cursor = 50`, bumping `overflow_gen`
+/// or introducing a different matching author's overflow). `run_evict_pull` MUST NOT mark the epoch drained or
+/// record `overflow_pulled` at `40`, keeping eviction retryable so cursor `50`'s suffix is NEVER discarded!
+#[tokio::test(flavor = "multi_thread")]
+async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overflow() {
+    use super::sweep::EvictTarget;
+    use crate::held::{Author, OverflowTarget};
+    use crate::reading::ArmOutcome;
+
+    struct GatedCleanPullCarrier {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl EnvelopeCarrier for GatedCleanPullCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _put_sig: &'a [u8; 64],
+            _wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(Some("ep-A".to_owned())) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+            let next = cursor.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(PullPage {
+                    items: Vec::new(),
+                    next_cursor: next,
+                    has_more: false,
+                    store_epoch: Some("ep-A".to_owned()),
+                })
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+            Box::pin(async { Ok(WatchResult { ready: Vec::new(), store_epoch: Some("ep-A".to_owned()) }) })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://r5-m3-concurrent-ovf.example".to_owned();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated = Arc::new(GatedCleanPullCarrier { entered: entered.clone(), release: release.clone() });
+
+    let mut cfg = net.config(1);
+    let orig_carriers = cfg.carriers.clone();
+    let url_cl = url.clone();
+    let gated_cl = gated.clone();
+    cfg.carriers = Arc::new(move |u: &str| {
+        if u == url_cl {
+            Ok(gated_cl.clone())
+        } else {
+            (orig_carriers)(u)
+        }
+    });
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let ep = 0u64;
+    let pos = 1u64;
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let author_a_key = Bytes(vec![0xA1; 32]);
+    let author_b_key = Bytes(vec![0xB2; 32]);
+
+    // Pre-hydrate `url` so `complete_carrier_success` sees `Known("ep-A")`.
+    let tok0 = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let _ = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("ep-A".to_owned()), tok0);
+
+    // Subcase A: Same author receives a newer `CapFull` overflow at cursor `50` (bumping `overflow_gen`) while
+    // `EvictPull` starting at cursor `40` is in flight and gets a clean terminal page!
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        let mut a = Author::new(author_a_key.clone(), 0, 0, true);
+        a.overflow_retry_cursor.insert(ep, 40);
+        a.overflow_gen = 1;
+        g.rec.authors.push(a);
+        let b = Author::new(author_b_key.clone(), 0, 0, true);
+        g.rec.authors.push(b);
+        assert!(matches!(g.evict.arm(now(), 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
+        st.save(&gid.0).unwrap();
+    }
+
+    let target_a = EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: Some(40),
+        from_cursor_token: alice.inner.carrier.store_epoch_gen(&url).token(),
+        overflow_authors: vec![OverflowTarget {
+            key: author_a_key.clone(),
+            joined: 0,
+            from_cursor: 40,
+            overflow_gen: 1,
+        }],
+        only_authors: None,
+    };
+
+    let pull_task_a = {
+        let mgr = alice.inner.carrier.clone();
+        let inner = alice.inner.clone();
+        let gid = gid.0.clone();
+        tokio::spawn(async move {
+            mgr.run_evict_pull(&inner, gid, pos, vec![target_a]).await;
+        })
+    };
+
+    // Wait until `EvictPull` is actively inside `carrier.pull(cursor=40)`.
+    timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+    // Concurrent pull observes newly appended cursor `50` for the same author and records `CapFull`!
+    {
+        let mut st = alice.inner.lock();
+        let a = st.group_mut(&gid.0).unwrap().author_mut(&author_a_key.0, 0).unwrap();
+        a.overflow_gen = a.overflow_gen.wrapping_add(1);
+        a.overflow_retry_cursor.insert(ep, 50);
+        st.save(&gid.0).unwrap();
+    }
+    release.notify_one();
+    timeout(Duration::from_secs(5), pull_task_a).await.unwrap().unwrap();
+
+    {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(
+            !g.evict.is_drained(pos, ep),
+            "Astra R5 Med #3(a): clean pull from cursor 40 must NOT mark epoch drained when concurrent cursor-50 overflow landed"
+        );
+        assert!(
+            g.evict.needs_overflow_pull(pos, ep, 50),
+            "Astra R5 Med #3(a): overflow_pulled must NOT record cursor 40 as covering concurrent cursor 50"
+        );
+        assert_eq!(
+            g.author(&author_a_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
+            Some(&50),
+            "Astra R5 Med #3(a): concurrent cursor-50 marker must be preserved"
+        );
+        assert!(g.evict.is_waiting_at(pos), "Astra R5 Med #3(a): evict gate must remain waiting for retry");
+        assert!(g.evict.next_wakeup().is_some(), "Astra R5 Med #3(a): retry backoff wakeup must be armed");
+    }
+
+    // Subcase B: Different matching author `author_b` records a concurrent `CapFull` overflow at cursor `50`
+    // while `author_a`'s clean pull from cursor `40` is in flight -> `author_a` clears, `author_b`'s cursor `50`
+    // keeps `ep` undrained and retryable!
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.clear_gate();
+        let a = g.author_mut(&author_a_key.0, 0).unwrap();
+        a.overflow_retry_cursor.insert(ep, 40);
+        a.overflow_gen = 5;
+        assert!(matches!(g.evict.arm(now(), 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
+        st.save(&gid.0).unwrap();
+    }
+
+    let target_b = EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: Some(40),
+        from_cursor_token: alice.inner.carrier.store_epoch_gen(&url).token(),
+        overflow_authors: vec![OverflowTarget {
+            key: author_a_key.clone(),
+            joined: 0,
+            from_cursor: 40,
+            overflow_gen: 5,
+        }],
+        only_authors: None,
+    };
+
+    let pull_task_b = {
+        let mgr = alice.inner.carrier.clone();
+        let inner = alice.inner.clone();
+        let gid = gid.0.clone();
+        tokio::spawn(async move {
+            mgr.run_evict_pull(&inner, gid, pos, vec![target_b]).await;
+        })
+    };
+
+    timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let b = st.group_mut(&gid.0).unwrap().author_mut(&author_b_key.0, 0).unwrap();
+        b.overflow_gen = b.overflow_gen.wrapping_add(1);
+        b.overflow_retry_cursor.insert(ep, 50);
+        st.save(&gid.0).unwrap();
+    }
+    release.notify_one();
+    timeout(Duration::from_secs(5), pull_task_b).await.unwrap().unwrap();
+
+    {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(
+            g.author(&author_a_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
+            None,
+            "author_a's reconciled cursor 40 should clear cleanly"
+        );
+        assert_eq!(
+            g.author(&author_b_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
+            Some(&50),
+            "Astra R5 Med #3(b): different author's concurrent cursor-50 overflow must remain intact"
+        );
+        assert!(
+            !g.evict.is_drained(pos, ep),
+            "Astra R5 Med #3(b): epoch must NOT be marked drained while author_b has cursor-50 overflow"
+        );
+        assert!(
+            g.evict.needs_overflow_pull(pos, ep, 50),
+            "Astra R5 Med #3(b): overflow_pulled must NOT cover different author's cursor 50"
+        );
+        assert!(g.evict.is_waiting_at(pos), "Astra R5 Med #3(a): evict gate must remain waiting for retry");
+        assert!(g.evict.next_wakeup().is_some(), "Astra R5 Med #3(a): retry backoff wakeup must be armed");
+    }
+
+    alice.shutdown().await.unwrap();
+}

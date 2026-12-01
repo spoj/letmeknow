@@ -455,6 +455,7 @@ impl CarrierManager {
             from_cursor: Option<u64>,
             overflow_authors: Vec<OverflowTarget>,
             overflows: HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
+            only_authors: Option<BTreeMap<Bytes, Option<u64>>>,
         }
 
         enum EvictOverflowStep {
@@ -670,6 +671,7 @@ impl CarrierManager {
                 from_cursor: final_from_cursor,
                 overflow_authors: final_overflow_authors,
                 overflows,
+                only_authors: target.only_authors.clone(),
             });
         }
 
@@ -682,46 +684,68 @@ impl CarrierManager {
             let mut st = inner.lock();
             guard.armed = false;
             let now_ms = st.tick();
-            // Re-verify store-epoch generation under `inner.lock()` so a concurrent wipe never marks an epoch drained
-            // or clears a durable `overflow_retry_cursor`.
-            let mut outcomes = Vec::with_capacity(raw_outcomes.len());
-            let mut completed_overflows = Vec::new();
-            for mut raw in raw_outcomes {
-                if raw.outcome.ok && !raw.token.as_ref().is_some_and(|t| raw.epoch_gen.still(t)) {
-                    raw.outcome.ok = false;
-                    if !failed_urls.contains(&raw.outcome.carrier_url) {
-                        failed_urls.push(raw.outcome.carrier_url.clone());
-                    }
-                }
-                if raw.outcome.ok
-                    && let Some(from_cursor) = raw.from_cursor
-                {
-                    completed_overflows.push((
-                        raw.outcome.epoch,
-                        raw.outcome.carrier_url.clone(),
-                        from_cursor,
-                        raw.overflow_authors,
-                        raw.overflows,
-                    ));
-                }
-                outcomes.push(raw.outcome);
-            }
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let mut rec_dirty = false;
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
                 let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
+                // Re-verify store-epoch generation AND check for any concurrent newer overflow recorded for a
+                // matching author while this pull was in flight (Astra R5 Med #3) strictly under `inner.lock()`
+                // BEFORE marking any epoch drained or recording `overflow_pulled`.
+                let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+                let mut completed_overflows: Vec<(u64, String, u64)> = Vec::new();
+                for mut raw in raw_outcomes {
+                    if raw.outcome.ok && !raw.token.as_ref().is_some_and(|t| raw.epoch_gen.still(t)) {
+                        raw.outcome.ok = false;
+                        if !failed_urls.contains(&raw.outcome.carrier_url) {
+                            failed_urls.push(raw.outcome.carrier_url.clone());
+                        }
+                    }
+                    if is_active && raw.outcome.ok {
+                        if !raw.overflow_authors.is_empty()
+                            && reconcile_overflow_cursors(
+                                g,
+                                &gid,
+                                raw.outcome.epoch,
+                                &raw.overflow_authors,
+                                &raw.overflows,
+                            )
+                        {
+                            rec_dirty = true;
+                        }
+                        let remaining_overflow = g.rec.authors.iter().any(|a| {
+                            !a.ended
+                                && raw.only_authors.as_ref().is_none_or(|b| b.contains_key(&a.key))
+                                && a.overflow_retry_cursor.contains_key(&raw.outcome.epoch)
+                        });
+                        if remaining_overflow {
+                            // A concurrent pull recorded a newer overflow (higher cursor or different author)
+                            // while this clean pull was in flight: refuse to mark the epoch drained or record
+                            // `overflow_pulled` so the next retry drains the newly recorded suffix!
+                            raw.outcome.ok = false;
+                            g.evict.clear_overflow_pulled(raw.outcome.epoch);
+                            g.evict.unmark_drained(raw.outcome.epoch);
+                            if !failed_urls.contains(&raw.outcome.carrier_url) {
+                                failed_urls.push(raw.outcome.carrier_url.clone());
+                            }
+                        } else if let Some(from_cursor) = raw.from_cursor {
+                            completed_overflows.push((
+                                raw.outcome.epoch,
+                                raw.outcome.carrier_url.clone(),
+                                from_cursor,
+                            ));
+                        }
+                    }
+                    outcomes.push(raw.outcome);
+                }
                 let any_epoch_drained = if is_active {
                     g.evict.merge_outcomes(position, outcomes, now_ms)
                 } else {
                     false
                 };
                 if is_active {
-                    for (ep, url, pulled_cursor, owning_authors, overflows) in completed_overflows {
+                    for (ep, url, pulled_cursor) in completed_overflows {
                         g.evict.record_overflow_pulled(position, ep, pulled_cursor, url);
-                        if reconcile_overflow_cursors(g, &gid, ep, &owning_authors, &overflows) {
-                            rec_dirty = true;
-                        }
                     }
                 }
                 let timed_out = is_active && g.evict.timed_out(now_ms);
