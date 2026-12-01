@@ -557,6 +557,7 @@ impl Inner {
             .expect("Removed notification allocates event_id");
         let mut final_messages = Vec::new();
         if let Err(err) = crate::sending::load_notify_messages(&st.provider, event_id, &mut final_messages) {
+            st.notifications_replayed = false;
             st.warn(Some(gid), format!("loading final messages for removal event {event_id}: {err:#}"));
         } else {
             st.events.push(Event::Removed {
@@ -715,6 +716,7 @@ impl Inner {
         }
         let mut final_messages = Vec::new();
         if let Err(err) = crate::sending::load_notify_messages(&st.provider, event_id, &mut final_messages) {
+            st.notifications_replayed = false;
             st.warn(Some(gid), format!("loading final messages for removal event {event_id}: {err:#}"));
         } else {
             st.events.push(Event::Removed {
@@ -886,5 +888,100 @@ mod tests {
         }
 
         node.shutdown().await.unwrap();
+    }
+
+    /// Round 11 Astra M2 / Neon L2: If `load_notify_messages` fails right after `forget_with_removed()` commits,
+    /// `gone_checked()` MUST reset `st.notifications_replayed = false` so `polling` automatically replays
+    /// `Event::Removed` (with all `final_messages`) in-process once storage reads recover, without needing a restart!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r11_astra_m2_neon_l2_load_notify_messages_error_retries_in_process() {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("bob.db");
+        let net = TestNet::new();
+        let alice = Node::start(lmk_core::provider::SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1))
+            .await
+            .unwrap()
+            .0;
+        let (bob, mut bob_events) =
+            Node::start(lmk_core::provider::SqliteProvider::open(&db_path).unwrap(), net.config(2)).await.unwrap();
+
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Deliver 1 unshown message from Alice to Bob so `forget_with_removed` writes a `node/notify_msg/*` row.
+        let msg_id = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r11-m2-final" }), None)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while !bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Bob must deliver Alice's message");
+        assert!(bob.inner.read_state().notifications_replayed);
+
+        // Save the original payload on an AFTER INSERT trigger and corrupt `node/notify_msg/*` once so the forget
+        // savepoint commits cleanly while the immediate `load_notify_messages` read fails!
+        let side = rusqlite::Connection::open(&db_path).unwrap();
+        side.execute_batch(
+            "CREATE TABLE saved_notify_msg (key BLOB PRIMARY KEY, value BLOB NOT NULL);
+             CREATE TRIGGER corrupt_notify_msg_once
+             AFTER INSERT ON lmk
+             WHEN substr(NEW.key, 1, 16) = X'6e6f64652f6e6f746966795f6d73672f'
+             BEGIN
+                 INSERT OR REPLACE INTO saved_notify_msg (key, value) VALUES (NEW.key, NEW.value);
+                 UPDATE lmk SET value = X'7b626164' WHERE key = NEW.key;
+             END;",
+        )
+        .unwrap();
+
+        // Trigger `gone_checked` directly -> savepoint commits, `load_notify_messages` fails, `notifications_replayed`
+        // MUST be reset to `false`!
+        {
+            let mut st = bob.inner.lock();
+            bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
+            assert!(!st.groups.contains_key(&gid.0), "group must be forgotten");
+            assert!(
+                !st.notifications_replayed,
+                "Astra R11 M2 / Neon R11 L2: load_notify_messages error MUST reset notifications_replayed = false"
+            );
+        }
+
+        // Restore the valid `node/notify_msg/*` bytes and drop the trigger -> polling MUST automatically replay
+        // `Event::Removed` with the unshown final message in-process without restarting Bob!
+        side.execute_batch(
+            "DROP TRIGGER corrupt_notify_msg_once;
+             UPDATE lmk SET value = (SELECT value FROM saved_notify_msg WHERE saved_notify_msg.key = lmk.key)
+             WHERE key IN (SELECT key FROM saved_notify_msg);",
+        )
+        .unwrap();
+        drop(side);
+        bob.inner.poke.notify_one();
+
+        let removed = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(crate::Event::Removed { group, final_messages, .. }) = bob_events.recv().await
+                    && group == gid
+                {
+                    return final_messages;
+                }
+            }
+        })
+        .await
+        .expect("Astra R11 M2 / Neon R11 L2: polling must replay Event::Removed in-process after read recovery");
+        assert!(
+            removed.iter().any(|m| m.id == msg_id),
+            "replayed Event::Removed must preserve the unshown final message"
+        );
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
     }
 }
