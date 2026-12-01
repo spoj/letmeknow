@@ -2065,3 +2065,179 @@ async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }
+
+/// Round 5 Astra High #2: When the local session itself (`carol`) is removed (`gone == true`), `cleared_with_bounds`
+/// MUST pass `only_authors = None` for the current epoch AND `apply()` MUST quiesce ALL authors before deleting all
+/// unopened rows, so a surviving sender's (`alice`'s) out-of-window >32 MiB overflow suffix in the current epoch keeps
+/// eviction retryable until recovered and delivered rather than being discarded!
+#[tokio::test(flavor = "multi_thread")]
+async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
+    use std::time::Duration;
+
+    use crate::held::{Bucket, SavedUnopened, unopened_key};
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    // Advance one epoch so Carol has two retained epochs (`ep_prev` and `ep_cur = ep_prev + 1`), allowing `ep_prev`
+    // to legitimately hold 28 MiB of Alice's shared 32 MiB unopened buffer when `ep_cur` is evicted on self-removal!
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[93; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    alice.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    let ep_cur = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    let alice_key = alice.key();
+    let carol_key = carol.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // Shut Carol down cleanly at `ep_cur`.
+    carol.shutdown().await.unwrap();
+
+    // 1. In `ep_cur`, surviving Alice sends `epoch_seq = 1..=500`, wipes the carrier so `1..=500` are absent,
+    //    and uploads ONE ~6 MiB out-of-window message (`epoch_seq = 501`) in `ep_cur`.
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("g-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.wipe();
+
+    let big_msg = "S".repeat(6 * 1024 * 1024);
+    alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_alice_501 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_msg }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_cur);
+
+    // 2. Alice removes Carol (`removed_keys = [carol_key]`, Alice survives!).
+    assert!(alice.remove(&gid.0, &[carol_key.clone()]).await.unwrap());
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_cur + 1);
+
+    // 3. Persist 4 x 7 MiB = 28 MiB of unopened rows for Alice in `ep_prev` in Carol's SQLite DB so Alice's
+    //    shared 32 MiB unopened cap overflows (`28 + 6 = 34 MiB > 32 MiB`) when Carol's self-removal `EvictPull`
+    //    drains `ep_cur`!
+    let dummy_claims: Vec<(Bytes, u64, u64)> = (10_001..=10_004u64)
+        .map(|seq| (alice_key.clone(), alice_joined, seq))
+        .collect();
+    {
+        let prov = SqliteProvider::open(&carol_db).unwrap();
+        let filler = vec![0xBBu8; 7 * 1024 * 1024];
+        for (idx, claim) in dummy_claims.iter().enumerate() {
+            let key = unopened_key(&gid.0, &claim.0.0, claim.1, claim.2);
+            crate::put(
+                &prov,
+                &key,
+                &SavedUnopened {
+                    epoch: ep_prev,
+                    epoch_seq: 501 + idx as u64,
+                    ciphertext: Bytes(filler.clone()),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    // 4. Restart Carol: self-removal `EvictPull` for `ep_cur` MUST treat surviving Alice's overflow as relevant
+    //    (`only_authors == None`), keeping eviction retryable (`ok = false`) instead of forgetting the group!
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let st = carol.inner.read_state();
+                if let Some(g) = st.groups.get(&gid.0)
+                    && matches!(g.evict.gate, EvictGate::Waiting { in_flight: None, retry_at: Some(_), .. })
+                    && g.author(&alice_key.0, alice_joined)
+                        .is_some_and(|a| a.overflow_retry_cursor.contains_key(&ep_cur))
+                {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R5 High #2: self-removal EvictPull must keep surviving Alice's overflow retryable");
+
+    {
+        let st = carol.inner.read_state();
+        let g = st.groups.get(&gid.0).expect("Carol must NOT be forgotten while Alice's overflow is unresolved");
+        let pos = g.rec.position + 1;
+        assert!(
+            !g.evict.is_drained(pos, ep_cur),
+            "Astra R5 High #2: ep_cur must NOT be marked drained while surviving Alice has unresolved overflow"
+        );
+    }
+
+    // 5. Free Alice's 28 MiB dummy unopened rows and wake retry -> Carol MUST recover and quiesce Alice's
+    //    out-of-window `id_alice_501`, deliver it via `Event::Message`, and THEN emit `Event::Removed`!
+    {
+        let mut st = carol.inner.lock();
+        for claim in &dummy_claims {
+            st.drop_unopened(&gid.0, claim).unwrap();
+        }
+        if let EvictGate::Waiting { ref mut retry_at, .. } = st.group_mut(&gid.0).unwrap().evict.gate {
+            *retry_at = Some(0);
+        }
+        st.save(&gid.0).unwrap();
+    }
+
+    let mut delivered_ids = Vec::new();
+    let mut saw_removed = false;
+    timeout(Duration::from_secs(15), async {
+        while let Some(ev) = carol_events.recv().await {
+            match ev {
+                crate::Event::Message(msg) if msg.group == gid => delivered_ids.push(msg.id),
+                crate::Event::Removed { group, .. } if group == gid => {
+                    saw_removed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Carol must recover Alice's suffix and then apply self-removal");
+
+    assert!(saw_removed, "Carol must complete self-removal after recovering surviving Alice's suffix");
+    assert!(
+        delivered_ids.contains(&id_alice_501),
+        "Astra R5 High #2: Carol MUST recover and deliver surviving Alice's out-of-window suffix before forget()"
+    );
+
+    alice.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

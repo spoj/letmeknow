@@ -605,12 +605,17 @@ impl Inner {
         let mut targets = Vec::new();
         let mut own_outbox_urls: Vec<String> = Vec::new();
         for &ep in &candidate_epochs {
+            let only_authors = if ep == epoch && !self_removed {
+                removed_bounds.cloned()
+            } else {
+                None
+            };
             let overflow_authors: Vec<crate::held::OverflowTarget> = st
                 .group(gid)?
                 .rec
                 .authors
                 .iter()
-                .filter(|a| !a.ended)
+                .filter(|a| !a.ended && only_authors.as_ref().is_none_or(|b| b.contains_key(&a.key)))
                 .filter_map(|a| {
                     a.overflow_retry_cursor.get(&ep).map(|&c| crate::held::OverflowTarget {
                         key: a.key.clone(),
@@ -634,11 +639,6 @@ impl Inner {
             {
                 let from_cursor_token = overflow_cursor
                     .and_then(|_| self.carrier.store_epoch_gen(&ec.carrier_url).token());
-                let only_authors = if ep == epoch {
-                    removed_bounds.cloned()
-                } else {
-                    None
-                };
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
@@ -781,9 +781,14 @@ impl Inner {
         if let Some(e_evicted) = ending.checked_sub(1) {
             self.drain_evicting_epoch(st, gid, e_evicted, None)?;
         }
-        if has_removals {
+        if has_removals || self_removed {
             self.open_all(st, gid, ending)?;
-            if !removed_bounds.is_empty() {
+            if self_removed {
+                // Astra R5 High #2: When this session itself is removed (`applied.gone == true`), `apply()` discards
+                // ALL unopened rows of ALL epochs. Quiesce every author in `ending` while `evict.exceeds_final_seq`
+                // still enforces every named removed sender's bound.
+                self.drain_evicting_epoch(st, gid, ending, None)?;
+            } else if !removed_bounds.is_empty() {
                 self.drain_evicting_epoch(st, gid, ending, Some(&removed_bounds))?;
             }
             st.purge_held_above_final_seqs(gid, &hard_removed_bounds)?;
@@ -1148,6 +1153,66 @@ fn sync_memberships_and_evict_lost_in(
     }
 
     if applied.gone {
+        // Local session itself was removed: all epochs `<= ending` are permanently evicted for us. Finalize every
+        // author's missing gaps up to their highest opened message in `<= ending` into `author.lost` and advance
+        // `g.rec.evicted_epoch = Some(ending)` so `deliver_ready_unconditional()` delivers every recovered held
+        // message (e.g. an out-of-window suffix after a carrier gap) with accurate `Message.missing` before `forget()`.
+        g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(ending, |prev| prev.max(ending)));
+        for author in &mut g.rec.authors {
+            let mut newly_lost = Ranges::default();
+            let prefix_anchors: Vec<(u64, u64)> = author
+                .epoch_bases
+                .iter()
+                .filter(|&(_, &(_, prior_ep))| prior_ep <= ending)
+                .map(|(_, &(base_seq, prior_ep))| (base_seq, prior_ep))
+                .collect();
+            for (base_seq, prior_ep) in prefix_anchors {
+                if !author.baseline_exact {
+                    if prior_ep >= own && base_seq > 0 {
+                        author.baseline = author.baseline.max(base_seq - 1);
+                        author.baseline_exact = true;
+                    } else {
+                        author.baseline = author.baseline.max(base_seq);
+                        author.baseline_exact = true;
+                    }
+                }
+                if author.baseline_exact && base_seq > author.baseline {
+                    let missing_prefix = Ranges::range(author.baseline + 1, base_seq)
+                        .difference(&author.held)
+                        .difference(&author.lost);
+                    newly_lost = newly_lost.union(&missing_prefix);
+                }
+            }
+            for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= ending) {
+                let max_opened_es = author
+                    .epoch_opened
+                    .get(&ep)
+                    .and_then(|r| r.ranges().last())
+                    .map_or(0, |&(_, last)| last);
+                if max_opened_es == 0 {
+                    continue;
+                }
+                let max_seq_in_ep = base_seq.saturating_add(max_opened_es);
+                let floor = if author.baseline_exact {
+                    base_seq.max(author.baseline)
+                } else {
+                    base_seq
+                };
+                if floor < max_seq_in_ep {
+                    let holes = Ranges::range(floor + 1, max_seq_in_ep)
+                        .difference(&author.held)
+                        .difference(&author.lost);
+                    newly_lost = newly_lost.union(&holes);
+                }
+            }
+            if !newly_lost.is_empty() {
+                author.lost = author.lost.union(&newly_lost);
+            }
+            author.epoch_bases.clear();
+            author.epoch_opened.clear();
+            author.epoch_skipped.clear();
+            author.overflow_retry_cursor.clear();
+        }
         return Ok(Vec::new());
     }
 
