@@ -144,6 +144,7 @@ impl State {
             state.load_epoch_keys(&gid)?;
             state.ensure_epoch_keys(&gid)?;
             state.load_unopened_meta(&gid)?;
+            state.load_epoch_quotas(&gid)?;
         }
         state.load_invite_sks()?;
         state.load_pending_joins()?;

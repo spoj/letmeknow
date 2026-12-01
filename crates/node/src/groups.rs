@@ -11,6 +11,7 @@ use lmk_proto::group::{Carrier, Service, Settings};
 use crate::admission::admitting_prefix;
 use crate::carrier::{
     CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, outbox_meta_prefix, outbox_wire_prefix,
+    quota_prefix,
 };
 use crate::held::unopened_prefix;
 use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key, reload_or_abort, resolve_savepoint};
@@ -314,6 +315,7 @@ impl Inner {
             st.provider.delete_prefix(&outbox_wire_prefix(gid))?;
             st.provider.delete_prefix(&epoch_prefix(gid))?;
             st.provider.delete_prefix(&cursor_prefix(gid))?;
+            st.provider.delete_prefix(&quota_prefix(gid))?;
             st.provider.delete_prefix(&unopened_prefix(gid))?;
             st.provider.delete_prefix(&admitting_prefix(gid))?;
             st.provider.delete_prefix(&invite_sk_prefix(gid))?;

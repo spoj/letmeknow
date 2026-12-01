@@ -427,9 +427,10 @@ impl CarrierManager {
         }
     }
 
-    /// Paginated `/sf/1/pull` from persisted `durable_cursor` until `!has_more`, committing each page + cursor
-    /// atomically inside ONE `Step` transaction. Returns `Ok(true)` iff local receive-bucket backpressure or a
-    /// storage error paused cursor advancement before the end of the page.
+    /// Paginated `/sf/1/pull` from persisted `durable_cursor` (or an explicit `start_cursor` when recovering an
+    /// author's overflow-dropped suffix without regressing `durable_cursor`) until `!has_more`, committing each page
+    /// and cursor atomically inside ONE `Step` transaction. Returns `Ok(true)` iff local receive-bucket backpressure
+    /// or a storage error paused cursor advancement before the end of the page.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn pull_tag_to_head(
         self: &Arc<Self>,
@@ -441,6 +442,21 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
     ) -> Result<bool, CarrierError> {
+        self.pull_tag_from(inner, url, carrier, tag, roles, cursors, per_page_timeout, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn pull_tag_from(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        carrier: &Arc<dyn EnvelopeCarrier>,
+        tag: [u8; 32],
+        roles: &[TagRole],
+        cursors: &mut WatchCursors,
+        per_page_timeout: Option<Duration>,
+        mut explicit_cursor: Option<u64>,
+    ) -> Result<bool, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
         loop {
             if self.is_shutdown() {
@@ -450,9 +466,12 @@ impl CarrierManager {
                 tokio::task::yield_now().await;
                 continue;
             };
-            let cur_seq = {
-                let st = inner.read_state();
-                cursors.cursor(&st, url, tag, roles)
+            let cur_seq = match explicit_cursor {
+                Some(c) => c,
+                None => {
+                    let st = inner.read_state();
+                    cursors.cursor(&st, url, tag, roles)
+                }
             };
             let cursor = Cursor::from_u64(cur_seq);
             let page: PullPage = match per_page_timeout {
@@ -464,14 +483,21 @@ impl CarrierManager {
             };
             if !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
+                if explicit_cursor.is_some() {
+                    explicit_cursor = Some(0);
+                }
                 continue;
             }
             let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone());
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
+                if explicit_cursor.is_some() {
+                    explicit_cursor = Some(0);
+                }
                 continue;
             }
-            if completion.recovered
+            if explicit_cursor.is_none()
+                && completion.recovered
                 && roles.iter().all(|r| matches!(r, TagRole::GroupEpoch { .. }))
                 && cursors.take_empty_page_skip(&tag)
             {
@@ -482,6 +508,9 @@ impl CarrierManager {
             match self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, &epoch_gen, token) {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
+                    if explicit_cursor.is_some() {
+                        explicit_cursor = Some(0);
+                    }
                     continue;
                 }
                 IngestOutcome::Backpressure => {
@@ -491,6 +520,9 @@ impl CarrierManager {
             }
             if !page.has_more || next_seq <= cur_seq {
                 return Ok(false);
+            }
+            if explicit_cursor.is_some() {
+                explicit_cursor = Some(next_seq);
             }
         }
     }
@@ -609,7 +641,7 @@ impl CarrierManager {
             }
             match decoded.payload {
                 DecodedGroupPayload::HeldInline(ciphertext) => {
-                    match inner.take_from_carrier(st, &decoded.gid, ciphertext) {
+                    match inner.take_from_carrier(st, &decoded.gid, ciphertext, Some(decoded.item_cursor)) {
                         Ok(true) => {
                             // Backpressure: cap durable_cursor strictly before this item so it retries.
                             backpressure_cursors

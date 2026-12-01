@@ -938,8 +938,8 @@ async fn f49_epoch_quotas_pruned_and_quiet_steps_do_not_wake_poll() {
         let cur = st.group(&gid.0).unwrap().mls.epoch();
         assert!(cur >= 2);
         let g = st.group_mut(&gid.0).unwrap();
-        g.epoch_quotas.insert((Bytes(vec![1; 32]), 0, 0), AuthorEpochQuota { msgs: 5, bytes: 100 });
-        g.epoch_quotas.insert((Bytes(vec![1; 32]), 0, cur), AuthorEpochQuota { msgs: 2, bytes: 50 });
+        g.epoch_quotas.insert((Bytes(vec![1; 32]), 0, 0), AuthorEpochQuota { msgs: 5, bytes: 100, chat_msgs: 5, chat_bytes: 100 });
+        g.epoch_quotas.insert((Bytes(vec![1; 32]), 0, cur), AuthorEpochQuota { msgs: 2, bytes: 50, chat_msgs: 2, chat_bytes: 50 });
         g.epochs.remove(&cur);
         st.ensure_epoch_keys(&gid.0).unwrap();
         let g = st.group(&gid.0).unwrap();

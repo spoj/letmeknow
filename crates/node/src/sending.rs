@@ -24,7 +24,8 @@ use crate::carrier::{
     outbox_wire_prefix, sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
 };
 use crate::held::{
-    MAX_AUTHOR_EPOCH_BYTES, MAX_AUTHOR_EPOCH_MSGS, Record, control_in_parts, deliver_in_parts, show_in, store_in,
+    CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
+    MAX_AUTHOR_EPOCH_MSGS, Record, control_in_parts, deliver_in_parts, show_in, store_in,
 };
 use crate::{Event, Inner, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
@@ -39,8 +40,6 @@ const CONTROL_OUTBOX_HEADROOM_BYTES: usize = 1 << 20;
 /// Sender self-rotation thresholds (triggers `Work::Duties` leaf key update before approaching `2,000` / `64 MiB`).
 pub(crate) const SELF_ROTATE_EPOCH_SEQS: u64 = 1_500;
 pub(crate) const SELF_ROTATE_EPOCH_BYTES: u64 = 48 << 20;
-/// Slots reserved at the top of `MAX_AUTHOR_EPOCH_MSGS` (`2,000`) exclusively for controls (`Control::Leave`, `Control::Lost`).
-const CONTROL_EPOCH_HEADROOM_SEQS: u64 = 32;
 
 /// Persisted TTL for durable group-independent `node/terminal_outbox/*` entries (`15 min`).
 pub(crate) const TERMINAL_OUTBOX_TTL_MS: u64 = 15 * 60 * 1000;
@@ -367,14 +366,20 @@ impl Inner {
             return Err(SendError::Size(format!("the message is {size} bytes, over the 16 MiB members take")).into());
         }
 
-        // Enforce sender per-epoch quota headroom BEFORE sealing: reserve +32 slots for controls (`Leave`, `Lost`).
+        // Enforce sender per-epoch caps matching the receiver's chat cap + explicit control headroom (`+32` slots,
+        // `+256 KiB` bytes) so `Control::Leave` and `Control::Lost` still succeed when chat caps are reached.
         let est_epoch_bytes = prev_epoch_bytes.saturating_add(size as u64);
         let max_seqs = if control {
-            u64::from(MAX_AUTHOR_EPOCH_MSGS)
+            u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS)
         } else {
-            u64::from(MAX_AUTHOR_EPOCH_MSGS).saturating_sub(CONTROL_EPOCH_HEADROOM_SEQS)
+            u64::from(MAX_AUTHOR_EPOCH_MSGS)
         };
-        if epoch_seq > max_seqs || (!control && est_epoch_bytes > MAX_AUTHOR_EPOCH_BYTES as u64) {
+        let max_bytes = if control {
+            (MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES) as u64
+        } else {
+            MAX_AUTHOR_EPOCH_BYTES as u64
+        };
+        if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
             self.work.send(Work::Duties(gid.to_vec())).ok();
             return Err(SendError::Rate.into());
         }
@@ -462,7 +467,7 @@ impl Inner {
                     id: id.clone(),
                     header,
                     opened: now,
-                    released: false,
+                    released_deps: Vec::new(),
                     send_failed: false,
                     delivered: None,
                 };

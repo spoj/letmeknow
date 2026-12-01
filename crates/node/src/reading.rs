@@ -108,6 +108,10 @@ impl Evict {
         self.drained.retain(|_, u| u != url);
     }
 
+    pub(crate) fn unmark_drained(&mut self, epoch: u64) {
+        self.drained.remove(&epoch);
+    }
+
     pub(crate) fn clear_retry_backoff(&mut self) {
         if let EvictGate::Waiting { retry_at, retry_step, .. } = &mut self.gate {
             *retry_at = None;
@@ -280,6 +284,7 @@ impl Evict {
     /// - Clears `catchup_since[url]` for URLs that succeeded; marks `had_failure = true` for URLs that failed.
     /// - Records drained epochs ONLY when `position` matches the active gate (discarding late completions).
     /// - Clears retry backoff only when all outcomes succeeded.
+    ///
     /// Returns `true` iff at least one epoch for `position` became drained.
     pub(crate) fn merge_outcomes(&mut self, position: u64, outcomes: Vec<EvictOutcome>, now_ms: u64) -> bool {
         let all_ok = !outcomes.is_empty() && outcomes.iter().all(|o| o.ok);
@@ -479,6 +484,23 @@ impl Inner {
             if ep < epoch && stale_prior {
                 continue;
             }
+            let overflow_cursor = st
+                .group(gid)?
+                .rec
+                .authors
+                .iter()
+                .filter(|a| !a.ended)
+                .filter_map(|a| a.overflow_retry_cursor.filter(|&(oep, _)| oep == ep).map(|(_, c)| c))
+                .min();
+            if overflow_cursor.is_some() {
+                // Ensure `ep` is re-pulled from the overflow cursor even if an earlier pass marked it drained.
+                st.group_mut(gid)?.evict.unmark_drained(ep);
+                for a in &mut st.group_mut(gid)?.rec.authors {
+                    if a.overflow_retry_cursor.is_some_and(|(oep, _)| oep == ep) {
+                        a.overflow_retry_cursor = None;
+                    }
+                }
+            }
             if !st.group(gid)?.evict.is_drained(position, ep)
                 && let Some(ec) = st.group(gid)?.epochs.get(&ep)
             {
@@ -487,6 +509,7 @@ impl Inner {
                     tag: ec.keys.tag,
                     outer_aead_key: ec.keys.outer_aead_key,
                     carrier_url: ec.carrier_url.clone(),
+                    from_cursor: overflow_cursor,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -886,7 +909,7 @@ fn sync_memberships_and_evict_lost_in(
     {
         author.ended = true;
         author.ended_at = now;
-        author.ended_epoch = Some(ending);
+        author.overflow_retry_cursor = None;
     }
     g.rec.leaves.retain(|(key, joined, _, _)| {
         active_memberships.iter().any(|m| m.key == *key && m.joined == *joined)
@@ -977,6 +1000,9 @@ fn sync_memberships_and_evict_lost_in(
         author.epoch_bases.retain(|&ep, _| ep > e_evicted);
         author.epoch_opened.retain(|&ep, _| ep > e_evicted);
         author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
+        if author.overflow_retry_cursor.is_some_and(|(ep, _)| ep <= e_evicted) {
+            author.overflow_retry_cursor = None;
+        }
 
         if !newly_lost.is_empty() {
             author.lost = author.lost.union(&newly_lost);

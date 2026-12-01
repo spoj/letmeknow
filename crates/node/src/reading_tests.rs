@@ -566,7 +566,7 @@ async fn v028_deterministic_lost_on_epoch_eviction_and_message_missing_union() {
                 payload: serde_json::json!({ "type": "message", "content": "after-evict" }),
             },
             opened: st.tick(),
-            released: false,
+            released_deps: Vec::new(),
             send_failed: false,
             delivered: None,
         };

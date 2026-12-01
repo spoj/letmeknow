@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 
 use super::keys::{
     cursor_epoch_prefix, epoch_key, epoch_prefix, outbox_meta_prefix, parse_invite_sk_key,
+    quota_epoch_prefix,
 };
 use super::uplink::{CarrierOp, Upload, UploadCompletion};
 use super::OUTBOX_RETRY_BACKOFF_MS;
@@ -251,6 +252,7 @@ pub(crate) fn ensure_epoch_keys_in(
         groups.get_mut(gid).context("this session is not in that group")?.epochs.remove(old_ep);
         provider.delete(&epoch_key(gid, *old_ep))?;
         provider.delete_prefix(&cursor_epoch_prefix(gid, *old_ep))?;
+        provider.delete_prefix(&quota_epoch_prefix(gid, *old_ep))?;
     }
     let scrubbed = !old_epochs.is_empty();
     let g = groups.get_mut(gid).context("this session is not in that group")?;

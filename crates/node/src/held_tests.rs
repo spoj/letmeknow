@@ -599,12 +599,18 @@ async fn f37_control_validates_leave_signatures_and_caps_invites() {
     apply_ctrl(&mut st, &make_header(2, short));
     assert!(st.group(&gid.0).unwrap().left(&alice_key.0).is_none(), "short leave sig must be rejected");
 
-    // 2. Valid Control::Leave is accepted and deduplicated per (author, joined).
+    // 2. Valid Control::Leave is accepted, deduplicated per (author, joined), and preserves minimum seq (Neon M3).
     let good = serde_json::to_value(Control::Leave { sig: valid_sig.clone() }).unwrap();
     apply_ctrl(&mut st, &make_header(3, good.clone()));
-    apply_ctrl(&mut st, &make_header(4, good));
+    apply_ctrl(&mut st, &make_header(4, good.clone()));
+    {
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.left(&alice_key.0), Some((3, &valid_sig)));
+        assert_eq!(g.rec.leaves.iter().filter(|(k, j, _, _)| *k == alice_key && *j == 1).count(), 1);
+    }
+    apply_ctrl(&mut st, &make_header(2, good));
     let g = st.group(&gid.0).unwrap();
-    assert_eq!(g.left(&alice_key.0), Some((4, &valid_sig)));
+    assert_eq!(g.left(&alice_key.0), Some((2, &valid_sig)));
     assert_eq!(g.rec.leaves.iter().filter(|(k, j, _, _)| *k == alice_key && *j == 1).count(), 1);
 
     // 3. Control::Invite with `expires = u64::MAX` or invalid hash length is rejected.
@@ -767,16 +773,17 @@ async fn v028_joiner_after_500_prior_messages_and_out_of_order_tag_pull() {
         let author = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
         assert!(!author.baseline_exact, "prior_epoch >= own must NOT set baseline_exact");
         assert_eq!(author.baseline, 0, "admission baseline must stay 0 while !baseline_exact");
-        assert_eq!(author.gating_floor(), 501, "gating floor uses min_seen_base = 501");
-        assert!(st.message(&gid.0, &id502.0).unwrap().is_some(), "502 must deliver immediately");
+        assert_eq!(author.gating_floor(own_ep), 500, "gating floor uses base_seq - 1 = 500 so 502 waits for post-join 501");
+        assert!(st.message(&gid.0, &id502.0).unwrap().is_none(), "502 must wait for provably post-join 501 in tag_{{e-1}}");
 
-        // Now Carol pulls `tag_{e-1}` (seq 501) -> MUST BE ADMITTED (not dropped!) and delivered `late: true`!
+        // Now Carol pulls `tag_{e-1}` (seq 501) -> MUST BE ADMITTED and deliver 501 then 502 in causal order!
         carol.inner.take(&mut st, &gid.0, vec![ct501]).unwrap();
         let author = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
         assert!(author.baseline_exact, "501 proves exact baseline 500");
         assert_eq!(author.baseline, 500);
         let m501 = st.message(&gid.0, &id501.0).unwrap().expect("live e-1 message 501 must NOT be silently dropped");
-        assert!(m501.late, "501 delivered after 502 must be marked late: true");
+        let m502 = st.message(&gid.0, &id502.0).unwrap().expect("502 must deliver once 501 arrives");
+        assert!(!m501.late && !m502.late, "501 and 502 delivered in exact causal order");
         drop(st);
 
         for node in [bob, alice, carol] {
@@ -862,17 +869,6 @@ async fn v028_forged_dep_1e9_cannot_mute_or_oom_and_author_jump_is_compact() {
     );
     // 2. Alice sends a legitimate seq = 1 afterwards.
     let (a1, alice_ct) = seal(&alice, &gid, 1, None, "honest-alice-seq-1");
-    // 3. Alice later jumps to seq = 1_000_000_000 (epoch_seq = 1, prior_epoch = epoch - 1) -> compact Ranges check.
-    let (_a_big, _alice_big_ct) = seal_with(
-        &alice,
-        &gid,
-        1,
-        1_000_000_000,
-        1,
-        epoch - 1,
-        Some((Bytes(vec![0x77; 32]), epoch - 1)),
-        "jump-1e9",
-    );
 
     {
         let mut st = carol.inner.lock();
@@ -917,12 +913,53 @@ async fn v028_forged_dep_1e9_cannot_mute_or_oom_and_author_jump_is_compact() {
         let State { provider, groups, events, .. } = &mut *st;
         let g = groups.get_mut(&gid.0).unwrap();
         control_in_parts(provider, &me, g, events, &gid.0, &h_lost).unwrap();
-        // Verify compact `Ranges` stayed 1 range (zero 10^9 allocation).
-        let huge_r = Ranges::range(2, 1_000_000_000);
-        assert_eq!(huge_r.ranges().len(), 1);
     }
 
     for node in [bob, alice, carol] {
+        node.shutdown().await.unwrap();
+    }
+
+    // 3. Author jumps to `seq = 1_000_000_000` across an epoch boundary -> eviction records ONE compact range O(1).
+    let net = TestNet::new();
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    let e0 = bob.epoch(&gid.0).unwrap();
+    let (a1_id, a1_ct) = seal(&alice, &gid, 1, None, "seq-1-in-e0");
+    let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    let (_a_big_id, alice_big_ct) = seal_with(
+        &alice,
+        &gid,
+        1,
+        1_000_000_000,
+        1,
+        e0,
+        Some((Bytes(vec![0x77; 32]), e0)),
+        "jump-1e9",
+    );
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![a1_ct, alice_big_ct]).unwrap();
+        assert!(st.message(&gid.0, &a1_id.0).unwrap().is_some());
+    }
+    // Advance one more epoch so `e0` is evicted through the real `reading.rs::apply()` path.
+    let dev2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[72; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    {
+        let st = bob.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        let author = g.author(&alice.key().0, 1).unwrap();
+        assert_eq!(author.lost, Ranges::range(2, 999_999_999));
+        assert_eq!(author.lost.ranges().len(), 1, "10^9 gap must stay a single compact O(1) range");
+    }
+    for node in [bob, alice] {
         node.shutdown().await.unwrap();
     }
 }

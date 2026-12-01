@@ -18,24 +18,28 @@ use lmk_proto::ranges::Ranges;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::carrier::{CarrierOp, parse_quota_key, quota_key, quota_prefix};
 use crate::{Event, G, Inner, Lost, LostOf, Member, Message, Rule, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
 /// How far past a membership's lowest wanted `epoch_seq` ciphertexts are opened as they come: openmls opens none more
 /// than 1,000 behind the newest it opened of a sender.
 pub(crate) const WINDOW: u64 = 500;
 /// Per-author isolated caps for SQLite-persisted unopened ciphertexts (anti-cursor-stall).
-/// Sized to `2 * MAX_MESSAGE` (`32 MiB`) so large attachments arriving past the receive bucket still buffer cleanly.
-pub(crate) const MAX_UNOPENED_PER_AUTHOR_ITEMS: usize = 500;
+/// Item count matches `MAX_AUTHOR_EPOCH_MSGS` (`2_000`) while bytes stay bounded to `2 * MAX_MESSAGE` (`32 MiB`).
+pub(crate) const MAX_UNOPENED_PER_AUTHOR_ITEMS: usize = MAX_AUTHOR_EPOCH_MSGS as usize;
 pub(crate) const MAX_UNOPENED_PER_AUTHOR_BYTES: usize = 2 * MAX_MESSAGE;
 /// Maximum accepted future lifetime for a `Control::Invite` rule (`30 days`).
 pub(crate) const MAX_INVITE_VALID: u64 = 30 * 24 * 3600 * 1000;
 /// Maximum retained `Control::Invite` rules per `(author, joined)` to bound `Rec` JSON size.
 const MAX_INVITES_PER_AUTHOR: usize = 64;
-/// Per-`(author, joined, epoch)` hard caps (insider flood isolation, charged ONLY when durably accepted: opened or
-/// newly persisted in `SavedUnopened`, NEVER before `Backpressure` or on invalid sigs).
+/// Per-`(author, joined, epoch)` chat caps (insider flood isolation, charged ONLY when durably accepted: opened or
+/// newly persisted in `SavedUnopened`, never before `Backpressure` or on invalid sigs).
 pub(crate) const MAX_AUTHOR_EPOCH_MSGS: u32 = 2_000;
 pub(crate) const MAX_AUTHOR_EPOCH_BYTES: usize = 64 << 20;
-/// Maximum own-message ID lookups performed when processing a peer's `Control::Lost` (anti-OOM).
+/// Explicit control headroom above chat caps so `Control::Leave` and `Control::Lost` are never dropped by chat limits.
+pub(crate) const CONTROL_EPOCH_HEADROOM_SEQS: u32 = 32;
+pub(crate) const CONTROL_EPOCH_HEADROOM_BYTES: usize = 256 << 10;
+/// Maximum own-message ID lookups performed across an entire incoming `Control::Lost` message.
 const MAX_LOST_ID_LOOKUPS: usize = 2_000;
 /// Maximum entries / ranges accepted in an incoming `Control::Lost` payload.
 const MAX_CONTROL_LOST_AUTHORS: usize = 256;
@@ -46,11 +50,15 @@ const SEEN: usize = 8192;
 pub(crate) const HOLD_OFF: u64 = 2_000;
 pub(crate) const GIVE_UP: u64 = 30_000;
 
-/// Per-`(author, joined, epoch)` post-accept flood accounting.
-#[derive(Clone, Debug, Default)]
+/// Persisted per-`(author, joined, epoch)` post-accept flood accounting (`node/carrier/quota/<gid>/<ep>/<author>/<j>`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct AuthorEpochQuota {
     pub msgs: u32,
     pub bytes: usize,
+    #[serde(default)]
+    pub chat_msgs: u32,
+    #[serde(default)]
+    pub chat_bytes: usize,
 }
 
 /// SQLite-persisted unopened ciphertext awaiting window/bucket room.
@@ -86,10 +94,11 @@ pub(crate) struct Author {
     pub ended: bool,
     /// When it ended here, in milliseconds.
     pub ended_at: u64,
-    /// The epoch in which this membership ended (removed).
+    /// Earliest `(epoch, cursor)` where an authenticated out-of-window message of this author was dropped due to the
+    /// per-author `SavedUnopened` cap; triggers a targeted pull once the author's buffer frees space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended_epoch: Option<u64>,
-    /// Highest seq known from author-authenticated evidence ONLY (NEVER mutated by third-party `dep`s).
+    pub overflow_retry_cursor: Option<(u64, u64)>,
+    /// Highest seq known from author-authenticated evidence ONLY (never mutated by third-party `dep`s).
     pub known: u64,
     /// Per-epoch `(base_seq, prior_epoch)` established by opened messages of this author in `epoch`,
     /// where `base_seq = seq - epoch_seq`.
@@ -124,26 +133,30 @@ impl Author {
         }
     }
 
-    /// Lowest `base_seq` observed across retained `epoch_bases`, if any.
-    pub(crate) fn min_seen_base(&self) -> Option<u64> {
-        self.epoch_bases.values().map(|&(base, _)| base).min()
-    }
-
     /// Effective floor used for `deliver_ready` / `give_up` gating:
     /// - When `baseline_exact`: `self.baseline`.
-    /// - While `!baseline_exact`: `self.baseline.max(min_seen_base)` so joiners never demand `1..min_seen_base - 1`
-    ///   while still admitting late arrivals below `min_seen_base` and delivering them as `late: true`.
-    pub(crate) fn gating_floor(&self) -> u64 {
+    /// - While `!baseline_exact`: inspects the entry `(base_seq, prior_ep)` with the lowest `base_seq`; if
+    ///   `prior_ep >= own && base_seq > 0`, returns `self.baseline.max(base_seq - 1)` so the provably post-join
+    ///   sentinel `base_seq` waits for `tag_{prior_ep}` / `HOLD_OFF`, otherwise `self.baseline.max(base_seq)`.
+    pub(crate) fn gating_floor(&self, own: u64) -> u64 {
         if self.baseline_exact {
-            self.baseline
-        } else {
-            self.baseline.max(self.min_seen_base().unwrap_or(0))
+            return self.baseline;
+        }
+        let min_entry = self
+            .epoch_bases
+            .values()
+            .copied()
+            .min_by_key(|&(base, prior)| (base, prior));
+        match min_entry {
+            Some((base, prior)) if prior >= own && base > 0 => self.baseline.max(base - 1),
+            Some((base, _)) => self.baseline.max(base),
+            None => self.baseline,
         }
     }
 
     /// Its seqs that hold up no dependent.
-    pub(crate) fn resolved(&self) -> Ranges {
-        let floor = self.gating_floor();
+    pub(crate) fn resolved(&self, own: u64) -> Ranges {
+        let floor = self.gating_floor(own);
         let mut resolved = self.delivered.union(&self.given_up).union(&self.lost);
         if floor > 0 {
             resolved = resolved.union(&Ranges::range(1, floor));
@@ -158,11 +171,11 @@ impl Author {
     }
 
     /// Whether every seq up to `seq` is resolved for delivery gating.
-    pub(crate) fn through(&self, seq: u64) -> bool {
+    pub(crate) fn through(&self, seq: u64, own: u64) -> bool {
         if seq == 0 {
             return true;
         }
-        Ranges::range(1, seq).difference(&self.resolved()).is_empty()
+        Ranges::range(1, seq).difference(&self.resolved(own)).is_empty()
     }
 
     /// Lowest `epoch_seq >= 1` in `epoch` that is neither opened (`epoch_opened[ep]`) nor skipped (`epoch_skipped[ep]`).
@@ -227,9 +240,9 @@ pub(crate) struct Record {
     pub header: Header,
     /// When it was opened here, or sent.
     pub opened: u64,
-    /// Released from waiting on an unconfirmed/forged or evicted-epoch third-party dep.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub released: bool,
+    /// Per-dependency `(key, joined)` timeout releases so releasing one dep never releases another live-epoch dep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_deps: Vec<(Bytes, u64)>,
     /// True if this session's own outbound upload failed permanently or aged past its epoch window unconfirmed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub send_failed: bool,
@@ -272,8 +285,18 @@ pub(crate) fn record_key(gid: &[u8], id: &[u8]) -> Vec<u8> {
     [b"node/message/".as_slice(), gid, b"/", id].concat()
 }
 
+pub(crate) fn seq_author_prefix(gid: &[u8], key: &[u8], joined: u64) -> Vec<u8> {
+    [b"node/seq/".as_slice(), gid, b"/", key, b"/", &joined.to_be_bytes()].concat()
+}
+
 pub(crate) fn seq_key(gid: &[u8], key: &[u8], joined: u64, seq: u64) -> Vec<u8> {
-    [b"node/seq/".as_slice(), gid, b"/", key, b"/", &joined.to_be_bytes(), &seq.to_be_bytes()].concat()
+    [seq_author_prefix(gid, key, joined).as_slice(), &seq.to_be_bytes()].concat()
+}
+
+fn parse_seq_tail(prefix: &[u8], key: &[u8]) -> Option<u64> {
+    let rest = key.strip_prefix(prefix)?;
+    let bytes: [u8; 8] = rest.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
 }
 
 pub(crate) fn delivered_key(gid: &[u8], index: u64) -> Vec<u8> {
@@ -458,6 +481,21 @@ impl State {
         self.provider.delete(&record_key(gid, &record.id.0))
     }
 
+    /// Loads SQLite-persisted per-`(author, joined, epoch)` quota counts for `gid` into `g.epoch_quotas`.
+    pub(crate) fn load_epoch_quotas(&mut self, gid: &[u8]) -> Result<()> {
+        let prefix = quota_prefix(gid);
+        let rows = self.provider.list_prefix(&prefix)?;
+        let g = self.group_mut(gid)?;
+        g.epoch_quotas.clear();
+        for (key, value) in rows {
+            let Some((author, joined, epoch)) = parse_quota_key(gid, &key) else { continue };
+            if let Ok(q) = serde_json::from_slice::<AuthorEpochQuota>(&value) {
+                g.epoch_quotas.insert((Bytes(author), joined, epoch), q);
+            }
+        }
+        Ok(())
+    }
+
     /// Loads SQLite-persisted unopened queue metadata for `gid` into `g.unopened_meta`.
     pub(crate) fn load_unopened_meta(&mut self, gid: &[u8]) -> Result<()> {
         let prefix = unopened_prefix(gid);
@@ -473,7 +511,8 @@ impl State {
         Ok(())
     }
 
-    /// Buffers an unopened ciphertext in SQLite subject to per-author isolated caps (`500` items / `32 MiB`).
+    /// Buffers an unopened ciphertext in SQLite subject to per-author isolated caps (`2_000` items / `32 MiB`) and
+    /// atomically persists the incremented `AuthorEpochQuota` in the same savepoint.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn put_unopened(
         &mut self,
@@ -504,9 +543,23 @@ impl State {
         {
             return Ok(PutUnopened::CapFull);
         }
+        let quota_k = (author.clone(), joined, epoch);
+        let mut next_quota = g.epoch_quotas.get(&quota_k).cloned().unwrap_or_default();
+        next_quota.msgs = next_quota.msgs.saturating_add(1);
+        next_quota.bytes = next_quota.bytes.saturating_add(len);
+
         let key = unopened_key(gid, &author.0, joined, seq);
-        put(&self.provider, &key, &SavedUnopened { epoch, epoch_seq, ciphertext: Bytes(ciphertext) })?;
-        self.group_mut(gid)?.unopened_meta.insert(claim, (epoch, epoch_seq, len));
+        let qk = quota_key(gid, epoch, &author.0, joined);
+        let sp = self.provider.begin_savepoint()?;
+        let write_res = (|| -> Result<()> {
+            put(&self.provider, &key, &SavedUnopened { epoch, epoch_seq, ciphertext: Bytes(ciphertext) })?;
+            put(&self.provider, &qk, &next_quota)
+        })();
+        resolve_savepoint(sp, "buffering unopened ciphertext", write_res)?;
+
+        let g = self.group_mut(gid)?;
+        g.unopened_meta.insert(claim, (epoch, epoch_seq, len));
+        g.epoch_quotas.insert(quota_k, next_quota);
         Ok(PutUnopened::Stored)
     }
 
@@ -606,7 +659,7 @@ impl Inner {
     #[cfg(test)]
     pub(crate) fn take(&self, st: &mut State, gid: &[u8], ciphertexts: Vec<Vec<u8>>) -> Result<()> {
         for ciphertext in ciphertexts {
-            let _ = self.take_one_checked(st, gid, ciphertext)?;
+            let _ = self.take_one_checked(st, gid, ciphertext, None)?;
         }
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
@@ -616,8 +669,14 @@ impl Inner {
     /// Takes a single held ciphertext pulled from a carrier page; returns `Ok(true)` iff local receive-bucket
     /// backpressure prevented buffering a valid in-window message (so `durable_cursor` must not advance past it),
     /// or `Err(err)` ONLY on a storage failure.
-    pub(crate) fn take_from_carrier(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<bool> {
-        let (status, _opened) = self.take_one_checked(st, gid, ciphertext)?;
+    pub(crate) fn take_from_carrier(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        ciphertext: Vec<u8>,
+        item_cursor: Option<u64>,
+    ) -> Result<bool> {
+        let (status, _opened) = self.take_one_checked(st, gid, ciphertext, item_cursor)?;
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
         Ok(status == TakeResult::Backpressure)
@@ -625,14 +684,20 @@ impl Inner {
 
     #[cfg(test)]
     fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
-        let (status, opened) = self.take_one_checked(st, gid, ciphertext)?;
+        let (status, opened) = self.take_one_checked(st, gid, ciphertext, None)?;
         Ok(if status == TakeResult::Done { opened } else { None })
     }
 
     /// Takes one publish-once ciphertext with O(1) pre-crypto filtering, joiner-safe admission, `final_seqs`
-    /// enforcement, per-`(author, joined, epoch)` quotas charged ONLY when durably accepted (opened or newly stored in
-    /// `SavedUnopened`, NEVER before `Backpressure`), and per-epoch `epoch_seq` windowing.
-    fn take_one_checked(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<(TakeResult, OpenedHeld)> {
+    /// enforcement, persisted per-`(author, joined, epoch)` quotas (with explicit control headroom above chat caps,
+    /// charged ONLY when durably accepted), per-epoch `epoch_seq` windowing, and overflow recovery tracking.
+    fn take_one_checked(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        ciphertext: Vec<u8>,
+        item_cursor: Option<u64>,
+    ) -> Result<(TakeResult, OpenedHeld)> {
         let now = st.tick();
         if ciphertext.len() > MAX_MESSAGE {
             return Ok((TakeResult::Done, None));
@@ -641,10 +706,12 @@ impl Inner {
         if st.group(gid)?.seen.contains(&hash) {
             return Ok((TakeResult::Done, None));
         }
-        // O(1) pre-crypto framing & AAD `Claim` inspection BEFORE Ed25519 signature verification.
+        // O(1) pre-crypto framing & AAD `Claim` inspection before Ed25519 signature verification.
         let Ok(unverified) = core::claim_unverified(&ciphertext) else {
             return Ok((TakeResult::Done, None));
         };
+        let total_max_msgs = MAX_AUTHOR_EPOCH_MSGS.saturating_add(CONTROL_EPOCH_HEADROOM_SEQS);
+        let total_max_bytes = MAX_AUTHOR_EPOCH_BYTES.saturating_add(CONTROL_EPOCH_HEADROOM_BYTES);
         {
             let g = st.group(gid)?;
             let current = g.mls.epoch();
@@ -660,7 +727,7 @@ impl Inner {
             if author.ended {
                 return Ok((TakeResult::Done, None));
             }
-            // Joiner admission rule: ONLY reject `seq <= author.baseline` when `baseline_exact == true`!
+            // Joiner admission rule: only reject `seq <= author.baseline` when `baseline_exact == true`.
             if author.baseline_exact && unverified.seq <= author.baseline {
                 return Ok((TakeResult::Done, None));
             }
@@ -674,7 +741,7 @@ impl Inner {
             }
             let quota = g.epoch_quotas.get(&(unverified.key.clone(), unverified.joined, unverified.epoch));
             let flood_capped = quota.is_some_and(|q| {
-                q.msgs >= MAX_AUTHOR_EPOCH_MSGS || q.bytes.saturating_add(ciphertext.len()) > MAX_AUTHOR_EPOCH_BYTES
+                q.msgs >= total_max_msgs || q.bytes.saturating_add(ciphertext.len()) > total_max_bytes
             });
             if flood_capped {
                 return Ok((TakeResult::Done, None));
@@ -702,23 +769,54 @@ impl Inner {
             in_window && (waiting || g.buckets.entry(membership).or_default().take(ct_len, 2.0, now))
         };
         if !taken {
-            match st.put_unopened(gid, claim.key.clone(), claim.joined, claim.seq, claim.epoch, claim.epoch_seq, ciphertext)? {
-                PutUnopened::Stored => {
-                    let g = st.group_mut(gid)?;
-                    let q = g.epoch_quotas.entry((claim.key, claim.joined, claim.epoch)).or_default();
-                    q.msgs = q.msgs.saturating_add(1);
-                    q.bytes = q.bytes.saturating_add(ct_len);
-                    remember(&mut g.seen, hash);
-                    return Ok((TakeResult::Done, None));
-                }
-                PutUnopened::AlreadyBuffered => {
+            let mut put_res = st.put_unopened(
+                gid,
+                claim.key.clone(),
+                claim.joined,
+                claim.seq,
+                claim.epoch,
+                claim.epoch_seq,
+                ciphertext.clone(),
+            )?;
+            if put_res == PutUnopened::CapFull {
+                // Drain any newly openable buffered items before declaring the per-author buffer full.
+                self.open_unopened(st, gid)?;
+                put_res = st.put_unopened(
+                    gid,
+                    claim.key.clone(),
+                    claim.joined,
+                    claim.seq,
+                    claim.epoch,
+                    claim.epoch_seq,
+                    ciphertext,
+                )?;
+            }
+            match put_res {
+                PutUnopened::Stored | PutUnopened::AlreadyBuffered => {
                     remember(&mut st.group_mut(gid)?.seen, hash);
                     return Ok((TakeResult::Done, None));
                 }
                 PutUnopened::CapFull => {
-                    // NEVER charge `epoch_quotas` on backpressure/rejection!
                     if in_window {
                         return Ok((TakeResult::Backpressure, None));
+                    }
+                    // Out-of-window item hit the per-author cap: record `overflow_retry_cursor` so a targeted pull
+                    // recovers the dropped suffix once this author's buffer drains without stalling other authors.
+                    if let Some(cursor) = item_cursor {
+                        let from_cursor = cursor.saturating_sub(1);
+                        let g = st.group_mut(gid)?;
+                        let has_ep = |ep: u64| g.epochs.contains_key(&ep);
+                        if let Some(author) = g.rec.authors.iter_mut().find(|a| a.key == claim.key && a.joined == claim.joined) {
+                            let next = match author.overflow_retry_cursor {
+                                Some((ep, c)) if ep == claim.epoch => Some((ep, c.min(from_cursor))),
+                                Some((ep, c)) if ep < claim.epoch && has_ep(ep) => Some((ep, c)),
+                                _ => Some((claim.epoch, from_cursor)),
+                            };
+                            if author.overflow_retry_cursor != next {
+                                author.overflow_retry_cursor = next;
+                                st.save(gid)?;
+                            }
+                        }
                     }
                     return Ok((TakeResult::Done, None));
                 }
@@ -726,14 +824,69 @@ impl Inner {
         }
 
         let opened = self.open_one_internal(st, gid, ciphertext, None)?;
-        let g = st.group_mut(gid)?;
-        if opened.is_some() {
-            let q = g.epoch_quotas.entry((claim.key, claim.joined, claim.epoch)).or_default();
-            q.msgs = q.msgs.saturating_add(1);
-            q.bytes = q.bytes.saturating_add(ct_len);
-        }
-        remember(&mut g.seen, hash);
+        remember(&mut st.group_mut(gid)?.seen, hash);
         Ok((TakeResult::Done, opened))
+    }
+
+    /// Emits `CarrierOp::TargetedPull` for any retained epoch where an active author recorded an
+    /// `overflow_retry_cursor` and its `SavedUnopened` buffer has since freed room.
+    pub(crate) fn maybe_trigger_overflow_recovery(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        let mut by_epoch: BTreeMap<u64, (u64, Vec<(Bytes, u64)>)> = BTreeMap::new();
+        {
+            let g = st.group(gid)?;
+            if !g.mls.active() {
+                return Ok(());
+            }
+            for author in &g.rec.authors {
+                if author.ended {
+                    continue;
+                }
+                let Some((ep, from_cursor)) = author.overflow_retry_cursor else { continue };
+                if !g.epochs.contains_key(&ep) {
+                    continue;
+                }
+                let mut items = 0usize;
+                let mut bytes = 0usize;
+                for ((k, j, _), (_, _, sz)) in &g.unopened_meta {
+                    if *k == author.key && *j == author.joined {
+                        items += 1;
+                        bytes = bytes.saturating_add(*sz);
+                    }
+                }
+                if items <= MAX_UNOPENED_PER_AUTHOR_ITEMS / 2 && bytes <= MAX_UNOPENED_PER_AUTHOR_BYTES / 2 {
+                    let entry = by_epoch.entry(ep).or_insert((from_cursor, Vec::new()));
+                    entry.0 = entry.0.min(from_cursor);
+                    entry.1.push((author.key.clone(), author.joined));
+                }
+            }
+        }
+        if by_epoch.is_empty() {
+            return Ok(());
+        }
+        for (ep, (from_cursor, authors)) in by_epoch {
+            let ec = {
+                let g = st.group_mut(gid)?;
+                for (k, j) in authors {
+                    if let Some(a) = g.author_mut(&k.0, j)
+                        && a.overflow_retry_cursor.is_some_and(|(oep, _)| oep == ep)
+                    {
+                        a.overflow_retry_cursor = None;
+                    }
+                }
+                g.epochs.get(&ep).cloned()
+            };
+            if let Some(ec) = ec {
+                st.carrier_out.push(CarrierOp::TargetedPull {
+                    gid: gid.to_vec(),
+                    epoch: ep,
+                    tag: ec.keys.tag,
+                    outer_aead_key: ec.keys.outer_aead_key,
+                    carrier_url: ec.carrier_url,
+                    from_cursor,
+                });
+            }
+        }
+        st.save(gid)
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts that are now in order within their per-epoch `epoch_seq`
@@ -761,6 +914,7 @@ impl Inner {
         for claim in stale {
             st.drop_unopened(gid, &claim)?;
         }
+        let mut opened_any = false;
         loop {
             let now = st.tick();
             let next_claim = {
@@ -786,13 +940,19 @@ impl Inner {
                     .find(|(claim, size)| waiting || g.buckets.entry((claim.0.clone(), claim.1)).or_default().take(*size, 2.0, now))
                     .map(|(claim, _)| claim)
             };
-            let Some(claim) = next_claim else { return Ok(()) };
+            let Some(claim) = next_claim else { break };
             let Some(saved) = st.peek_unopened(gid, &claim)? else {
                 st.drop_unopened(gid, &claim)?;
                 continue;
             };
-            let _ = self.open_one_internal(st, gid, saved.ciphertext.0, Some(&claim))?;
+            if self.open_one_internal(st, gid, saved.ciphertext.0, Some(&claim))?.is_some() {
+                opened_any = true;
+            }
         }
+        if opened_any {
+            self.maybe_trigger_overflow_recovery(st, gid)?;
+        }
+        Ok(())
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts of epoch `<= epoch` that are within their per-epoch `epoch_seq`
@@ -949,7 +1109,9 @@ impl Inner {
     ) -> Result<Option<(Vec<u8>, u64)>> {
         let now = st.tick();
         let me = st.me().to_vec();
+        let ct_len = ciphertext.len();
         let saved_rec = st.group(gid)?.rec.clone();
+        let saved_quotas = st.group(gid)?.epoch_quotas.clone();
         let saved_events_len = st.events.len();
 
         let body_res: std::result::Result<(Vec<u8>, u64, bool), OpenFailure>;
@@ -969,10 +1131,12 @@ impl Inner {
                 let h = opened.header;
                 let id = opened.id;
                 let base_seq = h.seq - h.epoch_seq;
+                let own = g.rec.since;
+                let is_control = Control::TYPES.contains(&type_of(&h.payload));
 
-                // Validate active author, admission floor, `final_seqs`, intra-epoch `(base_seq, prior_epoch)`,
-                // and cross-epoch monotonicity (`base_seq(e2) >= max_held_in(e1)` for `e1 < e2`).
-                if h.epoch < g.rec.since {
+                // Validate active author, admission floor, `final_seqs`, exact baseline consistency,
+                // per-epoch chat caps, intra-epoch `(base_seq, prior_epoch)`, and cross-epoch monotonicity.
+                if h.epoch < own {
                     return Err(OpenFailure::Invalid { warning: None });
                 }
                 if g.evict.exceeds_final_seq(&h.author.0, h.seq) {
@@ -984,15 +1148,38 @@ impl Inner {
                 if author.ended || (author.baseline_exact && h.seq <= author.baseline) {
                     return Err(OpenFailure::Invalid { warning: None });
                 }
-                if author.baseline_exact && base_seq < author.baseline {
-                    return Err(OpenFailure::Invalid {
-                        warning: Some(format!(
-                            "{} sent a held message whose base_seq {} precedes baseline {}",
-                            crate::fp(&h.author.0),
-                            base_seq,
-                            author.baseline
-                        )),
-                    });
+                if author.baseline_exact {
+                    if base_seq < author.baseline {
+                        return Err(OpenFailure::Invalid {
+                            warning: Some(format!(
+                                "{} sent a held message whose base_seq {} precedes baseline {}",
+                                crate::fp(&h.author.0),
+                                base_seq,
+                                author.baseline
+                            )),
+                        });
+                    }
+                    let bad_prior = base_seq > 0 && h.prior_epoch < own && base_seq != author.baseline;
+                    let bad_prev = h.prev.as_ref().is_some_and(|(_, pep)| *pep < own && h.seq - 1 != author.baseline);
+                    if bad_prior || bad_prev {
+                        return Err(OpenFailure::Invalid {
+                            warning: Some(format!(
+                                "{} sent equivocating pre-join boundary (base_seq={base_seq}, prior_epoch={}) vs exact baseline {}",
+                                crate::fp(&h.author.0),
+                                h.prior_epoch,
+                                author.baseline
+                            )),
+                        });
+                    }
+                }
+                if !is_control {
+                    let quota = g.epoch_quotas.get(&(h.author.clone(), h.joined, h.epoch));
+                    if quota.is_some_and(|q| {
+                        q.chat_msgs >= MAX_AUTHOR_EPOCH_MSGS
+                            || q.chat_bytes.saturating_add(ct_len) > MAX_AUTHOR_EPOCH_BYTES
+                    }) {
+                        return Err(OpenFailure::Invalid { warning: None });
+                    }
                 }
                 if let Some(&(prev_base, prev_prior)) = author.epoch_bases.get(&h.epoch)
                     && (prev_base != base_seq || prev_prior != h.prior_epoch)
@@ -1028,10 +1215,12 @@ impl Inner {
                                 )),
                             });
                         }
-                        if max_in_other > other_base && h.prior_epoch < e_other {
+                        if max_in_other > other_base
+                            && (h.prior_epoch < e_other || (base_seq == max_in_other && h.prior_epoch != e_other))
+                        {
                             return Err(OpenFailure::Invalid {
                                 warning: Some(format!(
-                                    "{} sent epoch {} prior_epoch {} < prior active epoch {}",
+                                    "{} sent epoch {} prior_epoch {} inconsistent with prior active epoch {}",
                                     crate::fp(&h.author.0),
                                     h.epoch,
                                     h.prior_epoch,
@@ -1041,7 +1230,10 @@ impl Inner {
                         }
                     } else {
                         // e_other > h.epoch
-                        if h.seq > other_base || (other_base > 0 && other_prior < h.epoch) {
+                        if h.seq > other_base
+                            || (other_base > 0 && other_prior < h.epoch)
+                            || (h.seq == other_base && other_prior != h.epoch)
+                        {
                             return Err(OpenFailure::Invalid {
                                 warning: Some(format!(
                                     "{} sent non-monotonic epoch {} seq {} vs later epoch {} base {}",
@@ -1108,31 +1300,51 @@ impl Inner {
                     }
                 }
 
-                let own = g.rec.since;
                 g.note_seen(&me, &h.author.0, now);
                 let already_delivered = {
                     let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
-                    // Joiner exact baseline proofs (NEVER speculatively raise admission baseline while `!baseline_exact`!):
-                    if base_seq == 0 {
-                        author.baseline_exact = true;
-                    } else if h.prior_epoch < own {
-                        author.baseline = author.baseline.max(base_seq);
-                        author.baseline_exact = true;
+                    // Joiner exact baseline proofs (never mutate once `baseline_exact == true`).
+                    if !author.baseline_exact {
+                        if base_seq == 0 {
+                            author.baseline_exact = true;
+                        } else if h.prior_epoch < own {
+                            author.baseline = author.baseline.max(base_seq);
+                            author.baseline_exact = true;
+                        } else if let Some((_, prev_ep)) = &h.prev
+                            && *prev_ep < own
+                        {
+                            author.baseline = author.baseline.max(h.seq - 1);
+                            author.baseline_exact = true;
+                        }
                     }
-                    if let Some((_, prev_ep)) = &h.prev
-                        && *prev_ep < own
-                    {
-                        author.baseline = author.baseline.max(h.seq - 1);
-                        author.baseline_exact = true;
-                    }
+                    let is_new_base = !author.epoch_bases.contains_key(&h.epoch);
                     author.epoch_bases.entry(h.epoch).or_insert((base_seq, h.prior_epoch));
                     author.epoch_opened.entry(h.epoch).or_default().insert(h.epoch_seq);
                     let already_delivered = author.delivered.contains(h.seq);
                     author.held.insert(h.seq);
-                    // ONLY author-authenticated evidence updates `author.known` (NEVER third-party `dep`s!).
+                    // Only author-authenticated evidence updates `author.known`.
                     author.known = author.known.max(h.seq);
+                    if is_new_base {
+                        let skipped_seqs = author.given_up.union(&author.lost);
+                        author.mark_epoch_skipped_for_seqs(&skipped_seqs);
+                    }
                     already_delivered
                 };
+
+                // Persist per-`(author, joined, epoch)` quota atomically inside the savepoint.
+                {
+                    let quota_k = (h.author.clone(), h.joined, h.epoch);
+                    let q = g.epoch_quotas.entry(quota_k).or_default();
+                    if unopened_claim.is_none() {
+                        q.msgs = q.msgs.saturating_add(1);
+                        q.bytes = q.bytes.saturating_add(ct_len);
+                    }
+                    if !is_control {
+                        q.chat_msgs = q.chat_msgs.saturating_add(1);
+                        q.chat_bytes = q.chat_bytes.saturating_add(ct_len);
+                    }
+                    put(provider, &quota_key(gid, h.epoch, &h.author.0, h.joined), q)?;
+                }
 
                 let delivered = already_delivered.then(|| Delivered {
                     index: 0,
@@ -1145,7 +1357,7 @@ impl Inner {
                     id: Bytes(id.to_vec()),
                     header: h,
                     opened: now,
-                    released: false,
+                    released_deps: Vec::new(),
                     send_failed: false,
                     delivered,
                 };
@@ -1185,39 +1397,31 @@ impl Inner {
                 }
                 Ok(Some((ct, epoch)))
             }
-            Err(OpenFailure::Invalid { warning }) => {
+            Err(failure) => {
                 st.events.truncate(saved_events_len);
                 reload_or_abort(
-                    "reloading group state after invalid open_one rollback",
+                    "reloading group state after open_one rollback",
                     (|| -> Result<()> {
                         let reloaded = core::Group::load(&st.provider, gid)?;
                         let g = st.group_mut(gid)?;
                         g.mls = reloaded;
                         g.rec = saved_rec;
+                        g.epoch_quotas = saved_quotas;
                         Ok(())
                     })(),
                 );
-                if let Some(text) = warning {
-                    st.warn(Some(gid), text);
+                match failure {
+                    OpenFailure::Invalid { warning } => {
+                        if let Some(text) = warning {
+                            st.warn(Some(gid), text);
+                        }
+                        if let Some(claim) = unopened_claim {
+                            st.drop_unopened(gid, claim)?;
+                        }
+                        Ok(None)
+                    }
+                    OpenFailure::Storage(err) => Err(err),
                 }
-                if let Some(claim) = unopened_claim {
-                    st.drop_unopened(gid, claim)?;
-                }
-                Ok(None)
-            }
-            Err(OpenFailure::Storage(err)) => {
-                st.events.truncate(saved_events_len);
-                reload_or_abort(
-                    "reloading group state after open_one storage rollback",
-                    (|| -> Result<()> {
-                        let reloaded = core::Group::load(&st.provider, gid)?;
-                        let g = st.group_mut(gid)?;
-                        g.mls = reloaded;
-                        g.rec = saved_rec;
-                        Ok(())
-                    })(),
-                );
-                Err(err)
             }
         }
     }
@@ -1227,22 +1431,26 @@ impl Inner {
         let mut wake_duties = false;
         loop {
             let g = st.group(gid)?;
+            let own = g.rec.since;
             let evicted_epoch = g.rec.evicted_epoch;
             let mut ready = None;
             for author in &g.rec.authors {
                 let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
-                if !author.through(seq - 1) {
+                if !author.through(seq - 1, own) {
                     continue;
                 }
                 let record = st.record_at(gid, &author.key.0, author.joined, seq)?.context("a held message without its record")?;
                 let reach = |dep: &lmk_proto::held::Ref, a: &Author| {
-                    if record.released || evicted_epoch.is_some_and(|ev| dep.epoch <= ev) {
+                    let dep_released = record.released_deps.iter().any(|(k, j)| *k == dep.key && *j == dep.joined);
+                    if dep_released || evicted_epoch.is_some_and(|ev| dep.epoch <= ev) {
                         dep.seq.min(a.known)
                     } else {
                         dep.seq
                     }
                 };
-                let met = |dep: &lmk_proto::held::Ref| g.author(&dep.key.0, dep.joined).is_none_or(|a| a.through(reach(dep, a)));
+                let met = |dep: &lmk_proto::held::Ref| {
+                    g.author(&dep.key.0, dep.joined).is_none_or(|a| a.through(reach(dep, a), own))
+                };
                 if g.deps(&record.header).all(met) {
                     ready = Some(record);
                     break;
@@ -1260,10 +1468,9 @@ impl Inner {
         Ok(())
     }
 
-    /// Delivers a held message inside the current transaction/savepoint: assigns its index, computes `missing`
-    /// (`given_up ∪ lost`), sets `late` (including late arrivals below a joiner's unexact floor), and queues
-    /// `Event::Message` for non-control messages of peers. Returns `Ok(true)` iff `Work::Duties` should be signaled
-    /// (e.g. `stirred` flipped or a peer's `Control::Leave` was just delivered!).
+    /// Delivers a held message atomically inside its own nested savepoint: assigns its index, computes `missing`
+    /// (`given_up ∪ lost`), sets `late`, persists index + record + `Rec`, and queues `Event::Message` only after the
+    /// savepoint releases. Returns `Ok(true)` iff `Work::Duties` should be signaled.
     pub(crate) fn deliver_in(&self, st: &mut State, gid: &[u8], record: Record) -> Result<bool> {
         let now = st.tick();
         let me = st.me().to_vec();
@@ -1276,10 +1483,10 @@ impl Inner {
     /// - Never gives up while `!g.carrier_healthy`.
     /// - Never gives up on a requirement in `req_epoch` before `g.last_pull_started_at[ep] > record.opened` for every
     ///   retained epoch `ep <= req_epoch`.
-    /// - Third-party `dep`s past `required.known` ONLY release the dependent `record` (`record.released = true`) and
-    ///   NEVER mutate `required.known` or `required.given_up` past `required.known`.
-    /// - Updates `author.epoch_skipped` on `given_up` and calls `open_unopened` so losing `epoch_seq = 1` never pins
-    ///   `501..2000`.
+    /// - Third-party `dep`s past `required.known` release ONLY that specific `(key, joined)` dep in
+    ///   `record.released_deps` (never releasing unrelated live-epoch deps and never mutating target `known`).
+    /// - Updates `author.epoch_skipped` on `given_up`, opens newly unblocked `SavedUnopened` entries, and triggers
+    ///   overflow recovery pulls if any author's buffer freed room.
     pub(crate) fn give_up(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         if !st.at_head(gid) {
             return Ok(());
@@ -1289,6 +1496,7 @@ impl Inner {
         if !g.carrier_healthy {
             return Ok(());
         }
+        let own = g.rec.since;
         let evicted_epoch = g.rec.evicted_epoch;
         let (mut giving, mut cycles, mut releasing, mut settled) = (Vec::new(), Vec::new(), Vec::new(), true);
         for author in &g.rec.authors {
@@ -1309,19 +1517,21 @@ impl Inner {
             }
             for (key, joined, req_seq, req_epoch, is_dep) in requirements {
                 let Some(required) = g.author(&key.0, joined) else { continue };
-                let swept = g.epoch_swept_after(req_epoch, record.opened);
+                let dep_evicted = is_dep && evicted_epoch.is_some_and(|ev| req_epoch <= ev);
+                let swept = dep_evicted || g.epoch_swept_after(req_epoch, record.opened);
                 settled &= swept && waited >= GIVE_UP;
-                if waited < HOLD_OFF && !(is_dep && evicted_epoch.is_some_and(|ev| req_epoch <= ev)) {
+                if waited < HOLD_OFF && !dep_evicted {
                     continue;
                 }
-                if is_dep && req_seq > required.known {
-                    let can_release = (swept && waited >= GIVE_UP) || evicted_epoch.is_some_and(|ev| req_epoch <= ev);
-                    if can_release && !record.released && !releasing.contains(&record.id) {
-                        releasing.push(record.id.clone());
+                if is_dep && !dep_evicted && req_seq > required.known && swept && waited >= GIVE_UP {
+                    let already_rel = record.released_deps.iter().any(|(k, j)| *k == key && *j == joined);
+                    let target = (record.id.clone(), key.clone(), joined);
+                    if !already_rel && !releasing.contains(&target) {
+                        releasing.push(target);
                     }
                 }
                 let bounded_seq = if is_dep { req_seq.min(required.known) } else { req_seq };
-                let floor = required.gating_floor();
+                let floor = required.gating_floor(own);
                 if bounded_seq <= floor {
                     continue;
                 }
@@ -1336,7 +1546,7 @@ impl Inner {
                     .map(|((_, _, s), _)| *s)
                     .collect();
                 let lacking = Ranges::range(floor + 1, bounded_seq)
-                    .difference(&required.resolved())
+                    .difference(&required.resolved(own))
                     .difference(&unopened);
                 let (pending, unheld) = (lacking.intersection(&required.held), lacking.difference(&required.held));
                 if !unheld.is_empty() && swept && waited >= HOLD_OFF {
@@ -1353,10 +1563,12 @@ impl Inner {
         if giving.is_empty() && releasing.is_empty() {
             return Ok(());
         }
-        for id in releasing {
+        for (id, dep_key, dep_joined) in releasing {
             let mut record = st.record(gid, &id.0)?.context("a held message without its record")?;
-            record.released = true;
-            st.store(gid, &record)?;
+            if !record.released_deps.iter().any(|(k, j)| *k == dep_key && *j == dep_joined) {
+                record.released_deps.push((dep_key, dep_joined));
+                st.store(gid, &record)?;
+            }
         }
         let g = st.group_mut(gid)?;
         for (key, joined, lacking) in giving {
@@ -1367,8 +1579,31 @@ impl Inner {
         }
         // Unblock any `SavedUnopened` entries whose `epoch_seq` is now within `lowest_epoch_seq + WINDOW`.
         self.open_unopened(st, gid)?;
+        self.maybe_trigger_overflow_recovery(st, gid)?;
         self.deliver_ready(st, gid)
     }
+}
+
+#[derive(Deserialize)]
+struct RecordKindOnly {
+    header: HeaderKindOnly,
+}
+
+#[derive(Deserialize)]
+struct HeaderKindOnly {
+    payload: PayloadKindOnly,
+}
+
+#[derive(Deserialize)]
+struct PayloadKindOnly {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+fn record_is_control_in(provider: &SqliteProvider, gid: &[u8], id: &[u8]) -> Result<bool> {
+    let Some(raw) = provider.get(&record_key(gid, id))? else { return Ok(false) };
+    let Ok(min) = serde_json::from_slice::<RecordKindOnly>(&raw) else { return Ok(false) };
+    Ok(min.header.payload.kind.as_deref().is_some_and(|t| Control::TYPES.contains(&t)))
 }
 
 pub(crate) fn control_in_parts(
@@ -1386,7 +1621,21 @@ pub(crate) fn control_in_parts(
     match control {
         Control::Leave { sig } => {
             if sig.0.len() == 64 && g.mls.left(&h.author.0, &sig.0) {
-                g.rec.leaves.retain(|(by, joined, _, _)| *by != h.author || *joined != h.joined);
+                // Keep the minimum `seq` for `(author, joined)` so a retried Leave never overwrites `seq == 0`
+                // or an already-delivered leave seq with a higher seq.
+                if let Some(existing) = g
+                    .rec
+                    .leaves
+                    .iter_mut()
+                    .find(|(by, joined, _, _)| *by == h.author && *joined == h.joined)
+                {
+                    if h.seq < existing.2 {
+                        existing.2 = h.seq;
+                        existing.3 = sig;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 g.rec.leaves.push((h.author.clone(), h.joined, h.seq, sig));
                 return Ok(true);
             }
@@ -1416,25 +1665,42 @@ pub(crate) fn control_in_parts(
             {
                 return Ok(false);
             }
-            let mut messages = Vec::new();
+            // Coalesce duplicate `(me, joined)` entries and enforce ONE global `MAX_LOST_ID_LOOKUPS` budget across
+            // the entire `Control::Lost` message, scanning only existing `node/seq/` rows in SQLite.
+            let mut by_joined: BTreeMap<u64, Ranges> = BTreeMap::new();
             for entry in lost.iter().filter(|l| l.key.0 == me) {
-                let Some(last) = g.author(me, entry.joined).map(|a| a.last()) else { continue };
-                let bounded = entry.seqs.intersection(&Ranges::range(1, last));
+                let merged = by_joined.entry(entry.joined).or_default();
+                *merged = merged.union(&entry.seqs);
+            }
+            let mut remaining = MAX_LOST_ID_LOOKUPS;
+            let mut messages = Vec::new();
+            for (joined, seqs) in by_joined {
+                let Some(last) = g.author(me, joined).map(|a| a.last()) else { continue };
+                let bounded = seqs.intersection(&Ranges::range(1, last));
                 if bounded.is_empty() {
                     continue;
                 }
                 let mut ids = Vec::new();
-                for seq in bounded.iter().take(MAX_LOST_ID_LOOKUPS) {
-                    let Some(id) = id_at_in(provider, gid, me, entry.joined, seq)? else { continue };
-                    if !record_in(provider, gid, &id.0)?
-                        .is_some_and(|record| Control::TYPES.contains(&type_of(&record.header.payload)))
-                    {
-                        ids.push(id);
+                if remaining > 0 {
+                    let prefix = seq_author_prefix(gid, me, joined);
+                    for (raw_key, raw_val) in provider.list_prefix(&prefix)? {
+                        if remaining == 0 {
+                            break;
+                        }
+                        let Some(seq) = parse_seq_tail(&prefix, &raw_key) else { continue };
+                        if !bounded.contains(seq) {
+                            continue;
+                        }
+                        remaining -= 1;
+                        let Ok(id) = serde_json::from_slice::<Bytes>(&raw_val) else { continue };
+                        if !record_is_control_in(provider, gid, &id.0)? {
+                            ids.push(id);
+                        }
                     }
                 }
                 messages.push(LostOf {
                     from: member_by_key_in(g, me),
-                    joined: entry.joined,
+                    joined,
                     seqs: bounded,
                     ids,
                 });
@@ -1467,28 +1733,44 @@ pub(crate) fn deliver_in_parts(
     let sender = member_by_key_in(g, &h.author.0);
     let shown = !Control::TYPES.contains(&type_of(&h.payload)) && h.author.0 != me;
     let is_peer_leave = type_of(&h.payload) == "leave" && h.author.0 != me;
-    let mut missing = Vec::new();
-    for (key, joined, seq) in requirements.iter().filter(|_| shown) {
-        if let Some(author) = g.author_mut(&key.0, *joined) {
-            // `Message.missing` unions `author.given_up ∪ author.lost` (each seq reported once).
-            let absent = author.given_up.union(&author.lost).through(*seq).difference(&author.reported);
-            author.reported = author.reported.union(&absent);
-            missing.extend(author.seqs(&absent));
+
+    let saved_rec = g.rec.clone();
+    let sp = provider.begin_savepoint()?;
+    let body_res = (|| -> Result<(bool, Option<Message>)> {
+        let mut missing = Vec::new();
+        for (key, joined, seq) in requirements.iter().filter(|_| shown) {
+            if let Some(author) = g.author_mut(&key.0, *joined) {
+                // `Message.missing` unions `author.given_up ∪ author.lost` (each seq reported once).
+                let absent = author.given_up.union(&author.lost).through(*seq).difference(&author.reported);
+                author.reported = author.reported.union(&absent);
+                missing.extend(author.seqs(&absent));
+            }
+        }
+        let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
+        let late = author.given_up.contains(h.seq) || author.delivered_after(h.seq);
+        author.delivered.insert(h.seq);
+        let stirred_flipped = !std::mem::replace(&mut g.rec.stirred, true);
+        g.rec.index += 1;
+        let index = g.rec.index;
+        record.delivered = Some(Delivered { index, at: now, sender, missing, late });
+        put(provider, &delivered_key(gid, index), &record.id)?;
+        store_in(provider, gid, &record)?;
+        put(provider, &rec_key(gid), &g.rec)?;
+        Ok((stirred_flipped || is_peer_leave, shown.then(|| record.message(gid)).flatten()))
+    })();
+
+    match resolve_savepoint(sp, "delivering a held message", body_res) {
+        Ok((wake_duties, maybe_msg)) => {
+            if let Some(message) = maybe_msg {
+                events.push(Event::Message(message));
+            }
+            Ok(wake_duties)
+        }
+        Err(err) => {
+            g.rec = saved_rec;
+            Err(err)
         }
     }
-    let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
-    let late = author.given_up.contains(h.seq) || author.delivered_after(h.seq);
-    author.delivered.insert(h.seq);
-    let stirred_flipped = !std::mem::replace(&mut g.rec.stirred, true);
-    g.rec.index += 1;
-    let index = g.rec.index;
-    record.delivered = Some(Delivered { index, at: now, sender, missing, late });
-    put(provider, &delivered_key(gid, index), &record.id)?;
-    store_in(provider, gid, &record)?;
-    if shown && let Some(message) = record.message(gid) {
-        events.push(Event::Message(message));
-    }
-    Ok(stirred_flipped || is_peer_leave)
 }
 
 fn remember(seen: &mut std::collections::VecDeque<[u8; 32]>, hash: [u8; 32]) {

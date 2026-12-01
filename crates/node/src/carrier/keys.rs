@@ -54,6 +54,39 @@ pub(crate) fn cursor_key(gid: &[u8], epoch: u64, url: &str) -> Vec<u8> {
     [cursor_epoch_prefix(gid, epoch).as_slice(), url_hash.as_slice()].concat()
 }
 
+pub(crate) fn quota_prefix(gid: &[u8]) -> Vec<u8> {
+    [b"node/carrier/quota/".as_slice(), gid, b"/"].concat()
+}
+
+pub(crate) fn quota_epoch_prefix(gid: &[u8], epoch: u64) -> Vec<u8> {
+    [quota_prefix(gid).as_slice(), &epoch.to_be_bytes(), b"/"].concat()
+}
+
+pub(crate) fn quota_key(gid: &[u8], epoch: u64, author: &[u8], joined: u64) -> Vec<u8> {
+    [quota_epoch_prefix(gid, epoch).as_slice(), author, b"/", &joined.to_be_bytes()].concat()
+}
+
+pub(crate) fn parse_quota_key(gid: &[u8], key: &[u8]) -> Option<(Vec<u8>, u64, u64)> {
+    // Suffix format: `<epoch_be(8)>/<author_key>/<joined_be(8)>`
+    let prefix = quota_prefix(gid);
+    let rest = key.strip_prefix(prefix.as_slice())?;
+    if rest.len() < 19 || rest[8] != b'/' {
+        return None;
+    }
+    let epoch = u64::from_be_bytes(rest[..8].try_into().ok()?);
+    let tail = &rest[9..];
+    if tail.len() < 10 {
+        return None;
+    }
+    let sep = tail.len() - 9;
+    if tail[sep] != b'/' {
+        return None;
+    }
+    let author = tail[..sep].to_vec();
+    let joined = u64::from_be_bytes(tail[sep + 1..].try_into().ok()?);
+    Some((author, joined, epoch))
+}
+
 pub(crate) fn store_epoch_key(url: &str) -> Vec<u8> {
     let url_hash = Sha256::digest(url.as_bytes());
     [b"node/carrier/store_epoch/".as_slice(), url_hash.as_slice()].concat()

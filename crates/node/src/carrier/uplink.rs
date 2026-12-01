@@ -299,6 +299,16 @@ pub(crate) enum CarrierOp {
     PullCurrent {
         gid: Vec<u8>,
     },
+    /// Targeted pull from `from_cursor` to recover an author's overflow-dropped `SavedUnopened` suffix without
+    /// regressing the shared `durable_cursor`.
+    TargetedPull {
+        gid: Vec<u8>,
+        epoch: u64,
+        tag: [u8; 32],
+        outer_aead_key: [u8; 32],
+        carrier_url: String,
+        from_cursor: u64,
+    },
     SyncSubscriptions,
     ForgetGroup(Vec<u8>),
 }
@@ -425,6 +435,30 @@ impl CarrierManager {
                     drop(guard);
                 });
             }
+            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor } => {
+                if !self.targeted_pulls.lock().unwrap().insert((gid.clone(), epoch)) {
+                    return;
+                }
+                let mgr = self.clone();
+                let inner = inner.clone();
+                let gid_task = gid.clone();
+                self.spawn_group_task(gid, async move {
+                    struct TargetedGuard {
+                        mgr: Arc<CarrierManager>,
+                        key: (Vec<u8>, u64),
+                    }
+                    impl Drop for TargetedGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut set) = self.mgr.targeted_pulls.lock() {
+                                set.remove(&self.key);
+                            }
+                        }
+                    }
+                    let _guard = TargetedGuard { mgr: mgr.clone(), key: (gid_task.clone(), epoch) };
+                    mgr.run_targeted_pull(&inner, gid_task, epoch, tag, outer_aead_key, carrier_url, from_cursor)
+                        .await;
+                });
+            }
             CarrierOp::SyncSubscriptions => {
                 self.sync_subscriptions(inner);
             }
@@ -446,6 +480,7 @@ impl CarrierManager {
                     pc.in_flight.remove(&gid);
                     pc.cooldowns.remove(&gid);
                 }
+                self.targeted_pulls.lock().unwrap().retain(|(g, _)| g != &gid);
                 self.epoch_moved_verify_times.lock().unwrap().remove(&gid);
                 self.sync_subscriptions(inner);
             }

@@ -43,7 +43,8 @@ impl State {
                 bump(at);
             }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
-            if pending || !g.unopened_meta.is_empty() {
+            let has_overflow = g.rec.authors.iter().any(|a| !a.ended && a.overflow_retry_cursor.is_some());
+            if pending || !g.unopened_meta.is_empty() || has_overflow {
                 bump(now + 1_000);
             }
             if let Some(at) = g.evict.next_wakeup() {
@@ -142,11 +143,12 @@ impl Inner {
             return Ok(());
         }
 
-        // 3. Open buffered unopened ciphertexts whose window/bucket opened up.
+        // 3. Open buffered unopened ciphertexts whose window/bucket opened up and trigger any overflow recovery.
         if has_unopened {
             self.open_unopened(st, gid)?;
             self.deliver_ready(st, gid)?;
         }
+        self.maybe_trigger_overflow_recovery(st, gid)?;
 
         // 4. Per-epoch pull-gated `give_up()`: if pending messages waited >= HOLD_OFF without a post-open pull of
         //    all retained epochs `<= req_epoch`, request `PullCurrent`.

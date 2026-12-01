@@ -35,8 +35,9 @@ use crate::Inner;
 pub(crate) use keys::{
     cursor_prefix, dir_carrier_key, dir_carrier_prefix, epoch_prefix, invite_sk_key,
     invite_sk_prefix, outbox_meta_all_prefix, outbox_meta_epoch_prefix, outbox_meta_key,
-    outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, parse_outbox_meta_key, sig64,
-    terminal_outbox_id, terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
+    outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, parse_outbox_meta_key,
+    parse_quota_key, quota_key, quota_prefix, sig64, terminal_outbox_id, terminal_outbox_key,
+    terminal_outbox_prefix, terminal_outbox_wire_key,
 };
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use sweep::EvictTarget;
@@ -167,6 +168,8 @@ pub(crate) struct CarrierManager {
     wakeup: Mutex<WakeupState>,
     /// Single-flight + retry cooldown gate for `CarrierOp::PullCurrent`.
     pull_current: Mutex<PullCurrentState>,
+    /// Single-flight gate for `CarrierOp::TargetedPull` (per `(gid, epoch)`).
+    targeted_pulls: Mutex<std::collections::HashSet<(Vec<u8>, u64)>>,
     /// Concurrency bound on inbound `handle_join_request` tasks.
     join_handler_sem: Arc<Semaphore>,
     /// Per-group sliding-window timestamps for `EpochMoved` signature verification rate limiting.
@@ -192,6 +195,7 @@ impl CarrierManager {
             terminal_outbox: Mutex::default(),
             wakeup: Mutex::default(),
             pull_current: Mutex::default(),
+            targeted_pulls: Mutex::default(),
             join_handler_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOIN_HANDLERS)),
             epoch_moved_verify_times: Mutex::new(SlidingWindowLimiter::new(60_000, EPOCH_MOVED_VERIFY_PER_MIN)),
             group_tasks: Mutex::default(),

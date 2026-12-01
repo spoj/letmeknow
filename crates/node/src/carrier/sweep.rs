@@ -20,6 +20,8 @@ pub(crate) struct EvictTarget {
     pub tag: [u8; 32],
     pub outer_aead_key: [u8; 32],
     pub carrier_url: String,
+    /// Optional explicit start cursor to re-pull an author's overflow-dropped suffix before evicting `epoch`.
+    pub from_cursor: Option<u64>,
 }
 
 impl Drop for EvictTarget {
@@ -100,6 +102,7 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         limit: Duration,
         now_ms: u64,
+        from_cursor: Option<u64>,
         context: &str,
     ) -> bool {
         let Some(_attempt) = self.try_acquire_attempt(url, now_ms) else {
@@ -114,7 +117,7 @@ impl CarrierManager {
             }
         };
         match self
-            .pull_tag_to_head(inner, url, &carrier, tag, roles, cursors, Some(limit))
+            .pull_tag_from(inner, url, &carrier, tag, roles, cursors, Some(limit), from_cursor)
             .await
         {
             Ok(backpressure) => !backpressure,
@@ -122,6 +125,61 @@ impl CarrierManager {
                 tracing::debug!("{context} on {url} failed: {err}");
                 self.record_error(inner, url, &err);
                 false
+            }
+        }
+    }
+
+    /// Runs a targeted pull from `from_cursor` to recover an author's overflow-dropped `SavedUnopened` suffix.
+    /// Restores `overflow_retry_cursor` on transient failure so recovery retries once the carrier is reachable.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_targeted_pull(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        gid: Vec<u8>,
+        epoch: u64,
+        tag: [u8; 32],
+        outer_aead_key: [u8; 32],
+        carrier_url: String,
+        from_cursor: u64,
+    ) {
+        if self.is_shutdown() {
+            return;
+        }
+        let sweep_started = now();
+        let roles = vec![TagRole::GroupEpoch { gid: gid.clone(), epoch, outer_aead_key }];
+        let mut cursors = WatchCursors::default();
+        let ok = self
+            .pull_single_tag(
+                inner,
+                &carrier_url,
+                tag,
+                &roles,
+                &mut cursors,
+                EVICT_PULL_TIMEOUT,
+                sweep_started,
+                Some(from_cursor),
+                "TargetedPull",
+            )
+            .await;
+        if self.is_shutdown() {
+            return;
+        }
+        let mut st = inner.lock();
+        if let Some(g) = st.groups.get_mut(&gid) {
+            if ok {
+                if g.epochs.contains_key(&epoch) {
+                    let entry = g.last_pull_started_at.entry(epoch).or_insert(0);
+                    *entry = (*entry).max(sweep_started);
+                }
+                g.evict.clear_catchup_for_url(&carrier_url);
+            } else {
+                // Re-arm overflow recovery cursor on any active author that had no newer cursor recorded.
+                for a in &mut g.rec.authors {
+                    if !a.ended && a.overflow_retry_cursor.is_none() {
+                        a.overflow_retry_cursor = Some((epoch, from_cursor));
+                    }
+                }
+                let _ = st.save(&gid);
             }
         }
     }
@@ -163,6 +221,7 @@ impl CarrierManager {
                     &mut cursors,
                     limit,
                     sweep_started,
+                    None,
                     "pull_current",
                 )
                 .await;
@@ -249,6 +308,7 @@ impl CarrierManager {
                     &mut cursors,
                     EVICT_PULL_TIMEOUT,
                     now_ms,
+                    target.from_cursor,
                     "EvictPull",
                 )
                 .await
