@@ -259,6 +259,9 @@ impl Evict {
         for u in &all_urls {
             self.catchup_since.entry(u.clone()).or_insert((now, false));
         }
+        if let Some(first) = pull_urls.first() {
+            self.attempted_urls.entry(first.clone()).or_insert(since);
+        }
         for u in outbox_urls {
             self.attempted_urls.entry(u.clone()).or_insert(since);
         }
