@@ -339,6 +339,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
             commit: Bytes(vec![1, 2, 3]),
             welcome: Bytes(vec![4, 5, 6]),
             memberships: Vec::new(),
+            added: Vec::new(),
             carrier: url.clone(),
             sig: Bytes(vec![0; 64]),
         };

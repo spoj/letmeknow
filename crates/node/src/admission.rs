@@ -260,14 +260,14 @@ impl Node {
                 let st = self.inner.read_state();
                 st.group(gid)
                     .ok()
-                    .and_then(|g| st.desired_carrier(gid).ok().map(|d| d != g.mls.carrier()))
+                    .and_then(|g| st.desired_carrier_for_adoption(gid).ok().map(|d| d != g.mls.carrier()))
                     .unwrap_or(false)
             };
             if needs_adopt {
                 let _ = self
                     .inner
                     .commit(gid, |st, g| {
-                        let desired = st.desired_carrier(g.mls.id())?;
+                        let desired = st.desired_carrier_for_adoption(g.mls.id())?;
                         Ok((desired != g.mls.carrier()).then(|| Change {
                             leaf: Some(st.session.leaf.clone()),
                             carrier: desired,
@@ -942,6 +942,7 @@ impl Inner {
             let admission = lmk_core::group::Admission {
                 welcome: admitted.welcome.0,
                 memberships: admitted.memberships,
+                added: admitted.added,
                 carrier: admitted.carrier,
                 sig: admitted.sig.0,
             };
@@ -1356,6 +1357,7 @@ mod tests {
                 commit: Bytes(b"commit".to_vec()),
                 welcome: Bytes(b"welcome".to_vec()),
                 memberships: Vec::new(),
+                added: Vec::new(),
                 carrier: url.clone(),
                 sig: Bytes(vec![0; 64]),
             };

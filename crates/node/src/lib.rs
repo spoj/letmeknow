@@ -288,6 +288,9 @@ struct Rec {
     /// Highest epoch whose keys have been evicted by this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_epoch: Option<u64>,
+    /// Carrier URLs this group has already moved away from (anti-flapping for automatic directory adoption).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_carriers: Vec<String>,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -343,6 +346,8 @@ pub(crate) struct G {
     pub(crate) epoch_moved: carrier::OutboxLane,
     /// Next scheduled unbatched `/heads` safety check timestamp (ms).
     pub(crate) next_heads_check_at: u64,
+    /// Last epoch in which this node proposed an automatic carrier-adoption commit (at most once per epoch).
+    pub(crate) last_carrier_proposal_epoch: Option<u64>,
 }
 
 impl G {
@@ -366,6 +371,7 @@ impl G {
             intro: carrier::IntroLane::default(),
             epoch_moved: carrier::OutboxLane::default(),
             next_heads_check_at: 0,
+            last_carrier_proposal_epoch: None,
         }
     }
 
@@ -407,6 +413,7 @@ impl G {
             intro,
             epoch_moved,
             next_heads_check_at,
+            last_carrier_proposal_epoch,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -426,6 +433,7 @@ impl G {
             intro,
             epoch_moved,
             next_heads_check_at,
+            last_carrier_proposal_epoch,
         })
     }
 }
@@ -442,8 +450,8 @@ pub(crate) struct State {
     pub(crate) groups: BTreeMap<Vec<u8>, G>,
     /// The logs this session follows, by id.
     pub(crate) logs: BTreeMap<Vec<u8>, logs::Log>,
-    /// Persisted verified single carrier URL per membership domain (`node/dir_carrier/<domain>`).
-    pub(crate) dir_carriers: HashMap<String, String>,
+    /// Persisted verified single carrier URL + freshness timestamp per membership domain (`node/dir_carrier/<domain>`).
+    pub(crate) dir_carriers: HashMap<String, directory::DirCarrier>,
     /// Inviter-only local invite secret keys: `(gid, invite_hash) -> SavedInviteSk`.
     pub(crate) invite_sks: BTreeMap<(Vec<u8>, [u8; 32]), SavedInviteSk>,
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.

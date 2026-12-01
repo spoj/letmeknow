@@ -105,8 +105,8 @@ impl Node {
                         let Service::Serve { domain, .. } = &settings.membership else {
                             bail!("unsupported membership service authority");
                         };
-                        if let Some(url) = st.dir_carriers.get(domain) {
-                            url.clone()
+                        if let Some(dc) = st.dir_carriers.get(domain) {
+                            dc.url.clone()
                         } else if domain == lmk_proto::links::DOMAIN {
                             Directory::builtin().carrier(domain)
                         } else {
@@ -153,6 +153,50 @@ impl Node {
             let mut settings = g.mls.settings();
             edit(&mut settings);
             Ok((settings != g.mls.settings()).then(|| Change { settings: Some(settings), ..Change::default() }))
+        };
+        Ok(self.inner.commit(gid, change).await?.is_some())
+    }
+
+    /// Sets a top-level group's carrier mode and active consensus-bound carrier URL, as an admin.
+    /// When `target` is `Carrier::Directory`, actively resolves `/.well-known/letmeknow.json` first (persisting with
+    /// fresh `verified_at` and failing clearly if unreachable and uncached) and commits whenever either
+    /// `settings.carrier` or the resolved consensus carrier URL differs from the group's current epoch.
+    pub async fn set_carrier(&self, gid: &[u8], target: Carrier) -> Result<bool> {
+        self.ensure_admin(gid)?;
+        let settings = self.settings(gid)?;
+        ensure!(
+            settings.subgroup.is_none(),
+            "a subgroup inherits its parent group's carrier; change the parent group's carrier instead"
+        );
+        let (target, desired_url) = match target {
+            Carrier::Mailbox { url, rest } => {
+                let canonical = lmk_proto::carrier::check_carrier_url(&url)?;
+                (Carrier::Mailbox { url: canonical.clone(), rest }, canonical)
+            }
+            Carrier::Directory => {
+                let Service::Serve { domain, key, .. } = settings.membership else {
+                    bail!("unsupported membership service authority");
+                };
+                let key_arr: [u8; 32] = key.0.as_slice().try_into().context("a service key is 32 bytes")?;
+                let url = self.inner.resolve_directory_url_strict(&domain, &key_arr).await?;
+                (Carrier::Directory, url)
+            }
+            Carrier::Newer(_) => bail!("unsupported carrier kind"),
+        };
+        let _fast = self.inner.begin_fast_commit(gid);
+        let change = move |_: &State, g: &G| {
+            let mut next_settings = g.mls.settings();
+            next_settings.carrier = Some(target.clone());
+            let settings_changed = next_settings != g.mls.settings();
+            let url_changed = desired_url != g.mls.carrier();
+            if !settings_changed && !url_changed {
+                return Ok(None);
+            }
+            Ok(Some(Change {
+                settings: settings_changed.then_some(next_settings),
+                carrier: desired_url.clone(),
+                ..Change::default()
+            }))
         };
         Ok(self.inner.commit(gid, change).await?.is_some())
     }

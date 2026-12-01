@@ -5,10 +5,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use lmk_proto::carrier::check_carrier_url;
+use lmk_proto::clock::corrected;
 use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Service};
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::carrier::{dir_carrier_key, dir_carrier_prefix};
@@ -17,8 +19,19 @@ use crate::{Inner, State, Work, put};
 /// Outer safety timeout for directory resolution (strictly above `PROXIED_TIMEOUT = 15 s`).
 const DIRECTORY_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Persisted verified carrier URL and freshness timestamp for one membership domain (`node/dir_carrier/<domain>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DirCarrier {
+    pub url: String,
+    pub verified_at: u64,
+    /// True iff this entry was freshly resolved over the network in the current process (false for pre-restart cache).
+    #[serde(skip)]
+    pub verified_in_process: bool,
+}
+
 impl State {
     /// Synchronously loads persisted verified `node/dir_carrier/<domain>` entries during `State::open()`.
+    /// Accepts both `{ url, verified_at }` JSON and legacy plain-string URL entries (treated as `verified_at = 0`).
     pub(crate) fn load_dir_carriers(&mut self) -> Result<()> {
         self.dir_carriers.clear();
         let prefix = dir_carrier_prefix();
@@ -28,10 +41,18 @@ impl State {
             if directory::check_domain(domain).is_err() {
                 continue;
             }
-            if let Ok(url) = serde_json::from_slice::<String>(&value)
-                && check_carrier_url(&url).is_ok()
+            let parsed = if let Ok(mut dc) = serde_json::from_slice::<DirCarrier>(&value) {
+                dc.verified_in_process = false;
+                Some(dc)
+            } else if let Ok(url) = serde_json::from_slice::<String>(&value) {
+                Some(DirCarrier { url, verified_at: 0, verified_in_process: false })
+            } else {
+                None
+            };
+            if let Some(dc) = parsed
+                && check_carrier_url(&dc.url).is_ok()
             {
-                self.dir_carriers.insert(domain.to_owned(), url);
+                self.dir_carriers.insert(domain.to_owned(), dc);
             }
         }
         Ok(())
@@ -68,28 +89,39 @@ impl Inner {
         }
     }
 
-    /// Persists verified `dir_carrier` updates to `node/dir_carrier/<domain>` and wakes active `Carrier::Directory`
-    /// groups whose current consensus-bound epoch carrier differs from the newly verified URL so `duties` commits an
-    /// epoch transition cleanly. Never mutates an active epoch's carrier mid-epoch.
+    /// Persists verified `dir_carrier` updates with fresh `verified_at` to `node/dir_carrier/<domain>` and wakes
+    /// admin-owned active `Carrier::Directory` groups eligible to adopt the new URL.
     fn apply_resolved_directories(&self, resolved: Vec<(String, String)>) {
         if resolved.is_empty() {
             return;
         }
         let mut st = self.lock();
-        let mut changed = false;
+        let now_corr = corrected().max(1);
         let mut updated_domains: HashSet<String> = HashSet::new();
         for (domain, url) in resolved {
-            if st.dir_carriers.get(&domain) != Some(&url) {
-                let _ = put(&st.provider, &dir_carrier_key(&domain), &url);
-                st.dir_carriers.insert(domain.clone(), url);
-                changed = true;
-            }
+            let max_ended = st
+                .groups
+                .values()
+                .filter(|g| {
+                    g.mls.active()
+                        && matches!(g.mls.settings().carrier, Some(Carrier::Directory))
+                        && matches!(&g.mls.settings().membership, Service::Serve { domain: d, .. } if *d == domain)
+                })
+                .map(|g| g.rec.prev_epoch_ended_at)
+                .max()
+                .unwrap_or(0);
+            let prev_verified = st.dir_carriers.get(&domain).map_or(0, |d| d.verified_at);
+            let verified_at = now_corr.max(max_ended.saturating_add(1)).max(prev_verified);
+            let entry = DirCarrier { url, verified_at, verified_in_process: true };
+            let _ = put(&st.provider, &dir_carrier_key(&domain), &entry);
+            st.dir_carriers.insert(domain.clone(), entry);
             updated_domains.insert(domain);
         }
+        let me = st.me().to_vec();
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in gids {
             let Some(g) = st.groups.get(&gid) else { continue };
-            if !g.mls.active() {
+            if !g.mls.active() || !g.mls.admin(&me) {
                 continue;
             }
             // Only top-level `Carrier::Directory` groups adopt directory changes directly; child subgroups adopt
@@ -101,12 +133,9 @@ impl Inner {
             if !updated_domains.contains(&domain) {
                 continue;
             }
-            if st.dir_carriers.get(&domain).is_some_and(|u| u != g.mls.carrier()) {
+            if st.desired_carrier_for_adoption(&gid).is_ok_and(|u| u != g.mls.carrier()) {
                 self.work.send(Work::Duties(gid)).ok();
             }
-        }
-        if !changed {
-            st.quiet = true;
         }
     }
 
@@ -120,9 +149,22 @@ impl Inner {
             self.read_state()
                 .dir_carriers
                 .get(domain)
-                .cloned()
+                .map(|d| d.url.clone())
                 .unwrap_or_else(|| directory::carrier_url(domain))
         }
+    }
+
+    /// Resolves and persists the single active carrier URL for `domain` for explicit `Node::set_carrier(..., Directory)`.
+    /// Falls back to an already-persisted `dir_carriers` entry if unreachable, failing clearly if neither is available.
+    pub(crate) async fn resolve_directory_url_strict(&self, domain: &str, expected_key: &[u8; 32]) -> Result<String> {
+        if let Some(url) = self.try_resolve_directory_url(domain, expected_key).await {
+            self.apply_resolved_directories(vec![(domain.to_owned(), url.clone())]);
+            return Ok(url);
+        }
+        if let Some(dc) = self.read_state().dir_carriers.get(domain) {
+            return Ok(dc.url.clone());
+        }
+        bail!("could not resolve directory carrier for {domain}")
     }
 
     /// Refreshes `Directory` single-carrier URLs for all domains used by active `Carrier::Directory` groups.

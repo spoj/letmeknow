@@ -634,17 +634,10 @@ impl Session {
                         let next = if target == "directory" {
                             Carrier::Directory
                         } else {
-                            lmk_proto::carrier::check_carrier_url(&target)?;
-                            Carrier::Mailbox { url: target, rest: Default::default() }
+                            let canonical = lmk_proto::carrier::check_carrier_url(&target)?;
+                            Carrier::Mailbox { url: canonical, rest: Default::default() }
                         };
-                        ensure!(
-                            node.settings(&gid.0)?.subgroup.is_none(),
-                            "a subgroup inherits its parent group's carrier; change the parent group's carrier instead"
-                        );
-                        node.change_settings(&gid.0, |settings| {
-                            settings.carrier = Some(next.clone());
-                        })
-                        .await?;
+                        node.set_carrier(&gid.0, next).await?;
                     }
                     let settings = node.settings(&gid.0)?;
                     let mode = if settings.subgroup.is_some() {

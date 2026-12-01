@@ -449,6 +449,7 @@ impl Inner {
         }
         let now = st.tick();
         let ending = st.group(gid)?.mls.epoch();
+        let prev_carrier = st.group(gid)?.mls.carrier().to_owned();
         let ending_log_id = st.group(gid)?.rec.log.0.clone();
         let ending_head = st.logs.get(&ending_log_id).and_then(|l| l.head.clone());
 
@@ -518,6 +519,16 @@ impl Inner {
         g.evict.on_epoch_applied(ending);
         g.rec.prev_epoch_ended_at = corrected();
         g.known_head_epoch = g.known_head_epoch.max(current);
+        let new_carrier = g.mls.carrier().to_owned();
+        if new_carrier != prev_carrier {
+            g.rec.retired_carriers.retain(|u| u != &new_carrier);
+            if !g.rec.retired_carriers.contains(&prev_carrier) {
+                g.rec.retired_carriers.push(prev_carrier);
+                if g.rec.retired_carriers.len() > 32 {
+                    g.rec.retired_carriers.remove(0);
+                }
+            }
+        }
 
         let by = Member::from(g.mls.members().iter().find(|m| m.index == applied.by).expect("a committer stays a member"));
         g.note_seen(&me, &by.key.0, now);
@@ -534,12 +545,13 @@ impl Inner {
 
         // Durable crash-safe `#17.` admission: ONLY publish SfJoinResponse::Admitted when `applied.own && admission.is_some()`.
         if applied.own
-            && let Some(core::Admission { welcome, memberships, carrier, sig }) = applied.admission.take()
+            && let Some(core::Admission { welcome, memberships, added, carrier, sig }) = applied.admission.take()
         {
             let admitted = Admitted {
                 commit: Bytes(inner),
                 welcome: Bytes(welcome),
                 memberships,
+                added,
                 carrier,
                 sig: Bytes(sig),
             };

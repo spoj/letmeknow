@@ -194,7 +194,15 @@ fn due(st: &State, g: &G) -> Result<Option<Change>> {
     let Some(own) = members.iter().find(|m| m.index == g.mls.own_index()) else { return Ok(None) };
     let leaf = st.session.leaf.clone();
     let epoch = g.mls.epoch();
-    let carrier_update = st.desired_carrier(gid)? != g.mls.carrier();
+    let desired = if admin && g.last_carrier_proposal_epoch != Some(epoch) {
+        st.desired_carrier_for_adoption(gid)?
+    } else {
+        g.mls.carrier().to_owned()
+    };
+    let carrier_update = admin && desired != g.mls.carrier();
+    if carrier_update {
+        change.carrier = desired;
+    }
     let self_rotate = g.rec.own_epoch_state.0 == epoch
         && (g.rec.own_epoch_state.1 >= SELF_ROTATE_EPOCH_SEQS
             || g.rec.own_epoch_state.3 >= SELF_ROTATE_EPOCH_BYTES);
@@ -359,20 +367,26 @@ impl Inner {
                 .min(sole_expire)
                 .min(invite_sk_expire);
             let pending = due(&st, g)?;
-            let commit_kind = pending.map(|change| !change.remove.is_empty());
+            let commit_kind = pending.map(|change| {
+                let removing = !change.remove.is_empty();
+                let carrier_update = !change.carrier.is_empty() && change.carrier != g.mls.carrier();
+                (removing, carrier_update)
+            });
             if commit_kind.is_none() {
                 st.expire(gid)?;
             }
             (commit_kind, next_at)
         };
         self.time(gid, next_at);
-        let Some(removing) = commit_kind else {
+        let Some((removing, carrier_update)) = commit_kind else {
             return Ok(());
         };
-        // Before a scheduled update commit (not a removal), run 1 bounded retained-epoch pull (`<= 5 s`).
-        if !removing {
+        let fast = removing || carrier_update;
+        // Before a scheduled update commit (not a removal or carrier change), run 1 bounded retained-epoch pull (<= 5 s).
+        if !fast {
             self.carrier.pull_current(self, gid, UPDATE_PULL_TIMEOUT).await;
         }
+        let _fast = fast.then(|| self.begin_fast_commit(gid));
         self.commit(gid, due).await?;
         {
             let mut st = self.lock();

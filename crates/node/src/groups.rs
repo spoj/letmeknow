@@ -35,18 +35,28 @@ impl std::error::Error for CommitRejected {
 }
 
 impl State {
-    /// Desired consensus-bound single carrier URL for `gid`'s next commit:
-    /// - Subgroup: active parent's `mls.carrier()`, else `g.mls.carrier()`.
+    /// Desired consensus-bound single carrier URL for automatic adoption commits on `gid`:
+    /// - Non-admins never move the carrier (returns `g.mls.carrier()`).
+    /// - Subgroup: requires active parent at head with initial head verified (prevents lagging-parent reversion).
     /// - `Carrier::Mailbox { url }`: `url`.
-    /// - `Carrier::Directory`: verified `dir_carriers[domain]`, else `g.mls.carrier()`.
-    pub(crate) fn desired_carrier(&self, gid: &[u8]) -> Result<String> {
+    /// - `Carrier::Directory`: requires a `dir_carriers[domain]` entry freshly verified in this process after
+    ///   `g.rec.prev_epoch_ended_at` and not in `g.rec.retired_carriers` (prevents stale-cache flapping).
+    pub(crate) fn desired_carrier_for_adoption(&self, gid: &[u8]) -> Result<String> {
         let g = self.group(gid)?;
+        if !g.mls.admin(self.me()) {
+            return Ok(g.mls.carrier().to_owned());
+        }
         let settings = g.mls.settings();
         if let Some(sub) = &settings.subgroup {
-            return Ok(self
+            let parent_ready = self
                 .groups
                 .get(&sub.parent.0)
-                .filter(|p| p.mls.active())
+                .filter(|p| p.mls.active() && p.initial_head_checked)
+                .filter(|p| {
+                    self.at_head(&sub.parent.0)
+                        && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())
+                });
+            return Ok(parent_ready
                 .map(|p| p.mls.carrier().to_owned())
                 .unwrap_or_else(|| g.mls.carrier().to_owned()));
         }
@@ -54,9 +64,12 @@ impl State {
             Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
             Some(Carrier::Directory) => {
                 if let Service::Serve { domain, .. } = &settings.membership
-                    && let Some(url) = self.dir_carriers.get(domain)
+                    && let Some(dc) = self.dir_carriers.get(domain)
+                    && dc.verified_in_process
+                    && dc.verified_at > g.rec.prev_epoch_ended_at
+                    && !g.rec.retired_carriers.contains(&dc.url)
                 {
-                    return Ok(url.clone());
+                    return Ok(dc.url.clone());
                 }
                 Ok(g.mls.carrier().to_owned())
             }
@@ -65,13 +78,17 @@ impl State {
     }
 
     /// Resolves `Change.carrier` for a commit on `gid`, accounting for an optional `Settings` change.
+    /// Non-admins always retain `g.mls.carrier()` (`rules()` forbids non-admin carrier moves).
     pub(crate) fn commit_carrier(&self, gid: &[u8], next_settings: Option<&Settings>) -> Result<String> {
         let g = self.group(gid)?;
+        if !g.mls.admin(self.me()) {
+            return Ok(g.mls.carrier().to_owned());
+        }
         let Some(next) = next_settings else {
-            return self.desired_carrier(gid);
+            return self.desired_carrier_for_adoption(gid);
         };
         if next.subgroup.is_some() {
-            return self.desired_carrier(gid);
+            return self.desired_carrier_for_adoption(gid);
         }
         match &next.carrier {
             Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
@@ -79,8 +96,8 @@ impl State {
                 let Service::Serve { domain, .. } = &next.membership else {
                     bail!("unsupported membership service authority");
                 };
-                if let Some(url) = self.dir_carriers.get(domain) {
-                    Ok(url.clone())
+                if let Some(dc) = self.dir_carriers.get(domain) {
+                    Ok(dc.url.clone())
                 } else if matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
                     Ok(g.mls.carrier().to_owned())
                 } else if domain == lmk_proto::links::DOMAIN {
@@ -94,13 +111,14 @@ impl State {
         }
     }
 
-    /// Computes sorted, unique `(key, final_seq)` bounds for every leaf index in `removing`:
-    /// uses `Leave.seq` for leave-based removals (when `seq > 0`), otherwise `author.last()`.
+    /// Computes sorted, unique `(key, final_seq)` bounds for every leaf index in `removing` when this session is an
+    /// admin (`0` fallback if no message has been seen). Returns empty for non-admins (`rules()` forbids non-admin
+    /// `final_seqs`).
     pub(crate) fn final_seqs_for(&self, gid: &[u8], removing: &[u32]) -> Result<Vec<(Bytes, u64)>> {
-        if removing.is_empty() {
+        let g = self.group(gid)?;
+        if removing.is_empty() || !g.mls.admin(self.me()) {
             return Ok(Vec::new());
         }
-        let g = self.group(gid)?;
         let members = g.mls.members();
         let mut out: Vec<(Bytes, u64)> = Vec::with_capacity(removing.len());
         for &leaf_idx in removing {
@@ -150,14 +168,22 @@ impl Inner {
                     Some(posted) => (posted.to_vec(), true, service, capability, epoch),
                     None => {
                         let Some(mut change) = change(st, g)? else { return Ok(None) };
-                        if change.carrier.is_empty() {
+                        let is_admin = g.mls.admin(st.me());
+                        if change.carrier.is_empty() || !is_admin {
                             change.carrier = st.commit_carrier(gid, change.settings.as_ref())?;
                         }
-                        if change.final_seqs.is_empty() && !change.remove.is_empty() {
+                        if !is_admin {
+                            change.final_seqs.clear();
+                        } else if change.final_seqs.is_empty() && !change.remove.is_empty() {
                             change.final_seqs = st.final_seqs_for(gid, &change.remove)?;
                         }
+                        let prev_carrier = g.mls.carrier().to_owned();
+                        let moving_carrier = change.carrier != prev_carrier;
                         let g = st.groups.get_mut(gid).unwrap();
                         let commit = g.mls.commit(&st.provider, &st.session, change).map_err(CommitRejected)?;
+                        if moving_carrier {
+                            g.last_carrier_proposal_epoch = Some(epoch);
+                        }
                         if let Some(hook) = &on_staged
                             && let Err(err) = hook(st, epoch)
                         {
