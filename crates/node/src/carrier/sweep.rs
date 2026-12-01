@@ -511,7 +511,12 @@ impl CarrierManager {
                 };
                 ok = true;
                 token = res.token;
-                final_from_cursor = cur_from_cursor;
+                // If `pull_tag_from` clamped a pre-wipe explicit cursor to `0`, record `0` (the actual drained start).
+                final_from_cursor = if cur_from_cursor.is_some() && cur_from_token != token {
+                    Some(0)
+                } else {
+                    cur_from_cursor
+                };
                 final_overflow_authors = cur_overflow_authors.clone();
                 overflows = res.overflows;
 

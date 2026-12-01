@@ -488,11 +488,7 @@ impl CarrierManager {
         explicit_cursor: Option<(u64, Option<GenToken>)>,
     ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
-        let mut explicit_cursor = explicit_cursor.map(|(c, tok)| {
-            // Unified carrier wipe fence (Astra H4): if an explicit numeric cursor was captured before or during
-            // a store-epoch wipe, clamp immediately to `0` so the replacement store is drained from scratch!
-            if tok.is_some_and(|t| epoch_gen.still(&t)) { c } else { 0 }
-        });
+        let mut explicit_cursor = explicit_cursor;
         let mut pass_token: Option<GenToken> = None;
         let mut sweep_started = now();
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
@@ -506,13 +502,24 @@ impl CarrierManager {
             };
             match pass_token {
                 None => {
+                    // Astra H4 + R4-3: compare the explicit cursor's captured `GenToken` directly against the
+                    // exact `token` sampled for this first request (zero gap between validation and sampling!).
+                    // If a wipe intervened before or while sampling `token`, clamp the numeric cursor to `0` so
+                    // an old cursor can NEVER be dispatched on a replacement store.
+                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
+                        if *cur_tok != Some(token) {
+                            *c = 0;
+                        }
+                        *cur_tok = Some(token);
+                    }
                     pass_token = Some(token);
                     sweep_started = now();
                 }
                 Some(prev) if prev != token => {
                     cursors.reset_tag(tag);
-                    if explicit_cursor.is_some() {
-                        explicit_cursor = Some(0);
+                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
+                        *c = 0;
+                        *cur_tok = Some(token);
                     }
                     overflows.clear();
                     pass_token = Some(token);
@@ -521,7 +528,7 @@ impl CarrierManager {
                 Some(_) => {}
             }
             let cur_seq = match explicit_cursor {
-                Some(c) => c,
+                Some((c, _)) => c,
                 None => {
                     let st = inner.read_state();
                     cursors.cursor(&st, url, tag, roles)
@@ -537,8 +544,9 @@ impl CarrierManager {
             };
             if !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
-                if explicit_cursor.is_some() {
-                    explicit_cursor = Some(0);
+                if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
+                    *c = 0;
+                    *cur_tok = None;
                 }
                 pass_token = None;
                 overflows.clear();
@@ -550,8 +558,9 @@ impl CarrierManager {
             }
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
-                if explicit_cursor.is_some() {
-                    explicit_cursor = Some(0);
+                if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
+                    *c = 0;
+                    *cur_tok = None;
                 }
                 pass_token = None;
                 overflows.clear();
@@ -571,8 +580,9 @@ impl CarrierManager {
             match outcome {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
-                    if explicit_cursor.is_some() {
-                        explicit_cursor = Some(0);
+                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
+                        *c = 0;
+                        *cur_tok = None;
                     }
                     pass_token = None;
                     overflows.clear();
@@ -593,8 +603,8 @@ impl CarrierManager {
             if !page.has_more || next_seq <= cur_seq {
                 return Ok(PullResult { backpressure: false, sweep_started, token: Some(token), overflows });
             }
-            if explicit_cursor.is_some() {
-                explicit_cursor = Some(next_seq);
+            if let Some((ref mut c, _)) = explicit_cursor {
+                *c = next_seq;
             }
         }
     }

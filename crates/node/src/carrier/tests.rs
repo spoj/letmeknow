@@ -3084,16 +3084,19 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         let _ = t.await;
     }
 
-    // 1. Astra M2 + Opus L10: First-contact `finish_hydration` holds `HydratingFirst("ep-A")` behind
-    //    `FirstHydrationGuard` so NO concurrent pull can take `Unchanged` before `store_epoch_key` commits!
+    // 1. Astra M2 + Opus L10 + R4-5: First observation from `Unhydrated` atomically claims `Hydrating` behind
+    //    `HydrationGuard` BEFORE reading SQLite, and holds it through `PersistFirst` until `store_epoch_key` commits!
     let mgr = &alice.inner.carrier;
     assert!(!mgr.is_shutdown(), "Astra Low 1: carrier manager must remain active during fencing assertions");
     let url_h = "https://hydration-fence.example";
     let tok_init = mgr.registry.store_epoch_gen(url_h).token().expect("initial token before hydration");
     let out1 = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), tok_init, now());
-    assert!(matches!(out1.epoch_action, StoreEpochAction::NeedsHydration(_)));
+    let hyd_guard = match out1.epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration(guard)"),
+    };
     let hyd_tok = mgr.registry.store_epoch_gen(url_h).token().unwrap();
-    let first_guard = match mgr.registry.finish_hydration(url_h, None, "ep-A".to_owned(), hyd_tok, now()) {
+    let first_guard = match mgr.registry.finish_hydration(hyd_guard, None, hyd_tok, now()) {
         HydrationResult::PersistFirst(g) => g,
         _ => panic!("expected PersistFirst guard"),
     };
@@ -3102,15 +3105,15 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     let concurrent_out = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
     assert!(
         matches!(concurrent_out.epoch_action, StoreEpochAction::HydrationPending),
-        "Astra M2: concurrent pull during HydratingFirst must get HydrationPending, not Unchanged"
+        "Astra M2: concurrent pull during Hydrating must get HydrationPending, not Unchanged"
     );
     let concurrent_comp = mgr.complete_carrier_success(&alice.inner, url_h, Some("ep-A".to_owned()), hyd_tok);
     assert!(
         concurrent_comp.hydration_failed && !concurrent_comp.wiped,
-        "Astra M2: concurrent complete_carrier_success during HydratingFirst must report hydration_failed"
+        "Astra M2: concurrent complete_carrier_success during Hydrating must report hydration_failed"
     );
     // Commit first hydration -> subsequent RPCs on `"ep-A"` now take `Unchanged`!
-    first_guard.commit();
+    assert!(first_guard.commit(), "uncontested first hydration must commit cleanly");
     let after_commit = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
     assert!(matches!(after_commit.epoch_action, StoreEpochAction::Unchanged));
 
@@ -3135,7 +3138,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     assert!(!mgr.registry.store_epoch_gen(url_h).still(&tok_a));
     assert!(mgr.registry.store_epoch_gen(url_h).still(&tok_b));
 
-    // 3. Astra Low 1 + Neon L4: Real active `complete_carrier_success` persistence & interleaving assertions!
+    // 3. Astra Low 1 + A-L1 + Neon L4: Real active `complete_carrier_success` & `persist_first_store_epoch` assertions!
     //    (a) First contact on `url_fresh` persists `"ep-first"` cleanly into SQLite and sets `Known("ep-first")`.
     let url_fresh = "https://neon-l4-fresh.example";
     let tok_fresh = mgr.registry.store_epoch_gen(url_fresh).token().unwrap();
@@ -3146,12 +3149,18 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         let saved: String = get(&st.provider, &store_epoch_key(url_fresh)).unwrap().unwrap();
         assert_eq!(saved, "ep-first", "active PersistFirst must actually persist first store_epoch to SQLite");
     }
-    //    (b) On `url_race`, simulate a pre-existing `"ep-newer"` in SQLite while `registry` is `Unhydrated`:
-    //        if `finish_hydration` saw `None` right before `"ep-newer"` landed in SQLite (interleaving),
-    //        dropping uncommitted `FirstHydrationGuard` rolls back to `Unhydrated` and preserves `"ep-newer"`!
+    //    (b) Astra A-L1: Exercise the REAL production `Ok(Some(_))` SQLite conflict branch in
+    //        `persist_first_store_epoch` WITHOUT manually dropping `race_guard`!
+    //        While `race_guard` is held for `"ep-older"`, `"ep-newer"` lands in SQLite; calling production
+    //        `persist_first_store_epoch` MUST detect `Ok(Some("ep-newer"))`, return `false` (`Superseded`),
+    //        roll back `Hydrating -> Unhydrated`, and preserve `"ep-newer"` in SQLite!
     let url_race = "https://neon-l4-race.example";
     let tok_race = mgr.registry.store_epoch_gen(url_race).token().unwrap();
-    let race_guard = match mgr.registry.finish_hydration(url_race, None, "ep-older".to_owned(), tok_race, now()) {
+    let raw_race_guard = match mgr.registry.record_success(url_race, Some("ep-older".to_owned()), tok_race, now()).epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration on unhydrated url_race"),
+    };
+    let race_guard = match mgr.registry.finish_hydration(raw_race_guard, None, tok_race, now()) {
         HydrationResult::PersistFirst(g) => g,
         _ => panic!("expected PersistFirst on unhydrated url_race"),
     };
@@ -3160,18 +3169,22 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         put(&st.provider, &store_epoch_key(url_race), &"ep-newer".to_owned()).unwrap();
         st.quiet = true;
     }
-    drop(race_guard);
-    let next_action = mgr.registry.record_success(url_race, Some("ep-newer".to_owned()), tok_race, now());
     assert!(
-        matches!(next_action.epoch_action, StoreEpochAction::NeedsHydration(_)),
-        "dropped uncommitted FirstHydrationGuard must roll back HydratingFirst -> Unhydrated"
+        !mgr.persist_first_store_epoch(&alice.inner, url_race, race_guard, tok_race),
+        "Astra A-L1: production persist_first_store_epoch must reject Ok(Some(ep-newer)) conflict"
     );
+    {
+        let st = alice.inner.read_state();
+        let saved: String = get(&st.provider, &store_epoch_key(url_race)).unwrap().unwrap();
+        assert_eq!(saved, "ep-newer", "Neon L4 / A-L1: PersistFirst conflict branch must NOT overwrite ep-newer");
+    }
+    // Verify `Hydrating` was rolled back to `Unhydrated`, so a subsequent call hydrates `"ep-newer"` cleanly!
     let comp_race = mgr.complete_carrier_success(&alice.inner, url_race, Some("ep-newer".to_owned()), tok_race);
     assert!(!comp_race.hydration_failed && !comp_race.wiped);
     {
         let st = alice.inner.read_state();
         let saved: String = get(&st.provider, &store_epoch_key(url_race)).unwrap().unwrap();
-        assert_eq!(saved, "ep-newer", "Neon L4: PersistFirst interleaving must preserve ep-newer");
+        assert_eq!(saved, "ep-newer");
     }
 
     // 4. Astra H5 + Neon M1: State-locked `UploadCompletion::apply` AND `note_group_pull_completed` MUST reject
@@ -4275,6 +4288,318 @@ async fn r3_opus_l3_neon_l2_overtaking_cap_triggers_self_rotate() {
         puts_before,
         "Opus L3: row >= MAX_SAME_EPOCH_OVERTAKE ahead of pre-startup held row must NOT upload in the same epoch"
     );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 4 Astra R4-3: `pull_tag_from` MUST compare the explicit cursor's captured `GenToken` directly against the
+/// exact `GenToken` sampled for the first `carrier.pull` request. Even if a wipe begins BEFORE `pull_tag_from`
+/// samples its first token (simulating a wipe between cursor validation and first-request token sampling), the
+/// replacement store MUST be queried at cursor `0` — NEVER with the stale numeric cursor `10_000`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_astra_r4_3_explicit_cursor_compared_with_first_request_token() {
+    use super::downlink::TagRole;
+    use super::store_epoch::WatchCursors;
+
+    struct RecordingPullCarrier {
+        seen_cursors: std::sync::Mutex<Vec<u64>>,
+    }
+    impl EnvelopeCarrier for RecordingPullCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _put_sig: &'a [u8; 64],
+            _wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(Some("ep-B".to_owned())) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+            let next = cursor.clone();
+            self.seen_cursors.lock().unwrap().push(cursor.as_u64().unwrap_or(u64::MAX));
+            Box::pin(async move {
+                Ok(PullPage {
+                    items: Vec::new(),
+                    next_cursor: next,
+                    has_more: false,
+                    store_epoch: Some("ep-B".to_owned()),
+                })
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+            Box::pin(async { Ok(WatchResult { ready: Vec::new(), store_epoch: Some("ep-B".to_owned()) }) })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://r4-3-cursor-fence.example".to_owned();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let mgr = &alice.inner.carrier;
+    let epoch_gen = mgr.store_epoch_gen(&url);
+    let tok_old = epoch_gen.token().unwrap();
+    // Hold `ResetInFlight` when `pull_tag_from` starts so it MUST wait for the replacement generation token
+    // (`tok_new != tok_old`) before dispatching the first `carrier.pull`!
+    let reset_guard = epoch_gen.begin_reset();
+    let rec = Arc::new(RecordingPullCarrier { seen_cursors: std::sync::Mutex::new(Vec::new()) });
+    let rec_dyn: Arc<dyn EnvelopeCarrier> = rec.clone();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&0].clone();
+    let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: 0, outer_aead_key: ec.keys.outer_aead_key }];
+
+    let pull_task = {
+        let mgr = mgr.clone();
+        let inner = alice.inner.clone();
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut cursors = WatchCursors::default();
+            mgr.pull_tag_from(
+                &inner,
+                &url,
+                &rec_dyn,
+                ec.keys.tag,
+                &roles,
+                &mut cursors,
+                Some(Duration::from_secs(5)),
+                Some((10_000, Some(tok_old))),
+            )
+            .await
+            .unwrap()
+        })
+    };
+
+    // Release the wipe reset after `pull_tag_from` has entered its sampling loop: its first sampled token is
+    // strictly `tok_new != tok_old`, so it MUST clamp `10_000 -> 0` before dispatching `carrier.pull`!
+    sleep(Duration::from_millis(30)).await;
+    drop(reset_guard);
+    let res = timeout(Duration::from_secs(5), pull_task).await.unwrap().unwrap();
+    assert!(res.token.is_some());
+    assert_eq!(
+        *rec.seen_cursors.lock().unwrap(),
+        vec![0u64],
+        "Astra R4-3: replacement store MUST be queried at cursor 0, NEVER stale pre-wipe cursor 10_000"
+    );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 4 Astra R4-4: `fail_outbox_row_fenced` (used by both cached `FailPastTagFull` and direct past-epoch
+/// `507 Tag` refusal) MUST verify `epoch_gen.still(&token)` strictly INSIDE `inner.lock()` before deleting
+/// `outbox_meta`/`outbox_wire`, preserving the outbox row if a wipe intervened after `507 Tag`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
+    use super::uplink::fail_outbox_row_fenced;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let ep = alice.epoch(&gid.0).unwrap();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let meta = OutboxMeta {
+        id: Bytes(vec![0x44; 16]),
+        epoch: ep,
+        seq: 7,
+        tag: ec.keys.tag,
+        carrier_url: url.clone(),
+        write_pk: [0x11; 32],
+        put_sig: [0x22; 64],
+        wire_len: 10,
+        created_at: now(),
+        is_control: false,
+        what: "message".into(),
+    };
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, 7), &meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, 7), b"wire-bytes").unwrap();
+        st.quiet = true;
+    }
+
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
+    let tok_before_wipe = epoch_gen.token().unwrap();
+    // Simulate a wipe completing AFTER the `507 Tag` refusal arrived and BEFORE `fail_outbox_row_fenced` acquires
+    // `inner.lock()`!
+    let rg = epoch_gen.begin_reset();
+    drop(rg);
+    let tok_after_wipe = epoch_gen.token().unwrap();
+
+    // 1. Stale pre-wipe token MUST NOT delete `outbox_meta`/`outbox_wire`!
+    let failed_stale = fail_outbox_row_fenced(
+        &alice.inner,
+        &gid.0,
+        &meta,
+        "carrier tag full in past epoch",
+        false,
+        Some((&epoch_gen, tok_before_wipe)),
+    )
+    .unwrap();
+    assert!(!failed_stale, "Astra R4-4: stale 507 Tag token must be rejected inside inner.lock()");
+    {
+        let st = alice.inner.read_state();
+        assert!(
+            st.provider.get(&outbox_meta_key(&gid.0, ep, 7)).unwrap().is_some(),
+            "Astra R4-4: outbox_meta must remain intact for retry on replacement store"
+        );
+        assert!(
+            st.provider.get(&outbox_wire_key(&gid.0, ep, 7)).unwrap().is_some(),
+            "Astra R4-4: outbox_wire must remain intact for retry on replacement store"
+        );
+    }
+
+    // 2. Current post-wipe token DOES fail and delete the row cleanly.
+    let failed_current = fail_outbox_row_fenced(
+        &alice.inner,
+        &gid.0,
+        &meta,
+        "carrier tag full in past epoch",
+        false,
+        Some((&epoch_gen, tok_after_wipe)),
+    )
+    .unwrap();
+    assert!(failed_current, "current-generation 507 Tag token must fail the row cleanly");
+    {
+        let st = alice.inner.read_state();
+        assert!(st.provider.get(&outbox_meta_key(&gid.0, ep, 7)).unwrap().is_none());
+        assert!(st.provider.get(&outbox_wire_key(&gid.0, ep, 7)).unwrap().is_none());
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 4 Astra R4-5: First hydration atomically claims `Hydrating` under `servers.lock()` BEFORE reading SQLite
+/// and tracks `conflict_seen` for any competing different epoch arriving while hydrating, blocking delayed
+/// pre-wipe PUT ACKs from returning `Unchanged` and retiring their outbox row in ALL interleavings:
+/// - (a) Watcher observes `"ep-B"` first from `Unhydrated` (SQLite has `"ep-A"`): concurrent PUT ACK from `"ep-A"`
+///   receives `HydrationPending` (`hydration_failed = true`), NOT `Unchanged`!
+/// - (b) Delayed PUT ACK observes `"ep-A"` first from `Unhydrated` (SQLite has `"ep-A"`): concurrent Watcher
+///   observes `"ep-B"` before PUT calls `finish_hydration` -> PUT gets `Superseded` (NOT `Unchanged`), and
+///   Watcher's next retry immediately claims `ResetClaimed("ep-B")`!
+/// - (c) First-contact `PersistFirst` (SQLite has `None`): Watcher observes `"ep-B"` while `"ep-A"` is persisting ->
+///   `persist_first_store_epoch` returns `false` (`hydration_failed = true`) while promoting `Known("ep-A")`, so
+///   PUT does NOT retire its row and Watcher's next retry immediately claims `ResetClaimed("ep-B")`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
+    use super::breaker::{HydrationResult, StoreEpochAction};
+    use super::keys::store_epoch_key;
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+    let mgr = &alice.inner.carrier;
+
+    // (a) SQLite has `"ep-A"`, registry `Unhydrated`. Watcher observes `"ep-B"` first -> atomically claims
+    //     `Hydrating("ep-B")` BEFORE reading SQLite! Delayed PUT ACK from `"ep-A"` MUST get `HydrationPending`!
+    let url_a = "https://r4-5-watcher-first.example";
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(url_a), &"ep-A".to_owned()).unwrap();
+        st.quiet = true;
+    }
+    let tok_a = mgr.registry.store_epoch_gen(url_a).token().unwrap();
+    let guard_b = match mgr.registry.record_success(url_a, Some("ep-B".to_owned()), tok_a, now()).epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected Watcher observing ep-B to claim NeedsHydration(guard)"),
+    };
+    let delayed_put_comp = mgr.complete_carrier_success(&alice.inner, url_a, Some("ep-A".to_owned()), tok_a);
+    assert!(
+        delayed_put_comp.hydration_failed && !delayed_put_comp.wiped,
+        "Astra R4-5(a): delayed PUT ACK from ep-A MUST get hydration_failed while Watcher is hydrating ep-B"
+    );
+    let watcher_res = mgr.registry.finish_hydration(guard_b, Some("ep-A".to_owned()), tok_a, now());
+    let claimed_b = match watcher_res {
+        HydrationResult::ResetClaimed(c) => c,
+        _ => panic!("Astra R4-5(a): Watcher finishing hydration against persisted ep-A must claim ResetClaimed(ep-B)"),
+    };
+    assert_eq!(claimed_b.new_epoch, "ep-B");
+    drop(claimed_b.reset_guard);
+
+    // (b) SQLite has `"ep-A"`, registry `Unhydrated`. Delayed PUT ACK observes `"ep-A"` FIRST -> Watcher observes
+    //     `"ep-B"` while PUT is still hydrating -> PUT's `finish_hydration` MUST return `Superseded` (NOT `Unchanged`),
+    //     and Watcher's next call MUST immediately claim `ResetClaimed("ep-B")`!
+    let url_b = "https://r4-5-put-first.example";
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(url_b), &"ep-A".to_owned()).unwrap();
+        st.quiet = true;
+    }
+    let tok_b = mgr.registry.store_epoch_gen(url_b).token().unwrap();
+    let guard_a = match mgr.registry.record_success(url_b, Some("ep-A".to_owned()), tok_b, now()).epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected PUT observing ep-A to claim NeedsHydration(guard)"),
+    };
+    let watcher_pending = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b, now());
+    assert!(matches!(watcher_pending.epoch_action, StoreEpochAction::HydrationPending));
+    let put_res = mgr.registry.finish_hydration(guard_a, Some("ep-A".to_owned()), tok_b, now());
+    assert!(
+        matches!(put_res, HydrationResult::Superseded),
+        "Astra R4-5(b): PUT hydrating ep-A after conflicting ep-B arrived MUST get Superseded, NOT Unchanged"
+    );
+    let watcher_retry = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b, now());
+    let claimed_b2 = match watcher_retry.epoch_action {
+        StoreEpochAction::ResetClaimed(c) => c,
+        _ => panic!("Astra R4-5(b): Watcher retry after Known(ep-A) must immediately claim ResetClaimed(ep-B)"),
+    };
+    assert_eq!(claimed_b2.new_epoch, "ep-B");
+    drop(claimed_b2.reset_guard);
+
+    // (c) First-contact `PersistFirst` (SQLite has `None`): PUT enters `PersistFirst("ep-A")`, Watcher observes
+    //     `"ep-B"` BEFORE `persist_first_store_epoch` commits -> `persist_first_store_epoch` MUST return `false`
+    //     (`hydration_failed = true`) while promoting `Known("ep-A")`, so PUT does NOT retire its row and
+    //     Watcher's next call immediately claims `ResetClaimed("ep-B")`!
+    let url_c = "https://r4-5-first-contact-conflict.example";
+    let tok_c = mgr.registry.store_epoch_gen(url_c).token().unwrap();
+    let raw_c = match mgr.registry.record_success(url_c, Some("ep-A".to_owned()), tok_c, now()).epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration on unhydrated url_c"),
+    };
+    let persist_guard_c = match mgr.registry.finish_hydration(raw_c, None, tok_c, now()) {
+        HydrationResult::PersistFirst(g) => g,
+        _ => panic!("expected PersistFirst on empty SQLite"),
+    };
+    let watcher_c = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c, now());
+    assert!(matches!(watcher_c.epoch_action, StoreEpochAction::HydrationPending));
+    assert!(
+        !mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c),
+        "Astra R4-5(c): PersistFirst must report conflict (false -> hydration_failed) when ep-B arrived during persist"
+    );
+    let watcher_c_retry = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c, now());
+    let claimed_c = match watcher_c_retry.epoch_action {
+        StoreEpochAction::ResetClaimed(c) => c,
+        _ => panic!("Astra R4-5(c): Watcher retry after PersistFirst promoted Known(ep-A) must claim ResetClaimed(ep-B)"),
+    };
+    assert_eq!(claimed_c.new_epoch, "ep-B");
+    drop(claimed_c.reset_guard);
 
     alice.shutdown().await.unwrap();
 }

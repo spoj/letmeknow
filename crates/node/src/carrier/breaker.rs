@@ -27,16 +27,23 @@ impl Default for Breaker {
     }
 }
 
-/// Explicit store-epoch hydration state machine for one carrier URL (Astra M2 / Opus L10).
+/// Explicit store-epoch hydration state machine for one carrier URL (Astra M2 / Opus L10 / Astra R4-5).
 ///
-/// Prevents concurrent pulls from taking `Unchanged` and committing durable cursors before first-contact
-/// `PersistFirst` has durably committed `store_epoch_key(url)` to SQLite.
+/// Atomically claims hydration on the first observation from `Unhydrated` (BEFORE reading SQLite), holds the
+/// state across both SQLite read and first-contact `PersistFirst` persistence behind [`HydrationGuard`], and
+/// marks `conflict_seen = true` whenever a concurrent observer reports a different epoch while hydration is in
+/// flight so a delayed pre-wipe ACK can NEVER return `Unchanged` and retire its row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum StoreEpochState {
     #[default]
     Unhydrated,
-    /// First-contact persistence of `ep` is currently in flight (held by [`FirstHydrationGuard`]).
-    HydratingFirst(String),
+    /// Hydration (SQLite lookup and optional first-contact `PersistFirst` write) is currently in flight, owned
+    /// by [`HydrationGuard`] with `claim_id`.
+    Hydrating {
+        claim_id: u64,
+        observed_ep: String,
+        conflict_seen: bool,
+    },
     /// Store epoch `ep` is durably persisted in SQLite (or a wipe reset to `ep` has been claimed under `ResetInFlight`).
     Known(String),
 }
@@ -45,7 +52,7 @@ impl StoreEpochState {
     fn as_known(&self) -> Option<&str> {
         match self {
             StoreEpochState::Known(ep) => Some(ep.as_str()),
-            StoreEpochState::Unhydrated | StoreEpochState::HydratingFirst(_) => None,
+            StoreEpochState::Unhydrated | StoreEpochState::Hydrating { .. } => None,
         }
     }
 }
@@ -89,40 +96,51 @@ impl Drop for AttemptGuard {
     }
 }
 
-/// RAII guard for first-contact `PersistFirst` hydration (`StoreEpochState::HydratingFirst`).
-/// Calling [`Self::commit`] AFTER `Step::drop` commits `store_epoch_key(url)` to SQLite promotes
-/// `HydratingFirst(ep) -> Known(ep)`. Dropping without `commit()` rolls back `HydratingFirst(ep) -> Unhydrated`.
-pub(super) struct FirstHydrationGuard {
+/// RAII guard owning an in-flight hydration claim (`StoreEpochState::Hydrating`, Astra M2 / Opus L10 / R4-5).
+/// - Acquired atomically inside [`ServerRegistry::record_success`] on the first observation from `Unhydrated`.
+/// - Passed into [`ServerRegistry::finish_hydration`] after reading SQLite; if first-contact persistence is
+///   required, returned inside [`HydrationResult::PersistFirst`] until `Step::drop` commits `store_epoch_key(url)`.
+/// - Calling [`Self::commit`] after first-contact SQLite persistence promotes `Hydrating -> Known(epoch)` and
+///   returns `true` iff no competing different epoch was observed while hydration was in flight.
+/// - Dropping an unresolved guard rolls back `Hydrating -> Unhydrated`.
+pub(super) struct HydrationGuard {
     registry: Arc<ServerRegistry>,
     url: String,
+    claim_id: u64,
     epoch: String,
-    committed: bool,
+    resolved: bool,
 }
 
-impl FirstHydrationGuard {
+impl HydrationGuard {
     pub(super) fn epoch(&self) -> &str {
         &self.epoch
     }
 
-    pub(super) fn commit(mut self) {
-        self.committed = true;
+    /// Promotes `Hydrating -> Known(self.epoch)` after `store_epoch_key(url)` committed to SQLite.
+    /// Returns `true` iff no conflicting different epoch arrived while hydration was in flight.
+    pub(super) fn commit(mut self) -> bool {
+        self.resolved = true;
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && st.store_epoch == StoreEpochState::HydratingFirst(self.epoch.clone())
+            && let StoreEpochState::Hydrating { claim_id, conflict_seen, .. } = &st.store_epoch
+            && *claim_id == self.claim_id
         {
+            let conflicted = *conflict_seen;
             st.store_epoch = StoreEpochState::Known(self.epoch.clone());
+            return !conflicted;
         }
+        false
     }
 }
 
-impl Drop for FirstHydrationGuard {
+impl Drop for HydrationGuard {
     fn drop(&mut self) {
-        if self.committed {
+        if self.resolved {
             return;
         }
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && st.store_epoch == StoreEpochState::HydratingFirst(self.epoch.clone())
+            && matches!(st.store_epoch, StoreEpochState::Hydrating { claim_id, .. } if claim_id == self.claim_id)
         {
             st.store_epoch = StoreEpochState::Unhydrated;
         }
@@ -162,9 +180,9 @@ impl ServerState {
 
 pub(super) enum StoreEpochAction {
     Unchanged,
-    NeedsHydration(String),
-    /// Another task is currently persisting first-contact `store_epoch_key(url)` in SQLite: caller must NOT commit
-    /// cursors or retire outbox rows yet (treat as `hydration_failed = true` and retry).
+    NeedsHydration(HydrationGuard),
+    /// Another task is currently hydrating `url` (reading SQLite or persisting first-contact `store_epoch_key`):
+    /// caller must NOT commit cursors or retire outbox rows yet (treat as `hydration_failed = true` and retry).
     HydrationPending,
     ResetClaimed(ClaimedReset),
 }
@@ -178,13 +196,14 @@ pub(super) enum HydrationResult {
     Unchanged,
     Superseded,
     ResetClaimed(ClaimedReset),
-    PersistFirst(FirstHydrationGuard),
+    PersistFirst(HydrationGuard),
 }
 
 #[derive(Default)]
 pub(super) struct ServerRegistry {
     servers: Mutex<HashMap<String, ServerState>>,
     next_probe_id: AtomicU64,
+    next_hydration_id: AtomicU64,
 }
 
 impl ServerRegistry {
@@ -276,7 +295,7 @@ impl ServerRegistry {
     /// raising the generation fence). If `token` is stale, ignores `store_epoch` so a pre-wipe response cannot revert
     /// `last_store_epoch` backwards or trigger a spurious wipe.
     pub(super) fn record_success(
-        &self,
+        self: &Arc<Self>,
         url: &str,
         store_epoch: Option<String>,
         token: GenToken,
@@ -295,9 +314,34 @@ impl ServerRegistry {
         } else {
             match store_epoch {
                 None => StoreEpochAction::Unchanged,
-                Some(new_ep) => match &st.store_epoch {
-                    StoreEpochState::Unhydrated => StoreEpochAction::NeedsHydration(new_ep),
-                    StoreEpochState::HydratingFirst(_) => StoreEpochAction::HydrationPending,
+                Some(new_ep) => match &mut st.store_epoch {
+                    StoreEpochState::Unhydrated => {
+                        // Astra R4-5: claim `Hydrating` atomically under `servers.lock()` BEFORE reading SQLite
+                        // so no delayed ACK from an older epoch can race into `Unchanged` while we look up the
+                        // persisted store_epoch!
+                        let claim_id = self.next_hydration_id.fetch_add(1, Ordering::Relaxed) + 1;
+                        st.store_epoch = StoreEpochState::Hydrating {
+                            claim_id,
+                            observed_ep: new_ep.clone(),
+                            conflict_seen: false,
+                        };
+                        StoreEpochAction::NeedsHydration(HydrationGuard {
+                            registry: self.clone(),
+                            url: url.to_owned(),
+                            claim_id,
+                            epoch: new_ep,
+                            resolved: false,
+                        })
+                    }
+                    StoreEpochState::Hydrating { observed_ep, conflict_seen, .. } => {
+                        // Astra R4-5: if a competing DIFFERENT epoch arrives while hydration is in flight, mark
+                        // `conflict_seen = true` so the claimant CANNOT silently return `Unchanged` and retire a
+                        // pre-wipe outbox row!
+                        if observed_ep.as_str() != new_ep.as_str() {
+                            *conflict_seen = true;
+                        }
+                        StoreEpochAction::HydrationPending
+                    }
                     StoreEpochState::Known(cur) if cur.as_str() != new_ep.as_str() => {
                         StoreEpochAction::ResetClaimed(st.claim_reset(new_ep, now_ms))
                     }
@@ -308,49 +352,53 @@ impl ServerRegistry {
         SuccessOutcome { recovered, epoch_action }
     }
 
-    /// Re-validates `token` and `store_epoch` after hydrating `persisted` from SQLite outside `servers.lock()`,
-    /// atomically claiming `ResetInFlight` under the same lock if a rotation is detected (Astra H4) or holding
-    /// first-contact persistence behind `HydratingFirst` until SQLite commits (Astra M2 / Opus L10).
+    /// Re-validates `guard` and `token` after hydrating `persisted` from SQLite outside `servers.lock()`,
+    /// atomically claiming `ResetInFlight` under the same lock if a rotation is detected (Astra H4), rejecting
+    /// `Unchanged` if a conflicting different epoch arrived during hydration (Astra R4-5), or keeping
+    /// `Hydrating` alive behind `guard` until first-contact SQLite persistence commits (Astra M2 / Opus L10).
     pub(super) fn finish_hydration(
         self: &Arc<Self>,
-        url: &str,
+        mut guard: HydrationGuard,
         persisted: Option<String>,
-        new_ep: String,
         token: GenToken,
         now_ms: u64,
     ) -> HydrationResult {
         let mut servers = self.servers.lock().unwrap();
-        let st = servers.entry(url.to_owned()).or_default();
+        let st = servers.entry(guard.url.clone()).or_default();
+        let (observed_ep, conflict_seen) = match &st.store_epoch {
+            StoreEpochState::Hydrating { claim_id, observed_ep, conflict_seen }
+                if *claim_id == guard.claim_id =>
+            {
+                (observed_ep.clone(), *conflict_seen)
+            }
+            _ => {
+                guard.resolved = true;
+                return HydrationResult::Superseded;
+            }
+        };
         if !st.store_epoch_gen.still(&token) {
+            st.store_epoch = StoreEpochState::Unhydrated;
+            guard.resolved = true;
             return HydrationResult::Superseded;
         }
-        match &st.store_epoch {
-            StoreEpochState::HydratingFirst(_) => HydrationResult::Superseded,
-            StoreEpochState::Known(cur) => {
-                if cur.as_str() != new_ep.as_str() {
-                    HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
-                } else {
-                    HydrationResult::Unchanged
-                }
+        if let Some(prev) = persisted {
+            st.store_epoch = StoreEpochState::Known(prev.clone());
+            guard.resolved = true;
+            if prev != observed_ep {
+                HydrationResult::ResetClaimed(st.claim_reset(observed_ep, now_ms))
+            } else if conflict_seen {
+                // Competing different epoch arrived while hydrating `prev`: refuse `Unchanged` so a delayed
+                // PUT ACK cannot retire its row; `Known(prev)` lets the replacement immediately claim a wipe!
+                HydrationResult::Superseded
+            } else {
+                HydrationResult::Unchanged
             }
-            StoreEpochState::Unhydrated => {
-                if let Some(prev) = persisted {
-                    st.store_epoch = StoreEpochState::Known(prev.clone());
-                    if prev != new_ep {
-                        HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
-                    } else {
-                        HydrationResult::Unchanged
-                    }
-                } else {
-                    st.store_epoch = StoreEpochState::HydratingFirst(new_ep.clone());
-                    HydrationResult::PersistFirst(FirstHydrationGuard {
-                        registry: self.clone(),
-                        url: url.to_owned(),
-                        epoch: new_ep,
-                        committed: false,
-                    })
-                }
-            }
+        } else if conflict_seen {
+            st.store_epoch = StoreEpochState::Unhydrated;
+            guard.resolved = true;
+            HydrationResult::Superseded
+        } else {
+            HydrationResult::PersistFirst(guard)
         }
     }
 

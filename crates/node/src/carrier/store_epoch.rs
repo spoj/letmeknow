@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::breaker::{ClaimedReset, HydrationResult, StoreEpochAction};
+use super::breaker::{ClaimedReset, HydrationGuard, HydrationResult, StoreEpochAction};
 use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
@@ -309,8 +309,9 @@ impl CarrierManager {
                 None
             }
             StoreEpochAction::ResetClaimed(c) => Some(c),
-            StoreEpochAction::NeedsHydration(new_ep) => {
+            StoreEpochAction::NeedsHydration(guard) => {
                 if self.is_shutdown() {
+                    drop(guard);
                     return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
                 }
                 let persisted = {
@@ -326,10 +327,11 @@ impl CarrierManager {
                 };
                 match persisted {
                     None => {
+                        drop(guard);
                         hydration_failed = true;
                         None
                     }
-                    Some(persisted) => match self.registry.finish_hydration(url, persisted, new_ep, token, now()) {
+                    Some(persisted) => match self.registry.finish_hydration(guard, persisted, token, now()) {
                         HydrationResult::Unchanged => None,
                         HydrationResult::Superseded => {
                             hydration_failed = true;
@@ -341,53 +343,8 @@ impl CarrierManager {
                                 drop(guard);
                                 return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
                             }
-                            let ep = guard.epoch().to_owned();
-                            let epoch_gen = self.store_epoch_gen(url);
-                            enum FirstWrite {
-                                Persisted,
-                                Superseded,
-                                Failed,
-                            }
-                            let write_res = {
-                                let mut st = inner.lock();
-                                st.quiet = true;
-                                if !epoch_gen.still(&token) {
-                                    // A concurrent wipe intervened before we persisted initial store_epoch: do NOT
-                                    // overwrite the newer wipe's store_epoch_key! (Astra H4 + Neon L4)
-                                    FirstWrite::Superseded
-                                } else {
-                                    match get::<String>(&st.provider, &store_epoch_key(url)) {
-                                        Ok(Some(existing)) if existing == ep => FirstWrite::Persisted,
-                                        Ok(Some(_)) => {
-                                            // A different store_epoch was concurrently written to SQLite: do NOT
-                                            // overwrite it; drop guard and re-hydrate on the next RPC! (Neon L4)
-                                            FirstWrite::Superseded
-                                        }
-                                        Ok(None) => match put(&st.provider, &store_epoch_key(url), &ep) {
-                                            Ok(()) => FirstWrite::Persisted,
-                                            Err(err) => {
-                                                tracing::warn!("persisting initial store_epoch for {url} failed: {err:#}");
-                                                FirstWrite::Failed
-                                            }
-                                        },
-                                        Err(err) => {
-                                            tracing::warn!("checking store_epoch_key before initial persist for {url} failed: {err:#}");
-                                            FirstWrite::Failed
-                                        }
-                                    }
-                                }
-                            };
-                            // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote
-                            // `HydratingFirst(ep) -> Known(ep)` so no concurrent pull could commit cursors before
-                            // first-contact durability (Astra M2 / Opus L10).
-                            match write_res {
-                                FirstWrite::Persisted => {
-                                    guard.commit();
-                                }
-                                FirstWrite::Superseded | FirstWrite::Failed => {
-                                    drop(guard);
-                                    hydration_failed = true;
-                                }
+                            if !self.persist_first_store_epoch(inner, url, guard, token) {
+                                hydration_failed = true;
                             }
                             None
                         }
@@ -404,6 +361,63 @@ impl CarrierManager {
             self.on_url_recovered(inner, url);
         }
         CallCompletion { recovered: outcome.recovered, wiped, hydration_failed }
+    }
+
+    /// Persists the initial `store_epoch_key(url)` to SQLite under `inner.lock()` while holding `HydrationGuard`,
+    /// refusing to overwrite a concurrently persisted different epoch (Neon L4) and promoting `Hydrating -> Known`
+    /// only after `Step::drop` commits (Astra M2 / Opus L10). Returns `true` iff persisted cleanly with no
+    /// competing conflict epoch observed during hydration (Astra R4-5).
+    pub(super) fn persist_first_store_epoch(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        guard: HydrationGuard,
+        token: GenToken,
+    ) -> bool {
+        let ep = guard.epoch().to_owned();
+        let epoch_gen = self.store_epoch_gen(url);
+        enum FirstWrite {
+            Persisted,
+            Superseded,
+            Failed,
+        }
+        let write_res = {
+            let mut st = inner.lock();
+            st.quiet = true;
+            if !epoch_gen.still(&token) {
+                // A concurrent wipe intervened before we persisted initial store_epoch: do NOT
+                // overwrite the newer wipe's store_epoch_key! (Astra H4 + Neon L4)
+                FirstWrite::Superseded
+            } else {
+                match get::<String>(&st.provider, &store_epoch_key(url)) {
+                    Ok(Some(existing)) if existing == ep => FirstWrite::Persisted,
+                    Ok(Some(_)) => {
+                        // A different store_epoch was concurrently written to SQLite: do NOT
+                        // overwrite it; drop guard and re-hydrate on the next RPC! (Neon L4)
+                        FirstWrite::Superseded
+                    }
+                    Ok(None) => match put(&st.provider, &store_epoch_key(url), &ep) {
+                        Ok(()) => FirstWrite::Persisted,
+                        Err(err) => {
+                            tracing::warn!("persisting initial store_epoch for {url} failed: {err:#}");
+                            FirstWrite::Failed
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!("checking store_epoch_key before initial persist for {url} failed: {err:#}");
+                        FirstWrite::Failed
+                    }
+                }
+            }
+        };
+        // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote `Hydrating -> Known(ep)`.
+        match write_res {
+            FirstWrite::Persisted => guard.commit(),
+            FirstWrite::Superseded | FirstWrite::Failed => {
+                drop(guard);
+                false
+            }
+        }
     }
 
     /// Test-only direct trigger for a store-epoch wipe reset (production RPC paths claim the reset atomically inside

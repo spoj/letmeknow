@@ -649,8 +649,6 @@ impl CarrierManager {
         // Worker-local backoff for `Other`-scoped `507 StorageFull` (global disk / source cap; never triggers rotation).
         let mut other_full_until: u64 = 0;
 
-        const LEAVE_REJECT_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
-
         loop {
             if self.is_shutdown() {
                 return;
@@ -675,7 +673,7 @@ impl CarrierManager {
             //   (Opus L3 + Neon L2).
             enum RowAction {
                 FailStale,
-                FailPastTagFull,
+                FailPastTagFull(GenToken),
                 FailDeadOldCarrier,
                 Upload,
             }
@@ -745,10 +743,12 @@ impl CarrierManager {
                                         immediate_fail = Some((meta, RowAction::FailStale));
                                         break;
                                     }
-                                    if meta.epoch < applied_epoch && row_tag_full_until.contains_key(&row_key) {
+                                    if meta.epoch < applied_epoch
+                                        && let Some(&(_, tag_full_tok)) = row_tag_full_until.get(&row_key)
+                                    {
                                         // Only THIS exact row already got `507 Tag` on this store generation; other
                                         // untouched queued rows in `meta.epoch` still get their own PUT attempt!
-                                        immediate_fail = Some((meta, RowAction::FailPastTagFull));
+                                        immediate_fail = Some((meta, RowAction::FailPastTagFull(tag_full_tok)));
                                         break;
                                     }
                                     if meta.carrier_url != current_carrier_url && dead_old_carrier {
@@ -899,40 +899,17 @@ impl CarrierManager {
                 attempt = 0;
             }
 
-            let fail_row_and_wake = |reason: &str, apply_leave_backoff: bool| -> anyhow::Result<bool> {
-                let mut st = inner.lock();
-                let now_ms = st.tick();
-                let (_, wake_duties) = st.fail_outbox_row(&gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
-                if wake_duties {
-                    if apply_leave_backoff {
-                        if let Some(g) = st.groups.get_mut(&gid) {
-                            g.leave_reject_streak = g.leave_reject_streak.saturating_add(1);
-                            let idx = (g.leave_reject_streak.saturating_sub(1) as usize)
-                                .min(LEAVE_REJECT_LADDER_MS.len() - 1);
-                            let wait_ms = LEAVE_REJECT_LADDER_MS[idx];
-                            if wait_ms == 0 {
-                                g.leave_retry_after = 0;
-                                inner.work.send(Work::Duties(gid.clone())).ok();
-                            } else {
-                                let at = now_ms.saturating_add(wait_ms);
-                                g.leave_retry_after = at;
-                                inner.time(&gid, at);
-                            }
-                        }
-                    } else {
-                        inner.work.send(Work::Duties(gid.clone())).ok();
-                    }
-                }
-                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
-                    let _ = inner.advance(&mut st, &gid);
-                }
-                Ok(wake_duties)
+            let fail_row_and_wake = |reason: &str,
+                                     apply_leave_backoff: bool,
+                                     fence: Option<(&super::store_epoch::StoreEpochGen, GenToken)>|
+             -> anyhow::Result<bool> {
+                fail_outbox_row_fenced(&inner, &gid, &meta, reason, apply_leave_backoff, fence)
             };
 
             // 1. Immediate fail-closed actions (stale epoch, past epoch with confirmed full tag, dead old carrier).
             match action {
                 RowAction::FailStale => {
-                    if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false) {
+                    if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false, None) {
                         tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -944,8 +921,10 @@ impl CarrierManager {
                     attempt = 0;
                     continue;
                 }
-                RowAction::FailPastTagFull => {
-                    if let Err(err) = fail_row_and_wake("carrier tag full in past epoch", false) {
+                RowAction::FailPastTagFull(tag_full_tok) => {
+                    if let Err(err) =
+                        fail_row_and_wake("carrier tag full in past epoch", false, Some((&epoch_gen, tag_full_tok)))
+                    {
                         tracing::warn!("failing tag-full past-epoch outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -959,7 +938,7 @@ impl CarrierManager {
                     continue;
                 }
                 RowAction::FailDeadOldCarrier => {
-                    if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false) {
+                    if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false, None) {
                         tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -983,7 +962,7 @@ impl CarrierManager {
                 Ok(Some(wire)) => wire,
                 Ok(None) => {
                     // Truly missing wire blob: clean up dangling meta row.
-                    if let Err(err) = fail_row_and_wake("outbox wire payload missing", false) {
+                    if let Err(err) = fail_row_and_wake("outbox wire payload missing", false, None) {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -1048,7 +1027,9 @@ impl CarrierManager {
                     other_full_until = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
-                    if let Err(err) = fail_row_and_wake(&format!("carrier rejected upload: {reason}"), true) {
+                    if let Err(err) =
+                        fail_row_and_wake(&format!("carrier rejected upload: {reason}"), true, None)
+                    {
                         tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
@@ -1091,9 +1072,14 @@ impl CarrierManager {
                                 .get(&gid)
                                 .map_or(applied_epoch, |g| g.mls.epoch());
                             if meta.epoch < live_epoch {
-                                // Only fail THIS attempted row in the past epoch; smaller queued rows in `meta.epoch`
-                                // still get their own PUT attempt (Astra H5 + Opus L1).
-                                if let Err(err) = fail_row_and_wake("carrier tag full in past epoch", false) {
+                                // Only fail THIS attempted row in the past epoch — verifying `epoch_gen.still(&token)`
+                                // strictly INSIDE `inner.lock()` before deleting the row (Astra R4-4), while smaller
+                                // queued rows in `meta.epoch` still get their own PUT attempt (Astra H5 + Opus L1).
+                                if let Err(err) = fail_row_and_wake(
+                                    "carrier tag full in past epoch",
+                                    false,
+                                    Some((&epoch_gen, token)),
+                                ) {
                                     tracing::warn!(
                                         "failing past-epoch tag-full row for {} failed: {err:#}",
                                         hex(&gid)
@@ -1699,4 +1685,51 @@ impl CarrierManager {
             }
         }
     }
+}
+
+const LEAVE_REJECT_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
+
+/// Fails an outbox row under `inner.lock()`, checking an optional store-epoch generation fence
+/// `(&epoch_gen, token)` strictly INSIDE `inner.lock()` before deleting the row (Astra R4-4) so a concurrent
+/// wipe preserves the row for clean retry onto the replacement store. Returns `Ok(true)` iff the row was failed.
+pub(super) fn fail_outbox_row_fenced(
+    inner: &Arc<Inner>,
+    gid: &[u8],
+    meta: &OutboxMeta,
+    reason: &str,
+    apply_leave_backoff: bool,
+    fence: Option<(&super::store_epoch::StoreEpochGen, GenToken)>,
+) -> anyhow::Result<bool> {
+    let mut st = inner.lock();
+    if let Some((epoch_gen, tok)) = fence
+        && !epoch_gen.still(&tok)
+    {
+        st.quiet = true;
+        return Ok(false);
+    }
+    let now_ms = st.tick();
+    let (failed_id, wake_duties) = st.fail_outbox_row(gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
+    if wake_duties {
+        if apply_leave_backoff {
+            if let Some(g) = st.groups.get_mut(gid) {
+                g.leave_reject_streak = g.leave_reject_streak.saturating_add(1);
+                let idx = (g.leave_reject_streak.saturating_sub(1) as usize).min(LEAVE_REJECT_LADDER_MS.len() - 1);
+                let wait_ms = LEAVE_REJECT_LADDER_MS[idx];
+                if wait_ms == 0 {
+                    g.leave_retry_after = 0;
+                    inner.work.send(Work::Duties(gid.to_vec())).ok();
+                } else {
+                    let at = now_ms.saturating_add(wait_ms);
+                    g.leave_retry_after = at;
+                    inner.time(gid, at);
+                }
+            }
+        } else {
+            inner.work.send(Work::Duties(gid.to_vec())).ok();
+        }
+    }
+    if st.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
+        let _ = inner.advance(&mut st, gid);
+    }
+    Ok(failed_id.is_some())
 }
