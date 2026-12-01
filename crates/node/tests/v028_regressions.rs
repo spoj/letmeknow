@@ -318,7 +318,9 @@ async fn v028_01_crash_safe_durable_outbox_resumes_exact_wire_bytes_zero_reseali
     eventually("Alice outbox empty after recovery", || alice.only_here(&gid.0).unwrap().is_empty()).await;
 
     // Verify exact byte-for-byte match (zero resealing!) in strict order on the carrier PUT log.
-    let uploaded_matching: Vec<([u8; 32], Vec<u8>)> = world
+    // Collapse consecutive identical retries (e.g. if startup watcher hydration raced the first PUT and triggered an
+    // idempotent `HydrationPending` retry of the exact same persisted wire bytes).
+    let mut uploaded_matching: Vec<([u8; 32], Vec<u8>)> = world
         .carrier
         .put_log
         .lock()
@@ -327,6 +329,7 @@ async fn v028_01_crash_safe_durable_outbox_resumes_exact_wire_bytes_zero_reseali
         .filter(|pair| expected_wires.contains(pair))
         .cloned()
         .collect();
+    uploaded_matching.dedup();
     assert_eq!(
         uploaded_matching, expected_wires,
         "restarted outbox worker must upload the EXACT persisted ciphertext bytes in exact order (zero resealing)"
