@@ -799,6 +799,7 @@ impl State {
             .filter(|(h, p)| {
                 now_corrected < p.expires
                     && p.carrier_url == url
+                    && !self.pending_welcomes.contains_key(*h)
                     && !self.joining_retry.get(*h).is_some_and(|r| r.is_in_flight())
             })
             .map(|(h, _)| *h)

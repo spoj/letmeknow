@@ -2040,7 +2040,7 @@ mod tests {
             },
         )
         .unwrap();
-        // Force SQLite to raise SQLITE_FULL (`ErrorCode::DatabaseFull`) during `insert_item`
+        // Force SQLite to raise SQLITE_FULL (`ErrorCode::DiskFull`) during `insert_item`
         // even though preflight checks pass.
         {
             let guard = store.writer.lock().unwrap();

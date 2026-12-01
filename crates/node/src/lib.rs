@@ -345,8 +345,8 @@ pub(crate) struct G {
     pub(crate) carrier_healthy: bool,
     /// Per-epoch timestamp (ms) when the most recent completed pull sweep started on `tag_epoch`.
     pub(crate) last_pull_started_at: BTreeMap<u64, u64>,
-    /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created /
-    /// joined groups; `false` on reload until `/heads` or terminal catch-up verifies the current log).
+    /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created
+    /// groups; `false` on reload or delayed Welcome until `/heads` or terminal catch-up verifies the current log).
     pub(crate) initial_head_checked: bool,
     /// Retry step for startup `/heads` verification when `!initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
     pub(crate) initial_heads_retry_step: u32,
@@ -507,6 +507,9 @@ pub(crate) struct State {
     pub(crate) has_startup_terminal_outbox: bool,
     /// Whether startup replay of durable `node/notify/*` rows succeeded (retried by `polling()` on scan error).
     pub(crate) notifications_replayed: bool,
+    /// Durable `node/notify/*` `event_id`s already emitted in this process (prevents startup `Work::Gone` +
+    /// first `replay_pending_notifications` from double-emitting to embedded consumers, Astra N-L1).
+    pub(crate) emitted_notify_ids: HashSet<u64>,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
     /// The latest time a step saw, in milliseconds.
@@ -561,6 +564,13 @@ impl Drop for Step<'_> {
             self.guard.warn(None, format!("{error:#}"));
         }
         let events = std::mem::take(&mut self.guard.events);
+        for ev in &events {
+            if let Event::SendFailed { event_id, .. } | Event::Removed { event_id, .. } = ev
+                && *event_id > 0
+            {
+                self.guard.emitted_notify_ids.insert(*event_id);
+            }
+        }
         let ops = std::mem::take(&mut self.guard.carrier_out);
         if !ops.is_empty() || !events.is_empty() {
             self.inner.outbox.send((ops, events)).ok();

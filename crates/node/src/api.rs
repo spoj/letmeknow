@@ -396,6 +396,7 @@ impl Node {
         let mut st = self.inner.lock();
         st.quiet = true;
         let key = crate::carrier::notify_key(event_id);
+        st.emitted_notify_ids.remove(&event_id);
         if st.provider.get(&key)?.is_some() {
             st.provider.delete(&key)?;
             st.scrub = true;

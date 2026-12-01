@@ -200,6 +200,7 @@ impl State {
             pre_startup_outbox: HashSet::new(),
             has_startup_terminal_outbox: false,
             notifications_replayed: false,
+            emitted_notify_ids: HashSet::new(),
             quiet: false,
             time: started_at,
         };
@@ -239,10 +240,11 @@ impl State {
         for (_, val) in rows {
             let Ok(entry) = serde_json::from_slice::<PersistedNotification>(&val) else { continue };
             let eid = entry.event_id();
-            let already_queued = self.events.iter().any(|ev| match ev {
-                Event::SendFailed { event_id, .. } | Event::Removed { event_id, .. } => *event_id == eid,
-                _ => false,
-            });
+            let already_queued = self.emitted_notify_ids.contains(&eid)
+                || self.events.iter().any(|ev| match ev {
+                    Event::SendFailed { event_id, .. } | Event::Removed { event_id, .. } => *event_id == eid,
+                    _ => false,
+                });
             if !already_queued {
                 self.events.push(entry.into_event());
             }

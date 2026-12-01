@@ -799,7 +799,9 @@ impl CarrierManager {
                                 eligible_upload = Some(meta);
                             }
 
-                            row_tag_full_until.retain(|row_key, _| present_rows.contains(row_key));
+                            if immediate_fail.is_none() {
+                                row_tag_full_until.retain(|row_key, _| present_rows.contains(row_key));
+                            }
 
                             if let Some((meta, action)) = immediate_fail {
                                 PeekOutcome::Row {
