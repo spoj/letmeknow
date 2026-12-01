@@ -370,6 +370,40 @@ fn forget_db_in(
     Ok(())
 }
 
+/// Reads any unshown incoming user chat messages for `gid` in exact delivery order inside an active forget savepoint
+/// BEFORE `forget_db_in` deletes `node/message/<gid>/*` and `node/delivered/<gid>/*`, so `PersistedNotification::Removed`
+/// carries them atomically across crashes before the consumer logs `Event::Message` (Astra R7 H3).
+fn unshown_final_messages_in(
+    provider: &SqliteProvider,
+    g: &G,
+    gid: &[u8],
+    me: &[u8],
+) -> Result<Vec<crate::Message>> {
+    let rec = &g.rec;
+    let mut final_messages = Vec::new();
+    for index in rec.first.max(1)..=rec.index {
+        let Some(id) = crate::get::<Bytes>(provider, &crate::held::delivered_key(gid, index))? else {
+            continue;
+        };
+        let Some(record) = crate::get::<crate::held::Record>(provider, &crate::held::record_key(gid, &id.0))? else {
+            continue;
+        };
+        let shown = g
+            .author(&record.header.author.0, record.header.joined)
+            .is_none_or(|a| a.shown.contains(record.header.seq));
+        if shown {
+            continue;
+        }
+        let Some(message) = record.message(gid) else {
+            continue;
+        };
+        if message.payload["type"] == "message" && message.sender.key.0 != me {
+            final_messages.push(message);
+        }
+    }
+    Ok(final_messages)
+}
+
 struct RemovedNotificationData {
     by: Option<Member>,
     not_kept: Vec<Bytes>,
@@ -412,16 +446,24 @@ impl Inner {
         st: &mut State,
         gid: &[u8],
         removed: Option<&RemovedNotificationData>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, Vec<crate::Message>)>> {
         ensure!(st.groups.contains_key(gid), "this session is not in that group");
+        let me = st.me().to_vec();
         let plan = prepare_forget(st, gid);
         let sp = st.provider.begin_savepoint()?;
+        let final_messages_res = if removed.is_some() {
+            let g = st.groups.get(gid).context("this session is not in that group")?;
+            unshown_final_messages_in(&st.provider, g, gid, &me)
+        } else {
+            Ok(Vec::new())
+        };
         let (mls, reattach) = st
             .groups
             .remove(gid)
             .context("this session is not in that group")?
             .take_mls();
-        let db_res = (|| -> Result<Option<u64>> {
+        let db_res = (|| -> Result<Option<(u64, Vec<crate::Message>)>> {
+            let final_messages = final_messages_res?;
             forget_db_in(&st.provider, &st.logs, gid, mls, &plan)?;
             if let Some(rm) = removed {
                 let eid = persist_notification_in(&st.provider, |event_id| PersistedNotification::Removed {
@@ -431,13 +473,14 @@ impl Inner {
                     not_kept: rm.not_kept.clone(),
                     leave: rm.leave.clone(),
                     parent: rm.parent.clone(),
+                    final_messages: final_messages.clone(),
                 })?;
-                return Ok(Some(eid));
+                return Ok(Some((eid, final_messages)));
             }
             Ok(None)
         })();
-        let event_id = match resolve_savepoint(sp, "forgetting a group", db_res) {
-            Ok(eid) => eid,
+        let persisted = match resolve_savepoint(sp, "forgetting a group", db_res) {
+            Ok(p) => p,
             Err(err) => {
                 reload_or_abort(
                     "reloading group state after forget rollback",
@@ -452,11 +495,12 @@ impl Inner {
         };
         self.finish_forget_mem(st, gid, plan);
         st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
-        Ok(event_id)
+        Ok(persisted)
     }
 
     /// Forgets a removed group and persists `PersistedNotification::Removed` atomically inside the SAME savepoint so
-    /// removal (with `not_kept` and `leave`) survives a crash before session logging (Astra H10).
+    /// removal (with `not_kept`, `leave`, and any unshown `final_messages`) survives a crash before session logging
+    /// (Astra H10 / R7 H3).
     pub(crate) fn gone_checked(&self, st: &mut State, gid: &[u8], by: Option<Member>) -> Result<()> {
         let inactive = match st.groups.get(gid) {
             Some(g) => !g.mls.active(),
@@ -483,7 +527,7 @@ impl Inner {
             .map(|(child, _)| child.clone())
             .collect();
         let rm = RemovedNotificationData { by, not_kept, leave, parent };
-        let event_id = self
+        let (event_id, final_messages) = self
             .forget_with_removed(st, gid, Some(&rm))?
             .expect("Removed notification allocates event_id");
         st.events.push(Event::Removed {
@@ -493,6 +537,7 @@ impl Inner {
             not_kept: rm.not_kept,
             leave: rm.leave,
             parent: rm.parent,
+            final_messages,
         });
         for child in children {
             self.work.send(Work::Duties(child)).ok();
@@ -546,11 +591,12 @@ impl Inner {
         let saved_events_len = st.events.len();
         let saved_carrier_out_len = st.carrier_out.len();
 
+        let me = st.me().to_vec();
         let sp_res = {
             let State { provider, session, groups, events, logs, .. } = st;
             let sp = provider.begin_savepoint()?;
             let mut reattach_slot: Option<Box<dyn FnOnce(Group) -> G>> = None;
-            let body_res = (|| -> Result<(bool, u64)> {
+            let body_res = (|| -> Result<(bool, u64, Vec<crate::Message>)> {
                 let mut wrote_terminal = false;
                 if let Some(payload) = &leave_payload {
                     let prepared = match send_terminal_in(provider, session, groups, events, now_ms, gid, payload) {
@@ -567,6 +613,10 @@ impl Inner {
                     };
                     wrote_terminal = transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
                 }
+                let final_messages = {
+                    let g = groups.get(gid).context("this session is not in that group")?;
+                    unshown_final_messages_in(provider, g, gid, &me)?
+                };
                 let (mls, reattach) = groups
                     .remove(gid)
                     .context("this session is not in that group")?
@@ -580,8 +630,9 @@ impl Inner {
                     not_kept: not_kept.clone(),
                     leave: leave_artifact.clone(),
                     parent: parent.clone(),
+                    final_messages: final_messages.clone(),
                 })?;
-                Ok((wrote_terminal, event_id))
+                Ok((wrote_terminal, event_id, final_messages))
             })();
             match resolve_savepoint(sp, "terminal subgroup exit", body_res) {
                 Ok(out) => Ok(out),
@@ -589,7 +640,7 @@ impl Inner {
             }
         };
 
-        let (wrote_terminal, event_id) = match sp_res {
+        let (wrote_terminal, event_id, final_messages) = match sp_res {
             Ok(out) => out,
             Err((err, reattach_slot)) => {
                 st.events.truncate(saved_events_len);
@@ -632,6 +683,7 @@ impl Inner {
             not_kept,
             leave: leave_artifact,
             parent,
+            final_messages,
         });
         for child in children {
             self.work.send(Work::Duties(child)).ok();

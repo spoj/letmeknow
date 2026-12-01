@@ -154,6 +154,23 @@ fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
     ids
 }
 
+/// Returns whether `log.jsonl` already contains a logged `"message"` line with hex `id_hex`.
+fn log_contains_message_id(path: &Path, id_hex: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line)
+            && v["type"] == "message"
+            && v["id"].as_str() == Some(id_hex)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Snapshot of per-group retention cutoffs and an optional removed group for one [`Session::prune`]
 /// pass, shared by log rewriting and held-backlog pruning.
 struct RetentionPolicy {
@@ -363,7 +380,9 @@ impl Session {
             .map(|(item, _, event_id)| {
                 let mut item = item.clone();
                 item["at"] = json!(at);
-                if let Some((eid, _)) = event_id {
+                if let Some((eid, _)) = event_id
+                    && item["type"] != "message"
+                {
                     item["event_id"] = json!(eid);
                 }
                 short::compact(&mut item);
@@ -844,27 +863,94 @@ impl Session {
         let node = self.node.clone();
         let me = node.key();
         let mut durable_event_id: Option<(u64, bool)> = None;
+        let mut delivered_new_final = false;
+        let mut detached_replay_finals: Vec<(String, Value)> = Vec::new();
         let mut item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
-            Event::Removed { event_id, group, by, not_kept, leave, parent } => {
+            Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages } => {
                 if event_id > 0 && self.acked_event_ids.contains(&event_id) {
                     if let Err(error) = self.node.ack_notification(event_id) {
                         self.warn(format!("acknowledging notification: {error:#}"));
                     }
                     return Ok(());
                 }
+                // Run pre-removal group cleanup (`forget(&group)`) BEFORE queuing `final_messages` so a subsequent
+                // `publish()` never prunes newly delivered final messages from `self.out` or `log.jsonl`.
+                if !final_messages.is_empty()
+                    && !self.node.groups().contains(&group)
+                    && self.groups.contains(&group)
+                {
+                    self.publish();
+                }
+                // Astra R7 H3: deliver any unshown final incoming user messages carried atomically inside
+                // `PersistedNotification::Removed` BEFORE emitting `"removed"` or ACKing `event_id`.
+                let mut ack_allowed = true;
+                for message in &final_messages {
+                    if message.payload["type"] != "message" || message.sender.key == me {
+                        continue;
+                    }
+                    let id_hex = hex::encode(&message.id.0);
+                    let already_queued = self
+                        .out
+                        .iter()
+                        .any(|(it, _, _)| it["type"] == "message" && it["id"] == id_hex);
+                    let already_delivered = if already_queued {
+                        true
+                    } else {
+                        match self.taken(&message.id.0) {
+                            Ok(true) => log_contains_message_id(&self.log_path(), &id_hex),
+                            Ok(false) => false,
+                            Err(error) => {
+                                ack_allowed = false;
+                                self.warn(format!("checking final message before removal: {error:#}"));
+                                continue;
+                            }
+                        }
+                    };
+                    if !already_delivered {
+                        let out_before = self.out.len();
+                        match self.received(message) {
+                            Ok(()) => {
+                                if let Some(parent) = &parent
+                                    && let Some((pushed, _, _)) = self.out.get_mut(out_before)
+                                    && pushed.get("via_group").is_none()
+                                {
+                                    pushed["via_group"] = json!(b64(&parent.0));
+                                }
+                                delivered_new_final = true;
+                            }
+                            Err(error) => {
+                                ack_allowed = false;
+                                self.warn(format!("taking final message before removal: {error:#}"));
+                            }
+                        }
+                    } else if self.config.detached && event_id > 0 && self.logged_event_ids.contains(&event_id) {
+                        let attachment: Option<Attachment> = message
+                            .payload
+                            .get("attachment")
+                            .and_then(|a| serde_json::from_value(a.clone()).ok());
+                        let mut msg_item = self.message_item(message, attachment.as_ref().map(|a| a.name.as_str()));
+                        if let Some(parent) = &parent
+                            && msg_item.get("via_group").is_none()
+                        {
+                            msg_item["via_group"] = json!(b64(&parent.0));
+                        }
+                        if wakes(&msg_item, |id| self.mine(id)) {
+                            detached_replay_finals.push((id_hex, msg_item));
+                        }
+                    }
+                }
                 // Astra R4-7: successful signed-Leave persistence is a precondition of ACKing `node/notify/*` so an
                 // unwritable `<home>/leaves` directory never deletes the only durable copy of the signature.
-                let mut leave_persisted = true;
                 if let Some(leave) = leave
                     && let Err(error) = crate::keep_leave(&self.leaves, &leave)
                 {
-                    leave_persisted = false;
+                    ack_allowed = false;
                     self.warn(format!("keeping this session's leave: {error:#}"));
                 }
                 if event_id > 0 {
-                    durable_event_id = Some((event_id, leave_persisted));
+                    durable_event_id = Some((event_id, ack_allowed));
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
                 let mut item = json!({ "type": "removed", "group": group, "by": by.map(|by| describe(&me, &by)), "not_kept": not_kept });
@@ -925,19 +1011,33 @@ impl Session {
         let wake = wakes(&item, |id| self.mine(id));
         // Crash recovery between `log.jsonl` append and `acked_notify`/`ack_notification`: do not duplicate the
         // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node
-        // (only when `can_ack == true`, preserving `node/notify/*` if `keep_leave` failed, Astra R4-7).
+        // (only when `can_ack == true`, preserving `node/notify/*` if final delivery or `keep_leave` failed).
         if let Some((eid, can_ack)) = durable_event_id
             && self.logged_event_ids.contains(&eid)
         {
-            if self.config.detached && wake && !self.held_has_event_id(eid)? {
-                let mut held_item = item;
-                held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                held_item["event_id"] = json!(eid);
-                short::compact(&mut held_item);
-                short::cut(&mut held_item);
-                self.hand(short::line(&held_item)).context("holding a line for a reader")?;
+            if self.config.detached {
+                for (id_hex, mut msg_item) in detached_replay_finals {
+                    if !self.held_has_message_id(&id_hex)? {
+                        msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                        short::compact(&mut msg_item);
+                        short::cut(&mut msg_item);
+                        self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
+                    }
+                }
+                if wake && !self.held_has_event_id(eid)? {
+                    let mut held_item = item;
+                    held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                    held_item["event_id"] = json!(eid);
+                    short::compact(&mut held_item);
+                    short::cut(&mut held_item);
+                    self.hand(short::line(&held_item)).context("holding a line for a reader")?;
+                }
             }
-            if can_ack {
+            if delivered_new_final {
+                if let Some((_, _, slot)) = self.out.last_mut() {
+                    *slot = Some((eid, can_ack));
+                }
+            } else if can_ack {
                 self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
                 self.acked_event_ids.insert(eid);
                 if let Err(error) = self.node.ack_notification(eid) {
@@ -948,6 +1048,21 @@ impl Session {
         }
         self.out.push((item, wake, durable_event_id));
         Ok(())
+    }
+
+    fn held_has_message_id(&self, id_hex: &str) -> Result<bool> {
+        let mut stmt = self.db.prepare("SELECT line FROM held")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let line: String = row.get(0)?;
+            if serde_json::from_str::<Value>(&line)
+                .ok()
+                .is_some_and(|v| v["type"] == "message" && v["id"].as_str() == Some(id_hex))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn held_has_event_id(&self, event_id: u64) -> Result<bool> {

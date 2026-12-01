@@ -535,7 +535,7 @@ fn a_session_out_of_a_group_by_itself_keeps_its_leave() {
         alice.stop().await;
         let (mut session, _events) = world.open_session(world.config("alice", "alice")).await;
         let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![1]), key: lmk_proto::Bytes(vec![2; 32]), joined: 3, sig: lmk_proto::Bytes(vec![4; 64]) };
-        session.event(lmk_node::Event::Removed { event_id: 0, group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None });
+        session.event(lmk_node::Event::Removed { event_id: 0, group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None, final_messages: vec![] });
         let kept: Vec<lmk_node::Leave> =
             std::fs::read_dir(alice.home.join("leaves")).unwrap().map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()).collect();
         assert_eq!(kept, [leave]);
@@ -3987,6 +3987,7 @@ fn r4_astra_r4_7_failed_keep_leave_skips_ack_and_preserves_notify() {
             not_kept: vec![],
             leave: Some(leave.clone()),
             parent: None,
+            final_messages: vec![],
         };
 
         // 1. First delivery while `<home>/leaves` fails: `removed` logs, warning prints, `node/notify/*` MUST STAY!
@@ -4102,5 +4103,125 @@ fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
         }
     }
     writer.join().unwrap();
+}
+
+/// Round 7 Astra H3: When a member recovers a final allowed message during self-removal and the process crashes
+/// AFTER `apply()` + `forget_db_in()` commit and BEFORE `Session` consumes `events_rx` / logs `Event::Message`,
+/// reopening `Session` replays `PersistedNotification::Removed { final_messages }` and delivers + logs the final
+/// message in order BEFORE `"removed"`, with zero loss and zero duplication across subsequent restarts!
+#[test]
+fn r7_astra_h3_crash_after_forget_preserves_final_message_delivery() {
+    local(async {
+        let world = world("astra-h3-final").await;
+        let (alice, mut bob, _group) = pair(&world).await;
+        // Keep Bob in a second group so `remove_empty_session` does not wipe Bob's directory on clean stop
+        // after `Event::Removed` is ACKed, letting us verify a subsequent restart produces zero duplicates.
+        bob.cmd(&["invite"]).await.unwrap();
+        bob.stop().await;
+
+        // While Bob is stopped, Alice sends a final allowed message and removes Bob.
+        let secret_text = "final-allowed-message-before-self-removal-r7-h3";
+        alice.cmd(&["send", secret_text]).await.unwrap();
+        alice.cmd(&["remove", &bob.fp]).await.unwrap();
+
+        // Drive Bob's raw `Node` (without feeding events into `Session::event` or `Session::emit`) until
+        // `apply()` + `deliver_ready_unconditional()` + `forget()` commit and emit `Event::Removed`, then stop
+        // immediately BEFORE the consumer logs `Event::Message` or ACKs `Event::Removed`!
+        let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let removed_eid = loop {
+            if let lmk_node::Event::Removed { event_id, final_messages, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                assert!(event_id >= 1, "Event::Removed must persist a durable event_id");
+                assert!(
+                    final_messages
+                        .iter()
+                        .any(|m| m.payload["content"].as_str() == Some(secret_text)),
+                    "Astra R7 H3: PersistedNotification::Removed must atomically capture unshown final_messages: {final_messages:?}"
+                );
+                break event_id;
+            }
+        };
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        // Confirm the removed group is already forgotten in SQLite (only Bob's second group remains, so
+        // surviving-group recovery in `Session::open` cannot recover the removed group's final message).
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        {
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            assert_eq!(
+                lmk_node::groups(&prov).unwrap().len(),
+                1,
+                "removed group must already be purged by forget_db_in before restart"
+            );
+            assert!(
+                lmk_node::has_pending_notifications(&prov).unwrap(),
+                "durable Event::Removed must still be pending in node/notify/*"
+            );
+        }
+
+        // Reopen Bob's full `Session`: MUST replay `Event::Removed { final_messages }`, deliver & log the final
+        // message BEFORE `"removed"`, and ACK `removed_eid` cleanly!
+        let mut bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+
+        let log_entries: Vec<Value> = bob2
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        let msg_positions: Vec<usize> = log_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                (v["type"] == "message" && v["content"].as_str() == Some(secret_text)).then_some(i)
+            })
+            .collect();
+        let rem_positions: Vec<usize> = log_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                (v["type"] == "removed" && v["event_id"].as_u64() == Some(removed_eid)).then_some(i)
+            })
+            .collect();
+        assert_eq!(
+            msg_positions.len(),
+            1,
+            "Astra R7 H3: final message MUST be logged to log.jsonl exactly once after crash: {log_entries:?}"
+        );
+        assert_eq!(
+            rem_positions.len(),
+            1,
+            "Astra R7 H3: removed notification MUST be logged once: {log_entries:?}"
+        );
+        assert!(
+            msg_positions[0] < rem_positions[0],
+            "Astra R7 H3: final message must be logged BEFORE removed notification: {log_entries:?}"
+        );
+
+        // Restart once more: verify ZERO duplicate final messages or removed lines!
+        bob2.stop().await;
+        let bob3 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        let msg_count_after: usize = bob3
+            .log()
+            .into_iter()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .ok()
+                    .is_some_and(|v| v["type"] == "message" && v["content"].as_str() == Some(secret_text))
+            })
+            .count();
+        assert_eq!(msg_count_after, 1, "restarting after ACK must not duplicate the final message");
+    });
 }
 

@@ -200,6 +200,10 @@ pub enum Event {
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
         parent: Option<Bytes>,
+        /// Unshown incoming user chat messages delivered before `forget()` purged group state, persisted atomically
+        /// inside `PersistedNotification::Removed` so a crash before consumer logging never loses final delivery
+        /// (Astra R7 H3).
+        final_messages: Vec<Message>,
     },
     /// A held payload, delivered, in causal order; never one of this session's own.
     Message(Message),
