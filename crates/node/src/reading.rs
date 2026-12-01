@@ -1007,7 +1007,7 @@ impl Inner {
 
         let core::Applied { added, removed, gone, own, .. } = committed.applied;
         if gone {
-            if let Err(err) = self.deliver_ready(st, gid) {
+            if let Err(err) = self.deliver_ready_unconditional(st, gid) {
                 tracing::warn!("delivering ready messages before removal failed: {err:#}");
             }
             self.gone(st, gid, Some(committed.by));

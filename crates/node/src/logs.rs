@@ -449,7 +449,7 @@ impl Inner {
             } else {
                 st.read_as_of(log_id, head.time)?;
                 if let Some(checked_gid) = st.mark_verified(log_id, asked) {
-                    self.work.send(Work::Duties(checked_gid)).ok();
+                    self.on_initial_head_checked(st, &checked_gid);
                 }
                 if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone()) {
                     self.maybe_clear_verified_catchup(st, &gid);
@@ -584,6 +584,18 @@ impl Inner {
         tracing::debug!("asking the membership service: {error:#}");
     }
 
+    /// Opens any deferred buffered ciphertexts, delivers held records deferred while `!initial_head_checked`
+    /// (Astra R4-1), and schedules `Work::Duties` immediately upon `initial_head_checked` flipping `false -> true`.
+    fn on_initial_head_checked(&self, st: &mut State, gid: &[u8]) {
+        if let Err(err) = self.open_unopened(st, gid) {
+            tracing::warn!("opening buffered messages after initial head check failed: {err:#}");
+        }
+        if let Err(err) = self.deliver_ready(st, gid) {
+            tracing::warn!("delivering ready messages after initial head check failed: {err:#}");
+        }
+        self.work.send(Work::Duties(gid.to_vec())).ok();
+    }
+
     /// Reads a log from its service, through its end, while its group is in its epoch.
     pub(crate) async fn read(&self, id: &[u8]) -> Result<()> {
         self.read_log(id, false).await
@@ -657,7 +669,7 @@ impl Inner {
                         st.mark_initial_head_checked(&gid)
                     };
                     if newly_checked {
-                        self.work.send(Work::Duties(gid.clone())).ok();
+                        self.on_initial_head_checked(&mut st, &gid);
                     }
                     self.maybe_clear_verified_catchup(&mut st, &gid);
                 }

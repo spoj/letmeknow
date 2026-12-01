@@ -1755,3 +1755,152 @@ async fn r3_astra_h3_opus_l5_evict_quiescence_recovers_over_32mib_overflow_suffi
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }
+
+/// Round 4 Astra R4-1: During multi-epoch startup catch-up (`e -> e+1 -> e+2 -> e+3`), an intermediate ordinary
+/// update commit (`e+1 -> e+2`, evicting `e`) MUST NOT call `deliver_ready()` to publish a peer's excluded seq 12
+/// while `!g.initial_head_checked` before the subsequent removal commit (`e+2 -> e+3`, `final_seq = 11`) is read
+/// and purges seq 12. Meanwhile, legitimate messages from the evicted epoch `e` (both Alice's message and Bob's
+/// `seq <= 11`) MUST still be decrypted before `e` is evicted and delivered immediately once `initial_head_checked`
+/// flips to `true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_astra_r4_1_multi_epoch_startup_catchup_never_publishes_excluded_seq() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let block_bob_p1 = Arc::new(AtomicBool::new(false));
+    let mut bob_cfg = net.config(2);
+    {
+        let base_post = net.post();
+        let block_cl = block_bob_p1.clone();
+        bob_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Bob");
+                }
+                base(domain, route, body).await
+            })
+        });
+    }
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+
+    // Bob sends seq 1..=10; Alice and Carol both receive and deliver them.
+    let bob_key = bob.key();
+    for i in 1..=10u64 {
+        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m-{i}") }), None)
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(&gid.0).unwrap().len() < 10 || carol.messages(&gid.0).unwrap().len() < 10 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice and Carol must receive seq 1..=10");
+
+    // Carol goes offline cleanly at epoch `e`.
+    let e_start = carol.epoch(&gid.0).unwrap();
+    carol.shutdown().await.unwrap();
+
+    // While Carol is offline:
+    // 1. Alice sends a legitimate message in epoch `e_start`, and Bob sends seq 11 in `e_start`.
+    let id_alice_e = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "alice-legit-in-evicted-epoch" }), None)
+        .await
+        .unwrap();
+    let id11 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-11-allowed" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11)
+            || !alice.only_here(&gid.0).unwrap().is_empty()
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must receive Bob seq 11 and both uploads must finish");
+
+    // 2. Partition Bob from Plane 1 so Bob stays at `e_start` while Alice advances TWO ordinary update commits
+    //    (`e_start -> e_start + 1 -> e_start + 2`) followed by removing Bob (`e_start + 2 -> e_start + 3`,
+    //    recording `final_seq = 11` for Bob!).
+    block_bob_p1.store(true, Ordering::SeqCst);
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[81; 32]).verifying_key().to_bytes().to_vec());
+    let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[82; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap());
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_start + 3);
+
+    // 3. Bob (still at `e_start`) uploads excluded seq 12 onto `e_start`'s carrier tag!
+    let id12 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-12-excluded" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Bob's excluded seq 12 must land on e_start carrier tag");
+
+    // 4. Carol restarts at `e_start` (`initial_head_checked = false`) and catches up through:
+    //    - `e_start -> e_start + 1` (ordinary update)
+    //    - `e_start + 1 -> e_start + 2` (ordinary update, evicting `e_start` via EvictPull!)
+    //    - `e_start + 2 -> e_start + 3` (admin removes Bob with `final_seq = 11`)
+    //    Observe BOTH the live event stream AND `carol.messages()` to ensure excluded seq 12 is NEVER emitted!
+    let (carol, mut carol_events) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), carol.caught_up(&gid.0))
+        .await
+        .expect("Carol must finish multi-epoch startup catch-up")
+        .unwrap();
+    assert_eq!(carol.epoch(&gid.0).unwrap(), e_start + 3);
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+
+    // Drain every emitted event from `carol_events`.
+    let mut emitted_ids = Vec::new();
+    while let Ok(ev) = carol_events.try_recv() {
+        if let crate::Event::Message(msg) = ev {
+            emitted_ids.push(msg.id);
+        }
+    }
+    let stored_ids: Vec<Bytes> = carol.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
+
+    assert!(
+        !emitted_ids.contains(&id12) && !stored_ids.contains(&id12),
+        "Astra R4-1: intermediate non-removal commit during startup catch-up must NEVER publish excluded seq 12"
+    );
+    assert!(
+        stored_ids.contains(&id11),
+        "Bob's allowed seq 11 (<= final_seq) from evicted epoch e_start must still be delivered after head check"
+    );
+    assert!(
+        stored_ids.contains(&id_alice_e),
+        "Alice's legitimate message from evicted epoch e_start must NOT be lost when delivery waits for head check"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

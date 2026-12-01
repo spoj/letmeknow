@@ -1550,7 +1550,20 @@ impl Inner {
     }
 
     /// Delivers every held message whose requirements are resolved, each membership's in seq order.
+    /// Deferred while `!g.initial_head_checked` so an intermediate non-removal commit during startup or
+    /// delayed-Welcome catch-up can never publish a sequence that a subsequent removal commit excludes via
+    /// `final_seq` (Astra R4-1).
     pub(crate) fn deliver_ready(&self, st: &mut State, gid: &[u8]) -> Result<()> {
+        if !st.group(gid)?.initial_head_checked {
+            return Ok(());
+        }
+        self.deliver_ready_unconditional(st, gid)
+    }
+
+    /// Unconditional delivery helper used by [`Self::deliver_ready`] once `initial_head_checked == true` and by
+    /// `apply()` when `gone == true` (this session itself was removed at the winning commit, after
+    /// `purge_held_above_final_seqs_in` already enforced this commit's bounds).
+    pub(crate) fn deliver_ready_unconditional(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         let mut wake_duties = false;
         loop {
             let g = st.group(gid)?;
