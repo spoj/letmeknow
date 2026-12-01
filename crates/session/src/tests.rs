@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use lmk_carrier::{EgressPolicy, parse_proxy_url, root_store_from_pem};
-use lmk_membership::client::ResolvedDirectory;
+use lmk_membership::client::{DirectorySource, ResolvedDirectory};
 use lmk_proto::directory::Directory;
 use lmk_testing::{TestBackend, free_port};
 use n0_future::boxed::BoxFuture;
@@ -1173,16 +1173,18 @@ async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() 
     let resolve = crate::cached(cache.clone(), fetch);
     let first = resolve("localhost:8443".into()).await.unwrap();
     assert_eq!(first.dir, served);
-    assert!(first.live, "first resolution must be a live fetch");
+    assert_eq!(first.source, DirectorySource::Live, "first resolution must be a live fetch");
     let second = resolve("localhost:8443".into()).await.unwrap();
     assert_eq!(second.dir, served);
-    assert!(!second.live, "a fresh disk copy must report live = false");
+    assert_eq!(second.source, DirectorySource::FreshCache, "a fresh disk copy must report FreshCache");
+    assert!(second.verified_at > 0, "a fresh disk copy must carry its file mtime");
     assert_eq!(calls.load(Ordering::Relaxed), 1, "a fresh copy answers without a fetch");
     let file = std::fs::File::options().write(true).open(cache.join("localhost_8443.json")).unwrap();
     file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
     let stale_fallback = resolve("localhost:8443".into()).await.unwrap();
     assert_eq!(stale_fallback.dir, served, "a failed fetch answers the copy");
-    assert!(!stale_fallback.live, "stale offline fallback must report live = false");
+    assert_eq!(stale_fallback.source, DirectorySource::OfflineFallback, "stale offline fallback must report OfflineFallback");
+    assert_eq!(stale_fallback.verified_at, 0);
     assert!(resolve("localhost:9443".into()).await.unwrap_err().to_string().contains("is down"));
     let fetches = calls.load(Ordering::Relaxed);
     assert!(resolve("localhost:9443".into()).await.is_err());
@@ -1194,7 +1196,7 @@ async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() 
     let resolve = crate::cached(dir.path().join("empty"), down);
     let builtin = resolve(lmk_proto::links::DOMAIN.into()).await.unwrap();
     assert_eq!(builtin.dir, Directory::builtin());
-    assert!(!builtin.live, "builtin fallback must report live = false");
+    assert_eq!(builtin.source, DirectorySource::OfflineFallback, "builtin fallback must report OfflineFallback");
     assert_eq!(builtin.verified_at, 0);
     assert!(resolve("localhost:9443".into()).await.is_err());
 }
@@ -2397,7 +2399,7 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
 
     let first = resolve("relay.example.com".into()).await.unwrap();
     assert_eq!(first.dir.key, [1; 32]);
-    assert!(first.live);
+    assert_eq!(first.source, DirectorySource::Live);
     let file = cache.join("relay.example.com.json");
     assert!(file.exists());
     // No temp files left behind by atomic private_file write.
@@ -2427,7 +2429,7 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
     key_byte.store(2, Ordering::Relaxed);
     let second = resolve("relay.example.com".into()).await.unwrap();
     assert_eq!(second.dir.key, [2; 32]);
-    assert!(second.live);
+    assert_eq!(second.source, DirectorySource::Live);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3606,7 +3608,7 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
         assert!(bob_cache_file.exists(), "Bob's startup own_directory must populate disk cache");
         let cached_bob = (world.network.resolve)(domain.clone()).await.unwrap();
         assert_eq!(cached_bob.dir.carriers, vec![url_a.clone()]);
-        assert!(!cached_bob.live, "< FRESH disk cache hit must report live = false");
+        assert_eq!(cached_bob.source, DirectorySource::FreshCache, "< FRESH disk cache hit must report FreshCache");
 
         // 1. Operator switches live directory `A -> B`. Expire Alice's disk cache so Alice fetches live `B`
         //    and migrates the group `A -> B` (`retired_carriers["A"] = t1`).
@@ -3650,7 +3652,12 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
         let fallback_net = make_cached_network("bob-dirs", live_dir.clone());
         let fallback_check = (fallback_net.resolve)(domain.clone()).await.unwrap();
         assert_eq!(fallback_check.dir.carriers, vec![url_a.clone()]);
-        assert!(!fallback_check.live, "stored(&file) offline fallback must report live = false");
+        assert_eq!(
+            fallback_check.source,
+            DirectorySource::OfflineFallback,
+            "stored(&file) offline fallback must report OfflineFallback"
+        );
+        assert_eq!(fallback_check.verified_at, 0);
         world.network = make_cached_network("bob-dirs", live_dir.clone());
         let mut bob = world.start("bob").await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -3669,12 +3676,16 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
         let builtin_resolve = crate::cached(empty_cache, failing_fetch);
         let builtin_res = builtin_resolve(lmk_proto::links::DOMAIN.into()).await.unwrap();
         assert_eq!(builtin_res.dir, Directory::builtin());
-        assert!(!builtin_res.live, "Directory::builtin() fallback must report live = false");
+        assert_eq!(
+            builtin_res.source,
+            DirectorySource::OfflineFallback,
+            "Directory::builtin() fallback must report OfflineFallback"
+        );
         assert_eq!(builtin_res.verified_at, 0);
 
         // Drive an actual `lmk_node::Node` with `builtin_resolve` (`session::cached()` falling back to
         // `Directory::builtin()`) on a `Carrier::Directory` group whose active carrier is `url_b`:
-        // neither startup refresh nor `note_live_directory` may revert `url_b -> https://relay.letmeknow.dev`.
+        // neither startup refresh nor `note_directory` may revert `url_b -> https://relay.letmeknow.dev`.
         {
             let prov = lmk_core::provider::SqliteProvider::open(":memory:".as_ref()).unwrap();
             let builtin_node_cfg = lmk_node::Config {
@@ -3690,7 +3701,7 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
                 key: Directory::builtin().key,
                 carriers: vec![url_b.clone()],
             });
-            node.note_live_directory(lmk_proto::links::DOMAIN, &seeded);
+            node.note_directory(lmk_proto::links::DOMAIN, &seeded);
             let gid_b = node
                 .create(lmk_proto::group::Settings {
                     protocol: lmk_proto::group::PROTOCOL,
@@ -3705,8 +3716,8 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
                 .unwrap();
             assert_eq!(node.carrier(&gid_b.0).unwrap(), url_b);
             // `create()` spawns `refresh_directories()` which hits `builtin_resolve` -> `Directory::builtin()`
-            // (`live = false`), AND calling `note_live_directory` with it must be a strict no-op!
-            node.note_live_directory(lmk_proto::links::DOMAIN, &builtin_res);
+            // (`OfflineFallback`), AND calling `note_directory` with it must be a strict no-op!
+            node.note_directory(lmk_proto::links::DOMAIN, &builtin_res);
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(
                 node.carrier(&gid_b.0).unwrap(),
@@ -3740,6 +3751,153 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
         alice.stop().await;
         bob.stop().await;
         drop(backend_b);
+    });
+}
+
+/// Round 4 (Opus N1 + Neon M1 + Astra R4-6):
+/// Two sessions sharing ONE `<home>/directories` cache against a split-host deployment (`start_membership_only`
+/// returning 404 on `/sf/1/*` + external carriers `carrier_a` / `carrier_b`):
+/// 1. S1 fetches `carrier_a` live and writes the shared cache file.
+/// 2. Brand-new S2 starts within `< FRESH`, hits `FreshCache` with zero network fetch, and runs `lmk invite`
+///    (fresh `create()` + `invite()`): S2 starts on `carrier_a` (not dead membership host) and admits a joiner.
+/// 3. S1 fetches `carrier_b` live into the SAME shared cache. S2 hits `FreshCache(carrier_b)` with zero live
+///    fetch -> S2 automatically adopts `carrier_b` on its existing admin group AND creates new groups on `carrier_b`.
+#[test]
+fn r4_shared_cache_sibling_adoption_and_split_host_bootstrap() {
+    local(async {
+        let root = tempfile::Builder::new().prefix("lmk-r4-shared-dir-").tempdir().unwrap();
+        let carrier_a = TestBackend::start_carrier_only().await;
+        let carrier_b = TestBackend::start_carrier_only().await;
+        let url_a = carrier_a.carrier_url().to_owned();
+        let url_b = carrier_b.carrier_url().to_owned();
+        let hub = TestBackend::start_membership_only(Some(url_a.clone())).await;
+        let domain = hub.domain().to_owned();
+        let svc_key = hub.directory().unwrap().key;
+
+        let combined_ca = format!("{}\n{}\n{}", hub.ca_pem(), carrier_a.ca_pem(), carrier_b.ca_pem());
+        let roots = root_store_from_pem(Some(combined_ca.as_bytes())).unwrap();
+        let base_net = crate::Network::with_roots(root.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
+
+        let shared_cache = root.path().join("shared-directories");
+        let live_dir: Arc<std::sync::Mutex<Result<Directory, String>>> = Arc::new(std::sync::Mutex::new(Ok(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+        )));
+        let live_fetches = Arc::new(AtomicU32::new(0));
+        let make_shared_net = || {
+            let live = live_dir.clone();
+            let fetches = live_fetches.clone();
+            let fetch: lmk_membership::client::Resolve = Arc::new(move |_d: String| {
+                let res = live.lock().unwrap().clone();
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    res.map(ResolvedDirectory::live)
+                        .map_err(|msg| anyhow::anyhow!("{msg}"))
+                })
+            });
+            crate::Network {
+                resolve: crate::cached(shared_cache.clone(), fetch),
+                post: base_net.post.clone(),
+                carriers: base_net.carriers.clone(),
+            }
+        };
+
+        let mut world = World {
+            _backend: hub,
+            network: make_shared_net(),
+            root: tempfile::Builder::new().prefix("lmk-r4-world-").tempdir().unwrap(),
+            domain: domain.clone(),
+            key: hex::encode(svc_key),
+        };
+
+        // 1. S1 starts and fetches `carrier_a` live, writing `<shared_cache>/<domain>.json`.
+        let mut s1 = world.start("s1").await;
+        assert_eq!(live_fetches.load(Ordering::SeqCst), 1);
+
+        // 2. S2 starts sharing the exact same `<home>/directories` cache within `< FRESH` -> ZERO live fetch!
+        world.network = make_shared_net();
+        let mut s2 = world.start("s2").await;
+        assert_eq!(
+            live_fetches.load(Ordering::SeqCst),
+            1,
+            "S2 must serve from sibling < FRESH disk cache without a network fetch"
+        );
+
+        // Neon M1 + Astra R4-6: S2 creates a brand-new group and mints `#17.` invite via `lmk invite`.
+        // Must bind to external `carrier_a` (NOT dead membership host) and admit `joiner` cleanly!
+        let invite = s2.cmd(&["invite"]).await.unwrap();
+        let gid = invite["group"].as_str().unwrap().to_owned();
+        assert_eq!(
+            s2.cmd(&["carrier", "--group", &gid]).await.unwrap()["carrier"],
+            url_a,
+            "Neon M1 / Astra R4-6: fresh session reading sibling FreshCache must create() & invite() on external carrier_a"
+        );
+        let link = invite["link"].as_str().unwrap();
+        let parsed = lmk_proto::links::Invite::parse(link).unwrap();
+        assert_eq!(
+            parsed.carrier.as_deref(),
+            Some(url_a.as_str()),
+            "minted #17. invite link must advertise external carrier_a"
+        );
+
+        world.network = make_shared_net();
+        let mut joiner = world.start("joiner").await;
+        joiner.cmd(&["join", link]).await.unwrap();
+        s2.told(&["joined"]).await;
+        joiner.cmd(&["send", "--group", &gid, "hello over carrier_a"]).await.unwrap();
+        let msg = s2.told(&["message"]).await;
+        assert_eq!(msg["content"], "hello over carrier_a");
+
+        // 3. Opus N1: Operator switches directory `carrier_a -> carrier_b`.
+        //    Wait briefly so `carrier_b` file mtime is strictly after `gid`'s join commit (`prev_epoch_ended_at`),
+        //    then expire the shared cache file so S1 fetches `carrier_b` live and rewrites the shared cache.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_b.clone()] });
+        let cache_file = shared_cache.join(format!("{}.json", domain.replace(':', "_")));
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let live_b = (make_shared_net().resolve)(domain.clone()).await.unwrap();
+        assert_eq!(live_b.source, DirectorySource::Live);
+        assert_eq!(live_b.dir.carriers, vec![url_b.clone()]);
+        let fetches_after_s1 = live_fetches.load(Ordering::SeqCst);
+
+        // Now S2 restarts (or ticks refresh) reading the `< FRESH` sibling cache of `carrier_b` with ZERO live fetch!
+        // S2 MUST automatically adopt `carrier_b` on its existing admin group `gid` AND create new groups on `carrier_b`!
+        s2.stop().await;
+        world.network = make_shared_net();
+        let mut s2 = world.start("s2").await;
+        let adopted = until(
+            || async { s2.cmd(&["carrier", "--group", &gid]).await.unwrap() },
+            |v| v["carrier"] == url_b,
+        )
+        .await;
+        assert_eq!(
+            adopted["carrier"],
+            url_b,
+            "Opus N1: sibling session reading < FRESH FreshCache(carrier_b) must adopt carrier_b on existing admin group"
+        );
+        assert_eq!(
+            live_fetches.load(Ordering::SeqCst),
+            fetches_after_s1,
+            "S2 adoption must come from sibling FreshCache with zero extra network fetches"
+        );
+
+        let inv2 = s2.cmd(&["invite"]).await.unwrap();
+        let gid2 = inv2["group"].as_str().unwrap();
+        assert_eq!(
+            s2.cmd(&["carrier", "--group", gid2]).await.unwrap()["carrier"],
+            url_b,
+            "new group created by S2 after sibling FreshCache(carrier_b) must start on carrier_b"
+        );
+
+        s1.stop().await;
+        s2.stop().await;
+        joiner.stop().await;
+        drop(carrier_a);
+        drop(carrier_b);
     });
 }
 

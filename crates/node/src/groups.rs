@@ -25,6 +25,11 @@ use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, rec_key, rel
 
 const COMMIT_TRIES: u32 = 5;
 
+/// Safety margin applied to `retired_carriers` timestamps when evaluating a sibling `< FRESH` disk cache
+/// entry (`dc.from_cache == true`), guarding against 1-second filesystem mtime granularity and inter-process
+/// clock jitter so a cache written before `A -> B` was applied can never revert `B -> A`.
+const FRESH_CACHE_RETIRED_MARGIN_MS: u64 = 10_000;
+
 /// Wraps an MLS `Group::commit()` validation rejection so callers (e.g. `admission.rs`) can distinguish definitive
 /// MLS commit validation failures from transient network / membership-service errors.
 #[derive(Debug)]
@@ -76,10 +81,13 @@ impl State {
                     && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
                     && dc.verified_in_process
                     && dc.verified_at > g.rec.prev_epoch_ended_at
-                    && g.rec
-                        .retired_carriers
-                        .get(&dc.url)
-                        .is_none_or(|&retired_at| dc.verified_at > retired_at)
+                    && {
+                        let margin = if dc.from_cache { FRESH_CACHE_RETIRED_MARGIN_MS } else { 0 };
+                        g.rec
+                            .retired_carriers
+                            .get(&dc.url)
+                            .is_none_or(|&retired_at| dc.verified_at > retired_at.saturating_add(margin))
+                    }
                 {
                     return Ok(dc.url.clone());
                 }

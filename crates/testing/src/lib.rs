@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(dir.carriers, vec![backend.carrier_url().to_owned()]);
         let resolved = resolve()(backend.domain().to_owned()).await.unwrap();
         assert_eq!(resolved.dir, dir);
-        assert!(resolved.live);
+        assert_eq!(resolved.source, lmk_membership::client::DirectorySource::Live);
 
         // Plane 1 membership append + read over HTTPS.
         let svc = backend.service();

@@ -19,25 +19,41 @@ use tokio::sync::Semaphore;
 
 use crate::{Expired, Frontier, Refused, Unsupported, WrongDirectory, WrongLog};
 
+/// Provenance of a [`ResolvedDirectory`] lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectorySource {
+    /// Freshly fetched live over HTTPS on this call.
+    Live,
+    /// Served from a sibling's `< FRESH` disk cache copy; `verified_at` is the cache file's mtime.
+    FreshCache,
+    /// Offline fallback returned after a fetch failure (stale disk copy or built-in directory).
+    OfflineFallback,
+}
+
 /// A resolved directory along with its observation provenance and freshness timestamp.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedDirectory {
     pub dir: Directory,
-    /// When `dir` was observed from the network (ms since Unix epoch), or `0` for built-in/unknown age.
+    /// When `dir` was observed from the network (ms since Unix epoch), or `0` for offline/built-in fallback.
     pub verified_at: u64,
-    /// `true` iff `dir` was fetched live over the network on this call (not served from disk cache or fallback).
-    pub live: bool,
+    /// Provenance of this directory observation.
+    pub source: DirectorySource,
 }
 
 impl ResolvedDirectory {
     /// Marks a directory freshly fetched from the live network.
     pub fn live(dir: Directory) -> Self {
-        Self { dir, verified_at: clock::corrected().max(1), live: true }
+        Self { dir, verified_at: clock::corrected().max(1), source: DirectorySource::Live }
     }
 
-    /// Marks a directory served from disk cache or offline fallback (not a fresh live network observation).
-    pub fn cached(dir: Directory, verified_at: u64) -> Self {
-        Self { dir, verified_at, live: false }
+    /// Marks a directory served from a sibling's `< FRESH` disk cache file at its modification time.
+    pub fn fresh_cache(dir: Directory, verified_at: u64) -> Self {
+        Self { dir, verified_at, source: DirectorySource::FreshCache }
+    }
+
+    /// Marks an offline fallback directory (stale disk copy or built-in directory after a fetch error).
+    pub fn offline_fallback(dir: Directory) -> Self {
+        Self { dir, verified_at: 0, source: DirectorySource::OfflineFallback }
     }
 }
 

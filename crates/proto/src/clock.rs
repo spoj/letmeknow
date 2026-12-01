@@ -47,11 +47,16 @@ pub fn heard(sent: u64, received: u64, service: u64) {
     }
 }
 
+/// Shifts a local-clock Unix-epoch millisecond timestamp into the session's own membership service's clock, as far as heard.
+pub fn correct(local_ms: u64) -> u64 {
+    let offset = READING.lock().unwrap().map_or(0, |(_, offset, _)| offset);
+    local_ms.saturating_add_signed(offset)
+}
+
 /// Milliseconds since the Unix epoch by the session's own membership service's clock, as far as heard: for the times
 /// other members see, such as when a message was sent.
 pub fn corrected() -> u64 {
-    let offset = READING.lock().unwrap().map_or(0, |(_, offset, _)| offset);
-    now().saturating_add_signed(offset)
+    correct(now())
 }
 
 #[cfg(test)]

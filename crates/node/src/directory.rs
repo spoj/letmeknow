@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use lmk_membership::client::ResolvedDirectory;
+use lmk_membership::client::{DirectorySource, ResolvedDirectory};
 use lmk_proto::carrier::check_carrier_url;
 use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Service};
@@ -28,17 +28,23 @@ pub(crate) struct DirCarrier {
     /// Pinned 32-byte membership service key this entry was verified against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_key: Option<[u8; 32]>,
-    /// True iff this entry was freshly resolved over the live network in the current process (false for pre-restart
-    /// or disk-cached entries).
+    /// True iff this entry was verified in the current process (either a live HTTPS fetch or a `< FRESH` sibling
+    /// disk cache hit whose mtime is newer than any prior entry). False for pre-restart SQLite rows and offline
+    /// fallbacks.
     #[serde(skip)]
     pub verified_in_process: bool,
+    /// True iff this entry came from a sibling `< FRESH` disk cache hit (or offline fallback) rather than a direct
+    /// live HTTPS fetch in this process. When `true`, `desired_carrier_for_adoption` enforces a safety margin over
+    /// `retired_carriers` timestamps.
+    #[serde(skip)]
+    pub from_cache: bool,
 }
 
 /// Canonical carrier URL extracted from a [`ResolvedDirectory`] together with its provenance.
 struct ResolvedCarrier {
     url: String,
     verified_at: u64,
-    live: bool,
+    source: DirectorySource,
 }
 
 impl State {
@@ -59,6 +65,7 @@ impl State {
             }
             dc.service_key = Some(service_key);
             dc.verified_in_process = false;
+            dc.from_cache = false;
             if check_carrier_url(&dc.url).is_ok() {
                 self.dir_carriers.insert((domain, service_key), dc);
             }
@@ -68,10 +75,15 @@ impl State {
 }
 
 impl Node {
-    /// Records an already-completed live network directory resolution (e.g., from session startup `own_directory`)
-    /// for `(domain, resolved.dir.key)`. Non-live cache/fallback results are strictly ignored.
-    pub fn note_live_directory(&self, domain: &str, resolved: &ResolvedDirectory) {
-        if !resolved.live || directory::check_domain(domain).is_err() {
+    /// Records a directory resolution (e.g., from session startup `own_directory`) for `(domain, resolved.dir.key)`,
+    /// honoring its [`DirectorySource`] provenance:
+    /// - `Live`: updates `dir_carriers` with `verified_in_process = true, from_cache = false`.
+    /// - `FreshCache`: updates `dir_carriers` iff newer than any existing entry (`verified_in_process = true,
+    ///   from_cache = true`).
+    /// - `OfflineFallback`: never overwrites an existing entry; only seeds an empty slot with
+    ///   `verified_in_process = false` for offline `create()`/`invite()` bootstrap.
+    pub fn note_directory(&self, domain: &str, resolved: &ResolvedDirectory) {
+        if directory::check_domain(domain).is_err() {
             return;
         }
         let url = resolved.dir.carrier(domain);
@@ -79,8 +91,11 @@ impl Node {
             self.inner.apply_resolved_directories(vec![(
                 domain.to_owned(),
                 resolved.dir.key,
-                canonical,
-                resolved.verified_at,
+                ResolvedCarrier {
+                    url: canonical,
+                    verified_at: resolved.verified_at,
+                    source: resolved.source,
+                },
             )]);
         }
     }
@@ -101,7 +116,7 @@ impl Inner {
                     Ok(canonical) => Some(ResolvedCarrier {
                         url: canonical,
                         verified_at: resolved.verified_at,
-                        live: resolved.live,
+                        source: resolved.source,
                     }),
                     Err(err) => {
                         tracing::warn!("directory for {domain} advertised invalid carrier URL {url:?}: {err:#}");
@@ -120,35 +135,96 @@ impl Inner {
         }
     }
 
-    /// Persists live-network-verified `dir_carrier` updates with their real observation timestamp to
-    /// `node/dir_carrier/<domain>/<service_key_hex>` and wakes admin-owned active `Carrier::Directory` groups
-    /// pinned to that exact `(domain, service_key)` eligible to adopt the new URL.
-    fn apply_resolved_directories(&self, resolved: Vec<(String, [u8; 32], String, u64)>) {
+    /// Applies resolved `dir_carrier` updates according to their [`DirectorySource`] provenance:
+    /// - `Live`: always updates `dir_carriers` (`verified_in_process = true, from_cache = false`), persists to
+    ///   SQLite, and wakes eligible admin-owned `Carrier::Directory` groups.
+    /// - `FreshCache` (`verified_at > 0`): updates `dir_carriers` (`verified_in_process = true, from_cache = true`)
+    ///   only when no newer entry exists, persists to SQLite, and wakes eligible admin-owned `Carrier::Directory`
+    ///   groups (whose `desired_carrier_for_adoption` enforces a safety margin above `retired_carriers`).
+    /// - `OfflineFallback`: never overwrites an existing entry; may only seed an empty `(domain, service_key)` slot
+    ///   in memory with `verified_at = 0, verified_in_process = false` (never wakes `Duties` or triggers adoption).
+    fn apply_resolved_directories(&self, resolved: Vec<(String, [u8; 32], ResolvedCarrier)>) {
         if resolved.is_empty() {
             return;
         }
         let mut st = self.lock();
         let mut changed = false;
         let mut updated_keys: HashSet<(String, [u8; 32])> = HashSet::new();
-        for (domain, service_key, url, verified_at) in resolved {
+        for (domain, service_key, rc) in resolved {
             let key = (domain.clone(), service_key);
-            let prev = st.dir_carriers.get(&key);
-            let prev_verified = prev.map_or(0, |d| d.verified_at);
-            let url_changed = prev.is_none_or(|d| d.url != url || !d.verified_in_process);
-            let entry = DirCarrier {
-                url,
-                verified_at,
-                service_key: Some(service_key),
-                verified_in_process: true,
-            };
-            if url_changed || verified_at != prev_verified {
-                let _ = put(&st.provider, &dir_carrier_key(&domain, &service_key), &entry);
+            match rc.source {
+                DirectorySource::Live => {
+                    let prev = st.dir_carriers.get(&key);
+                    let prev_verified = prev.map_or(0, |d| d.verified_at);
+                    let url_changed =
+                        prev.is_none_or(|d| d.url != rc.url || !d.verified_in_process || d.from_cache);
+                    let persist_needed = prev.is_none_or(|d| d.url != rc.url) || rc.verified_at != prev_verified;
+                    let entry = DirCarrier {
+                        url: rc.url,
+                        verified_at: rc.verified_at,
+                        service_key: Some(service_key),
+                        verified_in_process: true,
+                        from_cache: false,
+                    };
+                    if persist_needed {
+                        let _ = put(&st.provider, &dir_carrier_key(&domain, &service_key), &entry);
+                    }
+                    if url_changed {
+                        changed = true;
+                    }
+                    st.dir_carriers.insert(key.clone(), entry);
+                    updated_keys.insert(key);
+                }
+                DirectorySource::FreshCache if rc.verified_at > 0 => {
+                    let prev = st.dir_carriers.get(&key);
+                    let accept = match prev {
+                        None => true,
+                        Some(p) => {
+                            rc.verified_at > p.verified_at
+                                || (!p.verified_in_process && rc.verified_at == p.verified_at && p.url == rc.url)
+                        }
+                    };
+                    if !accept {
+                        continue;
+                    }
+                    let prev_verified = prev.map_or(0, |d| d.verified_at);
+                    let url_changed = prev.is_none_or(|d| d.url != rc.url || !d.verified_in_process);
+                    let persist_needed = prev.is_none_or(|d| d.url != rc.url) || rc.verified_at != prev_verified;
+                    let entry = DirCarrier {
+                        url: rc.url,
+                        verified_at: rc.verified_at,
+                        service_key: Some(service_key),
+                        verified_in_process: true,
+                        from_cache: true,
+                    };
+                    if persist_needed {
+                        let _ = put(&st.provider, &dir_carrier_key(&domain, &service_key), &entry);
+                    }
+                    if url_changed {
+                        changed = true;
+                    }
+                    st.dir_carriers.insert(key.clone(), entry);
+                    updated_keys.insert(key);
+                }
+                DirectorySource::OfflineFallback | DirectorySource::FreshCache => {
+                    // Never overwrite an existing entry; only seed an empty slot in memory with
+                    // `verified_in_process = false` so offline `create()`/`invite()` can bootstrap while
+                    // `desired_carrier_for_adoption` strictly rejects auto-adoption / rollback.
+                    st.dir_carriers.entry(key).or_insert_with(|| DirCarrier {
+                        url: rc.url,
+                        verified_at: 0,
+                        service_key: Some(service_key),
+                        verified_in_process: false,
+                        from_cache: true,
+                    });
+                }
             }
-            if url_changed {
-                changed = true;
+        }
+        if updated_keys.is_empty() {
+            if !changed {
+                st.quiet = true;
             }
-            st.dir_carriers.insert(key.clone(), entry);
-            updated_keys.insert(key);
+            return;
         }
         let me = st.me().to_vec();
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
@@ -177,43 +253,40 @@ impl Inner {
         }
     }
 
-    /// Resolves the single active carrier URL for `domain` (verifying `dir.key == expected_key`), persisting into
-    /// `dir_carriers` only when freshly fetched over the live network (`live == true`), and falling back to cached
-    /// results, persisted `dir_carriers`, or `https://<domain>` for bootstrap/invite use if unreachable.
+    /// Resolves the single active carrier URL for `domain` (verifying `dir.key == expected_key`), updating
+    /// `dir_carriers` per its [`DirectorySource`] provenance, and falling back to persisted `dir_carriers` or
+    /// `https://<domain>` for bootstrap/invite use if unreachable.
     pub(crate) async fn resolve_directory_url(&self, domain: &str, expected_key: &[u8; 32]) -> String {
         if let Some(rc) = self.try_resolve_directory_url(domain, expected_key).await {
-            if rc.live {
-                self.apply_resolved_directories(vec![(
-                    domain.to_owned(),
-                    *expected_key,
-                    rc.url.clone(),
-                    rc.verified_at,
-                )]);
-            }
-            rc.url
-        } else {
-            self.read_state()
+            let fallback_url = rc.url.clone();
+            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)]);
+            return self
+                .read_state()
                 .dir_carriers
                 .get(&(domain.to_owned(), *expected_key))
                 .map(|d| d.url.clone())
-                .unwrap_or_else(|| directory::carrier_url(domain))
+                .unwrap_or(fallback_url);
         }
+        self.read_state()
+            .dir_carriers
+            .get(&(domain.to_owned(), *expected_key))
+            .map(|d| d.url.clone())
+            .unwrap_or_else(|| directory::carrier_url(domain))
     }
 
     /// Resolves the single active carrier URL for `domain` for explicit admin `Node::set_carrier(..., Directory)`.
-    /// Persists into `dir_carriers` when `live == true`; falls back to cached/persisted entries if unreachable,
+    /// Updates `dir_carriers` per its [`DirectorySource`] provenance; falls back to persisted entries if unreachable,
     /// failing clearly if neither is available.
     pub(crate) async fn resolve_directory_url_strict(&self, domain: &str, expected_key: &[u8; 32]) -> Result<String> {
         if let Some(rc) = self.try_resolve_directory_url(domain, expected_key).await {
-            if rc.live {
-                self.apply_resolved_directories(vec![(
-                    domain.to_owned(),
-                    *expected_key,
-                    rc.url.clone(),
-                    rc.verified_at,
-                )]);
-            }
-            return Ok(rc.url);
+            let fallback_url = rc.url.clone();
+            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)]);
+            return Ok(self
+                .read_state()
+                .dir_carriers
+                .get(&(domain.to_owned(), *expected_key))
+                .map(|d| d.url.clone())
+                .unwrap_or(fallback_url));
         }
         if let Some(dc) = self.read_state().dir_carriers.get(&(domain.to_owned(), *expected_key)) {
             return Ok(dc.url.clone());
@@ -222,8 +295,7 @@ impl Inner {
     }
 
     /// Refreshes `Directory` single-carrier URLs for all `(domain, service_key)` pairs used by active
-    /// `Carrier::Directory` groups. Only genuine live network fetches (`live == true`) update `dir_carriers` for
-    /// automatic carrier adoption; disk cache hits and offline fallbacks (`live == false`) are ignored.
+    /// `Carrier::Directory` groups, applying provenance rules for `Live`, `FreshCache`, and `OfflineFallback`.
     pub(crate) async fn refresh_directories(self: &Arc<Self>) {
         let targets: Vec<(String, [u8; 32])> = {
             let st = self.read_state();
@@ -248,10 +320,8 @@ impl Inner {
         }
         let mut resolved = Vec::with_capacity(targets.len());
         for (domain, key) in targets {
-            if let Some(rc) = self.try_resolve_directory_url(&domain, &key).await
-                && rc.live
-            {
-                resolved.push((domain, key, rc.url, rc.verified_at));
+            if let Some(rc) = self.try_resolve_directory_url(&domain, &key).await {
+                resolved.push((domain, key, rc));
             }
         }
         self.apply_resolved_directories(resolved);
@@ -410,20 +480,146 @@ mod tests {
             assert!(!st.dir_carriers.contains_key(&("shared.test.example".to_owned(), svc2_key)));
         }
 
-        // Non-live (`live = false`) cached/offline reply advertising `url_c` MUST be ignored for auto-adoption.
-        *reply.lock().unwrap() = ResolvedDirectory::cached(
-            Directory { key: svc1_key, carriers: vec![url_c.clone()] },
-            lmk_proto::clock::corrected().saturating_add(60_000),
-        );
+        // OfflineFallback reply advertising `url_c` MUST NOT overwrite existing `dir_carriers` or trigger adoption.
+        *reply.lock().unwrap() = ResolvedDirectory::offline_fallback(Directory {
+            key: svc1_key,
+            carriers: vec![url_c.clone()],
+        });
         alice.inner.refresh_directories().await;
         {
             let st = alice.inner.read_state();
             assert_eq!(
                 st.desired_carrier_for_adoption(&gid1.0).unwrap(),
                 url_b,
-                "Neon H1: non-live (cached/fallback) directory must NEVER overwrite dir_carriers or trigger adoption"
+                "Neon H1: offline fallback directory must NEVER overwrite dir_carriers or trigger adoption"
             );
         }
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// Round 4 (Opus N1 + Neon M1 + Astra R4-6):
+    /// - `OfflineFallback` on an empty slot seeds `dir_carriers` with `verified_in_process = false` so offline
+    ///   `create()` boots on the cached carrier while `desired_carrier_for_adoption` rejects it for existing groups.
+    /// - `FreshCache` with `verified_at > existing.verified_at` updates `dir_carriers` with
+    ///   `verified_in_process = true, from_cache = true` and adopts `A -> B` on existing groups (Opus N1).
+    /// - `FreshCache` for a retired carrier `A` whose mtime is before (or within the 10 s safety margin of)
+    ///   `retired_carriers["A"]` NEVER reverts `B -> A`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r4_directory_source_provenance_fresh_cache_and_retired_margin() {
+        let net = TestNet::with_domain("prov.test.example");
+        let url_a = "https://prov.test.example".to_owned();
+        let url_b = "https://carrier-b.test.example".to_owned();
+        let url_c = "https://carrier-c.test.example".to_owned();
+        net.add_carrier(&url_b);
+        net.add_carrier(&url_c);
+        let svc_key = {
+            let Service::Serve { key, .. } = &net.service else { panic!() };
+            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
+        };
+
+        let reply: Arc<std::sync::Mutex<ResolvedDirectory>> = Arc::new(std::sync::Mutex::new(
+            ResolvedDirectory::offline_fallback(Directory { key: svc_key, carriers: vec![url_b.clone()] }),
+        ));
+        let reply_cl = reply.clone();
+        let mut cfg = net.config(1);
+        cfg.resolve = Arc::new(move |_domain: String| {
+            let r = reply_cl.lock().unwrap().clone();
+            Box::pin(async move { Ok(r) })
+        });
+        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap();
+        alice.inner.carrier.shutdown();
+        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        // 1. Existing group created on `url_a` before `dir_carriers` is populated.
+        let gid_existing = alice.create(net.settings()).unwrap();
+        assert_eq!(alice.carrier(&gid_existing.0).unwrap(), url_a);
+
+        // OfflineFallback for `url_b` seeds empty slot (`verified_in_process = false`):
+        // - Does NOT trigger adoption on existing group `gid_existing`.
+        // - DOES bootstrap a brand-new `create()` onto `url_b`.
+        alice.note_directory(&net.domain, &reply.lock().unwrap().clone());
+        {
+            let st = alice.inner.read_state();
+            let dc = st.dir_carriers.get(&(net.domain.clone(), svc_key)).unwrap();
+            assert_eq!(dc.url, url_b);
+            assert!(!dc.verified_in_process);
+            assert_eq!(dc.verified_at, 0);
+            assert_eq!(
+                st.desired_carrier_for_adoption(&gid_existing.0).unwrap(),
+                url_a,
+                "OfflineFallback must never trigger auto-adoption on existing groups"
+            );
+        }
+        let gid_offline_new = alice.create(net.settings()).unwrap();
+        assert_eq!(
+            alice.carrier(&gid_offline_new.0).unwrap(),
+            url_b,
+            "OfflineFallback seed must bootstrap fresh create() onto cached carrier"
+        );
+
+        // 2. FreshCache from a sibling fetch (`verified_at = now`) updates `dir_carriers` with
+        //    `verified_in_process = true, from_cache = true` -> existing group `gid_existing` adopts `url_b`!
+        let t_b = lmk_proto::clock::corrected().max(1);
+        *reply.lock().unwrap() = ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_b.clone()] },
+            t_b,
+        );
+        alice.inner.refresh_directories().await;
+        {
+            let st = alice.inner.read_state();
+            let dc = st.dir_carriers.get(&(net.domain.clone(), svc_key)).unwrap();
+            assert!(dc.verified_in_process);
+            assert!(dc.from_cache);
+            assert_eq!(
+                st.desired_carrier_for_adoption(&gid_existing.0).unwrap(),
+                url_b,
+                "Opus N1: sibling FreshCache must trigger adoption A -> B"
+            );
+        }
+
+        // 3. Simulate `gid_offline_new` having migrated `url_a -> url_b` at `t_mig` (`retired_carriers[url_a] = t_mig`).
+        //    A stale FreshCache advertising `url_a` with mtime at `t_mig + 5_000` (within the 10 s safety margin
+        //    covering coarse mtime granularity / jitter) MUST NOT revert `url_b -> url_a`.
+        let t_mig = t_b.saturating_add(500);
+        {
+            let mut st = alice.inner.lock();
+            let g = st.group_mut(&gid_offline_new.0).unwrap();
+            g.rec.prev_epoch_ended_at = t_mig;
+            g.rec.retired_carriers.insert(url_a.clone(), t_mig);
+        }
+        *reply.lock().unwrap() = ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+            t_mig.saturating_add(5_000),
+        );
+        alice.inner.refresh_directories().await;
+        {
+            let st = alice.inner.read_state();
+            assert_eq!(
+                st.desired_carrier_for_adoption(&gid_offline_new.0).unwrap(),
+                url_b,
+                "FreshCache within 10s safety margin of retired_carriers[A] must NEVER revert B -> A"
+            );
+        }
+
+        // 4. OfflineFallback advertising `url_c` MUST NOT overwrite the existing `dir_carriers` entry.
+        let prev_url = alice.inner.read_state().dir_carriers.get(&(net.domain.clone(), svc_key)).unwrap().url.clone();
+        *reply.lock().unwrap() = ResolvedDirectory::offline_fallback(Directory {
+            key: svc_key,
+            carriers: vec![url_c.clone()],
+        });
+        alice.inner.refresh_directories().await;
+        assert_eq!(
+            alice.inner.read_state().dir_carriers.get(&(net.domain.clone(), svc_key)).unwrap().url,
+            prev_url,
+            "OfflineFallback must never overwrite an existing dir_carriers entry"
+        );
 
         alice.shutdown().await.unwrap();
     }

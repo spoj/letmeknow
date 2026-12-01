@@ -3824,6 +3824,7 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
                 verified_at: 1,
                 service_key: Some(svc_key),
                 verified_in_process: false,
+                from_cache: false,
             },
         );
     }

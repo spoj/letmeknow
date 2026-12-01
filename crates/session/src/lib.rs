@@ -207,11 +207,11 @@ fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Reso
     })
 }
 
-/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`live = false`, file mtime).
-/// Otherwise fetches it with `fetch`, stores it and answers it (`live = true`, network observation time); where the
-/// fetch fails, answers the copy (`live = false`, file mtime), else letmeknow.dev's built-in directory (`live = false`,
-/// `verified_at = 0`), else the failure. A fetch is not repeated for `RETRY` after one that failed or started, so
-/// lookups during a fetch do not start another.
+/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`FreshCache`, file mtime
+/// shifted into corrected clock time). Otherwise fetches it with `fetch`, stores it and answers it (`Live`, network
+/// observation time); where the fetch fails, answers the stale copy (`OfflineFallback`, `verified_at = 0`), else
+/// letmeknow.dev's built-in directory (`OfflineFallback`, `verified_at = 0`), else the failure. A fetch is not
+/// repeated for `RETRY` after one that failed or started, so lookups during a fetch do not start another.
 fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
     let failed: Arc<Mutex<BTreeMap<String, Instant>>> = Default::default();
     Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
@@ -220,7 +220,12 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
             check_domain(&domain)?;
             let file = dir.join(format!("{}.json", domain.replace(':', "_")));
             if age(&file).is_some_and(|age| age < FRESH) && let Some(directory) = stored(&file) {
-                return Ok(ResolvedDirectory::cached(directory, modified_ms(&file)));
+                let mtime = modified_ms(&file);
+                return Ok(if mtime > 0 {
+                    ResolvedDirectory::fresh_cache(directory, lmk_proto::clock::correct(mtime))
+                } else {
+                    ResolvedDirectory::offline_fallback(directory)
+                });
             }
             let recent = {
                 let mut failed = failed.lock().unwrap();
@@ -247,8 +252,8 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
                     Ok(resolved)
                 }
                 Err(error) => match stored(&file) {
-                    Some(directory) => Ok(ResolvedDirectory::cached(directory, modified_ms(&file))),
-                    None if domain == DOMAIN => Ok(ResolvedDirectory::cached(Directory::builtin(), 0)),
+                    Some(directory) => Ok(ResolvedDirectory::offline_fallback(directory)),
+                    None if domain == DOMAIN => Ok(ResolvedDirectory::offline_fallback(Directory::builtin())),
                     None => Err(error),
                 },
             }
@@ -323,7 +328,7 @@ pub async fn listen(
         device,
     };
     let (node, events) = Node::start(provider, node_config).await?;
-    node.note_live_directory(&config.membership, &resolved_dir);
+    node.note_directory(&config.membership, &resolved_dir);
     let dir = config.dir.clone();
     let mut session = session::Session::open(config, db, node, Arc::clone(&held), membership).await?;
     session.set_channel(channel);
