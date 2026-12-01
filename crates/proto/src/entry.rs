@@ -20,14 +20,16 @@ pub fn signed(commit: &[u8]) -> Vec<u8> {
 }
 
 /// What a Welcome's signature covers: the entry of the commit it came with, the memberships of the epoch it ended
-/// (as JSON), the resolved single carrier URL for the new epoch, and the Welcome.
+/// (as JSON), the sorted added session keys (as JSON), the resolved single carrier URL for the new epoch, and the
+/// Welcome.
 const WELCOME_SIGNED: &[u8] = b"letmeknow welcome v3\0";
 
-pub fn welcome_signed(entry: &[u8], memberships: &[u8], carrier: &str, welcome: &[u8]) -> Vec<u8> {
+pub fn welcome_signed(entry: &[u8], memberships: &[u8], added: &[u8], carrier: &str, welcome: &[u8]) -> Vec<u8> {
     [
         WELCOME_SIGNED,
         Sha256::digest(entry).as_slice(),
         Sha256::digest(memberships).as_slice(),
+        Sha256::digest(added).as_slice(),
         Sha256::digest(carrier.as_bytes()).as_slice(),
         welcome,
     ]
@@ -73,10 +75,11 @@ mod tests {
 
     #[test]
     fn welcome_signed_binds_all_fields() {
-        let base = welcome_signed(b"entry", b"[]", "https://sf.example", b"welcome");
-        assert_ne!(base, welcome_signed(b"entry2", b"[]", "https://sf.example", b"welcome"));
-        assert_ne!(base, welcome_signed(b"entry", b"[1]", "https://sf.example", b"welcome"));
-        assert_ne!(base, welcome_signed(b"entry", b"[]", "https://sf2.example", b"welcome"));
-        assert_ne!(base, welcome_signed(b"entry", b"[]", "https://sf.example", b"welcome2"));
+        let base = welcome_signed(b"entry", b"[]", b"[]", "https://sf.example", b"welcome");
+        assert_ne!(base, welcome_signed(b"entry2", b"[]", b"[]", "https://sf.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[1]", b"[]", "https://sf.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[]", b"[1]", "https://sf.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[]", b"[]", "https://sf2.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[]", b"[]", "https://sf.example", b"welcome2"));
     }
 }

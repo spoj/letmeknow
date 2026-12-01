@@ -83,10 +83,12 @@ pub struct Join {
 pub struct Admitted {
     /// The log entry that added the joiner.
     pub commit: Bytes,
-    /// The Welcome to the joiner; the memberships of the epoch the entry ended; the resolved single carrier URL
-    /// for the new epoch; and the committer's signature over `(commit, memberships, carrier, welcome)` (`welcome_signed`).
+    /// The Welcome to the joiner; the memberships of the epoch the entry ended; the sorted unique 32-byte session keys
+    /// added by this commit; the resolved single carrier URL for the new epoch; and the committer's signature over
+    /// `(commit, memberships, added, carrier, welcome)` (`welcome_signed`).
     pub welcome: Bytes,
     pub memberships: Vec<Membership>,
+    pub added: Vec<Bytes>,
     pub carrier: String,
     pub sig: Bytes,
 }
@@ -114,6 +116,7 @@ mod tests {
             commit: Bytes(vec![1]),
             welcome: Bytes(vec![2]),
             memberships: vec![Membership { key: Bytes(vec![3]), joined: 0 }],
+            added: vec![Bytes(vec![5])],
             carrier: "https://sf.example".into(),
             sig: Bytes(vec![4]),
         };

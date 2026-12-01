@@ -98,8 +98,9 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
     let before = exports(&w.m[2]);
     let mut retained = w.m[2].copy();
     let removed = w.m[0].index_of_key(w.m[2].session.key());
+    let removed_key = Bytes(w.m[2].session.key().to_vec());
     let carrier = w.m[0].carrier();
-    let commit = w.m[0].commit(Change { carrier, remove: vec![removed], ..Change::default() });
+    let commit = w.m[0].commit(Change { carrier, remove: vec![removed], final_seqs: vec![(removed_key, 0)], ..Change::default() });
     let a = &w.m[0];
     println!("entry sizes: Remove inner={} bucket={}", a.group.as_ref().unwrap().open_entry(&a.provider, &commit.entry).unwrap().len(), commit.entry.len());
     w.post(commit.entry.clone());
@@ -142,8 +143,9 @@ fn carrier_keys_agree_across_members_and_rotate_each_epoch() {
 
     // Removing C rotates carrier keys; A and B agree on new keys; C becomes inactive and cannot derive keys.
     let c = w.m[0].index_of_key(w.m[2].session.key());
+    let c_key = Bytes(w.m[2].session.key().to_vec());
     let carrier = w.m[0].carrier();
-    let commit = w.m[0].commit(Change { carrier, remove: vec![c], ..Change::default() });
+    let commit = w.m[0].commit(Change { carrier, remove: vec![c], final_seqs: vec![(c_key, 0)], ..Change::default() });
     w.post(commit.entry);
     w.read(&[0, 1, 2]);
     let k1_a = w.m[0].group.as_ref().unwrap().carrier_keys(&w.m[0].provider).unwrap();
@@ -378,7 +380,7 @@ fn welcome_must_use_the_intended_package_and_checkpoint_failure_restores_it() {
 
     // Control: OpenMLS really consumes the other operation's package before into_group.
     let sp = b.provider.begin_savepoint().unwrap();
-    bind(&b.provider, &admission.memberships, &admission.carrier).unwrap();
+    bind(&b.provider, &admission.memberships, &admission.added, &admission.carrier).unwrap();
     let bound = b.provider.rows();
     let MlsMessageBodyIn::Welcome(parsed) = parse::<MlsMessageIn>(&admission.welcome).unwrap().extract() else { panic!() };
     let builder = StagedWelcome::build_from_welcome(&b.provider, &join_config(), parsed).unwrap();
@@ -504,7 +506,7 @@ fn last_resort_packages_do_not_bypass_exact_welcome_matching() {
     assert!(Group::join(&b.provider, &entry, &admission, &intended_ref, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
     assert_eq!(b.provider.rows(), before);
     let sp = b.provider.begin_savepoint().unwrap();
-    bind(&b.provider, &admission.memberships, &admission.carrier).unwrap();
+    bind(&b.provider, &admission.memberships, &admission.added, &admission.carrier).unwrap();
     let bound = b.provider.rows();
     let MlsMessageBodyIn::Welcome(parsed) = parse::<MlsMessageIn>(&admission.welcome).unwrap().extract() else { panic!() };
     let builder = StagedWelcome::build_from_welcome(&b.provider, &join_config(), parsed).unwrap();
@@ -540,23 +542,24 @@ fn unsupported_welcome_authority_rolls_back_consumption() {
     a.group = Some(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).unwrap());
     let package = w.key_package(1);
     let reference = key_package_reference(&w.m[1].provider, &package).unwrap();
+    let added = vec![Bytes(w.m[1].session.key().to_vec())];
     let a = &mut w.m[0];
     let group = a.group.as_mut().unwrap();
     let changed = Settings { membership: Service::Newer(serde_json::json!({"future": {}})), ..group.settings() };
     let ended = group.memberships().to_vec();
     let carrier = group.carrier().to_owned();
-    group.mls.set_aad(carrier_aad(&carrier));
+    group.mls.set_aad(serde_json::to_vec(&Aad { invite: Some(invite()), carrier: carrier.clone(), added: added.clone(), ..Aad::default() }).unwrap());
     let kp = key_package_in(&a.provider, &package).unwrap();
     let bundle = group.mls.commit_builder().propose_adds([kp])
         .propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap()
-        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(&a.provider, &ended, &carrier).unwrap()))))
+        .add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(&a.provider, &ended, &added, &carrier).unwrap()))))
         .load_psks(a.provider.storage()).unwrap().build(a.provider.rand(), a.provider.crypto(), &a.session.signer, |_| true).unwrap()
         .stage_commit(&a.provider).unwrap();
     let (commit, welcome, _) = bundle.into_messages();
     let entry = entry_of(&a.session.signer, commit.to_bytes().unwrap());
     let welcome = welcome.unwrap().to_bytes().unwrap();
-    let sig = a.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&ended).unwrap(), &carrier, &welcome)).unwrap();
-    let admission = Admission { welcome, memberships: ended, carrier, sig };
+    let sig = a.session.signer.sign(&welcome_signed(&entry, &serde_json::to_vec(&ended).unwrap(), &serde_json::to_vec(&added).unwrap(), &carrier, &welcome)).unwrap();
+    let admission = Admission { welcome, memberships: ended, added, carrier, sig };
     let b = &w.m[1];
     let before = b.provider.rows();
     assert!(Group::join(&b.provider, &entry, &admission, &reference, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("unsupported membership service authority"));
@@ -646,6 +649,7 @@ fn state_record_json_round_trips_v17_schema() {
             left: vec![Bytes(vec![9])],
             carrier: DEFAULT_CARRIER.into(),
             final_seqs: vec![(Bytes(vec![2; 32]), 42)],
+            added: vec![Bytes(vec![3; 32])],
         },
     };
     let cancelled = Cancelled {
