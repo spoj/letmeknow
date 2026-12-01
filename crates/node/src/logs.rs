@@ -306,13 +306,6 @@ impl State {
         g.mls.capability(&self.provider)
     }
 
-    /// Starts the log of a group's current epoch, after position `base`, as the group's current log.
-    pub(crate) fn next_log(&mut self, gid: &[u8], base: u64) -> Result<Vec<u8>> {
-        let State { provider, groups, logs, .. } = self;
-        let (id, _) = next_log_in(provider, groups, logs, gid, base)?;
-        Ok(id)
-    }
-
     /// The last position of a group whose entry this session holds.
     pub(crate) fn held_to(&self, gid: &[u8]) -> Result<u64> {
         let rec = &self.group(gid)?.rec;

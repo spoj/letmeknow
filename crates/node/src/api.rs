@@ -120,9 +120,11 @@ impl Node {
                     None => bail!("a top-level group must set a carrier"),
                 }
             };
-            let mls = Group::create(&st.provider, &st.session, &settings, &initial_carrier)?;
             let now = now();
-            let gid = st.add_group(mls, Rec { updated: now, created: now, ..Rec::default() })?;
+            let gid = st.add_group_atomic(
+                |provider, session| Group::create(provider, session, &settings, &initial_carrier),
+                Rec { updated: now, created: now, ..Rec::default() },
+            )?;
             let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
             (gid, uses_directory)
         };
@@ -419,5 +421,71 @@ impl Node {
     /// Reads a group's logs from their service through the current one's end, applying what they hold.
     pub async fn read_group(&self, gid: &[u8]) -> Result<()> {
         self.inner.read_group(gid).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lmk_core::provider::SqliteProvider;
+
+    use crate::Node;
+    use crate::test_support::TestNet;
+
+    /// Round 3 Astra H1 + Opus L13b: Injecting a SQLite write failure on the first `node/rec/` write inside
+    /// `Node::create` MUST roll back BOTH SQLite (MLS group, epoch keys, log) AND in-memory `st.groups`/`st.logs`
+    /// atomically so a subsequent `Node::create` + full restart opens cleanly without phantom-group bricking!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_astra_h1_create_failed_rec_write_rolls_back_atomically_and_restart_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("alice.db");
+        let net = TestNet::new();
+
+        let (alice, _) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_first_rec_write BEFORE INSERT ON lmk
+             WHEN substr(NEW.key, 1, 11) = CAST('node/group/' AS BLOB)
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected create node/group Rec failure');
+             END;",
+        )
+        .unwrap();
+
+        let err = alice.create(net.settings()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("injected create node/group Rec failure"),
+            "expected injected Rec failure, got: {err:#}"
+        );
+        assert!(alice.groups().is_empty(), "Astra H1: failed create() must roll back in-memory st.groups");
+        assert!(
+            alice.inner.read_state().logs.is_empty(),
+            "Astra H1: failed create() must roll back in-memory st.logs"
+        );
+        let persisted_groups: i64 = conn
+            .query_row("SELECT count(*) FROM lmk WHERE key = CAST('node/groups' AS BLOB)", [], |r| r.get(0))
+            .unwrap();
+        let persisted_epochs: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM lmk WHERE substr(key, 1, 19) = CAST('node/carrier/epoch/' AS BLOB)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_groups, 0, "Astra H1: failed create() must not commit node/groups");
+        assert_eq!(persisted_epochs, 0, "Astra H1: failed create() must roll back epoch keys");
+
+        // Drop the trigger -> subsequent create() and full restart MUST succeed cleanly!
+        conn.execute_batch("DROP TRIGGER fail_first_rec_write;").unwrap();
+        drop(conn);
+
+        let gid = alice.create(net.settings()).unwrap();
+        assert_eq!(alice.groups(), vec![gid.clone()]);
+        alice.shutdown().await.unwrap();
+
+        let (reopened, _) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1))
+            .await
+            .expect("Astra H1: session must reopen cleanly after failed create() + subsequent create()");
+        assert_eq!(reopened.groups(), vec![gid]);
+        reopened.shutdown().await.unwrap();
     }
 }

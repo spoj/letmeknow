@@ -52,7 +52,10 @@ pub use carrier::{CarrierFactory, http_carriers};
 pub use lmk_carrier;
 pub use lmk_core;
 pub use lmk_proto::clock::now;
-pub use tasks::{create, groups, has_pending_outbox, has_pending_terminal_outbox, leaves};
+pub use tasks::{
+    create, groups, has_pending_notifications, has_pending_outbox, has_pending_terminal_outbox,
+    leaves, pending_notify_leaves,
+};
 
 /// How long after a member was last seen it counts as recent (2 hours, in milliseconds).
 pub const RECENT: u64 = 7_200_000;
@@ -680,36 +683,80 @@ impl State {
         put(&self.provider, &rec_key(gid), &self.group(gid)?.rec)
     }
 
-    pub(crate) fn save_groups(&self) -> Result<()> {
-        let gids: Vec<Bytes> = self.groups.keys().map(|gid| Bytes(gid.clone())).collect();
-        put(&self.provider, b"node/groups", &gids)
-    }
-
     pub(crate) fn members(&self, gid: &[u8]) -> Result<Vec<Member>> {
         Ok(self.group(gid)?.mls.members().iter().map(Member::from).collect())
     }
 
-    /// A new group's records, its MLS state, its persisted epoch carrier keys, and the log of its epoch.
+    /// Atomically creates and registers a new group (MLS state, epoch carrier keys, first log + `Rec`, and
+    /// `node/groups`) inside ONE SQLite savepoint so any write failure rolls back both SQLite and in-memory
+    /// `groups`/`logs` cleanly (Astra H1 / Opus L13b).
     /// Existing memberships before our join epoch start with `baseline = 0, baseline_exact = false`; memberships
     /// starting at or after our join epoch have `baseline_exact = true`.
-    pub(crate) fn add_group(&mut self, mls: Group, mut rec: Rec) -> Result<Vec<u8>> {
-        let gid = mls.id().to_vec();
+    pub(crate) fn add_group_atomic(
+        &mut self,
+        create_mls: impl FnOnce(&SqliteProvider, &Session) -> Result<Group>,
+        mut rec: Rec,
+    ) -> Result<Vec<u8>> {
         let base = rec.position;
-        let own = mls.epoch();
-        rec.since = own;
-        rec.own_epoch_state = (own, 0, 0, 0);
-        rec.authors = mls
-            .memberships()
-            .iter()
-            .map(|m| Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
-            .collect();
-        let mut g = G::new(mls, rec);
-        g.initial_head_checked = true;
-        self.groups.insert(gid.clone(), g);
-        self.ensure_epoch_keys(&gid)?;
-        self.next_log(&gid, base)?;
-        self.present(&gid)?;
-        self.save_groups()?;
+        let saved_events_len = self.events.len();
+        let saved_carrier_out_len = self.carrier_out.len();
+        let saved_scrub = self.scrub;
+        let mut inserted_gid: Option<Vec<u8>> = None;
+        let mut added_log: Option<(Vec<u8>, Option<logs::Log>)> = None;
+
+        let sp_res = {
+            let State { provider, session, groups, logs, .. } = self;
+            let sp = provider.begin_savepoint()?;
+            let body_res = (|| -> Result<Vec<u8>> {
+                let mls = create_mls(provider, session)?;
+                let gid = mls.id().to_vec();
+                let own = mls.epoch();
+                rec.since = own;
+                rec.own_epoch_state = (own, 0, 0, 0);
+                rec.authors = mls
+                    .memberships()
+                    .iter()
+                    .map(|m| Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
+                    .collect();
+                let mut g = G::new(mls, rec);
+                g.initial_head_checked = true;
+                groups.insert(gid.clone(), g);
+                inserted_gid = Some(gid.clone());
+                let _ = carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
+                added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base)?);
+                let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
+                put(provider, b"node/groups", &gids)?;
+                Ok(gid)
+            })();
+            resolve_savepoint(sp, "creating a group", body_res)
+        };
+
+        let gid = match sp_res {
+            Ok(gid) => gid,
+            Err(err) => {
+                self.events.truncate(saved_events_len);
+                self.carrier_out.truncate(saved_carrier_out_len);
+                self.scrub = saved_scrub;
+                if let Some(gid) = inserted_gid {
+                    self.groups.remove(&gid);
+                }
+                if let Some((log_id, prev_log)) = added_log {
+                    match prev_log {
+                        Some(prev) => {
+                            self.logs.insert(log_id, prev);
+                        }
+                        None => {
+                            self.logs.remove(&log_id);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.present(&gid) {
+            tracing::warn!("queuing initial intro after create failed: {err:#}");
+        }
         self.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok(gid)
     }

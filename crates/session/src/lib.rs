@@ -341,6 +341,7 @@ pub(crate) fn remove_empty_session(dir: &Path, held: Arc<lock::SessionLock>) -> 
         Ok(provider) => {
             lmk_node::groups(&provider)?.is_empty()
                 && !lmk_node::has_pending_outbox(&provider)?
+                && !lmk_node::has_pending_notifications(&provider)?
         }
         Err(_) if !dir.exists() => return Ok(()),
         Err(error) => return Err(error),

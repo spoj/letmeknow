@@ -400,15 +400,25 @@ impl State {
         Ok(())
     }
 
-    /// Deletes a `PendingJoin`, deletes its unused `KeyPackage` from OpenMLS storage, and scrubs SQLite.
+    /// Atomically deletes a `PendingJoin` and its unused `KeyPackage` inside a SQLite savepoint so any storage
+    /// failure propagates cleanly and never drops `pending_joins` while leaving SQLite/OpenMLS state behind
+    /// (Opus L13a).
     pub(crate) fn cancel_pending_join(&mut self, secret_hash: &[u8; 32]) -> Result<()> {
-        self.joining_retry.remove(secret_hash);
-        if let Some(pending) = self.pending_joins.remove(secret_hash) {
-            let _ = delete_key_package(&self.provider, &pending.key_package.0);
+        let Some(pending) = self.pending_joins.get(secret_hash).cloned() else {
+            self.joining_retry.remove(secret_hash);
+            return Ok(());
+        };
+        let sp = self.provider.begin_savepoint()?;
+        let body_res = (|| -> Result<()> {
+            delete_key_package(&self.provider, &pending.key_package.0)?;
             self.provider.delete(&joining_key(secret_hash))?;
-            self.scrub = true;
-            self.carrier_out.push(CarrierOp::SyncSubscriptions);
-        }
+            Ok(())
+        })();
+        resolve_savepoint(sp, "cancelling a pending join", body_res)?;
+        self.pending_joins.remove(secret_hash);
+        self.joining_retry.remove(secret_hash);
+        self.scrub = true;
+        self.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok(())
     }
 
@@ -844,52 +854,51 @@ impl Inner {
                 }
                 None => None,
             };
-            let (pending, created_new) = match reusable {
-                Some(mut existing) => {
-                    existing.carrier_url = carrier_url;
-                    if leave.is_some() {
-                        existing.leave = leave;
-                    }
-                    (existing, false)
-                }
-                None => {
-                    let key_package_bytes = st.session.key_package(&st.provider)?;
-                    let key_package_ref = key_package_reference(&st.provider, &key_package_bytes)?;
-                    let (joiner_eph_sk, joiner_eph_pk) = sf::x25519_keypair();
-                    let req_ch = sf::join_req_keys(&link.group, &invite_hash);
-                    let resp_ch = sf::join_resp_keys(&link.group, &invite_hash, &joiner_eph_pk);
-                    let pending = PendingJoin {
-                        secret: link.secret,
-                        domain: link.domain.clone(),
-                        service_key: link.key,
-                        group: link.group,
-                        by: link.by,
-                        joined: link.joined,
-                        invite_pk: link.invite_pk,
-                        carrier_url,
-                        key_package: Bytes(key_package_bytes),
-                        key_package_ref,
-                        joiner_eph_sk: *joiner_eph_sk,
-                        joiner_eph_pk,
-                        join_req_tag: req_ch.tag,
-                        join_resp_tag: resp_ch.tag,
-                        leave,
-                        expires: now_corrected + JOIN_PENDING_TTL_MS,
+            // Atomically create KeyPackage (if new), seal JoinRequest, and persist PendingJoin inside one savepoint
+            // so invalid/low-order `invite_pk` or storage faults roll back both OpenMLS KeyPackage and SQLite cleanly.
+            let (pending, op) = {
+                let sp = st.provider.begin_savepoint()?;
+                let body_res = (|| -> Result<(PendingJoin, CarrierOp)> {
+                    let pending = match reusable {
+                        Some(mut existing) => {
+                            existing.carrier_url = carrier_url;
+                            if leave.is_some() {
+                                existing.leave = leave;
+                            }
+                            existing
+                        }
+                        None => {
+                            let key_package_bytes = st.session.key_package(&st.provider)?;
+                            let key_package_ref = key_package_reference(&st.provider, &key_package_bytes)?;
+                            let (joiner_eph_sk, joiner_eph_pk) = sf::x25519_keypair();
+                            let req_ch = sf::join_req_keys(&link.group, &invite_hash);
+                            let resp_ch = sf::join_resp_keys(&link.group, &invite_hash, &joiner_eph_pk);
+                            PendingJoin {
+                                secret: link.secret,
+                                domain: link.domain.clone(),
+                                service_key: link.key,
+                                group: link.group,
+                                by: link.by,
+                                joined: link.joined,
+                                invite_pk: link.invite_pk,
+                                carrier_url,
+                                key_package: Bytes(key_package_bytes),
+                                key_package_ref,
+                                joiner_eph_sk: *joiner_eph_sk,
+                                joiner_eph_pk,
+                                join_req_tag: req_ch.tag,
+                                join_resp_tag: resp_ch.tag,
+                                leave,
+                                expires: now_corrected + JOIN_PENDING_TTL_MS,
+                            }
+                        }
                     };
-                    (pending, true)
-                }
+                    let op = seal_join_request(secret_hash, &pending)?;
+                    put(&st.provider, &joining_key(&secret_hash), &pending)?;
+                    Ok((pending, op))
+                })();
+                resolve_savepoint(sp, "persisting a pending join", body_res)?
             };
-            // Seal JoinRequest BEFORE persisting PendingJoin so invalid/low-order invite_pk never poisons SQLite!
-            let op = match seal_join_request(secret_hash, &pending) {
-                Ok(op) => op,
-                Err(err) => {
-                    if created_new {
-                        let _ = delete_key_package(&st.provider, &pending.key_package.0);
-                    }
-                    return Err(err);
-                }
-            };
-            put(&st.provider, &joining_key(&secret_hash), &pending)?;
             st.pending_joins.insert(secret_hash, pending);
             st.joining_retry.entry(secret_hash).or_default().begin_fresh();
             st.carrier_out.push(op);
@@ -971,7 +980,9 @@ impl Inner {
                 // (`sender_eph_pk == pending.invite_pk`).
                 if sender_eph_pk == pending.invite_pk {
                     let mut st = self.lock();
-                    let _ = st.cancel_pending_join(&secret_hash);
+                    if let Err(error) = st.cancel_pending_join(&secret_hash) {
+                        tracing::warn!("cancelling refused pending join failed: {error:#}");
+                    }
                     drop(st);
                     self.join_refusals.lock().unwrap().insert(secret_hash, refused);
                     self.join_notify.notify_waiters();
@@ -1619,6 +1630,85 @@ mod tests {
         assert!(bob.inner.read_state().pending_joins.is_empty());
 
         alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 3 Opus L13a: `cancel_pending_join` MUST propagate OpenMLS `delete_key_package` errors and roll back
+    /// atomically instead of silently discarding the error and dropping `pending_joins` / `node/joining/`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_opus_l13a_cancel_pending_join_propagates_key_package_delete_error() {
+        use lmk_core::provider::SqliteProvider;
+        use crate::test_support::TestNet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob.db");
+        let net = TestNet::new();
+        let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap();
+
+        // Seed a genuine OpenMLS KeyPackage + matching `PendingJoin`.
+        let secret_hash = [0x5Au8; 32];
+        {
+            let mut st = bob.inner.lock();
+            let kp = st.session.key_package(&st.provider).unwrap();
+            let kp_ref = key_package_reference(&st.provider, &kp).unwrap();
+            let pj = PendingJoin {
+                secret: [0x11; 16],
+                domain: net.domain.clone(),
+                service_key: [0x22; 32],
+                group: [0x33; 16],
+                by: [0x44; 32],
+                joined: 0,
+                invite_pk: [0x55; 32],
+                carrier_url: format!("https://{}", net.domain),
+                key_package: Bytes(kp),
+                key_package_ref: kp_ref,
+                joiner_eph_sk: [0x66; 32],
+                joiner_eph_pk: [0x77; 32],
+                join_req_tag: [0x88; 32],
+                join_resp_tag: [0x99; 32],
+                leave: None,
+                expires: corrected() + 60_000,
+            };
+            put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
+            st.pending_joins.insert(secret_hash, pj);
+        }
+
+        let conn = rusqlite::Connection::open(&bob_db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected key_package delete failure');
+             END;",
+        )
+        .unwrap();
+
+        {
+            let mut st = bob.inner.lock();
+            let err = st.cancel_pending_join(&secret_hash).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("injected key_package delete failure"),
+                "Opus L13a: cancel_pending_join must propagate delete_key_package error, got: {err:#}"
+            );
+            assert!(
+                st.pending_joins.contains_key(&secret_hash),
+                "Opus L13a: PendingJoin must remain in memory after rollback"
+            );
+            assert!(
+                st.provider.get(&joining_key(&secret_hash)).unwrap().is_some(),
+                "Opus L13a: node/joining/ row must remain in SQLite after rollback"
+            );
+        }
+
+        conn.execute_batch("DROP TRIGGER fail_kp_delete;").unwrap();
+        drop(conn);
+
+        {
+            let mut st = bob.inner.lock();
+            st.cancel_pending_join(&secret_hash).unwrap();
+            assert!(!st.pending_joins.contains_key(&secret_hash));
+            assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
+        }
+
         bob.shutdown().await.unwrap();
     }
 }

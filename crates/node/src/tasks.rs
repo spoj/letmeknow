@@ -99,23 +99,47 @@ pub fn has_pending_terminal_outbox(provider: &SqliteProvider) -> Result<bool> {
     Ok(false)
 }
 
-/// Returns `true` if `provider` still holds any fresh ordinary `node/outbox_meta/*` row (created within
-/// `SF_TTL + 1 day`, i.e. 8 days) OR any unexpired `node/terminal_outbox/*` row (used by `lmk-session` GC so a
-/// stopped session with live queued outbound messages is never deleted, while stale abandoned rows do not retain
-/// MLS secrets forever).
+/// Returns `true` if `provider` still holds any durable un-acked `node/notify/*` notification
+/// (`Event::Removed` or `Event::SendFailed`) waiting for replay and `Node::ack_notification`.
+pub fn has_pending_notifications(provider: &SqliteProvider) -> Result<bool> {
+    for (_, value) in provider.list_prefix(notify_prefix())? {
+        if serde_json::from_slice::<PersistedNotification>(&value).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Extracts any `Leave` artifacts carried inside un-acked `node/notify/*` `Removed` rows so stopped-session GC
+/// (`finish_aside`) can rescue them into `<home>/leaves` even after `node/groups` becomes empty.
+pub fn pending_notify_leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
+    let mut out = Vec::new();
+    for (_, value) in provider.list_prefix(notify_prefix())? {
+        if let Ok(PersistedNotification::Removed { leave: Some(leave), .. }) =
+            serde_json::from_slice::<PersistedNotification>(&value)
+        {
+            out.push(leave);
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `true` if `provider` still holds any unexpired `node/terminal_outbox/*` row OR any ordinary
+/// `node/outbox_meta/<gid>/<epoch>/<seq>` row belonging to a still-active group in `node/groups` (used by
+/// `lmk-session` GC and teardown so a stopped session with still-sendable queued outbound messages is never
+/// deleted before explicit retirement — carrier TTL begins at PUT, not local creation — while orphan rows from
+/// already-forgotten groups and expired terminal outbox rows do not retain secrets forever).
 pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
     if has_pending_terminal_outbox(provider)? {
         return Ok(true);
     }
-    const OUTBOX_GC_MAX_AGE_MS: u64 = (lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000;
-    #[derive(serde::Deserialize)]
-    struct OutboxCreatedAt {
-        created_at: u64,
+    let active_groups: HashSet<Vec<u8>> = groups(provider)?.into_iter().map(|g| g.0).collect();
+    if active_groups.is_empty() {
+        return Ok(false);
     }
-    let now_ms = now();
-    for (_, value) in provider.list_prefix(outbox_meta_all_prefix())? {
-        if let Ok(meta) = serde_json::from_slice::<OutboxCreatedAt>(&value)
-            && now_ms.saturating_sub(meta.created_at) < OUTBOX_GC_MAX_AGE_MS
+    for (raw_key, _) in provider.list_prefix(outbox_meta_all_prefix())? {
+        if let Some((gid, _, _)) = parse_outbox_meta_key(&raw_key)
+            && active_groups.contains(&gid)
         {
             return Ok(true);
         }
@@ -294,9 +318,11 @@ impl Inner {
                 self.work.send(Work::Duties(gid.clone())).ok();
             }
             // Replay durable group-independent notifications (`Event::Removed` and `Event::SendFailed`) from before
-            // crash/restart; on transient SQLite scan failure, `notifications_replayed` stays `false` so `polling()`
-            // retries until it succeeds (Astra H10 / M2).
-            if let Err(error) = st.replay_pending_notifications() {
+            // crash/restart; guard with `!st.notifications_replayed` so `resume()` never double-emits after
+            // `polling()` already replayed them (Neon L1), while transient SQLite errors retry from `polling()`.
+            if !st.notifications_replayed
+                && let Err(error) = st.replay_pending_notifications()
+            {
                 tracing::warn!("replaying pending notifications: {error:#}");
             }
             if let Err(error) = st.resume_committed_admissions() {

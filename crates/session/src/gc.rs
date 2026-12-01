@@ -96,6 +96,7 @@ struct CandidateEvidence {
     subgroups_meta: MetadataRead<Vec<String>>,
     actual_groups: Vec<String>,
     has_pending_outbox: bool,
+    has_pending_notifications: bool,
 }
 
 /// Restores a file's modification time on drop unless disarmed.
@@ -156,23 +157,24 @@ impl LockedCandidate {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
-        let (actual_groups, has_pending_outbox): (Vec<String>, bool) = if db_path.exists() {
+        let (actual_groups, has_pending_outbox, has_pending_notifications): (Vec<String>, bool, bool) = if db_path.exists() {
             let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()).unwrap_or(actual_ran);
             let mut db_guard = MtimeGuard::new(db_path.clone(), db_mtime);
             // Reading recovers a WAL that a killed session left into its database: it did not run for that.
             let res = {
                 let provider = SqliteProvider::open(&db_path)?;
                 let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
+                let pending_notifications = lmk_node::has_pending_notifications(&provider)?;
                 let groups = lmk_node::groups(&provider)?
                     .into_iter()
                     .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
                     .collect();
-                (groups, pending_outbox)
+                (groups, pending_outbox, pending_notifications)
             };
             db_guard.restore()?;
             res
         } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
-            (Vec::new(), false)
+            (Vec::new(), false, false)
         } else {
             return Ok(None);
         };
@@ -187,6 +189,7 @@ impl LockedCandidate {
                 subgroups_meta,
                 actual_groups,
                 has_pending_outbox,
+                has_pending_notifications,
             },
         }))
     }
@@ -210,6 +213,7 @@ impl LockedCandidate {
 /// Pure eligibility predicate for whether a locked stopped-session candidate may be renamed aside.
 fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, covering_others: &[OtherSession]) -> bool {
     if candidate.has_pending_outbox
+        || candidate.has_pending_notifications
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
         || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
@@ -306,9 +310,14 @@ fn finish_aside(home: &Path, sessions: &Path, warnings: &mut Vec<String>) -> Res
             let Some(lock) = SessionLock::try_acquire_if_unlocked(&dir)? else {
                 return Ok(());
             };
-            for leave in lmk_node::leaves(&SqliteProvider::open(&dir.join("session.db"))?)? {
+            let provider = SqliteProvider::open(&dir.join("session.db"))?;
+            for leave in lmk_node::leaves(&provider)? {
                 crate::keep_leave(&home.join("leaves"), &leave)?;
             }
+            for leave in lmk_node::pending_notify_leaves(&provider)? {
+                crate::keep_leave(&home.join("leaves"), &leave)?;
+            }
+            drop(provider);
             drop(lock);
             std::fs::remove_dir_all(&dir)?;
             Ok(())
@@ -366,6 +375,7 @@ mod tests {
             subgroups_meta,
             actual_groups: actual_groups.iter().map(|g| (*g).to_owned()).collect(),
             has_pending_outbox: false,
+            has_pending_notifications: false,
         }
     }
 
@@ -626,43 +636,168 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
 
         let now_ms = lmk_node::now();
-        let dir = sessions.join("ordinary-outbox");
-        std::fs::create_dir_all(&dir).unwrap();
-        let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
+        let gid = b"active-group-id!";
+        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec()))
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * DAY);
+
+        // Create a covering sibling session so `active-old-outbox` IS behind (>= 7d) and fully covered —
+        // the ONLY thing protecting it from GC is its 10-day-old unsent `outbox_meta` row!
+        let cover_dir = sessions.join("cover-session");
+        std::fs::create_dir_all(&cover_dir).unwrap();
+        std::fs::write(cover_dir.join("groups.json"), serde_json::to_vec(&vec![&gid_b64]).unwrap()).unwrap();
+
+        // Astra H6: An active group's unsent ordinary `outbox_meta` row MUST be preserved regardless of age
+        // (carrier TTL starts at PUT, not local creation!).
+        let active_dir = sessions.join("active-old-outbox");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let provider = SqliteProvider::open(&active_dir.join("session.db")).unwrap();
         lmk_node::create(&provider).unwrap();
-        provider.put(b"node/groups", b"[]").unwrap();
-        let fresh_meta = serde_json::json!({ "created_at": now_ms }).to_string();
-        provider.put(b"node/outbox_meta/gid/00000000/00000001", fresh_meta.as_bytes()).unwrap();
+        provider
+            .put(b"node/groups", &serde_json::to_vec(&vec![lmk_proto::Bytes(gid.to_vec())]).unwrap())
+            .unwrap();
+        let old_ts = now_ms.saturating_sub(10 * 24 * 3600 * 1000);
+        let old_meta = serde_json::json!({ "created_at": old_ts }).to_string();
+        let mut outbox_key = b"node/outbox_meta/".to_vec();
+        outbox_key.extend_from_slice(gid);
+        outbox_key.extend_from_slice(b"/\x00\x00\x00\x00\x00\x00\x00\x00/\x00\x00\x00\x00\x00\x00\x00\x01");
+        provider.put(&outbox_key, old_meta.as_bytes()).unwrap();
         assert!(
             lmk_node::has_pending_outbox(&provider).unwrap(),
-            "has_pending_outbox must return true for fresh pending ordinary outbox_meta"
+            "Astra H6: has_pending_outbox must preserve unsent outbox_meta for active groups even past 8 days"
         );
         drop(provider);
-        std::fs::write(dir.join("groups.json"), "[]").unwrap();
+        std::fs::write(active_dir.join("groups.json"), serde_json::to_vec(&vec![&gid_b64]).unwrap()).unwrap();
+        for entry in std::fs::read_dir(&active_dir).unwrap().flatten() {
+            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(ten_days_ago).unwrap();
+        }
 
-        // Opus L-N5: An abandoned ordinary outbox row older than SF_TTL + 1d (8 days) must NOT block GC forever!
-        let stale_dir = sessions.join("stale-outbox");
-        std::fs::create_dir_all(&stale_dir).unwrap();
-        let stale_provider = SqliteProvider::open(&stale_dir.join("session.db")).unwrap();
-        lmk_node::create(&stale_provider).unwrap();
-        stale_provider.put(b"node/groups", b"[]").unwrap();
-        let stale_ts = now_ms.saturating_sub(9 * 24 * 3600 * 1000);
-        let stale_meta = serde_json::json!({ "created_at": stale_ts }).to_string();
-        stale_provider.put(b"node/outbox_meta/gid/00000000/00000001", stale_meta.as_bytes()).unwrap();
+        // Orphaned `outbox_meta` belonging to an already-forgotten group (`node/groups = []`) must NOT block GC.
+        let orphan_dir = sessions.join("orphan-outbox");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_provider = SqliteProvider::open(&orphan_dir.join("session.db")).unwrap();
+        lmk_node::create(&orphan_provider).unwrap();
+        orphan_provider.put(b"node/groups", b"[]").unwrap();
+        orphan_provider.put(&outbox_key, old_meta.as_bytes()).unwrap();
         assert!(
-            !lmk_node::has_pending_outbox(&stale_provider).unwrap(),
-            "Opus L-N5: has_pending_outbox must ignore ordinary outbox rows older than 8 days"
+            !lmk_node::has_pending_outbox(&orphan_provider).unwrap(),
+            "orphan outbox_meta for non-active group must not block GC"
         );
-        drop(stale_provider);
-        std::fs::write(stale_dir.join("groups.json"), "[]").unwrap();
+        drop(orphan_provider);
+        std::fs::write(orphan_dir.join("groups.json"), "[]").unwrap();
 
         let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(dir.exists(), "fresh pending ordinary outbox_meta must prevent GC deletion");
-        assert!(!stale_dir.exists(), "Opus L-N5: stale (>8d) abandoned outbox_meta must be deleted by GC");
+        assert!(
+            active_dir.exists(),
+            "Astra H6: stopped session with unsent outbox_meta for an active group must NOT be GC'd even past 8 days"
+        );
+        assert!(!orphan_dir.exists(), "orphan outbox_meta for forgotten group may be deleted by GC");
+    }
 
-        let lock = std::sync::Arc::new(SessionLock::try_acquire(&dir).unwrap());
-        crate::remove_empty_session(&dir, lock).unwrap();
-        assert!(dir.exists(), "remove_empty_session must preserve fresh pending ordinary outbox_meta");
+    /// Round 3 Astra H6 + Neon M1 + Opus L12:
+    /// - Un-acked `node/notify/*` rows (`Removed` or `SendFailed`) prevent BOTH `delete_stopped` GC AND
+    ///   `remove_empty_session` teardown from deleting an empty-group session before replay & ACK!
+    /// - `finish_aside` rescues any `leave: Some(leave)` inside remaining `node/notify/*` `Removed` rows into
+    ///   `<home>/leaves` even when `node/groups` is already empty!
+    #[tokio::test]
+    async fn r3_astra_h6_neon_m1_opus_l12_gc_and_teardown_preserve_notifications_and_rescue_leaves() {
+        let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
+        c.has_pending_notifications = true;
+        assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
+
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let leave = lmk_node::Leave {
+            group: lmk_proto::Bytes(vec![0xAA; 16]),
+            key: lmk_proto::Bytes(vec![0xBB; 32]),
+            joined: 3,
+            sig: lmk_proto::Bytes(vec![0xCC; 64]),
+        };
+        let removed_notify = serde_json::json!({
+            "kind": "removed",
+            "event_id": 1u64,
+            "group": lmk_proto::Bytes(vec![0xAA; 16]),
+            "by": serde_json::Value::Null,
+            "not_kept": [lmk_proto::Bytes(vec![0xDD; 32])],
+            "leave": leave,
+            "parent": serde_json::Value::Null,
+        });
+        let failed_notify = serde_json::json!({
+            "kind": "send_failed",
+            "event_id": 2u64,
+            "group": lmk_proto::Bytes(vec![0xAA; 16]),
+            "id": lmk_proto::Bytes(vec![0xEE; 32]),
+            "reason": "epoch closed",
+        });
+
+        // 1. Stopped empty-group session with un-acked `Removed` notification.
+        let removed_dir = sessions.join("notify-removed");
+        std::fs::create_dir_all(&removed_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&removed_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/notify/".to_vec();
+            k.extend_from_slice(&1u64.to_be_bytes());
+            provider.put(&k, &serde_json::to_vec(&removed_notify).unwrap()).unwrap();
+            assert!(lmk_node::has_pending_notifications(&provider).unwrap());
+            assert_eq!(lmk_node::pending_notify_leaves(&provider).unwrap(), vec![leave.clone()]);
+        }
+        std::fs::write(removed_dir.join("groups.json"), "[]").unwrap();
+
+        // 2. Stopped empty-group session with un-acked `SendFailed` notification.
+        let failed_dir = sessions.join("notify-failed");
+        std::fs::create_dir_all(&failed_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&failed_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/notify/".to_vec();
+            k.extend_from_slice(&2u64.to_be_bytes());
+            provider.put(&k, &serde_json::to_vec(&failed_notify).unwrap()).unwrap();
+        }
+        std::fs::write(failed_dir.join("groups.json"), "[]").unwrap();
+
+        // 3. A `.gone-*` directory left aside with empty `node/groups` and a `Removed { leave }` in `node/notify/*`:
+        //    `finish_aside` MUST rescue the leave to `<home>/leaves/<sig_fp>` before deleting the directory!
+        let aside_dir = sessions.join(".gone-rescued");
+        std::fs::create_dir_all(&aside_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&aside_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/notify/".to_vec();
+            k.extend_from_slice(&1u64.to_be_bytes());
+            provider.put(&k, &serde_json::to_vec(&removed_notify).unwrap()).unwrap();
+        }
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(removed_dir.exists(), "Neon M1 / Astra H6: GC must preserve un-acked Removed notification");
+        assert!(failed_dir.exists(), "Neon M1 / Astra H6: GC must preserve un-acked SendFailed notification");
+        assert!(!aside_dir.exists(), "finish_aside must remove .gone-* directory after rescuing leaves");
+
+        let saved_leave_path = home.path().join("leaves").join(lmk_node::fp(&leave.sig.0));
+        assert!(
+            saved_leave_path.exists(),
+            "Neon M1 / Opus L12: finish_aside must rescue leave from node/notify/* into <home>/leaves"
+        );
+        let rescued: lmk_node::Leave = serde_json::from_slice(&std::fs::read(&saved_leave_path).unwrap()).unwrap();
+        assert_eq!(rescued, leave);
+
+        // `remove_empty_session` teardown must ALSO preserve sessions with un-acked `node/notify/*` rows!
+        let lock = std::sync::Arc::new(SessionLock::try_acquire(&removed_dir).unwrap());
+        crate::remove_empty_session(&removed_dir, lock).unwrap();
+        assert!(
+            removed_dir.exists(),
+            "Neon M1 / Astra H6: remove_empty_session must NOT delete session with un-acked node/notify/*"
+        );
     }
 }

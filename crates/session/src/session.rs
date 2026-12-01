@@ -368,6 +368,11 @@ impl Session {
             })
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
+        for (_, _, event_id) in &out {
+            if let Some(eid) = *event_id {
+                self.logged_event_ids.insert(eid);
+            }
+        }
         let mut lines: Vec<String> = out.iter().zip(items).filter(|((_, wake, _), _)| *wake).map(|(_, mut item)| {
             short::cut(&mut item);
             short::line(&item)
