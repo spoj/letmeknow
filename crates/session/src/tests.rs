@@ -1524,7 +1524,11 @@ fn admins_and_admitted_devices_decide_who_adds_and_removes() {
         let (alices, bobs) = (world.device("alice"), world.device("bob"));
         let listed = alice.cmd(&["admins"]).await.unwrap();
         assert_eq!(listed, json!({ "group": group, "admins": [{ "fp": alice.fp, "you": true }, alices], "admitted": [] }));
-        let members = bob.cmd(&["members"]).await.unwrap();
+        let members = until(
+            || async { bob.cmd(&["members"]).await.unwrap() },
+            |m| m["members"].as_array().is_some_and(|ms| ms.iter().any(|x| x["fp"] == alice.fp)),
+        )
+        .await;
         let marked: Vec<&Value> = members["members"].as_array().unwrap().iter().filter(|m| m["admin"] == true).map(|m| &m["fp"]).collect();
         assert_eq!(marked, [&json!(alice.fp)]);
         assert_eq!(bob.cmd(&["groups"]).await.unwrap()["groups"][0]["admins"], json!([alice.fp, alices["fp"]]));
