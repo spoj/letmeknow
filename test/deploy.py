@@ -53,7 +53,7 @@ for required in [
     assert required in prod_service, f"missing {required!r} in deploy/letmeknow.service"
 for forbidden in ["--iroh-relay", "iroh_relay", "--qad-port", "--web"]:
     assert forbidden not in prod_service, f"unexpected {forbidden!r} in deploy/letmeknow.service"
-print("ok - deploy/backend.json and deploy/letmeknow.service match 0.27 dual-plane config")
+print("ok - deploy/backend.json and deploy/letmeknow.service match 0.28 dual-plane config")
 
 MOCK = r'''
 import json, os, pathlib, shutil, subprocess, sys

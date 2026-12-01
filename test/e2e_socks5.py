@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E test: letmeknow 0.27 over Tor / SOCKS5h (`--proxy socks5h://...`).
+"""E2E test: letmeknow 0.28 over Tor / SOCKS5h (`--proxy socks5h://...`).
 Verifies:
   1. Every SOCKS5 CONNECT uses ATYP=0x03 (remote DNS, zero local DNS leaks).
   2. Credential-less `socks5h://` injects distinct random RFC 1929 usernames (`lmk-p1-*` and
@@ -331,7 +331,7 @@ def main():
         listeners += [alice, bob]
 
         invite = run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#16."), "alice creates #16. invite over socks5h://")
+        check(invite["link"].startswith("https://letmeknow.dev/i#17."), "alice creates #17. invite over socks5h://")
         joined = run("bob", "join", invite["link"])
         check(joined["group"] == invite["group"], "bob joins over socks5h://")
         alice.expect("joined", lambda e: e["member"] == bob.ready["fp"])

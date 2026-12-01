@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native 0.27 sessions use the local dual-plane HTTPS membership authority and store-and-forward carrier.
+"""Native 0.28 sessions use the local dual-plane HTTPS membership authority and store-and-forward carrier.
 LMK_E2E_BIN tests an already-built native artifact."""
 import hashlib, io, json, os, queue, shutil, socket, subprocess, sys, tempfile, threading, time
 
@@ -198,12 +198,20 @@ def main():
         listeners += [alice, bob, carol]
         check(os.path.samefile(alice.ready["bin"], BIN), "ready names the session's program, which runs the other commands")
 
-        # An invite (#16., no legacy iroh `via` field), and chat.
+        # An invite (#17., no legacy iroh `via` field), and chat.
         invite = run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#16."), "invite gives a #16. link to a new chat")
+        check(invite["link"].startswith("https://letmeknow.dev/i#17."), "invite gives a #17. link to a new chat")
         check("via" not in invite, "invite output has no legacy iroh `via` field")
         group = invite["group"]
-        check("serve" in run("alice", "groups")["groups"][0]["membership"], "its log is on the local letmeknow serve")
+        alice_group = run("alice", "groups")["groups"][0]
+        check("serve" in alice_group["membership"], "its log is on the local letmeknow serve")
+        expected_carrier = f"https://{ENV['LETMEKNOW_MEMBERSHIP']}"
+        check(alice_group.get("carrier") == expected_carrier, "groups reports active carrier URL")
+        carrier_info = run("alice", "carrier")
+        check(
+            carrier_info == {"group": group, "carrier": expected_carrier, "mode": "directory"},
+            f"carrier subcommand reports active directory carrier ({carrier_info})",
+        )
         joined = run("bob", "join", invite["link"])
         check(joined["group"] == group and len(joined["members"]) + joined.get("offline", 0) == 2, "bob joins through the link")
         event = alice.expect("joined")
@@ -280,7 +288,7 @@ def main():
         alice.expect("left", lambda e: e["member"] == carol.ready["fp"])
         check(run("carol", "groups") == {}, "carol is in no group after removal and forget/scrub")
 
-        # Durable async inviter-only (#16.) admission + offline catch-up:
+        # Durable async inviter-only (#17.) admission + offline catch-up:
         # Only Bob (the sole holder of invite_sk) can admit Erin. Bob stops before Erin starts joining;
         # Erin posts her PendingJoin to the dropbox and waits while Alice sends a message. When Bob
         # restarts, he catches up on Alice's message AND automatically admits Erin's waiting join.
