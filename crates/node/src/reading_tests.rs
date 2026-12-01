@@ -3904,3 +3904,559 @@ async fn r6_astra_m2_previously_ended_author_allowed_message_survives_terminal_c
     bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Neon R7 M1 / Astra R7 H2 (Direction A): on **peer removal** (`has_removals == true, self_removed == false`),
+/// when removed peer Bob has valid out-of-window rows in `e - 1` (~28 MiB) occupying Bob's shared 32 MiB unopened
+/// buffer and an allowed (`<= final_seq`) 6 MiB out-of-window row in `e`, surviving receiver Carol MUST
+/// cross-epoch-quiesce Bob's already-pulled `e - 1` rows, recover Bob's 6 MiB `e` row well before the 30 s
+/// deadline, deliver ALL 5 messages, and leave surviving peer Alice's live `e` unopened row completely untouched.
+#[tokio::test]
+async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overflow() {
+    use crate::held::Bucket;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let alice_key = alice.key();
+    let bob_key = bob.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+    let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let tag_prev = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag;
+
+    // 1. Shut Carol down while Bob sends `1..=500` in `ep_prev`, Alice delivers them, we evict `tag_prev`, and
+    //    Bob sends four 7 MiB valid out-of-window rows (`501..=504`, ~28 MiB) in `ep_prev`.
+    carol.shutdown().await.unwrap();
+
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        for i in batch_start..=batch_end {
+            bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("bp-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty()
+                || alice
+                    .inner
+                    .read_state()
+                    .group(&gid.0)
+                    .unwrap()
+                    .author(&bob_key.0, bob_joined)
+                    .is_none_or(|a| !a.delivered.contains(batch_end))
+            {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Alice must deliver Bob's ep_prev batch");
+    }
+    net.carrier.evict_tag(&tag_prev);
+
+    let mut prev_big_ids = Vec::new();
+    let big_7m = "B".repeat(7 * 1024 * 1024);
+    for _ in 0..4 {
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        let id = bob
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_7m }), None)
+            .await
+            .unwrap();
+        prev_big_ids.push(id);
+        timeout(Duration::from_secs(15), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty() {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    timeout(Duration::from_secs(15), async {
+        while alice
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .unwrap()
+            .author(&bob_key.0, bob_joined)
+            .is_none_or(|a| !a.delivered.contains(504))
+        {
+            alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must deliver Bob's four 7 MiB ep_prev rows");
+
+    // Start Carol briefly so Carol buffers Bob's 4 valid 7 MiB out-of-window rows of `ep_prev` (~28 MiB).
+    let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let count = carol
+                .inner
+                .read_state()
+                .group(&gid.0)
+                .unwrap()
+                .unopened_meta
+                .iter()
+                .filter(|((k, j, _), (ep, _, _))| *k == bob_key && *j == bob_joined && *ep == ep_prev)
+                .count();
+            if count == 4 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must buffer all 4 valid 7 MiB ep_prev rows of Bob");
+
+    // 2. Advance one ordinary commit `ep_prev -> ep_cur` (retaining `{ep_prev, ep_cur}`), catch Bob & Carol up.
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+    let ep_cur = carol.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    let tag_cur = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_cur].keys.tag;
+
+    // 3. Shut Carol down while surviving Alice creates ONE buffered out-of-window row in `ep_cur` so we verify
+    //    that cross-epoch peer-removal quiescence NEVER touches surviving peers' live `ep_cur` rows!
+    carol.shutdown().await.unwrap();
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("ac-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.evict_tag(&tag_cur);
+    alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_alice_surviving = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "alice-surviving-ep-cur-501" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let has_alice = carol
+                .inner
+                .read_state()
+                .group(&gid.0)
+                .unwrap()
+                .unopened_meta
+                .iter()
+                .any(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_cur);
+            if has_alice {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must buffer surviving Alice's out-of-window ep_cur row");
+    carol.shutdown().await.unwrap();
+
+    // 4. Now in `ep_cur`, Bob sends `1..=500` (Alice delivers), we evict `tag_cur`, Bob sends ONE allowed 6 MiB
+    //    out-of-window row (`epoch_seq = 501`, `seq = 1005`, exceeding Bob's `32 - 28 = 4 MiB` remaining allowance),
+    //    Alice delivers it, and Alice removes **Bob** (Carol survives)!
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        for i in batch_start..=batch_end {
+            bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("bc-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty()
+                || alice
+                    .inner
+                    .read_state()
+                    .group(&gid.0)
+                    .unwrap()
+                    .author(&bob_key.0, bob_joined)
+                    .is_none_or(|a| !a.delivered.contains(504 + batch_end))
+            {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Alice must deliver Bob's ep_cur batch");
+    }
+    net.carrier.evict_tag(&tag_cur);
+
+    let big_6m = "C".repeat(6 * 1024 * 1024);
+    bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_bob_cur_501 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_cur_501) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must deliver Bob's allowed 6 MiB ep_cur row before removing Bob");
+
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    let ep_after = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_after, ep_cur + 1);
+
+    // 5. Restart Carol: well before the 30 s `EVICT_WAIT_FAST_MS` deadline, Carol MUST quiesce Bob's `ep_prev`
+    //    buffer, re-pull Bob's allowed 6 MiB `ep_cur` row, advance to `ep_after`, deliver ALL 5 of Bob's messages,
+    //    and leave surviving Alice's `ep_cur` unopened row untouched!
+    let (carol, _events2) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while carol.epoch(&gid.0).unwrap() < ep_after {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Neon R7 M1 / Astra R7 H2 (Dir A): Carol must auto-quiesce Bob's ep_prev buffer and commit well before 30 s");
+
+    let carol_msgs = carol.messages(&gid.0).unwrap();
+    for id in &prev_big_ids {
+        assert!(
+            carol_msgs.iter().any(|m| m.id == *id),
+            "Neon R7 M1 / Astra R7 H2 (Dir A): Bob's ep_prev 7 MiB message must be delivered"
+        );
+    }
+    assert!(
+        carol_msgs.iter().any(|m| m.id == id_bob_cur_501),
+        "Neon R7 M1 / Astra R7 H2 (Dir A): Bob's allowed 6 MiB ep_cur overflow message must be recovered and delivered"
+    );
+    assert!(
+        !carol_msgs.iter().any(|m| m.id == id_alice_surviving),
+        "surviving Alice's out-of-window ep_cur message must NOT be prematurely delivered during Bob's removal"
+    );
+    assert!(
+        carol
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .unwrap()
+            .unopened_meta
+            .iter()
+            .any(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_cur),
+        "surviving Alice's live ep_cur unopened row must remain untouched during Bob's peer removal"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Neon R7 M1 / Astra R7 H2 (Direction B): symmetrical peer-removal case where removed peer Bob's shared 32 MiB
+/// unopened buffer is occupied by four 7 MiB rows in `e` (~28 MiB) while Bob's allowed 6 MiB out-of-window row
+/// sits on the healthy carrier in `e - 1`. Carol pulls `e` cleanly on Pass 1, then on Pass 2 quiesces Bob's
+/// already-drained `e` rows (leaving surviving Alice's `e` row untouched), recovers Bob's 6 MiB `e - 1` row well
+/// before the 30 s deadline, and delivers ALL 5 messages!
+#[tokio::test]
+async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overflow() {
+    use crate::carrier::{outbox_meta_key, outbox_wire_key};
+    use crate::held::Bucket;
+    use crate::sending::OutboxMeta;
+    use lmk_carrier::EnvelopeCarrier;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let alice_key = alice.key();
+    let bob_key = bob.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+    let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let tag_prev = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag;
+
+    // 1. Shut Carol down while Bob creates missing gap `1..=500` in `ep_prev` and ONE valid 6 MiB out-of-window
+    //    row (`epoch_seq = 501`, `seq = 501`). Capture its signed wire bytes before letting it upload so we can
+    //    re-place it onto `tag_prev` after Carol buffers Bob's `ep_cur` rows!
+    carol.shutdown().await.unwrap();
+
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        for i in batch_start..=batch_end {
+            bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("dp-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty()
+                || alice
+                    .inner
+                    .read_state()
+                    .group(&gid.0)
+                    .unwrap()
+                    .author(&bob_key.0, bob_joined)
+                    .is_none_or(|a| !a.delivered.contains(batch_end))
+            {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Alice must deliver Bob's Dir B ep_prev batch");
+    }
+    net.carrier.evict_tag(&tag_prev);
+
+    let big_6m = "D".repeat(6 * 1024 * 1024);
+    net.carrier.set_offline(true);
+    bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_bob_prev_501 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
+        .await
+        .unwrap();
+    let (prev_meta, prev_wire): (OutboxMeta, Vec<u8>) = {
+        let st = bob.inner.read_state();
+        let meta: OutboxMeta = crate::get(&st.provider, &outbox_meta_key(&gid.0, ep_prev, 501))
+            .unwrap()
+            .expect("Bob's ep_prev 501 outbox_meta must exist while carrier is offline");
+        let wire = st
+            .provider
+            .get(&outbox_wire_key(&gid.0, ep_prev, 501))
+            .unwrap()
+            .expect("Bob's ep_prev 501 outbox_wire must exist");
+        (meta, wire)
+    };
+    net.carrier.set_offline(false);
+    bob.inner.poke.notify_one();
+    timeout(Duration::from_secs(15), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_prev_501) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Alice must deliver Bob's 6 MiB ep_prev row");
+    // Temporarily clear `tag_prev` so Carol catches up to `ep_cur` and buffers `ep_cur` rows first.
+    net.carrier.evict_tag(&tag_prev);
+
+    // 2. Advance `ep_prev -> ep_cur` and catch Bob up; then in `ep_cur` both Alice (1 small surviving row) and
+    //    Bob (4x 7 MiB = ~28 MiB rows) create out-of-window rows behind gaps `1..=500`.
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[96; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    bob.caught_up(&gid.0).await.unwrap();
+    let ep_cur = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    let tag_cur = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_cur].keys.tag;
+
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        bob.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("da-{i}") }), None)
+                .await
+                .unwrap();
+            bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("db-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty()
+                || !bob.only_here(&gid.0).unwrap().is_empty()
+                || alice
+                    .inner
+                    .read_state()
+                    .group(&gid.0)
+                    .unwrap()
+                    .author(&bob_key.0, bob_joined)
+                    .is_none_or(|a| !a.delivered.contains(501 + batch_end))
+            {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                bob.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Alice must deliver Bob's Dir B ep_cur batch");
+    }
+    net.carrier.evict_tag(&tag_cur);
+
+    alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_alice_surviving = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "alice-surviving-dir-b-501" }), None)
+        .await
+        .unwrap();
+
+    let mut cur_big_ids = Vec::new();
+    let big_7m = "E".repeat(7 * 1024 * 1024);
+    for _ in 0..4 {
+        bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+        let id = bob
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_7m }), None)
+            .await
+            .unwrap();
+        cur_big_ids.push(id);
+        timeout(Duration::from_secs(15), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty() {
+                alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    timeout(Duration::from_secs(15), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty()
+            || alice
+                .inner
+                .read_state()
+                .group(&gid.0)
+                .unwrap()
+                .author(&bob_key.0, bob_joined)
+                .is_none_or(|a| !a.delivered.contains(1005))
+        {
+            alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must deliver Bob's four 7 MiB ep_cur rows");
+
+    // 3. Start Carol briefly so Carol catches up to `ep_cur` and buffers Bob's 4x 7 MiB `ep_cur` rows (~28 MiB)
+    //    AND surviving Alice's `ep_cur` row!
+    let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let (bob_cnt, has_alice) = {
+                let st = carol.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                let bob_cnt = g
+                    .unopened_meta
+                    .iter()
+                    .filter(|((k, j, _), (ep, _, _))| *k == bob_key && *j == bob_joined && *ep == ep_cur)
+                    .count();
+                let has_alice = g
+                    .unopened_meta
+                    .iter()
+                    .any(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_cur);
+                (bob_cnt, has_alice)
+            };
+            if bob_cnt == 4 && has_alice {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must buffer Bob's four 7 MiB ep_cur rows and Alice's surviving ep_cur row");
+    carol.shutdown().await.unwrap();
+
+    // 4. Re-upload Bob's genuine signed 6 MiB `ep_prev` row onto `tag_prev` and have Alice remove **Bob**!
+    net.carrier
+        .put_signed(&prev_meta.tag, &prev_meta.write_pk, &prev_meta.put_sig, prev_wire)
+        .await
+        .unwrap();
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    let ep_after = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_after, ep_cur + 1);
+
+    // 5. Restart Carol: Pass 1 pulls `ep_cur` cleanly while `ep_prev` hits `CapFull`; Pass 2 (~1 s later)
+    //    quiesces Bob's already-drained `ep_cur` rows (leaving surviving Alice's `ep_cur` row untouched), recovers
+    //    Bob's 6 MiB `ep_prev` row, commits `ep_after`, and delivers ALL 5 of Bob's messages well before 30 s!
+    let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        while carol.epoch(&gid.0).unwrap() < ep_after {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Neon R7 M1 / Astra R7 H2 (Dir B): Carol must auto-quiesce Bob's ep_cur buffer and commit well before 30 s");
+
+    let carol_msgs = carol.messages(&gid.0).unwrap();
+    assert!(
+        carol_msgs.iter().any(|m| m.id == id_bob_prev_501),
+        "Neon R7 M1 / Astra R7 H2 (Dir B): Bob's 6 MiB ep_prev overflow message must be recovered and delivered"
+    );
+    for id in &cur_big_ids {
+        assert!(
+            carol_msgs.iter().any(|m| m.id == *id),
+            "Neon R7 M1 / Astra R7 H2 (Dir B): Bob's ep_cur 7 MiB message must be delivered"
+        );
+    }
+    assert!(
+        !carol_msgs.iter().any(|m| m.id == id_alice_surviving),
+        "surviving Alice's out-of-window ep_cur message must NOT be prematurely delivered during Bob's removal"
+    );
+    assert!(
+        carol
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .unwrap()
+            .unopened_meta
+            .iter()
+            .any(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_cur),
+        "surviving Alice's live ep_cur unopened row must remain untouched during Bob's peer removal"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

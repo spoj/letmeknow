@@ -4010,7 +4010,7 @@ async fn r3_astra_h4_opus_l6_wipe_clears_overflow_cursors_and_queued_targets() {
             overflow_gen: 1,
         }],
         only_authors: None,
-        self_removed: false,
+        extra_retiring: Vec::new(),
     };
     {
         let mut st = bob.inner.lock();
@@ -4894,7 +4894,7 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
             overflow_gen: 1,
         }],
         only_authors: None,
-        self_removed: false,
+        extra_retiring: Vec::new(),
     };
 
     let pull_task_a = {
@@ -4967,7 +4967,7 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
             overflow_gen: 5,
         }],
         only_authors: None,
-        self_removed: false,
+        extra_retiring: Vec::new(),
     };
 
     let pull_task_b = {

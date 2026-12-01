@@ -36,10 +36,12 @@ pub(crate) struct EvictTarget {
     /// Optional author filter (`Some(removed_bounds)` when draining the live `ending` epoch during a removal commit,
     /// `None` when draining an evicting `e - 1` epoch for all authors).
     pub only_authors: Option<BTreeMap<Bytes, Option<u64>>>,
-    /// Whether this eviction is triggered by self-removal (`applied.gone == true`), where BOTH `e - 1` and `e` are
-    /// permanently retiring so quiescence on `e` may also drain already-pulled `e - 1` rows occupying the author's
-    /// shared 32 MiB unopened buffer (Astra R6 H2).
-    pub self_removed: bool,
+    /// Other epochs permanently retiring on this same commit whose already-pulled unopened rows may be quiesced
+    /// when `epoch` hits `CapFull` overflow for an affected retiring author (Astra R6 H2 / Neon R7 M1 / Astra R7 H2):
+    /// `(other_epoch, author_scope)` where `None` means all authors (on self-removal) and `Some(bounds)` strictly
+    /// restricts cross-epoch quiescence to removed authors so surviving peers' live `e` (or non-overflowing `e - 1`)
+    /// unopened rows are never prematurely drained.
+    pub extra_retiring: Vec<(u64, Option<BTreeMap<Bytes, Option<u64>>>)>,
 }
 
 impl Drop for EvictTarget {
@@ -525,12 +527,16 @@ impl CarrierManager {
                 final_overflow_authors = cur_overflow_authors.clone();
                 overflows = res.overflows;
 
-                let relevant_overflow = overflows.keys().any(|(og, ep, key, _)| {
-                    *og == gid
-                        && *ep == target.epoch
-                        && target.only_authors.as_ref().is_none_or(|b| b.contains_key(key))
-                });
-                if !relevant_overflow {
+                let overflowing_keys: HashSet<Bytes> = overflows
+                    .keys()
+                    .filter(|(og, ep, key, _)| {
+                        *og == gid
+                            && *ep == target.epoch
+                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(key))
+                    })
+                    .map(|(_, _, key, _)| key.clone())
+                    .collect();
+                if overflowing_keys.is_empty() {
                     break;
                 }
                 if self.is_shutdown() || round + 1 >= MAX_EVICT_OVERFLOW_ROUNDS {
@@ -555,34 +561,54 @@ impl CarrierManager {
                         st.quiet = true;
                         EvictOverflowStep::Unresolved
                     } else {
-                        // Astra R6 H2: On self-removal, BOTH `e - 1` and `e` are permanently retiring. Include any
-                        // other retained epoch that has already been pulled cleanly in this eviction so quiescing
-                        // `e - 1`'s blocked unopened rows frees the author's shared 32 MiB buffer for `e`'s overflow
-                        // suffix before the deadline!
-                        let extra_quiesce_epochs: Vec<u64> = if target.self_removed {
-                            st.groups.get(&gid).map_or_else(Vec::new, |g| {
-                                g.epochs
-                                    .keys()
-                                    .copied()
-                                    .filter(|&ep| {
-                                        ep != target.epoch
-                                            && (g.evict.is_drained(position, ep)
+                        // Astra R6 H2 / Neon R7 M1 / Astra R7 H2: On self-removal OR peer removal, BOTH `e - 1`
+                        // and `e` are permanently retiring for the removed authors (`None` = all authors on
+                        // self-removal, `Some(removed_bounds)` on peer removal). Include any other retiring epoch
+                        // that has already been pulled cleanly in this eviction, strictly scoped to the
+                        // overflowing retiring authors so surviving peers' live `e` (or non-overflowing `e - 1`)
+                        // unopened rows are never prematurely drained.
+                        let extra_quiesce: Vec<(u64, BTreeMap<Bytes, Option<u64>>)> = st
+                            .groups
+                            .get(&gid)
+                            .map_or_else(Vec::new, |g| {
+                                target
+                                    .extra_retiring
+                                    .iter()
+                                    .filter_map(|(other_ep, scope)| {
+                                        if *other_ep == target.epoch
+                                            || !g.epochs.contains_key(other_ep)
+                                            || !(g.evict.is_drained(position, *other_ep)
                                                 || raw_outcomes
                                                     .iter()
-                                                    .any(|r| r.outcome.epoch == ep && r.outcome.ok))
+                                                    .any(|r| r.outcome.epoch == *other_ep && r.outcome.ok))
+                                        {
+                                            return None;
+                                        }
+                                        let filtered: BTreeMap<Bytes, Option<u64>> = match scope {
+                                            Some(bounds) => bounds
+                                                .iter()
+                                                .filter(|(k, _)| overflowing_keys.contains(*k))
+                                                .map(|(k, v)| (k.clone(), *v))
+                                                .collect(),
+                                            None => overflowing_keys
+                                                .iter()
+                                                .map(|k| (k.clone(), None))
+                                                .collect(),
+                                        };
+                                        (!filtered.is_empty()).then_some((*other_ep, filtered))
                                     })
                                     .collect()
-                            })
-                        } else {
-                            Vec::new()
-                        };
+                            });
                         let measure_unopened = |st: &crate::State| -> (usize, usize) {
                             st.groups.get(&gid).map_or((0, 0), |g| {
                                 g.unopened_meta
                                     .iter()
                                     .filter(|((k, _, _), (ep, _, _))| {
-                                        (*ep == target.epoch || extra_quiesce_epochs.contains(ep))
-                                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(k))
+                                        (*ep == target.epoch
+                                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(k)))
+                                            || extra_quiesce
+                                                .iter()
+                                                .any(|(other_ep, scope)| *ep == *other_ep && scope.contains_key(k))
                                     })
                                     .fold((0usize, 0usize), |(n, bytes), (_, (_, _, sz))| {
                                         (n + 1, bytes.saturating_add(*sz))
@@ -609,8 +635,8 @@ impl CarrierManager {
                                 target.epoch,
                                 target.only_authors.as_ref(),
                             )?;
-                            for &other_ep in &extra_quiesce_epochs {
-                                inner.drain_evicting_epoch(&mut st, &gid, other_ep, None)?;
+                            for (other_ep, scope) in &extra_quiesce {
+                                inner.drain_evicting_epoch(&mut st, &gid, *other_ep, Some(scope))?;
                             }
                             inner.deliver_ready(&mut st, &gid)?;
                             st.save(&gid)

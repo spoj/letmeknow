@@ -625,6 +625,27 @@ impl Inner {
             } else {
                 None
             };
+            let mut extra_retiring: Vec<(u64, Option<BTreeMap<Bytes, Option<u64>>>)> = Vec::new();
+            if self_removed {
+                if ep == epoch {
+                    if let Some(prev) = epoch.checked_sub(1) {
+                        extra_retiring.push((prev, None));
+                    }
+                } else {
+                    extra_retiring.push((epoch, None));
+                }
+            } else if has_removals
+                && let Some(bounds) = removed_bounds
+                && !bounds.is_empty()
+            {
+                if ep == epoch {
+                    if let Some(prev) = epoch.checked_sub(1) {
+                        extra_retiring.push((prev, Some(bounds.clone())));
+                    }
+                } else {
+                    extra_retiring.push((epoch, Some(bounds.clone())));
+                }
+            }
             let overflow_authors: Vec<crate::held::OverflowTarget> = st
                 .group(gid)?
                 .rec
@@ -663,7 +684,7 @@ impl Inner {
                     from_cursor_token,
                     overflow_authors,
                     only_authors,
-                    self_removed,
+                    extra_retiring,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -1248,22 +1269,27 @@ fn sync_memberships_and_evict_lost_in(
         return Ok(Vec::new());
     }
 
-    let Some(e_evicted) = ending.checked_sub(1) else {
-        return Ok(Vec::new());
-    };
-
+    let e_evicted = ending.checked_sub(1);
     let mut evicted_lost: Vec<Seqs> = Vec::new();
-    g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(e_evicted, |prev| prev.max(e_evicted)));
+    if let Some(ev) = e_evicted {
+        g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(ev, |prev| prev.max(ev)));
+    }
 
     for author in &mut g.rec.authors {
+        // For ended authors, `ending` itself is permanently closed (no future opens are accepted for `author.ended`),
+        // so finalize holes through `ending` into `author.given_up` right away instead of leaving an ended author's
+        // already-opened `ending`-epoch suffix blocked behind missing gaps.
+        let Some(sweep_through) = (if author.ended { Some(ending) } else { e_evicted }) else {
+            continue;
+        };
         let mut newly_lost = Ranges::default();
 
         // 1. Cross-epoch prefix loss & joiner baseline finalization for every `epoch_bases` entry with
-        //    `prior_ep <= e_evicted` (including `e_prime <= e_evicted`) in ascending `e_prime` order.
+        //    `prior_ep <= sweep_through` in ascending `e_prime` order.
         let prefix_anchors: Vec<(u64, u64)> = author
             .epoch_bases
             .iter()
-            .filter(|&(_, &(_, prior_ep))| prior_ep <= e_evicted)
+            .filter(|&(_, &(_, prior_ep))| prior_ep <= sweep_through)
             .map(|(_, &(base_seq, prior_ep))| (base_seq, prior_ep))
             .collect();
         for (base_seq, prior_ep) in prefix_anchors {
@@ -1284,8 +1310,8 @@ fn sync_memberships_and_evict_lost_in(
             }
         }
 
-        // 2. Intra-epoch sweep for all `ep <= e_evicted` before pruning `epoch_bases[ep]`.
-        for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= e_evicted) {
+        // 2. Intra-epoch sweep for all `ep <= sweep_through` before pruning `epoch_bases[ep]`.
+        for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= sweep_through) {
             let max_opened_es = author
                 .epoch_opened
                 .get(&ep)
@@ -1309,10 +1335,10 @@ fn sync_memberships_and_evict_lost_in(
         }
 
         // 3. Prune evicted epoch maps.
-        author.epoch_bases.retain(|&ep, _| ep > e_evicted);
-        author.epoch_opened.retain(|&ep, _| ep > e_evicted);
-        author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
-        author.overflow_retry_cursor.retain(|&ep, _| ep > e_evicted);
+        author.epoch_bases.retain(|&ep, _| ep > sweep_through);
+        author.epoch_opened.retain(|&ep, _| ep > sweep_through);
+        author.epoch_skipped.retain(|&ep, _| ep > sweep_through);
+        author.overflow_retry_cursor.retain(|&ep, _| ep > sweep_through);
 
         if !newly_lost.is_empty() {
             if author.ended {
