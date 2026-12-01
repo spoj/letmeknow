@@ -168,8 +168,10 @@ impl CarrierManager {
                 if !g.mls.active() || !st.at_head(gid) {
                     continue;
                 }
-                let epoch = g.mls.epoch();
-                if let Some(ec) = g.epochs.get(&epoch) {
+                // Subscribe to every retained epoch in `g.epochs` (`{e - 1, e}`): without bulk resealing on epoch
+                // advance, messages sealed in `e - 1` (delayed 429 retries, or items missed on a transient pull
+                // error / startup `/heads` race before advancing to `e`) stay live on `tag_{e-1}` until evicted.
+                for (&epoch, ec) in &g.epochs {
                     let role = TagRole::GroupEpoch {
                         gid: gid.clone(),
                         epoch,
