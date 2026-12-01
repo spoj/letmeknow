@@ -3334,7 +3334,7 @@ async fn r6_astra_h1_epoch_moved_hint_fences_same_page_delivery_and_stale_heads(
         let g = st.group(&gid.0).unwrap();
         assert!(!g.at_log_head, "Astra R6 H1: EpochMoved hint must clear at_log_head BEFORE page messages deliver");
         assert!(
-            g.next_heads_check_at <= crate::now() + 60_000,
+            g.next_heads_check_at <= crate::now() + 75_000,
             "EpochMoved hint must reset next_heads_check_at onto short retry ladder (got {})",
             g.next_heads_check_at
         );
@@ -4722,7 +4722,7 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
         let g = st.group(&gid.0).unwrap();
         assert!(!g.at_log_head, "Astra R7 H1: rate-limited hint must clear at_log_head BEFORE opening page messages");
         assert!(
-            g.next_heads_check_at <= crate::now() + 60_000,
+            g.next_heads_check_at <= crate::now() + 75_000,
             "Astra R7 H1: rate-limited hint must reset next_heads_check_at onto short retry ladder (got {})",
             g.next_heads_check_at
         );

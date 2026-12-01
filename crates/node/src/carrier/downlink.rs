@@ -10,7 +10,7 @@ use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, PullPage};
 use lmk_membership::Contradiction;
-use lmk_proto::clock::corrected;
+use lmk_proto::clock::correct_if_synced;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Signed};
 use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
 use tokio::time::{Instant, sleep, timeout};
@@ -155,7 +155,8 @@ impl CarrierManager {
         let mut new_subs: HashMap<String, HashMap<[u8; 32], Vec<TagRole>>> = HashMap::new();
         {
             let st = inner.read_state();
-            let now_corrected = corrected();
+            let now_local = now();
+            let now_corrected = correct_if_synced(now_local);
             for (gid, g) in &st.groups {
                 if !g.mls.active() || !st.at_head(gid) || !g.initial_head_checked {
                     continue;
@@ -176,7 +177,7 @@ impl CarrierManager {
                 }
             }
             for ((gid, hash), sk) in &st.invite_sks {
-                if now_corrected >= sk.expires {
+                if sk.is_expired(now_local, now_corrected) {
                     continue;
                 }
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { continue };
@@ -193,7 +194,6 @@ impl CarrierManager {
                     .or_default()
                     .push(role);
             }
-            let now_local = now();
             for (secret_hash, pending) in &st.pending_joins {
                 if pending.is_expired(now_local, now_corrected) {
                     continue;

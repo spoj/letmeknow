@@ -357,6 +357,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
             committed: true,
             created_at: now(),
             expires: corrected() + 60_000,
+            expires_local_ms: 0,
         };
         put(&st.provider, &admitting_key(&gid.0, ep), &pa).unwrap();
         st.resume_committed_admissions().unwrap();
@@ -3229,6 +3230,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
             committed: true,
             created_at: 1,
             expires: corrected() + 600_000,
+            expires_local_ms: 0,
         };
         put(&st.provider, &admitting_key(&gid.0, ep), &fake_pa).unwrap();
         st.admitting_retry.entry((gid.0.clone(), ep)).or_default().begin();

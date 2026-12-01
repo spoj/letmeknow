@@ -188,12 +188,14 @@ fn guarded_post(post: Post, egress: EgressPolicy) -> Post {
 }
 
 /// Fetches a domain's directory over https with an explicit per-request timeout and egress guard,
-/// reading no more than a directory may be. Returns `live = true` with the network observation timestamp.
+/// reading no more than a directory may be. Captures `started_at` BEFORE sending the GET so a delayed HTTP response
+/// generated while an old carrier was current can never postdate its retirement (Astra R8 M6).
 fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Resolve {
     Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
         let http = http.clone();
         Box::pin(async move {
             check_carrier_url_egress(&carrier_url(&domain), egress)?;
+            let started_at = lmk_proto::clock::now();
             let mut response = http.get(Directory::url(&domain)).timeout(timeout).send().await?.error_for_status()?;
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await? {
@@ -202,7 +204,7 @@ fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Reso
                     break;
                 }
             }
-            Directory::parse(&body).map(ResolvedDirectory::live)
+            Directory::parse(&body).map(|dir| ResolvedDirectory::live_at(dir, started_at))
         })
     })
 }
@@ -292,8 +294,9 @@ fn stored(file: &Path) -> Option<Directory> {
 
 /// Reads a cached directory JSON and its observation time from the SAME open `std::fs::File` descriptor (`fstat` +
 /// `read`) so a concurrent atomic sibling rename cannot pair old directory contents with a newer replacement file's
-/// `mtime` (Astra R6 M5). Prefers embedded `fetched_at_ms` when `> 0` so a delayed cache writer never forges a newer
-/// observation timestamp (Astra R7 M4), falling back to single-FD `fstat` `mtime` only for legacy files.
+/// `mtime` (Astra R6 M5). Clamps embedded `fetched_at_ms` to `min(fetched_at_ms, fstat mtime)` when `> 0` (Astra R7
+/// M4), and returns `None` for legacy plain-`Directory` files (`fetched_at_ms == 0`) so `cached()` treats legacy
+/// cache files as `OfflineFallback` (seed-only bootstrap, no automatic rollback authority — Astra R8 M6).
 pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<SystemTime>)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
@@ -308,7 +311,7 @@ pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<Sys
         let embedded = SystemTime::UNIX_EPOCH + Duration::from_millis(cached.fetched_at_ms);
         Some(file_modified.map_or(embedded, |mtime| embedded.min(mtime)))
     } else {
-        file_modified
+        None
     };
     Some((cached.directory, observed))
 }

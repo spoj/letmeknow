@@ -4047,7 +4047,18 @@ fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
     let path = dir.path().join("example.json");
     let dir_a = Directory { key: [0x11; 32], carriers: vec!["https://a.example".into()] };
     let dir_b = Directory { key: [0x11; 32], carriers: vec!["https://b.example".into()] };
-    crate::cli::private_file(&path, &serde_json::to_vec(&dir_a).unwrap()).unwrap();
+    let future_ms = lmk_proto::clock::now() + 3_600_000;
+    let cached_bytes = |d: &Directory| {
+        serde_json::to_vec(&json!({
+            "key": hex::encode(d.key),
+            "carriers": d.carriers,
+            "fetched_at_ms": future_ms,
+        }))
+        .unwrap()
+    };
+    let bytes_a = cached_bytes(&dir_a);
+    let bytes_b = cached_bytes(&dir_b);
+    crate::cli::private_file(&path, &bytes_a).unwrap();
 
     let (parsed_a, mtime_a) = crate::stored_with_modified(&path).expect("must read cached dir A");
     assert_eq!(parsed_a, dir_a);
@@ -4055,7 +4066,7 @@ fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
 
     // Atomic replacement via `private_file` creates a new inode with content B and a newer mtime.
     std::thread::sleep(Duration::from_millis(20));
-    crate::cli::private_file(&path, &serde_json::to_vec(&dir_b).unwrap()).unwrap();
+    crate::cli::private_file(&path, &bytes_b).unwrap();
     let (parsed_b, mtime_b) = crate::stored_with_modified(&path).expect("must read cached dir B");
     assert_eq!(parsed_b, dir_b);
     let mtime_b = mtime_b.expect("mtime must be present");
@@ -4065,15 +4076,13 @@ fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
     // consistent `(content, mtime)` pairs from one open FD!
     let t_old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let old_file = dir.path().join("old-a.json");
-    std::fs::write(&old_file, serde_json::to_vec(&dir_a).unwrap()).unwrap();
+    std::fs::write(&old_file, &bytes_a).unwrap();
     std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t_old).unwrap();
 
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_w = done.clone();
     let path_w = path.clone();
     let dir_w = dir.path().to_path_buf();
-    let bytes_a = serde_json::to_vec(&dir_a).unwrap();
-    let bytes_b = serde_json::to_vec(&dir_b).unwrap();
     let writer = std::thread::spawn(move || {
         for i in 0..200u32 {
             let tmp = dir_w.join(format!(".swap-{i}"));
@@ -4291,13 +4300,99 @@ fn r7_astra_m4_delayed_directory_cache_write_preserves_original_fetched_at() {
             read_back.verified_at
         );
 
-        // Also confirm a legacy plain `Directory` JSON (no `fetched_at_ms`) still parses and falls back to `mtime`.
+        // Astra R8 M6: A legacy plain `Directory` JSON (no `fetched_at_ms`) still parses for seed-only offline
+        // fallback, returns `None` observation time, and is NEVER granted `FreshCache` adoption authority!
         let legacy_file = dir.path().join("legacy.example.json");
         crate::cli::private_file(&legacy_file, &serde_json::to_vec(&dir_a).unwrap()).unwrap();
         let (legacy_dir, legacy_obs) = crate::stored_with_modified(&legacy_file).expect("legacy cache must still parse");
         assert_eq!(legacy_dir, dir_a);
-        assert!(legacy_obs.is_some());
+        assert!(legacy_obs.is_none(), "Astra R8 M6: legacy cache without fetched_at_ms must NOT yield FreshCache mtime");
+        let legacy_reader = crate::cached(
+            dir.path().to_path_buf(),
+            Arc::new(|_| Box::pin(async { anyhow::bail!("offline during legacy read") })),
+        );
+        let fallback = legacy_reader("legacy.example".into()).await.unwrap();
+        assert_eq!(fallback.dir, dir_a);
+        assert_eq!(
+            fallback.source,
+            lmk_membership::client::DirectorySource::OfflineFallback,
+            "Astra R8 M6: legacy cache file must degrade to OfflineFallback (never FreshCache rollback authority)"
+        );
+        assert_eq!(fallback.verified_at, 0);
     });
+}
+
+/// Round 8 Astra M6: `fetch()` MUST capture `started_at` BEFORE sending the live HTTPS GET so a delayed HTTP
+/// response generated while carrier `A` was current and received AFTER `A -> B` carries its pre-GET timestamp
+/// (`verified_at <= t_retired`) and can NEVER postdate `A`'s retirement!
+#[tokio::test(flavor = "multi_thread")]
+async fn r8_astra_m6_fetch_stamps_started_at_before_delayed_http_response() {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+    let key_der = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+    );
+
+    let dir_a = Directory { key: [0x44; 32], carriers: vec!["https://a.example".into()] };
+    let body = serde_json::to_vec(&dir_a).unwrap();
+
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (req_seen_tx, req_seen_rx) = mpsc::channel::<()>();
+    let (allow_reply_tx, allow_reply_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+        let mut buf = [0u8; 1024];
+        let _ = tls.read(&mut buf);
+        let _ = req_seen_tx.send(());
+        // Hold the response until AFTER the group transitions A -> B and retires A!
+        let _ = allow_reply_rx.recv();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(resp.as_bytes()).unwrap();
+        tls.write_all(&body).unwrap();
+        tls.flush().unwrap();
+    });
+
+    let tls = lmk_carrier::build_tls_config(Some(certified.cert.pem().as_bytes())).unwrap();
+    let client = lmk_carrier::build_http_client(tls, lmk_carrier::EgressPolicy::AllowLoopback, None).unwrap();
+    let fetcher = crate::fetch(client, Duration::from_secs(5), lmk_carrier::EgressPolicy::AllowLoopback);
+
+    let domain = format!("localhost:{port}");
+    let fetch_task = tokio::spawn(async move { fetcher(domain).await });
+
+    // Wait until the server received the GET request, then sleep slightly and stamp `t_retired` (simulating A -> B)!
+    tokio::task::spawn_blocking(move || req_seen_rx.recv().unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t_retired = lmk_proto::clock::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Now release the delayed response carrying directory A.
+    let _ = allow_reply_tx.send(());
+    let resolved = fetch_task.await.unwrap().unwrap();
+    server.join().unwrap();
+
+    assert_eq!(resolved.dir, dir_a);
+    assert_eq!(resolved.source, lmk_membership::client::DirectorySource::Live);
+    assert!(
+        resolved.verified_at < t_retired,
+        "Astra R8 M6: delayed GET response MUST carry pre-GET started_at ({}) strictly < t_retired ({t_retired})",
+        resolved.verified_at
+    );
 }
 
 /// Round 7 Astra M5: Even when `<home>/leaves` ALREADY exists (e.g. just created by a concurrent sibling session

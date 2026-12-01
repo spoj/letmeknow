@@ -177,6 +177,34 @@ pub(crate) struct SavedInviteSk {
     pub pk: [u8; 32],
     pub carrier_url: String,
     pub expires: u64,
+    /// Machine-local expiry deadline (`clock::now() + valid + INVITE_SK_REFUSAL_GRACE_MS`), immune to cold-start
+    /// `clock::READING` offset absence before the first membership response syncs the clock (Astra R8 M5).
+    #[serde(default)]
+    pub expires_local_ms: u64,
+}
+
+impl SavedInviteSk {
+    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: Option<u64>) -> bool {
+        if self.expires_local_ms > 0 {
+            now_local >= self.expires_local_ms
+        } else {
+            match now_corrected {
+                Some(corrected) => corrected >= self.expires,
+                None => now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+            }
+        }
+    }
+
+    pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: Option<u64>) -> u64 {
+        if self.expires_local_ms > 0 {
+            self.expires_local_ms
+        } else {
+            match now_corrected {
+                Some(corrected) => now_local.saturating_add(self.expires.saturating_sub(corrected)),
+                None => self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+            }
+        }
+    }
 }
 
 impl Drop for SavedInviteSk {

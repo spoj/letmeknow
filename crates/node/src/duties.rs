@@ -58,9 +58,11 @@ impl State {
     /// pending!), commit entries, invites, expired `node/invite_sk/*` and `node/admitting/*` records, earlier logs,
     /// and ended memberships.
     fn expire(&mut self, gid: &[u8]) -> Result<()> {
+        let now_local = now();
         let now_corrected = corrected();
+        let now_corrected_opt = lmk_proto::clock::correct_if_synced(now_local);
         let carry_ms = days(self.group(gid)?.mls.settings().carry);
-        let before = now().saturating_sub(carry_ms);
+        let before = now_local.saturating_sub(carry_ms);
         let before_corrected = now_corrected.saturating_sub(carry_ms);
         self.drop_earlier(gid, before_corrected)?;
         let g = self.group_mut(gid)?;
@@ -70,7 +72,7 @@ impl State {
         let expired_sks: Vec<[u8; 32]> = self
             .invite_sks
             .iter()
-            .filter(|((g, _), sk)| g == gid && now_corrected >= sk.expires)
+            .filter(|((g, _), sk)| g == gid && sk.is_expired(now_local, now_corrected_opt))
             .map(|((_, h), _)| *h)
             .collect();
         if !expired_sks.is_empty() {
@@ -92,7 +94,7 @@ impl State {
         for (raw_key, val) in self.provider.list_prefix(&adm_prefix)? {
             if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
                 && let Some((row_gid, row_epoch)) = parse_admitting_key(&raw_key)
-                && now_corrected >= pending.expires
+                && pending.is_expired(now_local, now_corrected_opt)
                 && !has_posted
                 && cur_epoch > pending.epoch
             {

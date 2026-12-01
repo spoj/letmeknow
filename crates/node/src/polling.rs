@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use lmk_proto::clock::corrected;
+use lmk_proto::clock::correct_if_synced;
 use lmk_proto::group::Service;
 use tokio::time::{sleep, timeout};
 
@@ -29,7 +29,7 @@ impl State {
     /// Computes when `polling` should next wake if no step pokes it sooner.
     pub(crate) fn next_poll(&self) -> Option<u64> {
         let now = now();
-        let now_corrected = corrected();
+        let now_corrected = correct_if_synced(now);
         let mut next: Option<u64> = None;
         let mut bump = |at: u64| {
             next = Some(next.map_or(at, |cur| cur.min(at)));
@@ -76,7 +76,7 @@ impl State {
             bump(pending.next_expiry_local(now, now_corrected));
         }
         for sk in self.invite_sks.values() {
-            bump(now.saturating_add(sk.expires.saturating_sub(now_corrected)));
+            bump(sk.next_expiry_local(now, now_corrected));
         }
         if !self.notifications_replayed {
             bump(now + 1_000);

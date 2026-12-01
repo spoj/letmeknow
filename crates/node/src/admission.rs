@@ -221,31 +221,29 @@ pub(crate) struct PendingJoin {
 impl PendingJoin {
     /// Returns `true` iff this pending join has reached its 24 h TTL, using machine-local `created_local_ms`
     /// whenever present (`> 0`) so restart with zero offset cannot cancel a join created under a negative clock
-    /// offset (Astra R6 M3); for legacy rows (`created_local_ms == 0`), refuses to expire before the process has
-    /// heard a membership clock reading (`clock::is_synced()`) unless `now_local` is already past `expires + MAX_OFFSET`
-    /// (Astra R7 M3).
-    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: u64) -> bool {
-        self.is_expired_with_synced(now_local, now_corrected, lmk_proto::clock::is_synced())
-    }
-
-    pub(crate) fn is_expired_with_synced(&self, now_local: u64, now_corrected: u64, synced: bool) -> bool {
+    /// offset (Astra R6 M3); for legacy rows (`created_local_ms == 0`), consumes an atomic `Option<u64>` from
+    /// `clock::corrected_if_synced()` (Astra R7 M3 / R8 M4), refusing to expire before clock sync unless `now_local`
+    /// is already past `expires + MAX_OFFSET`.
+    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: Option<u64>) -> bool {
         if self.created_local_ms > 0 {
             now_local >= self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
-        } else if !synced {
-            now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         } else {
-            now_corrected >= self.expires
+            match now_corrected {
+                Some(corrected) => corrected >= self.expires,
+                None => now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+            }
         }
     }
 
     /// Machine-local timestamp (ms) at which this pending join next expires (used by `State::next_poll`).
-    pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: u64) -> u64 {
+    pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: Option<u64>) -> u64 {
         if self.created_local_ms > 0 {
             self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
-        } else if !lmk_proto::clock::is_synced() {
-            self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         } else {
-            now_local.saturating_add(self.expires.saturating_sub(now_corrected))
+            match now_corrected {
+                Some(corrected) => now_local.saturating_add(self.expires.saturating_sub(corrected)),
+                None => self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+            }
         }
     }
 }
@@ -272,6 +270,23 @@ pub(crate) struct PendingAdmission {
     pub committed: bool,
     pub created_at: u64,
     pub expires: u64,
+    /// Machine-local expiry deadline immune to cold-start `clock::READING` offset absence before the first
+    /// membership response syncs the clock (Astra R8 M5).
+    #[serde(default)]
+    pub expires_local_ms: u64,
+}
+
+impl PendingAdmission {
+    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: Option<u64>) -> bool {
+        if self.expires_local_ms > 0 {
+            now_local >= self.expires_local_ms
+        } else {
+            match now_corrected {
+                Some(corrected) => corrected >= self.expires,
+                None => now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+            }
+        }
+    }
 }
 
 impl Drop for PendingAdmission {
@@ -329,7 +344,11 @@ impl Node {
 
         let secret: [u8; 16] = lmk_core::random();
         let by = self.key();
-        let expires = corrected() + valid;
+        let now_local = now();
+        let expires = corrected().saturating_add(valid);
+        let expires_local_ms = now_local
+            .saturating_add(valid)
+            .saturating_add(INVITE_SK_REFUSAL_GRACE_MS);
         let to = to.map(|key| Bytes(key.to_vec()));
         let (invite_sk, invite_pk) = sf::x25519_keypair();
         let (hash, joined, link_carrier) = {
@@ -358,6 +377,7 @@ impl Node {
                 pk: invite_pk,
                 carrier_url: active_url,
                 expires: expires.saturating_add(INVITE_SK_REFUSAL_GRACE_MS),
+                expires_local_ms,
             };
             put(&st.provider, &invite_sk_key(gid, &hash_arr), &sk_rec)?;
             st.invite_sks.insert((gid.to_vec(), hash_arr), sk_rec);
@@ -476,7 +496,7 @@ impl State {
     /// Sweeps expired `node/joining/*` records at runtime and scrubs their `KeyPackage`s.
     pub(crate) fn sweep_expired_joins(&mut self) -> Result<()> {
         let now_local = now();
-        let now_corrected = corrected();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let expired: Vec<[u8; 32]> = self
             .pending_joins
             .iter()
@@ -491,11 +511,12 @@ impl State {
 
     /// Sweeps expired inviter-only `node/invite_sk/*` records at runtime.
     pub(crate) fn sweep_expired_invite_sks(&mut self) -> Result<()> {
-        let now_corrected = corrected();
+        let now_local = now();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let expired: Vec<(Vec<u8>, [u8; 32])> = self
             .invite_sks
             .iter()
-            .filter(|(_, sk)| now_corrected >= sk.expires)
+            .filter(|(_, sk)| sk.is_expired(now_local, now_corrected))
             .map(|(k, _)| k.clone())
             .collect();
         if !expired.is_empty() {
@@ -512,7 +533,7 @@ impl State {
     /// Re-enqueues `Upload` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs expired ones.
     pub(crate) fn resume_pending_joins(&mut self) -> Result<()> {
         let now_local = now();
-        let now_corrected = corrected();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
         for secret_hash in keys {
             let pending = self.pending_joins[&secret_hash].clone();
@@ -574,7 +595,8 @@ impl State {
         &self,
         key: &AdmittingKey,
         pending: &PendingAdmission,
-        now_corrected: u64,
+        now_local: u64,
+        now_corrected: Option<u64>,
     ) -> Result<AdmissionDisposition> {
         let mls_in_flight = self
             .groups
@@ -586,7 +608,7 @@ impl State {
             .is_some_and(|r| r.is_in_flight());
         let still_in_flight = mls_in_flight || upload_in_flight;
 
-        if now_corrected >= pending.expires {
+        if pending.is_expired(now_local, now_corrected) {
             return Ok(if still_in_flight {
                 AdmissionDisposition::Keep { clear_retry: false }
             } else {
@@ -715,7 +737,8 @@ impl State {
     /// record whose HTTP upload was interrupted by a crash, drops stale retry entries for uncommitted rows, and scrubs
     /// expired records only once no commit is posted and the group has moved past `pending.epoch`.
     pub(crate) fn resume_committed_admissions(&mut self) -> Result<()> {
-        let now_corrected = corrected();
+        let now_local = now();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let rows = self.provider.list_prefix(b"node/admitting/")?;
         for (raw_key, value) in rows {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else {
@@ -723,7 +746,7 @@ impl State {
             };
             let Some((gid, epoch)) = parse_admitting_key(&raw_key) else { continue };
             let key = AdmittingKey { gid, epoch };
-            match self.admission_disposition(&key, &pending, now_corrected)? {
+            match self.admission_disposition(&key, &pending, now_local, now_corrected)? {
                 AdmissionDisposition::Drop => self.drop_admission(&key)?,
                 AdmissionDisposition::Keep { clear_retry } => {
                     if clear_retry {
@@ -740,7 +763,7 @@ impl State {
 
     /// Drives bounded in-process retries for committed `node/admitting/*` and unexpired `pending_joins` from `poll()`.
     pub(crate) fn poll_admission_outbox(&mut self, now_ms: u64) -> Result<()> {
-        let now_corrected = corrected();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_ms);
         let due_admissions: Vec<(Vec<u8>, u64)> = self
             .admitting_retry
             .iter()
@@ -753,7 +776,7 @@ impl State {
                 self.admitting_retry.remove(&(key.gid, key.epoch));
                 continue;
             };
-            match self.admission_disposition(&key, &pending, now_corrected)? {
+            match self.admission_disposition(&key, &pending, now_ms, now_corrected)? {
                 AdmissionDisposition::Drop => self.drop_admission(&key)?,
                 AdmissionDisposition::Keep { clear_retry } => {
                     if clear_retry {
@@ -806,13 +829,14 @@ impl State {
     /// (called on `on_url_recovered()` and `on_store_epoch_changed()`), while scrubbing expired non-in-flight rows
     /// and rows missing `commit_key`.
     pub(crate) fn reenqueue_admission_outbox_for_url(&mut self, url: &str) -> Result<()> {
-        let now_corrected = corrected();
+        let now_local = now();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let rows = self.provider.list_prefix(b"node/admitting/")?;
         for (raw_key, value) in rows {
             let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&value) else { continue };
             let Some((gid, epoch)) = parse_admitting_key(&raw_key) else { continue };
             let key = AdmittingKey { gid, epoch };
-            match self.admission_disposition(&key, &pending, now_corrected)? {
+            match self.admission_disposition(&key, &pending, now_local, now_corrected)? {
                 AdmissionDisposition::Drop => self.drop_admission(&key)?,
                 AdmissionDisposition::Keep { clear_retry } => {
                     if clear_retry {
@@ -832,7 +856,6 @@ impl State {
             }
         }
 
-        let now_local = now();
         let join_keys: Vec<[u8; 32]> = self
             .pending_joins
             .iter()
@@ -914,7 +937,7 @@ impl Inner {
             ensure!(!st.groups.contains_key(link.group.as_slice()), "this session is in that group already");
             self.join_refusals.lock().unwrap().remove(&secret_hash);
             let now_local = now();
-            let now_corrected = corrected();
+            let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
             let reusable = match st.pending_joins.get(&secret_hash).cloned() {
                 Some(existing) if !existing.is_expired(now_local, now_corrected) => Some(existing),
                 Some(_) => {
@@ -958,7 +981,7 @@ impl Inner {
                                 join_req_tag: req_ch.tag,
                                 join_resp_tag: resp_ch.tag,
                                 leave,
-                                expires: now_corrected + JOIN_PENDING_TTL_MS,
+                                expires: now_corrected.unwrap_or(now_local).saturating_add(JOIN_PENDING_TTL_MS),
                                 created_local_ms: now(),
                             }
                         }
@@ -1436,7 +1459,11 @@ impl Inner {
         let rule_for_change = rule.clone();
         let joiner_for_change = joiner.clone();
         let url_for_hook = carrier_url.clone();
-        let expires = rule.expires.max(corrected()).saturating_add(JOIN_PENDING_TTL_MS);
+        let now_local = now();
+        let now_corr = corrected();
+        let expires = rule.expires.max(now_corr).saturating_add(JOIN_PENDING_TTL_MS);
+        let expires_local_ms = now_local
+            .saturating_add(expires.saturating_sub(now_corr).max(JOIN_PENDING_TTL_MS));
 
         let gid_for_hook = gid.clone();
         // Stage PendingAdmission atomically inside the SAME Step transaction as `g.mls.commit()` BEFORE `append()`.
@@ -1460,6 +1487,7 @@ impl Inner {
                         committed: false,
                         created_at: now(),
                         expires,
+                        expires_local_ms,
                     };
                     put(&st.provider, &admitting_key(&gid_for_hook, epoch), &pending)
                 }),
@@ -1584,6 +1612,7 @@ mod tests {
             committed,
             created_at: 1,
             expires,
+            expires_local_ms: 0,
         };
 
         let future = corrected().saturating_add(600_000);
@@ -2208,30 +2237,26 @@ mod tests {
             created_local_ms: 0,
         };
 
-        // 1. Direct unit checks (deterministic even in single-process `cargo test`).
+        // 1. Direct unit checks (deterministic even in single-process `cargo test`, using atomic Option<u64> — Astra R8 M4).
         assert!(
-            !legacy_pj.is_expired_with_synced(t_local, t_local, false),
-            "Astra R7 M3: unsynced clock must NOT expire a legacy PendingJoin within MAX_OFFSET"
+            !legacy_pj.is_expired(t_local, None),
+            "Astra R7 M3 / R8 M4: unsynced clock (None) must NOT expire a legacy PendingJoin within MAX_OFFSET"
         );
         assert!(
-            !legacy_pj.is_expired_with_synced(t_local, t_local.saturating_sub(300_000), true),
+            !legacy_pj.is_expired(t_local, Some(t_local.saturating_sub(300_000))),
             "synced clock with true -5 min offset must keep live legacy join"
         );
         assert!(
-            legacy_pj.is_expired_with_synced(t_local, t_local, true),
+            legacy_pj.is_expired(t_local, Some(t_local)),
             "synced clock genuinely past expires must expire legacy join"
         );
         assert!(
-            legacy_pj.is_expired_with_synced(
-                legacy_pj.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
-                legacy_pj.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
-                false
-            ),
+            legacy_pj.is_expired(legacy_pj.expires.saturating_add(lmk_proto::clock::MAX_OFFSET), None),
             "legacy join past expires + MAX_OFFSET expires even if clock never syncs"
         );
 
-        // 2. End-to-end owner cold-restart check (in fresh nextest process where `!clock::is_synced()`).
-        if !lmk_proto::clock::is_synced() {
+        // 2. End-to-end owner cold-restart check (in fresh nextest process where `corrected_if_synced().is_none()`).
+        if lmk_proto::clock::corrected_if_synced().is_none() {
             let mut st = bob.inner.lock();
             put(&st.provider, &joining_key(&secret_hash), &legacy_pj).unwrap();
             st.pending_joins.insert(secret_hash, legacy_pj.clone());
@@ -2250,11 +2275,119 @@ mod tests {
                 "Astra R7 M3: legacy PendingJoin row and KeyPackage must survive unsynced cold start"
             );
             assert!(
-                legacy_pj.next_expiry_local(t_local, t_local) > t_local + 60_000,
+                legacy_pj.next_expiry_local(t_local, None) > t_local + 60_000,
                 "unsynced legacy PendingJoin must not hot-spin next_poll at t_local"
             );
         }
 
         bob.shutdown().await.unwrap();
+    }
+
+    /// Round 8 Astra M5: Cold-start expiry sweeps on the inviter BEFORE the first membership response syncs the
+    /// clock MUST preserve BOTH live `SavedInviteSk` (even when service clock is 5 min behind local time and only
+    /// 3 min of validity remain) AND live committed `PendingAdmission` rows awaiting Welcome upload!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r8_astra_m5_cold_start_unsynced_preserves_inviter_saved_sk_and_pending_admission() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        let t_local = now();
+
+        // Simulate invite created with service 5 min behind local time (`offset = -5 min`), 3 min validity left + 1 min
+        // refusal grace -> `expires = t_local - 1 min` (past zero-offset!), while `expires_local_ms = t_local + 4 min`!
+        let current_sk = SavedInviteSk {
+            sk: [0x11; 32],
+            pk: [0x22; 32],
+            carrier_url: url.clone(),
+            expires: t_local.saturating_sub(60_000),
+            expires_local_ms: t_local.saturating_add(240_000),
+        };
+        let legacy_sk = SavedInviteSk {
+            sk: [0x33; 32],
+            pk: [0x44; 32],
+            carrier_url: url.clone(),
+            expires: t_local.saturating_sub(60_000),
+            expires_local_ms: 0,
+        };
+        assert!(!current_sk.is_expired(t_local, None), "current SavedInviteSk uses local deadline");
+        assert!(!current_sk.is_expired(t_local, Some(t_local)), "current SavedInviteSk survives even zero-offset sync");
+        assert!(current_sk.is_expired(t_local + 240_000, None), "current SavedInviteSk expires at local deadline");
+        assert!(!legacy_sk.is_expired(t_local, None), "legacy SavedInviteSk survives unsynced cold start");
+        assert!(
+            !legacy_sk.is_expired(t_local, Some(t_local.saturating_sub(300_000))),
+            "legacy SavedInviteSk survives synced -5m offset"
+        );
+        assert!(legacy_sk.is_expired(t_local, Some(t_local)), "legacy SavedInviteSk expires once synced past expires");
+
+        let current_pa = PendingAdmission {
+            epoch: 0,
+            key_package_ref: [0x55; 32],
+            joiner_eph_pk: [0x66; 32],
+            invite_sk: [0x77; 32],
+            join_resp_tag: [0x88; 32],
+            join_resp_write_sk: [0x99; 32],
+            carrier_url: url.clone(),
+            committed: true,
+            created_at: t_local.saturating_sub(60_000),
+            expires: t_local.saturating_sub(60_000),
+            expires_local_ms: t_local.saturating_add(240_000),
+        };
+        let mut legacy_pa = current_pa.clone();
+        legacy_pa.expires_local_ms = 0;
+        assert!(!current_pa.is_expired(t_local, None));
+        assert!(current_pa.is_expired(t_local + 240_000, None));
+        assert!(!legacy_pa.is_expired(t_local, None));
+        assert!(legacy_pa.is_expired(t_local, Some(t_local)));
+
+        // End-to-end cold-start sweep check when this process has not yet synced its clock.
+        if lmk_proto::clock::corrected_if_synced().is_none() {
+            let mut st = alice.inner.lock();
+            let h1 = [0xaa; 32];
+            let h2 = [0xbb; 32];
+            put(&st.provider, &invite_sk_key(&gid.0, &h1), &current_sk).unwrap();
+            put(&st.provider, &invite_sk_key(&gid.0, &h2), &legacy_sk).unwrap();
+            st.invite_sks.insert((gid.0.clone(), h1), current_sk.clone());
+            st.invite_sks.insert((gid.0.clone(), h2), legacy_sk.clone());
+            st.sweep_expired_invite_sks().unwrap();
+            assert!(
+                st.invite_sks.contains_key(&(gid.0.clone(), h1))
+                    && st.invite_sks.contains_key(&(gid.0.clone(), h2)),
+                "Astra R8 M5: unsynced sweep_expired_invite_sks must preserve both current and legacy SavedInviteSk"
+            );
+            assert!(
+                current_sk.next_expiry_local(t_local, None) >= t_local + 240_000
+                    && legacy_sk.next_expiry_local(t_local, None) > t_local + 60_000,
+                "unsynced SavedInviteSk must not hot-spin next_poll"
+            );
+
+            // Also verify committed PendingAdmission survives `resume_committed_admissions()` while unsynced!
+            let admitted = Admitted {
+                commit: Bytes(b"c".to_vec()),
+                welcome: Bytes(b"w".to_vec()),
+                memberships: Vec::new(),
+                added: Vec::new(),
+                carrier: url.clone(),
+                sig: Bytes(vec![0; 64]),
+            };
+            put(&st.provider, &commit_key(&gid.0, 0), &admitted).unwrap();
+            put(&st.provider, &admitting_key(&gid.0, 0), &current_pa).unwrap();
+            st.resume_committed_admissions().unwrap();
+            assert!(
+                st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_some(),
+                "Astra R8 M5: unsynced resume_committed_admissions must preserve live PendingAdmission"
+            );
+            put(&st.provider, &admitting_key(&gid.0, 0), &legacy_pa).unwrap();
+            st.resume_committed_admissions().unwrap();
+            assert!(
+                st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_some(),
+                "Astra R8 M5: unsynced resume_committed_admissions must preserve legacy PendingAdmission"
+            );
+        }
+
+        alice.shutdown().await.unwrap();
     }
 }
