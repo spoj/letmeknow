@@ -5033,7 +5033,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
     use super::uplink::fail_outbox_row_fenced;
 
     let net = TestNet::new();
-    let url = format!("https://{}", net.domain);
+    let url = "https://r6-m1-hydration.example".to_owned();
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
     let gid = alice.create(net.settings()).unwrap();
     let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
