@@ -1904,3 +1904,164 @@ async fn r4_astra_r4_1_multi_epoch_startup_catchup_never_publishes_excluded_seq(
     bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Round 4 Astra R4-2: When an author's shared 32 MiB unopened buffer is occupied by rows from epoch `e` so
+/// quiescing evicted epoch `e - 1` frees 0 bytes while `e - 1` still has a confirmed `CapFull` overflow,
+/// `run_evict_pull` MUST NOT mark `e - 1` drained (`ok = false`, retryable backoff, preserving
+/// `overflow_retry_cursor`). Once epoch `e` frees buffer space, the retry MUST recover and deliver `e - 1`'s suffix!
+#[tokio::test(flavor = "multi_thread")]
+async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers() {
+    use std::time::Duration;
+
+    use crate::held::{Bucket, SavedUnopened, unopened_key};
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let alice_key = alice.key();
+    let alice_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // Shut Bob down cleanly at `ep_prev`.
+    bob.shutdown().await.unwrap();
+
+    // 1. In `ep_prev`, Alice sends `epoch_seq = 1..=500`, uploads them, wipes the carrier (so `1..=500` are
+    //    absent), and uploads ONE ~6 MiB out-of-window message (`epoch_seq = 501`) in `ep_prev`.
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("g-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.wipe();
+
+    let big_prev = "P".repeat(6 * 1024 * 1024);
+    alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_prev_501 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_prev }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_prev);
+
+    // 2. Alice advances TWO epochs (`ep_prev -> ep_cur -> ep_cur + 1`) so Commit 2 MUST evict `ep_prev`.
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
+    let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    let ep_cur = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap());
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_cur + 1);
+
+    // 3. Persist 4 x 7 MiB = 28 MiB of unopened out-of-window rows belonging to `ep_cur` (`epoch_seq = 501..=504`)
+    //    for Alice directly in Bob's SQLite DB before restarting Bob! Because the 32 MiB unopened cap is shared
+    //    across Alice's epochs, `28 MiB + 6 MiB = 34 MiB > 32 MiB` causes `ep_prev`'s `EvictPull` to hit `CapFull`
+    //    while quiescing `ep_prev` frees 0 bytes (all 28 MiB belong to `ep_cur`)!
+    let dummy_claims: Vec<(Bytes, u64, u64)> = (10_001..=10_004u64)
+        .map(|seq| (alice_key.clone(), alice_joined, seq))
+        .collect();
+    {
+        let prov = SqliteProvider::open(&bob_db).unwrap();
+        let filler = vec![0xAAu8; 7 * 1024 * 1024];
+        for (idx, claim) in dummy_claims.iter().enumerate() {
+            let key = unopened_key(&gid.0, &claim.0.0, claim.1, claim.2);
+            crate::put(
+                &prov,
+                &key,
+                &SavedUnopened {
+                    epoch: ep_cur,
+                    epoch_seq: 501 + idx as u64,
+                    ciphertext: Bytes(filler.clone()),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    // 4. Restart Bob: Bob advances to `ep_cur`, triggers `EvictPull` for `ep_prev`, hits shared-buffer `CapFull`
+    //    with 0 bytes freed by quiescing `ep_prev` -> `EvictPull` MUST finish with `ok = false` (retryable backoff,
+    //    NOT marked drained, preserving `overflow_retry_cursor[ep_prev]`, staying at `ep_cur`)!
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let st = bob.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                if g.mls.epoch() == ep_cur
+                    && matches!(g.evict.gate, EvictGate::Waiting { in_flight: None, retry_at: Some(_), .. })
+                    && g.author(&alice_key.0, alice_joined)
+                        .is_some_and(|a| a.overflow_retry_cursor.contains_key(&ep_prev))
+                {
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R4-2: EvictPull with unresolved shared-buffer overflow must arm retryable backoff instead of marking ep_prev drained");
+
+    {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.mls.epoch(), ep_cur, "Astra R4-2: must NOT evict ep_prev while confirmed overflow remains");
+        let pos = g.rec.position + 1;
+        assert!(
+            !g.evict.is_drained(pos, ep_prev),
+            "Astra R4-2: ep_prev must NOT be marked drained while shared-buffer CapFull remains unresolved"
+        );
+    }
+
+    // 5. Now free Alice's 28 MiB unopened rows in `ep_cur` (simulating `ep_cur` draining/freeing space) and wake
+    //    the retry -> Bob's next `EvictPull` retry MUST recover `id_prev_501`, evict `ep_prev`, advance to
+    //    `ep_cur + 1`, and deliver `id_prev_501`!
+    {
+        let mut st = bob.inner.lock();
+        for claim in &dummy_claims {
+            st.drop_unopened(&gid.0, claim).unwrap();
+        }
+        if let EvictGate::Waiting { ref mut retry_at, .. } = st.group_mut(&gid.0).unwrap().evict.gate {
+            *retry_at = Some(0);
+        }
+        st.save(&gid.0).unwrap();
+    }
+    timeout(Duration::from_secs(15), bob.caught_up(&gid.0))
+        .await
+        .expect("Bob must finish recovery once ep_cur frees shared unopened buffer")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_cur + 1);
+    assert!(
+        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id_prev_501),
+        "Astra R4-2: retry after ep_cur frees shared buffer MUST recover and deliver ep_prev's overflow suffix"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}

@@ -457,6 +457,17 @@ impl CarrierManager {
             overflows: HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
         }
 
+        enum EvictOverflowStep {
+            /// Quiescence freed space or cursor advanced: run another bounded pull round immediately.
+            Retry { from_cursor: Option<u64>, token: Option<GenToken>, authors: Vec<OverflowTarget> },
+            /// All target-author overflows on `target.epoch` resolved cleanly.
+            Resolved,
+            /// Confirmed overflow still remains on `target.epoch` (e.g. shared 32 MiB buffer occupied by epoch `e`
+            /// rows) or a local quiescence/storage error occurred: keep `ok = false` so `EvictPull` retries with
+            /// backoff instead of marking the epoch drained (Astra R4-2).
+            Unresolved,
+        }
+
         let mut raw_outcomes: Vec<RawEvictOutcome> = Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
         let mut cursors = WatchCursors::default();
@@ -504,20 +515,26 @@ impl CarrierManager {
                 final_overflow_authors = cur_overflow_authors.clone();
                 overflows = res.overflows;
 
-                if overflows.is_empty() || self.is_shutdown() {
+                let relevant_overflow = overflows.keys().any(|(og, ep, key, _)| {
+                    *og == gid
+                        && *ep == target.epoch
+                        && target.only_authors.as_ref().is_none_or(|b| b.contains_key(key))
+                });
+                if !relevant_overflow {
                     break;
                 }
-                if round + 1 >= MAX_EVICT_OVERFLOW_ROUNDS {
+                if self.is_shutdown() || round + 1 >= MAX_EVICT_OVERFLOW_ROUNDS {
                     ok = false;
                     break;
                 }
 
-                // Astra H3 + Opus L5: `EvictPull` reached carrier head but hit `CapFull` on an out-of-window suffix
-                // (e.g. >32 MiB behind a missing gap within the 64 MiB author epoch cap). Run local quiescence
-                // (`drain_evicting_epoch` + `deliver_ready`) right here inside the bounded drain loop to skip absent
-                // blocking gaps and free `SavedUnopened` space, re-pulling the remaining suffix ONLY while strict
-                // progress is made (buffer bytes/items freed or cursor advanced).
-                let next_round = {
+                // Astra H3 + Opus L5 + Astra R4-2: `EvictPull` reached carrier head but hit `CapFull` on an
+                // out-of-window suffix (e.g. >32 MiB behind a missing gap within the 64 MiB author epoch cap, or
+                // author's shared 32 MiB buffer occupied by unopened rows in epoch `e`). Run local quiescence
+                // (`drain_evicting_epoch` + `deliver_ready`) inside the bounded drain loop to skip absent blocking
+                // gaps and free `SavedUnopened` space, re-pulling ONLY while strict progress is made, and returning
+                // `ok = false` (retryable backoff) if a quiescence error occurs or unresolved overflow still remains.
+                let next_step = {
                     let mut st = inner.lock();
                     if !token.as_ref().is_some_and(|t| epoch_gen.still(t))
                         || !st
@@ -526,14 +543,8 @@ impl CarrierManager {
                             .is_some_and(|g| g.mls.active() && g.evict.is_waiting_at(position))
                     {
                         st.quiet = true;
-                        None
+                        EvictOverflowStep::Unresolved
                     } else {
-                        if let Some(g) = st.groups.get_mut(&gid)
-                            && !final_overflow_authors.is_empty()
-                            && reconcile_overflow_cursors(g, &gid, target.epoch, &final_overflow_authors, &overflows)
-                        {
-                            let _ = st.save(&gid);
-                        }
                         let measure_unopened = |st: &crate::State| -> (usize, usize) {
                             st.groups.get(&gid).map_or((0, 0), |g| {
                                 g.unopened_meta
@@ -548,56 +559,99 @@ impl CarrierManager {
                             })
                         };
                         let (items_before, bytes_before) = measure_unopened(&st);
-                        let _ = inner.drain_evicting_epoch(&mut st, &gid, target.epoch, target.only_authors.as_ref());
-                        let _ = inner.deliver_ready(&mut st, &gid);
-                        let _ = st.save(&gid);
-                        let (items_after, bytes_after) = measure_unopened(&st);
-                        let freed_space = bytes_after < bytes_before || items_after < items_before;
-
-                        let next_authors: Vec<OverflowTarget> = st
-                            .groups
-                            .get(&gid)
-                            .map(|g| {
-                                g.rec
-                                    .authors
-                                    .iter()
-                                    .filter(|a| {
-                                        !a.ended
-                                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(&a.key))
-                                    })
-                                    .filter_map(|a| {
-                                        a.overflow_retry_cursor.get(&target.epoch).map(|&c| OverflowTarget {
-                                            key: a.key.clone(),
-                                            joined: a.joined,
-                                            from_cursor: c,
-                                            overflow_gen: a.overflow_gen,
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let next_cursor = next_authors.iter().map(|t| t.from_cursor).min();
-                        let cursor_advanced = match (cur_from_cursor, next_cursor) {
-                            (Some(prev), Some(next)) => next > prev,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if (freed_space || cursor_advanced)
-                            && let Some(c) = next_cursor
-                        {
-                            Some((Some(c), epoch_gen.token(), next_authors))
+                        let quiesce_res = (|| -> anyhow::Result<()> {
+                            if let Some(g) = st.groups.get_mut(&gid)
+                                && !final_overflow_authors.is_empty()
+                                && reconcile_overflow_cursors(
+                                    g,
+                                    &gid,
+                                    target.epoch,
+                                    &final_overflow_authors,
+                                    &overflows,
+                                )
+                            {
+                                st.save(&gid)?;
+                            }
+                            inner.drain_evicting_epoch(
+                                &mut st,
+                                &gid,
+                                target.epoch,
+                                target.only_authors.as_ref(),
+                            )?;
+                            inner.deliver_ready(&mut st, &gid)?;
+                            st.save(&gid)
+                        })();
+                        if let Err(err) = quiesce_res {
+                            tracing::warn!(
+                                "evict quiescence for {} epoch {} failed: {err:#}",
+                                hex(&gid),
+                                target.epoch
+                            );
+                            EvictOverflowStep::Unresolved
                         } else {
-                            None
+                            let (items_after, bytes_after) = measure_unopened(&st);
+                            let freed_space = bytes_after < bytes_before || items_after < items_before;
+
+                            let next_authors: Vec<OverflowTarget> = st
+                                .groups
+                                .get(&gid)
+                                .map(|g| {
+                                    g.rec
+                                        .authors
+                                        .iter()
+                                        .filter(|a| {
+                                            !a.ended
+                                                && target
+                                                    .only_authors
+                                                    .as_ref()
+                                                    .is_none_or(|b| b.contains_key(&a.key))
+                                        })
+                                        .filter_map(|a| {
+                                            a.overflow_retry_cursor.get(&target.epoch).map(|&c| OverflowTarget {
+                                                key: a.key.clone(),
+                                                joined: a.joined,
+                                                from_cursor: c,
+                                                overflow_gen: a.overflow_gen,
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if next_authors.is_empty() {
+                                EvictOverflowStep::Resolved
+                            } else {
+                                let next_cursor = next_authors.iter().map(|t| t.from_cursor).min();
+                                let cursor_advanced = match (cur_from_cursor, next_cursor) {
+                                    (Some(prev), Some(next)) => next > prev,
+                                    (None, Some(_)) => true,
+                                    _ => false,
+                                };
+                                if (freed_space || cursor_advanced)
+                                    && let Some(c) = next_cursor
+                                {
+                                    EvictOverflowStep::Retry {
+                                        from_cursor: Some(c),
+                                        token: epoch_gen.token(),
+                                        authors: next_authors,
+                                    }
+                                } else {
+                                    EvictOverflowStep::Unresolved
+                                }
+                            }
                         }
                     }
                 };
-                match next_round {
-                    Some((nc, nt, na)) => {
-                        cur_from_cursor = nc;
+                match next_step {
+                    EvictOverflowStep::Retry { from_cursor, token: nt, authors } => {
+                        cur_from_cursor = from_cursor;
                         cur_from_token = nt;
-                        cur_overflow_authors = na;
+                        cur_overflow_authors = authors;
                     }
-                    None => break,
+                    EvictOverflowStep::Resolved => break,
+                    EvictOverflowStep::Unresolved => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
 
