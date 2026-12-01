@@ -284,14 +284,23 @@ impl Session {
         let me = session.node.key();
         for gid in session.node.groups() {
             // What was delivered and not shown, as when the session stopped before logging it or could not save its file.
-            // A group concurrently forgotten during startup has its unshown finals carried in `Event::Removed`.
-            let Ok(messages) = session.node.messages(&gid.0) else { continue };
+            // Only skip if the group was concurrently forgotten during startup (its unshown finals are carried in
+            // `Event::Removed`); propagate genuine SQLite/storage read errors for active groups (Opus R12 L1 / Astra R12 M1).
+            let messages = match session.node.messages(&gid.0) {
+                Ok(messages) => messages,
+                Err(_) if !session.node.groups().contains(&gid) => continue,
+                Err(err) => return Err(err),
+            };
             for message in messages {
-                if message.payload["type"] == "message"
-                    && message.sender.key != me
-                    && !session.node.shown(&gid.0, &message.id.0).unwrap_or(true)
-                {
-                    session.received(&message)?;
+                if message.payload["type"] == "message" && message.sender.key != me {
+                    let shown = match session.node.shown(&gid.0, &message.id.0) {
+                        Ok(shown) => shown,
+                        Err(_) if !session.node.groups().contains(&gid) => break,
+                        Err(err) => return Err(err),
+                    };
+                    if !shown {
+                        session.received(&message)?;
+                    }
                 }
             }
         }
