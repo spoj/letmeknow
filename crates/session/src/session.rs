@@ -1191,6 +1191,11 @@ impl Session {
         let _ = std::fs::remove_file(self.config.dir.join("endpoint"));
         let _ = self.node.shutdown().await;
     }
+
+    #[cfg(test)]
+    pub(crate) fn node_for_test(&self) -> &Node {
+        &self.node
+    }
 }
 
 /// Joins a group through an invite link, unless a join by the same link is under way: the node shares one KeyPackage

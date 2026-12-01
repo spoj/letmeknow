@@ -1042,3 +1042,346 @@ async fn r1_neon_h1_opus_m3_eviction_finalizes_e_prime_le_evicted_without_floor_
         node.shutdown().await.unwrap();
     }
 }
+
+/// Round 2 Astra H1 + H2 + Neon H1 + L3 + Opus L-N2:
+/// - Part A: Injecting SQLite failure on `b"node/logs"` AND `node/rec/` inside `next_log_in` during `apply()`
+///   leaves ZERO phantom log ID in `st.logs`, restores `g.self_rotate`, allows advancing another group, and
+///   reopens the session cleanly from disk!
+/// - Part B: After a Welcome write rollback, public `caught_up()` (WITHOUT calling private `advance()` or restarting!)
+///   recovers cleanly via bounded apply retry / matching-head re-advance.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_astra_h1_h2_neon_h1_l3_next_log_rollback_and_caught_up_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+    let gid1 = alice.create(net.settings()).unwrap();
+    let gid2 = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid1.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid1.0).await.unwrap();
+    bob.caught_up(&gid1.0).await.unwrap();
+    alice.change_settings(&gid1.0, |s| s.admins.push(bob.key())).await.unwrap();
+    alice.caught_up(&gid1.0).await.unwrap();
+    bob.caught_up(&gid1.0).await.unwrap();
+
+    // Pause Alice's background tasks for Part A's deterministic trigger assertions.
+    alice.inner.carrier.shutdown();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in tasks {
+        t.abort();
+        let _ = t.await;
+    }
+
+    // Bob commits a new epoch on `gid1` so `next_log_in` runs on Alice.
+    let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[81; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid1.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+
+    let (ep1_before, logs_before) = {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid1.0).unwrap();
+        g.self_rotate = true;
+        let ep = g.mls.epoch();
+        // Pre-mark `ep - 1` drained for next position so `read()`/`advance()` runs `apply()` immediately without
+        // waiting on `EvictPull` while background tasks are paused.
+        let next_pos = g.rec.position + 1;
+        let url = g.mls.carrier().to_owned();
+        if let Some(prev) = ep.checked_sub(1) {
+            g.evict.mark_drained(next_pos, prev, &url);
+        }
+        (ep, st.logs.len())
+    };
+
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+    // 1. Abort write to `b"node/logs"` (`6e6f64652f6c6f6773`) during `next_log_in`!
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_node_logs_index
+             BEFORE INSERT ON lmk
+             WHEN NEW.key = X'6e6f64652f6c6f6773'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected node/logs index failure');
+             END;",
+        )
+        .unwrap();
+
+    let log1_before = alice.inner.read_state().group(&gid1.0).unwrap().rec.log.0.clone();
+    let err = alice.inner.read(&log1_before).await.unwrap_err();
+    assert!(format!("{err:#}").contains("injected node/logs index failure"), "got: {err:#}");
+    {
+        let st = alice.inner.lock();
+        assert_eq!(st.logs.len(), logs_before, "Astra H1/Neon H1: st.logs MUST NOT retain phantom log ID");
+        let g1 = st.group(&gid1.0).unwrap();
+        assert_eq!(g1.mls.epoch(), ep1_before);
+        assert!(g1.self_rotate, "Neon L3: g.self_rotate must be restored on apply() rollback");
+    }
+
+    // 2. Drop `node/logs` trigger and abort `Rec` write (`node/group/<gid1>`) during `apply()`!
+    let rec_key_hex = crate::hex(&crate::rec_key(&gid1.0));
+    trigger_conn
+        .execute_batch(&format!(
+            "DROP TRIGGER fail_node_logs_index;
+             CREATE TRIGGER fail_gid1_rec
+             BEFORE INSERT ON lmk
+             WHEN hex(NEW.key) = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected gid1 rec failure');
+             END;",
+            rec_key_hex.to_uppercase()
+        ))
+        .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let err = alice.inner.advance(&mut st, &gid1.0).unwrap_err();
+        assert!(format!("{err:#}").contains("injected gid1 rec failure"), "got: {err:#}");
+        assert_eq!(st.logs.len(), logs_before, "st.logs MUST NOT retain phantom log ID on Rec write failure");
+        assert!(st.group(&gid1.0).unwrap().self_rotate, "g.self_rotate must still be restored");
+    }
+
+    // 3. While `gid1` is STILL rolled back, advance `gid2` cleanly (persisting `b"node/logs"`), then shut down
+    //    and reopen DB from disk -> MUST NOT crash with "a log without its record"!
+    let dev2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[82; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid2.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+    trigger_conn.execute_batch("DROP TRIGGER fail_gid1_rec;").unwrap();
+    drop(trigger_conn);
+    alice.shutdown().await.unwrap();
+
+    // Reopen Alice (with all background tasks running!) — Part B (Astra H2): inject Welcome failure on a fresh
+    // commit, drop the trigger, and verify public `caught_up()` recovers WITHOUT calling private `advance()`!
+    let (alice2, _) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+    alice2.caught_up(&gid1.0).await.unwrap();
+    assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep1_before + 1);
+
+    let ep_part_b = alice2.epoch(&gid1.0).unwrap();
+    let dev3 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid1.0, |s| s.admitted.push(dev3.clone())).await.unwrap();
+
+    let log_b = alice2.inner.read_state().group(&gid1.0).unwrap().rec.log.0.clone();
+    let old_log_key_hex = crate::hex(&crate::logs::log_key(&log_b)).to_uppercase();
+    let trig2 = rusqlite::Connection::open(&db_path).unwrap();
+    // Abort ONLY the new epoch's `node/log/` write inside `apply()` (allowing `take_entries` to persist the entry
+    // and updated head on `log_b` first!), stranding `position < held_to` cleanly with `apply_retry_at` armed!
+    trig2
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_apply_part_b
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 9) = X'6e6f64652f6c6f672f' AND hex(NEW.key) != '{old_log_key_hex}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected apply failure part b');
+             END;"
+        ))
+        .unwrap();
+    let _ = alice2.inner.read(&log_b).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let armed = alice2.inner.read_state().group(&gid1.0).unwrap().apply_retry_at.is_some();
+            if armed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Astra H2: apply() rollback must arm apply_retry_at");
+    assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep_part_b);
+
+    // Drop trigger and call ONLY public `caught_up()` (no private `advance()`, no restart!).
+    trig2.execute_batch("DROP TRIGGER fail_apply_part_b;").unwrap();
+    drop(trig2);
+    tokio::time::timeout(std::time::Duration::from_secs(5), alice2.caught_up(&gid1.0))
+        .await
+        .expect("Astra H2: public caught_up() must recover from apply() rollback without hanging")
+        .unwrap();
+    assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep_part_b + 1);
+
+    alice2.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 2 Astra H7 + Opus L-N8 + Neon M3: Pre-removal quiescence `removed_bounds` is built STRICTLY from
+/// `Verdict::Commit.removed_keys`:
+/// - Removing Bob while surviving Carol ALSO has a held `Control::Leave` MUST drain ONLY Bob and NEVER touch
+///   surviving Carol's buffered out-of-window message or mark Carol's gaps skipped;
+/// - Removing Bob without a local held Leave (`take_leaves`-style) STILL drains Bob's buffered out-of-window message!
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_astra_h7_opus_ln8_neon_m3_removed_bounds_strictly_from_removed_keys() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for node in [&alice, &bob, &carol] {
+        node.caught_up(&gid.0).await.unwrap();
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+
+    let cur_ep = alice.epoch(&gid.0).unwrap();
+    let bob_key = bob.key();
+    let carol_key = carol.key();
+    let bob_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let carol_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&carol_key.0).unwrap();
+
+    // Both Bob and Carol seal out-of-window epoch_seq = 501 messages in `cur_ep`.
+    let seal_peer = |peer: &Node, key: &Bytes, joined: u64, seq: u64, text: &str| {
+        let mut st = peer.inner.lock();
+        let h = lmk_proto::held::Header {
+            group: gid.clone(),
+            author: key.clone(),
+            joined,
+            seq,
+            epoch: cur_ep,
+            epoch_seq: seq,
+            prior_epoch: 0,
+            prev: Some((Bytes(vec![seq as u8; 32]), cur_ep)),
+            deps: vec![],
+            reply_to: None,
+            payload: serde_json::json!({ "type": "message", "content": text }),
+        };
+        let pt = h.encode();
+        let State { provider, session, groups, .. } = &mut *st;
+        let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
+        (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+    };
+    let (bob_id501, bob_ct501) = seal_peer(&bob, &bob_key, bob_joined, 501, "bob-501");
+    let (carol_id501, carol_ct501) = seal_peer(&carol, &carol_key, carol_joined, 501, "carol-501");
+
+    let bob_leave_sig = {
+        let st = bob.inner.read_state();
+        st.group(&gid.0).unwrap().mls.leave(&st.session).unwrap()
+    };
+    let carol_leave_sig = {
+        let st = carol.inner.read_state();
+        st.group(&gid.0).unwrap().mls.leave(&st.session).unwrap()
+    };
+
+    // Non-admin Carol commits the removal of Bob with empty `final_seqs` + `left: [bob_leave_sig]`!
+    let commit_entry = {
+        let mut st = carol.inner.lock();
+        let bob_idx = st.group(&gid.0).unwrap().mls.members().into_iter().find(|m| m.key == bob_key.0).unwrap().index;
+        let carrier = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        let State { provider, session, groups, .. } = &mut *st;
+        groups
+            .get_mut(&gid.0)
+            .unwrap()
+            .mls
+            .commit(
+                provider,
+                session,
+                core::Change {
+                    remove: vec![bob_idx],
+                    left: vec![bob_leave_sig],
+                    carrier,
+                    final_seqs: vec![],
+                    ..core::Change::default()
+                },
+            )
+            .unwrap()
+            .entry
+    };
+
+    // On Alice: buffer BOTH Bob:501 and Carol:501, and seed held Leave ONLY for surviving Carol at seq 10!
+    // Apply Carol's non-admin commit removing ONLY Bob (empty `final_seqs` and NO local held Leave for Bob).
+    {
+        let mut st = alice.inner.lock();
+        alice.inner.take(&mut st, &gid.0, vec![bob_ct501, carol_ct501]).unwrap();
+        assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
+        st.group_mut(&gid.0)
+            .unwrap()
+            .rec
+            .leaves
+            .push((carol_key.clone(), carol_joined, 10, carol_leave_sig));
+
+        let pos = st.group(&gid.0).unwrap().rec.position + 1;
+        let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            g.evict.mark_drained(pos, cur_ep, &url);
+            if let Some(prev) = cur_ep.checked_sub(1) {
+                g.evict.mark_drained(pos, prev, &url);
+            }
+        }
+        assert!(
+            alice
+                .inner
+                .apply(
+                    &mut st,
+                    &gid.0,
+                    pos,
+                    &commit_entry,
+                    true,
+                    false,
+                    false,
+                    vec![bob_key.clone()],
+                    vec![],
+                )
+                .unwrap()
+        );
+        assert!(
+            st.record(&gid.0, &bob_id501.0).unwrap().is_some(),
+            "Astra H7: removed peer without held Leave must still drain out-of-window message"
+        );
+        assert!(
+            st.record(&gid.0, &carol_id501.0).unwrap().is_none(),
+            "Opus L-N8 / Neon M3: surviving peer with held Leave must NOT be drained by another member's removal"
+        );
+        assert!(
+            st.group(&gid.0).unwrap().unopened_meta.contains_key(&(carol_key.clone(), carol_joined, 501)),
+            "surviving Carol's buffered seq 501 must remain untouched in SavedUnopened"
+        );
+        assert!(
+            st.group(&gid.0).unwrap().author(&carol_key.0, carol_joined).unwrap().epoch_skipped.is_empty(),
+            "surviving Carol's epoch_skipped must NOT be polluted"
+        );
+    }
+
+    for node in [alice, bob, carol] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 2 Astra M2 + Opus L-N1 + Neon H2:
+/// - Stale-position `Evict::merge_outcomes` MUST NOT mutate active gate's backoff or `catchup_since`;
+/// - `Evict::on_epoch_applied()` drops non-failed `catchup_since` entries (`had_failure == false`);
+/// - `Evict::record_overflow_pulled` stops repeated `CapFull` at the same cursor from re-unmarking `drained`.
+#[test]
+fn r2_astra_m2_opus_ln1_neon_h2_evict_strict_position_catchup_and_no_overflow_spin() {
+    let mut evict = Evict::default();
+    let url = "https://carrier.example".to_owned();
+    let t0 = 100_000u64;
+
+    // 1. Opus L-N1: outbox-only wait (`had_failure == false`) sets `catchup_since`, then `on_epoch_applied()` drops it!
+    assert_eq!(evict.arm(t0, EVICT_WAIT_NORMAL_MS, 1, &[], std::slice::from_ref(&url)), ArmOutcome::WaitingBackoff);
+    assert!(evict.catchup_since.contains_key(&url));
+    evict.on_epoch_applied();
+    assert!(
+        !evict.catchup_since.contains_key(&url),
+        "Opus L-N1: non-failed catchup_since entry must be cleared on epoch advance"
+    );
+
+    // 2. Astra M2: arm position 2 with a failure backoff, then deliver stale position-1 `ok: true` completion ->
+    //    MUST NOT clear position 2's backoff OR mutate `catchup_since`!
+    assert_eq!(evict.arm(t0 + 1_000, EVICT_WAIT_NORMAL_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(!evict.merge_outcomes(2, vec![EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: false }], t0 + 1_100));
+    let next_before = evict.next_wakeup();
+    assert!(!evict.merge_outcomes(1, vec![EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true }], t0 + 1_200));
+    assert_eq!(evict.next_wakeup(), next_before, "Astra M2: stale position must not alter active backoff");
+    assert!(evict.catchup_since.contains_key(&url), "Astra M2: stale position must not clear catchup_since");
+
+    // 3. Neon H2: recording an overflow pull at `(pos=2, ep=1, min_cursor=40)` prevents `needs_overflow_pull` from
+    //    returning `true` again for the same cursor `40` (breaking 0 ms spin loop), while an earlier cursor `20` DOES trigger!
+    assert!(evict.needs_overflow_pull(2, 1, 40));
+    evict.record_overflow_pulled(2, 1, 40, url.clone());
+    assert!(!evict.needs_overflow_pull(2, 1, 40), "Neon H2: same overflow cursor must NOT re-trigger 0 ms spin");
+    assert!(!evict.needs_overflow_pull(2, 1, 45), "higher cursor already covered");
+    assert!(evict.needs_overflow_pull(2, 1, 20), "earlier cursor must still trigger one bounded re-pull");
+    evict.clear_overflow_pulled(1);
+    assert!(evict.needs_overflow_pull(2, 1, 40), "clearing after window advance re-enables overflow pull");
+}

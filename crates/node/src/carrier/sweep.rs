@@ -80,7 +80,7 @@ pub(super) struct TargetedPullState {
 /// completed cleanly from `<= started_cursor`: clears an author's cursor ONLY if it did NOT re-hit `CapFull` during
 /// this pull and no strictly earlier cursor arrived concurrently (Astra H6 + Opus L-N3). Returns `true` iff any
 /// author's persisted cursor changed.
-fn reconcile_overflow_cursors(
+pub(crate) fn reconcile_overflow_cursors(
     g: &mut crate::G,
     gid: &[u8],
     epoch: u64,

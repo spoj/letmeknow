@@ -1541,4 +1541,84 @@ mod tests {
 
         alice.shutdown().await.unwrap();
     }
+
+    /// Round 2 Astra H3: If SQLite fails on `b"node/groups"` inside `welcomed()` AFTER `Group::join()` ran,
+    /// the outer savepoint rolls back the consumed KeyPackage AND preserves `PendingJoin` so retrying succeeds!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r2_astra_h3_welcomed_storage_failure_preserves_key_package_and_retries() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob.db");
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+
+        let gid = alice.create(net.settings()).unwrap();
+        let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+
+        // Inject a SQLite abort on `b"node/groups"` BEFORE Bob receives Admitted -> `welcomed()` runs `Group::join()`
+        // and then hits the trigger on `put(b"node/groups", ...)`, rolling back the entire outer savepoint!
+        let trigger_conn = rusqlite::Connection::open(&bob_db).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_bob_node_groups
+                 BEFORE INSERT ON lmk
+                 WHEN NEW.key = X'6e6f64652f67726f757073'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected welcomed node/groups failure');
+                 END;",
+            )
+            .unwrap();
+
+        // Start `bob.join()` in background while Alice admits Bob; Bob's first `welcomed()` attempt hits our trigger!
+        let bob_join = {
+            let bob_clone = bob.clone();
+            let inv = invite.clone();
+            tokio::spawn(async move { bob_clone.join(&inv, None).await })
+        };
+
+        // Wait until Alice has actually committed Bob into the group AND uploaded `Admitted`, and Bob attempted
+        // `welcomed()` (hitting our trigger while keeping `PendingJoin` intact and `bob.groups()` empty!).
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if alice.members(&gid.0).unwrap().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Alice must admit Bob");
+        // Give Bob's watcher time to receive `Admitted` and hit the `node/groups` trigger.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(bob.groups().is_empty(), "Astra H3: Bob must not register group while node/groups fails");
+        assert!(
+            !bob.inner.read_state().pending_joins.is_empty(),
+            "Astra H3: PendingJoin must remain intact on storage error"
+        );
+        // Verify KeyPackage was NOT consumed in SQLite (still present in `openmls_key_packages`).
+        let kp_count: i64 = trigger_conn
+            .query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get(0))
+            .unwrap();
+        assert!(kp_count >= 1, "Astra H3: KeyPackage must NOT be consumed after welcomed() rollback");
+
+        // Drop the trigger -> Bob's retry (re-pulling/re-watching the same Admitted response) MUST succeed using
+        // the preserved KeyPackage!
+        trigger_conn.execute_batch("DROP TRIGGER fail_bob_node_groups;").unwrap();
+        drop(trigger_conn);
+
+        let joined_gid = tokio::time::timeout(std::time::Duration::from_secs(15), bob_join)
+            .await
+            .expect("Astra H3: Bob join must complete cleanly after storage recovers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined_gid, gid);
+        assert!(bob.groups().contains(&gid));
+        assert!(bob.inner.read_state().pending_joins.is_empty());
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
 }

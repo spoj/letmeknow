@@ -687,4 +687,88 @@ mod tests {
         assert!(reopened.message(&gid.0, &msg_id.0).unwrap().is_some(), "message must reload cleanly after rollback");
         reopened.shutdown().await.unwrap();
     }
+
+    /// Round 2 Astra M9: `forget_db_in()` MUST propagate `delete_key_package` SQLite errors through the outer
+    /// savepoint instead of ignoring them and deleting `node/joining/*` with orphaned private key package material!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r2_astra_m9_forget_rolls_back_on_key_package_delete_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node.db");
+        let net = TestNet::new();
+        let (node, _) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let gid = node.create(net.settings()).unwrap();
+        // Stop background tasks before seeding a synthetic PendingJoin for `gid` so `resume()` does not cancel it.
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for t in tasks {
+            t.abort();
+            let _ = t.await;
+        }
+
+        // Seed a genuine OpenMLS KeyPackage + matching `PendingJoin` for `gid`.
+        let secret_hash = [0x5Au8; 32];
+        {
+            let mut st = node.inner.lock();
+            let kp = st.session.key_package(&st.provider).unwrap();
+            let pj = crate::admission::PendingJoin {
+                secret: [0x11; 16],
+                domain: net.domain.clone(),
+                service_key: [0x22; 32],
+                group: gid.0.clone().try_into().unwrap(),
+                by: [0x33; 32],
+                joined: 0,
+                invite_pk: [0x44; 32],
+                carrier_url: format!("https://{}", net.domain),
+                key_package: lmk_proto::Bytes(kp),
+                key_package_ref: [0x55; 32],
+                joiner_eph_sk: [0x66; 32],
+                joiner_eph_pk: [0x77; 32],
+                join_req_tag: [0x88; 32],
+                join_resp_tag: [0x99; 32],
+                leave: None,
+                expires: lmk_proto::clock::corrected() + 600_000,
+            };
+            crate::put(&st.provider, &crate::admission::joining_key(&secret_hash), &pj).unwrap();
+            st.pending_joins.insert(secret_hash, pj);
+        }
+
+        // Inject SQLite abort on DELETE from `openmls_key_packages`.
+        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_kp_delete
+                 BEFORE DELETE ON openmls_key_packages
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected key package delete failure');
+                 END;",
+            )
+            .unwrap();
+
+        {
+            let mut st = node.inner.lock();
+            let err = node.inner.forget(&mut st, &gid.0).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("injected key package delete failure"),
+                "Astra M9: expected key_package delete error to propagate, got: {err:#}"
+            );
+            assert!(st.groups.contains_key(&gid.0), "group must remain in memory after rollback");
+            assert!(st.pending_joins.contains_key(&secret_hash), "PendingJoin must remain in memory after rollback");
+            assert!(
+                st.provider.get(&crate::admission::joining_key(&secret_hash)).unwrap().is_some(),
+                "node/joining/ row must survive savepoint rollback"
+            );
+        }
+
+        // Drop trigger -> forget now succeeds cleanly and deletes both KeyPackage and joining record.
+        trigger_conn.execute_batch("DROP TRIGGER fail_kp_delete;").unwrap();
+        drop(trigger_conn);
+        {
+            let mut st = node.inner.lock();
+            node.inner.forget(&mut st, &gid.0).unwrap();
+            assert!(!st.groups.contains_key(&gid.0));
+            assert!(!st.pending_joins.contains_key(&secret_hash));
+        }
+
+        node.shutdown().await.unwrap();
+    }
 }

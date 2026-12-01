@@ -728,4 +728,95 @@ mod tests {
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
     }
+
+    /// Round 2 Astra H12 + Neon M4:
+    /// - Part A: When full epoch + control headroom cap (`MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS`) is
+    ///   exhausted AND `g.rec.lost` / `g.rec.leaving` are pending, `duties::pass()` does NOT wedge on `EpochCap`; it
+    ///   commits an epoch rotation FIRST (`e -> e+1`) and sends the pending controls cleanly in `e+1`!
+    /// - Part B: Subgroup `terminal_exit` at full control headroom cap ALSO completes local exit cleanly without wedging!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r2_astra_h12_neon_m4_epoch_cap_rotates_before_control_and_terminal_exit_succeeds() {
+        use crate::held::{CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_MSGS};
+        use crate::{INVITE_VALID, Node, Seqs};
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::group::{Settings, Subgroup};
+        use lmk_proto::ranges::Ranges;
+
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Part A: Exhaust full epoch + control headroom on Alice while both `rec.lost` and `rec.leaving` are pending!
+        let ep_before = alice.epoch(&gid.0).unwrap();
+        let max_total = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
+        {
+            let mut st = alice.inner.lock();
+            let g = st.group_mut(&gid.0).unwrap();
+            g.rec.own_epoch_state = (ep_before, max_total, 0, 0);
+            g.rec.lost.push(Seqs { key: bob.key(), joined: 1, seqs: Ranges::range(1, 1) });
+            g.rec.leaving = true;
+            st.save(&gid.0).unwrap();
+        }
+        // First `pass()` hits `EpochCap` on Leave/Lost, retains them, sets `self_rotate`, and commits `ep_before -> ep_before + 1`!
+        tokio::time::timeout(Duration::from_secs(10), alice.inner.pass(&gid.0))
+            .await
+            .expect("Astra H12: pass() rotation must not hang")
+            .unwrap();
+        assert_eq!(alice.epoch(&gid.0).unwrap(), ep_before + 1, "Astra H12: pass() must rotate epoch first");
+        // Wait for background/next `pass()` in `ep_before + 1` to send BOTH pending `Control::Lost` AND `Control::Leave`!
+        let alice_key = alice.key();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let done = {
+                    let st = alice.inner.read_state();
+                    let g = st.group(&gid.0).unwrap();
+                    g.rec.lost.is_empty() && g.left(&alice_key.0).is_some()
+                };
+                if done {
+                    break;
+                }
+                let _ = alice.inner.pass(&gid.0).await;
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Astra H12: pending Lost and Leave must send cleanly in e+1 after rotation");
+
+        // Part B: Subgroup `terminal_exit` with BOTH full control headroom cap AND empty `sending` bucket completes!
+        {
+            let alice2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+            let bob2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(4)).await.unwrap().0;
+            let pg = alice2.create(net.settings()).unwrap();
+            bob2.join(&alice2.invite(&pg.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+            alice2.caught_up(&pg.0).await.unwrap();
+            bob2.caught_up(&pg.0).await.unwrap();
+            let mut m = vec![alice2.key(), bob2.key()];
+            m.sort();
+            let sg = alice2
+                .create(Settings { carrier: None, subgroup: Some(Subgroup { parent: pg.clone(), members: m }), ..net.settings() })
+                .unwrap();
+            bob2.join(&alice2.invite(&sg.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+            alice2.caught_up(&sg.0).await.unwrap();
+            {
+                let mut st = alice2.inner.lock();
+                alice2.inner.forget(&mut st, &pg.0).unwrap();
+                let g = st.group_mut(&sg.0).unwrap();
+                let ep = g.mls.epoch();
+                g.rec.own_epoch_state = (ep, max_total, 0, 0);
+                while g.sending.take(0, 1.0, u64::MAX) {}
+            }
+            alice2.inner.pass(&sg.0).await.unwrap();
+            assert!(!alice2.groups().contains(&sg), "Astra H12 + Neon M4: subgroup terminal_exit must not wedge at epoch cap");
+            alice2.shutdown().await.unwrap();
+            bob2.shutdown().await.unwrap();
+        }
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
 }

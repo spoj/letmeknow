@@ -958,6 +958,16 @@ async fn v028_forged_dep_1e9_cannot_mute_or_oom_and_author_jump_is_compact() {
         let author = g.author(&alice.key().0, 1).unwrap();
         assert_eq!(author.lost, Ranges::range(2, 999_999_999));
         assert_eq!(author.lost.ranges().len(), 1, "10^9 gap must stay a single compact O(1) range");
+        // Astra Low #2: reload persisted `Rec` directly from SQLite and verify serialization preserves the exact
+        // single compact interval (no expansion on save/load!).
+        let reloaded_rec: crate::Rec = crate::get(&st.provider, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        let reloaded_author = reloaded_rec
+            .authors
+            .iter()
+            .find(|a| a.key == alice.key() && a.joined == 1)
+            .expect("reloaded author");
+        assert_eq!(reloaded_author.lost, Ranges::range(2, 999_999_999));
+        assert_eq!(reloaded_author.lost.ranges().len(), 1, "reloaded Rec must preserve single compact O(1) range");
     }
     for node in [bob, alice] {
         node.shutdown().await.unwrap();
@@ -1496,6 +1506,238 @@ async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
             st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().overflow_retry_cursor.get(&ep),
             Some(&41),
             "Astra H6: overflow_retry_cursor must NOT be cleared before TargetedPull succeeds"
+        );
+    }
+
+    for node in [bob, alice, carol] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 2 Astra M4: Replaying a buffered `SavedUnopened` ciphertext after restart (empty `seen`) when its window
+/// has opened MUST consume the buffered row through the already-charged `Some(&claim_key)` path and NEVER double-charge
+/// `AuthorEpochQuota` total `msgs`/`bytes` near the byte ceiling!
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_astra_m4_replayed_buffered_item_does_not_double_charge_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let bob_db = dir.path().join("bob.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    for node in [&alice, &bob] {
+        stop_tasks(node).await;
+    }
+
+    let ep = bob.epoch(&gid.0).unwrap();
+    let alice_key = alice.key();
+    let big_body = "x".repeat(1 << 20);
+    let (id_big, ct_big) =
+        seal_with(&alice, &gid, 1, WINDOW + 1, WINDOW + 1, 0, Some((Bytes(vec![1; 32]), ep)), &big_body);
+    let ct_len = ct_big.len();
+
+    {
+        let mut st = bob.inner.lock();
+        let (bp, _) = bob.inner.take_from_carrier(&mut st, &gid.0, ct_big.clone(), Some(10)).unwrap();
+        assert!(!bp);
+        assert!(st.group(&gid.0).unwrap().unopened_meta.contains_key(&(alice_key.clone(), 1, WINDOW + 1)));
+
+        let qk = (alice_key.clone(), 1, ep);
+        let q = st.group_mut(&gid.0).unwrap().epoch_quotas.get_mut(&qk).unwrap();
+        assert_eq!(q.msgs, 1);
+        assert_eq!(q.bytes, ct_len);
+        let near_ceiling = MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES - (16 << 10);
+        q.bytes = near_ceiling;
+        let q_clone = q.clone();
+        crate::put(&st.provider, &crate::carrier::quota_key(&gid.0, ep, &alice_key.0, 1), &q_clone).unwrap();
+        let a = st.group_mut(&gid.0).unwrap().author_mut(&alice_key.0, 1).unwrap();
+        a.epoch_skipped.insert(ep, Ranges::range(1, WINDOW));
+        st.save(&gid.0).unwrap();
+    }
+    bob.shutdown().await.unwrap();
+
+    let bob2 = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    stop_tasks(&bob2).await;
+    let bytes_before = bob2
+        .inner
+        .read_state()
+        .group(&gid.0)
+        .unwrap()
+        .epoch_quotas
+        .get(&(alice_key.clone(), 1, ep))
+        .unwrap()
+        .bytes;
+    {
+        let mut st = bob2.inner.lock();
+        let (bp, _) = bob2.inner.take_from_carrier(&mut st, &gid.0, ct_big, Some(10)).unwrap();
+        assert!(!bp);
+        assert!(
+            st.record(&gid.0, &id_big.0).unwrap().is_some(),
+            "Astra M4: replayed buffered item near byte ceiling must NOT be rejected pre-crypto and must open"
+        );
+        assert!(
+            !st.group(&gid.0).unwrap().unopened_meta.contains_key(&(alice_key.clone(), 1, WINDOW + 1)),
+            "buffered SavedUnopened row must be consumed and deleted"
+        );
+        let q = st.group(&gid.0).unwrap().epoch_quotas.get(&(alice_key.clone(), 1, ep)).unwrap();
+        assert_eq!(q.msgs, 1, "Astra M4: total msgs quota must NOT be double-charged");
+        assert_eq!(q.bytes, bytes_before, "Astra M4: total bytes quota must NOT be double-charged");
+        assert_eq!(q.chat_msgs, 1, "chat_msgs charged once on open");
+        assert_eq!(q.chat_bytes, ct_len, "chat_bytes charged once on open");
+    }
+
+    alice.shutdown().await.unwrap();
+    bob2.shutdown().await.unwrap();
+}
+
+/// Round 2 Astra M5 + Opus L-N4: `Control::Lost` uses bounded `list_range` over `node/seq/` with `SeqEntry { id, is_control }`
+/// and NEVER reads `node/message/` record blobs (proven by deleting `node/message/` rows and still getting exact
+/// non-control IDs while skipping control seqs!).
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_astra_m5_opus_ln4_control_lost_uses_bounded_list_range_without_reading_records() {
+    let (alice, bob, gid, _) = members().await;
+    let ep = bob.epoch(&gid.0).unwrap();
+    let bob_key = bob.key();
+
+    {
+        let mut st = bob.inner.lock();
+        let me = st.me().to_vec();
+        let bob_joined = st.group(&gid.0).unwrap().mls.joined(&me).unwrap();
+
+        let mut expected_ids = Vec::new();
+        for seq in 1..=20u64 {
+            let is_ctrl = seq == 15;
+            let id = Bytes(vec![seq as u8; 32]);
+            let payload = if is_ctrl {
+                serde_json::json!({ "type": "leave", "sig": Bytes(vec![0u8; 64]) })
+            } else {
+                serde_json::json!({ "type": "message", "content": format!("msg-{seq}") })
+            };
+            let rec = Record {
+                id: id.clone(),
+                header: Header {
+                    group: gid.clone(),
+                    author: bob_key.clone(),
+                    joined: bob_joined,
+                    seq,
+                    epoch: ep,
+                    epoch_seq: seq,
+                    prior_epoch: 0,
+                    prev: None,
+                    deps: vec![],
+                    reply_to: None,
+                    payload,
+                },
+                opened: st.tick(),
+                released_deps: Vec::new(),
+                send_failed: false,
+                delivered: None,
+            };
+            st.store(&gid.0, &rec).unwrap();
+            if (12..=18).contains(&seq) && !is_ctrl {
+                expected_ids.push(id.clone());
+            }
+            // Delete `node/message/` immediately: proves `Control::Lost` resolves non-control IDs strictly from `node/seq/`!
+            st.provider.delete(&record_key(&gid.0, &id.0)).unwrap();
+        }
+        {
+            let a = st.group_mut(&gid.0).unwrap().author_mut(&me, bob_joined).unwrap();
+            a.held = Ranges::range(1, 20);
+            a.known = 20;
+        }
+
+        let h_lost = Header {
+            group: gid.clone(),
+            author: alice.key(),
+            joined: 1,
+            seq: 1,
+            epoch: ep,
+            epoch_seq: 1,
+            prior_epoch: 0,
+            prev: None,
+            deps: vec![],
+            reply_to: None,
+            payload: serde_json::to_value(Control::Lost {
+                lost: vec![Seqs { key: bob_key.clone(), joined: bob_joined, seqs: Ranges::range(12, 18) }],
+            })
+            .unwrap(),
+        };
+        let State { provider, groups, events, .. } = &mut *st;
+        let g = groups.get_mut(&gid.0).unwrap();
+        control_in_parts(provider, &me, g, events, &gid.0, &h_lost).unwrap();
+
+        let lost_ev = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Lost(l) => Some(l),
+                _ => None,
+            })
+            .expect("Event::Lost must be emitted");
+        assert_eq!(lost_ev.messages.len(), 1);
+        assert_eq!(
+            lost_ev.messages[0].ids, expected_ids,
+            "Astra M5 / Opus L-N4: must resolve exact non-control IDs [12,13,14,16,17,18] solely from node/seq/ via list_range"
+        );
+    }
+
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 2 Astra H6 + Opus L-N3: Per-`(author, epoch)` `overflow_retry_cursor` tracks retained epochs `e-1` and `e`
+/// independently, and `reconcile_overflow_cursors` clears ONLY owning authors for the completed epoch without
+/// clobbering other epochs or unrelated authors.
+#[tokio::test(flavor = "multi_thread")]
+async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
+    let (bob, alice, carol, gid) = three().await;
+    let ep1 = carol.epoch(&gid.0).unwrap();
+    let ep0 = ep1.saturating_sub(1);
+    let alice_key = alice.key();
+    let bob_key = bob.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+    let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+
+    {
+        let mut st = carol.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
+        a.overflow_retry_cursor.insert(ep0, 10);
+        a.overflow_retry_cursor.insert(ep1, 25);
+        let b = g.author_mut(&bob_key.0, bob_joined).unwrap();
+        b.overflow_retry_cursor.insert(ep1, 30);
+
+        let changed = crate::carrier::sweep::reconcile_overflow_cursors(
+            g,
+            &gid.0,
+            ep1,
+            &[(alice_key.clone(), alice_joined, 25)],
+            &std::collections::HashMap::new(),
+        );
+        assert!(changed);
+        let a = g.author(&alice_key.0, alice_joined).unwrap();
+        assert_eq!(a.overflow_retry_cursor.get(&ep0), Some(&10), "Astra H6: ep0 cursor must survive ep1 reconcile");
+        assert_eq!(a.overflow_retry_cursor.get(&ep1), None, "completed ep1 cursor for owning author must clear");
+        let b = g.author(&bob_key.0, bob_joined).unwrap();
+        assert_eq!(b.overflow_retry_cursor.get(&ep1), Some(&30), "Opus L-N3: unrelated author's cursor must remain intact");
+
+        let mut re_ovf = std::collections::HashMap::new();
+        re_ovf.insert((gid.0.clone(), ep1, bob_key.clone(), bob_joined), 30);
+        let changed2 = crate::carrier::sweep::reconcile_overflow_cursors(
+            g,
+            &gid.0,
+            ep1,
+            &[(bob_key.clone(), bob_joined, 30)],
+            &re_ovf,
+        );
+        assert!(!changed2);
+        assert_eq!(
+            g.author(&bob_key.0, bob_joined).unwrap().overflow_retry_cursor.get(&ep1),
+            Some(&30),
+            "re-overflow at cursor 30 must retain durable overflow_retry_cursor"
         );
     }
 

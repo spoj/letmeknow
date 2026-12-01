@@ -259,7 +259,7 @@ impl UploadCompletion {
         }
     }
 
-    fn apply(self, inner: &Arc<Inner>, epoch_gen: &StoreEpochGen, token: Option<GenToken>) {
+    pub(super) fn apply(self, inner: &Arc<Inner>, epoch_gen: &StoreEpochGen, token: Option<GenToken>) {
         match self {
             UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
             UploadCompletion::Intro { gid } => {
@@ -1331,7 +1331,9 @@ impl CarrierManager {
                         if leave_reserve_slot_only {
                             return None;
                         }
-                        live.iter().position(|r| eligible_url(r) && r.ready_at <= now_ms)
+                        // Never pick a Leave here: Leaves are governed strictly by the predecessor-ordered and
+                        // tail-reserve arms above (Neon L1).
+                        live.iter().position(|r| eligible_url(r) && r.ready_at <= now_ms && !r.meta.is_leave)
                     });
 
                 let Some(idx) = chosen_idx else {
@@ -1487,12 +1489,34 @@ impl CarrierManager {
                 continue;
             }
 
-            // Compute next wakeup for remaining non-in-flight live rows.
-            let wake_at = live
-                .iter()
-                .filter(|r| !in_flight_urls.contains(&r.meta.carrier_url))
-                .map(|r| r.ready_at.min(r.meta.expires_at))
-                .min();
+            // Compute next future wakeup for remaining non-in-flight live rows (never schedule a 1 ms spin for rows
+            // that are already ready and only waiting on a general slot or blocked by a same-batch predecessor).
+            let now_after_spawn = now();
+            let mut wake_at: Option<u64> = None;
+            for (i, r) in live.iter().enumerate() {
+                if in_flight_urls.contains(&r.meta.carrier_url) {
+                    continue;
+                }
+                let mut bump = |at: u64| {
+                    if at > now_after_spawn {
+                        wake_at = Some(wake_at.map_or(at, |cur| cur.min(at)));
+                    }
+                };
+                bump(r.meta.expires_at);
+                if r.ready_at > now_after_spawn {
+                    bump(r.ready_at);
+                }
+                let pred_blocked = r.meta.is_leave
+                    && live[..i].iter().any(|p| {
+                        !p.meta.is_leave
+                            && p.batch == r.batch
+                            && p.meta.carrier_url == r.meta.carrier_url
+                            && p.meta.attempt < 2
+                    });
+                if pred_blocked && r.effective_reserve_at > now_after_spawn {
+                    bump(r.effective_reserve_at);
+                }
+            }
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();

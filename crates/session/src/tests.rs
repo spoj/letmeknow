@@ -3398,3 +3398,124 @@ fn send_failed_event_wakes_and_survives_group_removal() {
     });
 }
 
+/// Round 2 Astra H10: Crash-window deduplication when `log.jsonl` already received a `removed` or `send_failed`
+/// line with `"event_id": eid` BEFORE `acked_notify` / `node.ack_notification(eid)` ran: restarting the session
+/// MUST NOT duplicate the line in `log.jsonl`, still ensures detached `held` receives it once, and ACKs the node!
+#[test]
+fn r2_astra_h10_durable_notify_dedup_across_crash_between_log_and_ack() {
+    local(async {
+        let world = world("notify-dedup").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.stop().await;
+
+        // Remove Bob while Bob's session process is NOT running, driving Bob's raw `Node` so `Event::Removed { event_id }`
+        // is persisted in `node/notify/<event_id>` WITHOUT calling `ack_notification`!
+        let (session, mut events) = world.open_session(world.config("bob", "bob")).await;
+        alice.cmd(&["remove", &bob.fp]).await.unwrap();
+        let removed_eid = loop {
+            if let lmk_node::Event::Removed { event_id, .. } = tokio::time::timeout(WAIT, events.recv()).await.unwrap().unwrap() {
+                assert!(event_id >= 1);
+                break event_id;
+            }
+        };
+        session.shutdown().await;
+        drop(session);
+
+        // Simulate crash right AFTER `Session::emit` wrote `log.jsonl` (with `"event_id": removed_eid`) and BEFORE
+        // `hand()` / `acked_notify` / `ack_notification(removed_eid)` ran!
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let log_path = bob_dir.join("log.jsonl");
+        let existing_line = json!({
+            "type": "removed",
+            "group": group,
+            "by": alice.fp,
+            "event_id": removed_eid,
+            "at": crate::short::iso(lmk_proto::clock::now()),
+        });
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
+        std::io::Write::write_all(&mut f, format!("{}\n", crate::short::line(&existing_line)).as_bytes()).unwrap();
+        drop(f);
+
+        // Restart Bob DETACHED: node replays `Event::Removed { event_id: removed_eid }`, `Session::open` sees
+        // `removed_eid` in `log.jsonl`, skips appending a duplicate line to `log.jsonl`, still holds it once in
+        // `held` for the detached reader, inserts `acked_notify`, and ACKs `node/notify/<removed_eid>`!
+        let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
+        let bob2 = world.launch(detached_cfg, usize::MAX).await;
+        let db_path = bob_dir.join("session.db");
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+
+        let removed_lines: Vec<String> = bob2
+            .log()
+            .into_iter()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .ok()
+                    .is_some_and(|v| v["type"] == "removed" && v["event_id"].as_u64() == Some(removed_eid))
+            })
+            .collect();
+        assert_eq!(
+            removed_lines.len(),
+            1,
+            "Astra H10: crash between log.jsonl append and ACK must NOT duplicate removed line: {removed_lines:?}"
+        );
+        let held_count: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM held WHERE line LIKE '%\"removed\"%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held_count, 1, "Astra H10: detached reader must still receive the held removed line once");
+    });
+}
+
+/// Round 2 Astra Low #2: Session JSONL rendering of a `10^9`-gap `Event::Lost` emits ONE compact interval
+/// `[[2,999999999]]` (matching `Ranges` wire format without expanding individual sequence numbers).
+#[test]
+fn r2_astra_low2_session_renders_1e9_lost_as_single_compact_interval() {
+    local(async {
+        let world = world("lost-1e9").await;
+        let (mut alice, _bob, group) = pair(&world).await;
+        alice.stop().await;
+
+        let (mut session, _events) = world.open_session(world.config("alice", "alice")).await;
+        let real_gid = session.node_for_test().groups()[0].clone();
+        let me = session.node_for_test().key();
+        let peer_key = lmk_proto::Bytes(vec![0xEF; 32]);
+        session.event(lmk_node::Event::Lost(lmk_node::Lost {
+            group: real_gid,
+            member: lmk_node::Member { key: me, device: None },
+            messages: vec![lmk_node::LostOf {
+                from: lmk_node::Member { key: peer_key, device: None },
+                joined: 1,
+                seqs: lmk_proto::ranges::Ranges::range(2, 999_999_999),
+                ids: Vec::new(),
+            }],
+        }));
+        let mut printed = Vec::new();
+        session
+            .emit(&mut |line| {
+                printed.push(line);
+                Ok(())
+            })
+            .unwrap();
+        let log_path = session_dir(&alice.home, "alice").unwrap().join("log.jsonl");
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        let lost_line = log_text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["type"] == "lost" && v["group"] == group)
+            .expect("lost line must be written to log.jsonl");
+        assert_eq!(
+            lost_line["messages"][0]["seqs"],
+            json!([[2, 999_999_999]]),
+            "Astra Low #2: session lost JSONL must render 10^9 gap as single compact interval: {lost_line}"
+        );
+        session.shutdown().await;
+    });
+}
+
