@@ -458,6 +458,14 @@ impl Inner {
     /// Forgets a removed group and persists `PersistedNotification::Removed` atomically inside the SAME savepoint so
     /// removal (with `not_kept` and `leave`) survives a crash before session logging (Astra H10).
     pub(crate) fn gone_checked(&self, st: &mut State, gid: &[u8], by: Option<Member>) -> Result<()> {
+        let inactive = match st.groups.get(gid) {
+            Some(g) => !g.mls.active(),
+            None => return Ok(()),
+        };
+        if inactive {
+            // Retry final delivery for a self-removed group before forgetting its held records (Astra R5 Med #7).
+            self.deliver_ready_unconditional(st, gid)?;
+        }
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         let parent = g.mls.settings().subgroup.map(|s| s.parent);
         let leave = match g.mls.joined(st.me()) {

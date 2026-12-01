@@ -34,6 +34,9 @@ impl State {
         let mut bump = |at: u64| {
             next = Some(next.map_or(at, |cur| cur.min(at)));
         };
+        if self.groups.values().any(|g| !g.mls.active()) {
+            bump(now + 1_000);
+        }
         for (gid, g) in self.groups.iter().filter(|(_, g)| g.mls.active()) {
             let at_head = self.at_head(gid);
             if at_head && let Some(at) = g.intro.wake_at(now) {
@@ -141,6 +144,10 @@ impl Inner {
     pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], now_ms: u64) -> Result<()> {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         if !g.mls.active() {
+            // Retry final delivery + `forget()` for a self-removed group whose `deliver_ready_unconditional`
+            // or `forget()` failed transiently (Astra R5 Med #7).
+            let by = g.removed_by.clone();
+            self.gone_checked(st, gid, by)?;
             return Ok(());
         }
         let (evict_due, apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
@@ -172,8 +179,19 @@ impl Inner {
 
         // 3. Open buffered unopened ciphertexts ONLY after `/heads` / catch-up confirms head so startup and
         //    reconnected multi-epoch catch-up never open or deliver ciphertext above a pending removal's `final_seq`.
-        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) && has_unopened {
+        //    Also retry `deliver_ready()` whenever any author has undelivered held records (even with empty
+        //    `unopened_meta` and no gaps) so a transient error at head-check handoff never strands ready records
+        //    (Astra R5 Med #7 / Neon L1).
+        let ready_at_head = st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head);
+        if ready_at_head && has_unopened {
             self.open_unopened(st, gid)?;
+            self.deliver_ready(st, gid)?;
+        } else if ready_at_head
+            && st
+                .groups
+                .get(gid)
+                .is_some_and(|g| g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty()))
+        {
             self.deliver_ready(st, gid)?;
         }
         self.maybe_trigger_overflow_recovery(st, gid)?;

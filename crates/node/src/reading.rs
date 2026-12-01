@@ -1019,8 +1019,14 @@ impl Inner {
 
         let core::Applied { added, removed, gone, own, .. } = committed.applied;
         if gone {
+            // Astra R5 Med #7: propagate any transient `deliver_ready_unconditional` failure BEFORE `gone()` /
+            // `forget()` runs so ready held messages are NEVER permanently destroyed on a transient delivery fault;
+            // `poll_group` (and startup `Work::Gone`) will retry final delivery and `forget()` cleanly!
             if let Err(err) = self.deliver_ready_unconditional(st, gid) {
-                tracing::warn!("delivering ready messages before removal failed: {err:#}");
+                if let Some(g) = st.groups.get_mut(gid) {
+                    g.removed_by = Some(committed.by);
+                }
+                return Err(err);
             }
             self.gone(st, gid, Some(committed.by));
             return Ok(false);

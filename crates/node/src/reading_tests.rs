@@ -2648,3 +2648,221 @@ async fn r5_astra_m1_excluded_control_lost_never_emits_event_lost() {
     bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Round 5 Astra Med #7 + Neon L1:
+/// - Part A: A transient SQLite error in `on_initial_head_checked`'s `deliver_ready()` when `unopened_meta` is
+///   empty and there are no gaps MUST NOT strand ready held records; the next `poll_group()` tick automatically
+///   delivers them!
+/// - Part B: A transient SQLite error in `deliver_ready_unconditional()` during self-removal (`apply()` with
+///   `gone == true`) MUST propagate BEFORE `gone()` / `forget()` runs (preserving the group and held records),
+///   and once the transient error clears, the subsequent poll delivers the held message FIRST and THEN forgets!
+#[tokio::test(flavor = "multi_thread")]
+async fn r5_astra_m7_transient_deliver_ready_error_recovers_on_poll_and_self_removal() {
+    use std::time::Duration;
+
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    // Part A: Open a dependency-free message into `author.held` while `!initial_head_checked` (leaving
+    // `unopened_meta` empty and zero gaps), inject a SQLite trigger failing `node/delivered/` writes across
+    // `on_initial_head_checked`, then drop the trigger and verify `poll_group` delivers the stranded message!
+    let msg_a = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "stranded-at-head-handoff" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_a) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    carol.shutdown().await.unwrap();
+
+    // Send a second message from Alice while Carol is stopped, then open it on Carol BEFORE `initial_head_checked`!
+    let msg_stranded = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "head-handoff-retry" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ep = alice.epoch(&gid.0).unwrap();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let page = lmk_carrier::EnvelopeCarrier::pull(&net.carrier, &ec.keys.tag, &lmk_carrier::Cursor::empty(), 64)
+        .await
+        .unwrap();
+    let ct_stranded = page
+        .items
+        .iter()
+        .rev()
+        .find_map(|it| {
+            lmk_proto::sf::open_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &it.wire)
+                .ok()
+                .filter(|(k, _)| *k == lmk_proto::sf::SF_KIND_HELD_INLINE)
+                .map(|(_, inner)| inner)
+        })
+        .expect("Alice's msg_stranded ciphertext on carrier");
+
+    // Inject transient SQLite failure on `node/delivered/` BEFORE restarting Carol!
+    let conn = rusqlite::Connection::open(&carol_db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_delivered_write BEFORE INSERT ON lmk
+         WHEN substr(NEW.key, 1, 15) = CAST('node/delivered/' AS BLOB)
+         BEGIN
+             SELECT RAISE(ABORT, 'injected transient delivered write failure');
+         END;",
+    )
+    .unwrap();
+
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    // Open `ct_stranded` directly into `held` (empty `unopened_meta`, no gaps!) and verify `on_initial_head_checked`
+    // completes with `initial_head_checked = true, at_log_head = true` while `deliver_ready` failed transiently!
+    {
+        let mut st = carol.inner.lock();
+        let _ = carol.inner.open_one(&mut st, &gid.0, ct_stranded);
+    }
+    timeout(Duration::from_secs(5), async {
+        while !carol
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .is_ok_and(|g| g.initial_head_checked && g.at_log_head)
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().unopened_meta.is_empty());
+    assert!(
+        !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_stranded),
+        "message must remain undelivered while delivered trigger is active"
+    );
+
+    // Drop the transient trigger: background `polling` MUST automatically deliver `msg_stranded` within 3 s
+    // even with empty `unopened_meta` and zero gaps!
+    conn.execute_batch("DROP TRIGGER fail_delivered_write;").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_stranded) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R5 Med #7 / Neon L1: poll_group must automatically retry and deliver stranded ready record");
+    while carol_events.try_recv().is_ok() {}
+
+    // Part B: Self-removal transient `deliver_ready_unconditional` failure BEFORE `forget()`!
+    // Shut Carol down, let Alice send `msg_final` AND remove Carol, re-install the `node/delivered/` trigger,
+    // restart Carol, verify Carol does NOT forget the group while `deliver_ready_unconditional` fails, then drop
+    // the trigger and verify Carol delivers `msg_final` via `Event::Message` AND THEN emits `Event::Removed`!
+    let carol_key = carol.key();
+    let alice_key = alice.key();
+    carol.shutdown().await.unwrap();
+
+    let msg_final = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "final-before-removal" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(alice.remove(&gid.0, &[carol_key]).await.unwrap());
+
+    conn.execute_batch(
+        "CREATE TRIGGER fail_delivered_write BEFORE INSERT ON lmk
+         WHEN substr(NEW.key, 1, 15) = CAST('node/delivered/' AS BLOB)
+         BEGIN
+             SELECT RAISE(ABORT, 'injected transient self-removal delivered write failure');
+         END;",
+    )
+    .unwrap();
+
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    // Wait until `apply()` has committed self-removal (`!g.mls.active()`) and failed on `deliver_ready_unconditional`.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if carol
+                .inner
+                .read_state()
+                .groups
+                .get(&gid.0)
+                .is_some_and(|g| !g.mls.active())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must apply self-removal commit and preserve inactive group when deliver_ready_unconditional fails");
+
+    assert!(
+        carol.inner.read_state().groups.contains_key(&gid.0),
+        "Astra R5 Med #7: failed deliver_ready_unconditional on self-removal MUST NOT proceed into forget()"
+    );
+    while let Ok(ev) = carol_events.try_recv() {
+        assert!(
+            !matches!(ev, crate::Event::Removed { ref group, .. } if *group == gid),
+            "Event::Removed must NOT fire before final delivery succeeds"
+        );
+    }
+
+    // Drop the transient trigger -> poll retry MUST deliver `msg_final` FIRST and THEN forget & emit `Event::Removed`!
+    conn.execute_batch("DROP TRIGGER fail_delivered_write;").unwrap();
+    let mut saw_final_msg = false;
+    let mut saw_removed_by_alice = false;
+    timeout(Duration::from_secs(10), async {
+        while let Some(ev) = carol_events.recv().await {
+            match ev {
+                crate::Event::Message(m) if m.group == gid && m.id == msg_final => {
+                    assert!(!saw_removed_by_alice, "final message must arrive before Event::Removed");
+                    saw_final_msg = true;
+                }
+                crate::Event::Removed { group, by, .. } if group == gid => {
+                    saw_removed_by_alice = by.as_ref().is_some_and(|m| m.key == alice_key);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("poll retry must deliver final message and complete self-removal after transient error clears");
+
+    assert!(saw_final_msg, "Astra R5 Med #7: final message must be delivered once transient error clears");
+    assert!(saw_removed_by_alice, "Event::Removed must preserve committer `by` after retry");
+    assert!(!carol.inner.read_state().groups.contains_key(&gid.0));
+
+    alice.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

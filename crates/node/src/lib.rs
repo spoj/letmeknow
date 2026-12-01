@@ -374,6 +374,9 @@ pub(crate) struct G {
     pub(crate) leave_reject_streak: u32,
     /// Earliest local timestamp (ms) before `duties::pass` may re-send a replacement `Control::Leave` after rejection.
     pub(crate) leave_retry_after: u64,
+    /// Committer who removed this session if `deliver_ready_unconditional` failed transiently before `gone()`
+    /// so the subsequent poll retry preserves `Event::Removed { by }` (Astra R5 Med #7).
+    pub(crate) removed_by: Option<Member>,
 }
 
 impl G {
@@ -403,6 +406,7 @@ impl G {
             apply_retry_step: 0,
             leave_reject_streak: 0,
             leave_retry_after: 0,
+            removed_by: None,
         }
     }
 
@@ -451,6 +455,7 @@ impl G {
             apply_retry_step,
             leave_reject_streak,
             leave_retry_after,
+            removed_by,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -477,6 +482,7 @@ impl G {
             apply_retry_step,
             leave_reject_streak,
             leave_retry_after,
+            removed_by,
         })
     }
 }
