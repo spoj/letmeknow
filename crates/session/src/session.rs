@@ -33,6 +33,10 @@ const FORGET: Duration = Duration::from_secs(3600);
 const KEEP: u64 = 7;
 /// Upper bound on catching up a group's membership log when a command names a member not yet in local state.
 const CATCHUP: Duration = Duration::from_secs(30);
+/// Retry interval for transiently aborted `Event::Removed` notifications so a running session recovers without
+/// restarting once local storage (`groups.json`, `pending_forget`, or attachments) becomes writable again
+/// (Neon R10 M2 / Astra R10 M3).
+const REMOVED_RETRY: Duration = Duration::from_secs(5);
 
 pub struct Config {
     pub dir: PathBuf,
@@ -121,6 +125,10 @@ pub struct Session {
     acked_event_ids: HashSet<u64>,
     /// Durable node `event_id`s already present in `log.jsonl` (deduplicating crash between `log.jsonl` write and `acked_notify`).
     logged_event_ids: HashSet<u64>,
+    /// Transiently aborted `Event::Removed` notifications awaiting in-process retry (deduped by `event_id`).
+    pending_removed: Vec<Event>,
+    /// Earliest instant to retry `pending_removed` inside `Session::run()`.
+    removed_retry_at: Option<Instant>,
     /// The reader attached to this detached session, while one is.
     reader: Option<ReaderSlot>,
     /// Signals attached readers that the session is shutting down.
@@ -236,6 +244,8 @@ impl Session {
             out: Vec::new(),
             acked_event_ids,
             logged_event_ids,
+            pending_removed: Vec::new(),
+            removed_retry_at: None,
             reader: None,
             closed,
             held_seq,
@@ -375,6 +385,42 @@ impl Session {
             self.warn(format!("forgetting old messages: {error:#}"));
         }
         self.deliver();
+        self.retry_pending_removed();
+    }
+
+    fn queue_pending_removed(&mut self, event: Event) {
+        let Event::Removed { event_id, ref group, .. } = event else {
+            return;
+        };
+        let duplicate = self.pending_removed.iter().any(|existing| match existing {
+            Event::Removed { event_id: eid, group: g, .. } => {
+                (event_id > 0 && *eid == event_id) || (event_id == 0 && *eid == 0 && g == group)
+            }
+            _ => false,
+        });
+        if !duplicate {
+            self.pending_removed.push(event);
+        }
+        self.removed_retry_at.get_or_insert_with(|| Instant::now() + REMOVED_RETRY);
+    }
+
+    /// Retries any transiently aborted `Event::Removed` notifications in-process, clearing each once it succeeds.
+    pub fn retry_pending_removed(&mut self) {
+        if self.pending_removed.is_empty() {
+            self.removed_retry_at = None;
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_removed);
+        let mut remaining = Vec::new();
+        for event in pending {
+            let group = event.group().cloned();
+            if let Err(error) = self.on(&event) {
+                self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
+                remaining.push(event);
+            }
+        }
+        self.pending_removed = remaining;
+        self.removed_retry_at = (!self.pending_removed.is_empty()).then(|| Instant::now() + REMOVED_RETRY);
     }
 
     fn log_path(&self) -> PathBuf {
@@ -878,12 +924,15 @@ impl Session {
         {
             return;
         }
-        if let Err(error) = self.on(event) {
+        if let Err(error) = self.on(&event) {
             self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
+            if matches!(event, Event::Removed { .. }) {
+                self.queue_pending_removed(event);
+            }
         }
     }
 
-    fn on(&mut self, event: Event) -> Result<()> {
+    fn on(&mut self, event: &Event) -> Result<()> {
         let node = self.node.clone();
         let me = node.key();
         let mut durable_event_id: Option<(u64, bool)> = None;
@@ -891,9 +940,10 @@ impl Session {
         let mut removed_group_b64: Option<String> = None;
         let mut detached_replay_finals: Vec<(String, Value)> = Vec::new();
         let mut item = match event {
-            Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
-            Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
+            Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
+            Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me } => {
+                let event_id = *event_id;
                 if event_id > 0 && self.acked_event_ids.contains(&event_id) {
                     if let Err(error) = self.node.ack_notification(event_id) {
                         self.warn(format!("acknowledging notification: {error:#}"));
@@ -910,12 +960,12 @@ impl Session {
                 // `final_messages`. If cleanup or `groups.json` persistence fails, abort `Event::Removed` WITHOUT
                 // delivering any final message, logging `"removed"`, or ACKing `event_id` so neither
                 // `retry_pending_forgets()` nor a stale `groups.json` on restart can prune delivered final chat!
-                if has_final_chat && !self.node.groups().contains(&group) {
-                    if self.groups.contains(&group) || self.groups_dirty {
+                if has_final_chat && !self.node.groups().contains(group) {
+                    if self.groups.contains(group) || self.groups_dirty {
                         self.publish_strict()?;
                     }
                     ensure!(
-                        !self.groups.contains(&group),
+                        !self.groups.contains(group),
                         "departed group cleanup must be recorded before delivering final messages"
                     );
                     let has_pending_forget = self
@@ -928,7 +978,7 @@ impl Session {
                         self.out.retain(|(item, _, _)| {
                             item["group"] != group_json || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
                         });
-                        self.complete_forget(&group)?;
+                        self.complete_forget(group)?;
                     }
                     ensure!(
                         !self.groups_dirty,
@@ -946,7 +996,7 @@ impl Session {
                 };
                 let reply_to_me_ids: HashSet<&[u8]> = final_reply_to_me.iter().map(|id| id.0.as_slice()).collect();
                 let mut ack_allowed = true;
-                for message in &final_messages {
+                for message in final_messages {
                     if message.payload["type"] != "message" || message.sender.key == me {
                         continue;
                     }
@@ -967,7 +1017,7 @@ impl Session {
                     if !already_delivered {
                         let out_before = self.out.len();
                         self.received_with_reply_to_me(message, reply_is_mine)?;
-                        if let Some(parent) = &parent
+                        if let Some(parent) = parent
                             && let Some((pushed, _, _)) = self.out.get_mut(out_before)
                             && pushed.get("via_group").is_none()
                         {
@@ -980,7 +1030,7 @@ impl Session {
                             .get("attachment")
                             .and_then(|a| serde_json::from_value(a.clone()).ok());
                         let mut msg_item = self.message_item(message, attachment.as_ref().map(|a| a.name.as_str()));
-                        if let Some(parent) = &parent
+                        if let Some(parent) = parent
                             && msg_item.get("via_group").is_none()
                         {
                             msg_item["via_group"] = json!(b64(&parent.0));
@@ -993,7 +1043,7 @@ impl Session {
                 // Astra R4-7: successful signed-Leave persistence is a precondition of ACKing `node/notify/*` so an
                 // unwritable `<home>/leaves` directory never deletes the only durable copy of the signature.
                 if let Some(leave) = leave
-                    && let Err(error) = crate::keep_leave(&self.leaves, &leave)
+                    && let Err(error) = crate::keep_leave(&self.leaves, leave)
                 {
                     ack_allowed = false;
                     self.warn(format!("keeping this session's leave: {error:#}"));
@@ -1002,7 +1052,7 @@ impl Session {
                     durable_event_id = Some((event_id, ack_allowed));
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
-                let mut item = json!({ "type": "removed", "group": group, "by": by.map(|by| describe(&me, &by)), "not_kept": not_kept });
+                let mut item = json!({ "type": "removed", "group": group, "by": by.as_ref().map(|by| describe(&me, by)), "not_kept": not_kept });
                 if let Some(parent) = parent {
                     item["via_group"] = json!(b64(&parent.0));
                 }
@@ -1010,7 +1060,7 @@ impl Session {
             }
             Event::Message(message) if message.payload["type"] == "message" => {
                 if !self.taken(&message.id.0)? {
-                    self.received(&message)?;
+                    self.received(message)?;
                 }
                 return Ok(());
             }
@@ -1032,6 +1082,7 @@ impl Session {
                 }
             }
             Event::SendFailed { event_id, group, id, reason } => {
+                let event_id = *event_id;
                 if event_id > 0 && self.acked_event_ids.contains(&event_id) {
                     if let Err(error) = self.node.ack_notification(event_id) {
                         self.warn(format!("acknowledging notification: {error:#}"));
@@ -1779,7 +1830,9 @@ pub async fn run(
                     break;
                 }
             }
-            let due = session.forget_at;
+            let due = session
+                .removed_retry_at
+                .map_or(session.forget_at, |retry_at| session.forget_at.min(retry_at));
             tokio::select! {
                 Some(item) = inbound.recv() => session.handle(item),
                 Some(done) = session.running.join_next() => {
@@ -1798,7 +1851,15 @@ pub async fn run(
                     }
                 }
                 Some(event) = events.recv() => session.event(event),
-                _ = tokio::time::sleep_until(due) => session.tick(),
+                _ = tokio::time::sleep_until(due) => {
+                    let now = Instant::now();
+                    if now >= session.forget_at {
+                        session.tick();
+                    }
+                    if session.removed_retry_at.is_some_and(|at| now >= at) {
+                        session.retry_pending_removed();
+                    }
+                }
                 _ = &mut shutdown => break,
             }
         }

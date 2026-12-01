@@ -5150,3 +5150,164 @@ fn r9_astra_m6_forget_old_does_not_follow_attachment_symlinks() {
     });
 }
 
+/// Round 10 Neon M2 / Astra M3: When `Session::on(Event::Removed)` fails transiently (final attachment write error
+/// or `groups.json` write error), the running session MUST retain the failed `Event::Removed` and retry it
+/// automatically in-process (both in `Session::run()`'s select loop and on `tick()`) WITHOUT restarting, delivering
+/// final messages + `"removed"` in exact order and ACKing `event_id` once storage recovers!
+#[test]
+fn r10_m2_m3_transient_removed_failure_retries_in_process_without_restart() {
+    local(async {
+        // Part A: Live running `Session::run()` loop retries after transient final-attachment write failure WITHOUT restart!
+        {
+            let world = world("r10-m2-m3-attach").await;
+            let (alice, mut bob, group) = pair(&world).await;
+            bob.stop().await;
+
+            let attach_file = bob.home.join("final-r10.txt");
+            std::fs::write(&attach_file, b"r10-in-process-retry-attachment").unwrap();
+            alice
+                .cmd(&["send", "--group", &group, "--urgent", "--attach", attach_file.to_str().unwrap(), "r10-msg1-attach"])
+                .await
+                .unwrap();
+            alice.cmd(&["send", "--group", &group, "--urgent", "r10-msg2-plain"]).await.unwrap();
+            alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+            // Let Bob's node commit forget() and persist `node/notify/*` without consuming it in `Session`,
+            // completing pre-removal `groups.json` / `pending_forget` cleanup first so the fault hits
+            // `received_with_reply_to_me()` (final attachment write) directly.
+            let (mut raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+            let removed_gid = loop {
+                if let lmk_node::Event::Removed { group: g, .. } =
+                    tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+                {
+                    break g;
+                }
+            };
+            drop(raw_events);
+            raw_session.publish();
+            raw_session.shutdown().await;
+            drop(raw_session);
+
+            let bob_dir = session_dir(&bob.home, "bob").unwrap();
+            let db_path = bob_dir.join("session.db");
+            let attach_root = bob_dir.join("attachments");
+            std::fs::create_dir_all(&attach_root).unwrap();
+            let gid_attach_blocker = attach_root.join(hex::encode(&removed_gid.0));
+            // Block creating `attachments/<gid_hex>/` by placing a regular file there.
+            std::fs::write(&gid_attach_blocker, b"blocker").unwrap();
+
+            // Launch a live running detached session: initial `Event::Removed` fails on attachment write and logs a warning.
+            let bob_running = world.launch(Config { detached: true, ..world.config("bob", "bob") }, usize::MAX).await;
+            let saw_warn = until(
+                || async { json!(bob_running.log().iter().any(|l| l.contains("\"type\":\"warning\""))) },
+                |v| v.as_bool() == Some(true),
+            )
+            .await;
+            assert_eq!(saw_warn, json!(true), "initial Event::Removed failure must log a warning");
+            {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                assert!(
+                    lmk_node::has_pending_notifications(&prov).unwrap(),
+                    "failed Event::Removed must remain un-acked before recovery"
+                );
+            }
+            assert!(
+                !bob_running.log().iter().any(|l| l.contains("r10-msg2-plain") || l.contains("\"type\":\"removed\"")),
+                "msg #2 and removed must not log before msg #1 succeeds"
+            );
+
+            // Restore writability WITHOUT restarting `bob_running`!
+            std::fs::remove_file(&gid_attach_blocker).unwrap();
+            let acked = until(
+                || async {
+                    let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                    json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+                },
+                |empty| empty.as_bool() == Some(true),
+            )
+            .await;
+            assert_eq!(acked, json!(true), "in-process retry must ACK Event::Removed without restarting");
+
+            let log_entries: Vec<Value> = bob_running
+                .log()
+                .into_iter()
+                .filter_map(|l| serde_json::from_str(&l).ok())
+                .collect();
+            let i1 = log_entries
+                .iter()
+                .position(|v| v["type"] == "message" && v["content"] == "r10-msg1-attach")
+                .unwrap_or_else(|| panic!("msg #1 must be delivered in-process: {log_entries:?}"));
+            let i2 = log_entries
+                .iter()
+                .position(|v| v["type"] == "message" && v["content"] == "r10-msg2-plain")
+                .unwrap_or_else(|| panic!("msg #2 must be delivered in-process: {log_entries:?}"));
+            let ir = log_entries
+                .iter()
+                .position(|v| v["type"] == "removed" && v["group"] == group)
+                .unwrap_or_else(|| panic!("removed must be delivered in-process: {log_entries:?}"));
+            assert!(i1 < i2 && i2 < ir, "in-process retry must preserve exact [msg1, msg2, removed] order");
+            drop(bob_running);
+        }
+
+        // Part B: Failed `write_groups()` (`groups.json`) recovers in-process via `tick()` WITHOUT restart!
+        {
+            let world = world("r10-m2-m3-groups").await;
+            let (alice, mut bob, group) = pair(&world).await;
+            bob.stop().await;
+
+            let final_text = "r10-final-after-write-groups-retry";
+            alice.cmd(&["send", "--group", &group, "--urgent", final_text]).await.unwrap();
+            alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+            let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+            loop {
+                if matches!(
+                    tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap(),
+                    lmk_node::Event::Removed { .. }
+                ) {
+                    break;
+                }
+            }
+            drop(raw_events);
+            raw_session.shutdown().await;
+            drop(raw_session);
+
+            let bob_dir = session_dir(&bob.home, "bob").unwrap();
+            let db_path = bob_dir.join("session.db");
+            let groups_json = bob_dir.join("groups.json");
+
+            let (mut s, mut evs) = world.open_session(Config { detached: true, ..world.config("bob", "bob") }).await;
+            std::fs::remove_file(&groups_json).unwrap();
+            std::fs::create_dir(&groups_json).unwrap();
+            s.publish();
+            let ev = loop {
+                let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
+                if matches!(e, lmk_node::Event::Removed { .. }) {
+                    break e;
+                }
+            };
+            s.event(ev);
+            assert!(s.emit(&mut |_| Ok(())).unwrap());
+            {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                assert!(lmk_node::has_pending_notifications(&prov).unwrap());
+            }
+
+            // Restore `groups.json` writability WITHOUT restarting `s`, then invoke `s.tick()` + `s.emit()`!
+            std::fs::remove_dir(&groups_json).unwrap();
+            s.tick();
+            assert!(s.emit(&mut |_| Ok(())).unwrap());
+            s.shutdown().await;
+
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                prov.list_prefix(b"node/notify/").unwrap().is_empty(),
+                "tick() in-process retry must deliver and ACK Event::Removed once groups.json is writable"
+            );
+            let log_text = std::fs::read_to_string(bob_dir.join("log.jsonl")).unwrap();
+            assert!(log_text.contains(final_text), "final chat must be logged after tick() retry");
+            assert!(log_text.contains("\"type\":\"removed\""), "removed must be logged after tick() retry");
+        }
+    });
+}
+
