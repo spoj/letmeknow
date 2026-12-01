@@ -180,6 +180,7 @@ impl State {
             pending_joins: BTreeMap::new(),
             admitting_retry: HashMap::new(),
             joining_retry: HashMap::new(),
+            pending_welcomes: HashMap::new(),
             startup_outbox_workers: Vec::new(),
             pre_startup_outbox: HashSet::new(),
             has_startup_terminal_outbox: false,

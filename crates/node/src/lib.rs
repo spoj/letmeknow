@@ -496,6 +496,9 @@ pub(crate) struct State {
     pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxLane>,
     /// In-process retry tracking for unexpired `node/joining/<secret_hash>` requests.
     pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxLane>,
+    /// Received `Admitted` Welcome responses whose local `welcomed()` hit a storage fault, retained in memory for
+    /// continued capped-backoff local retry until `welcomed()` succeeds or `PendingJoin` expires/cancels (Astra M1).
+    pub(crate) pending_welcomes: HashMap<[u8; 32], admission::PendingWelcome>,
     /// `(gid, carrier_url)` pairs with persisted outbox rows discovered synchronously in `State::open()`.
     pub(crate) startup_outbox_workers: Vec<(Vec<u8>, String)>,
     /// Pre-startup `(gid, epoch, seq)` outbox rows discovered in `State::open()` (held until `initial_head_checked`).

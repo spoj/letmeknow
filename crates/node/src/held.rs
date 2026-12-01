@@ -41,9 +41,9 @@ pub(crate) const CONTROL_EPOCH_HEADROOM_SEQS: u32 = 32;
 pub(crate) const CONTROL_EPOCH_HEADROOM_BYTES: usize = 256 << 10;
 /// Maximum own-message ID lookups performed across an entire incoming `Control::Lost` message.
 const MAX_LOST_ID_LOOKUPS: usize = 2_000;
-/// Maximum entries / ranges accepted in an incoming `Control::Lost` payload.
-const MAX_CONTROL_LOST_AUTHORS: usize = 256;
-const MAX_CONTROL_LOST_RANGES: usize = 512;
+/// Maximum entries / ranges accepted in an incoming `Control::Lost` payload (shared with outgoing chunker in `duties`).
+pub(crate) const MAX_CONTROL_LOST_AUTHORS: usize = 256;
+pub(crate) const MAX_CONTROL_LOST_RANGES: usize = 512;
 /// How many hashes of ciphertexts taken are remembered.
 const SEEN: usize = 8192;
 /// Minimum wait after a message opened before giving up on unheld requirements after a per-epoch pull sweep.
@@ -680,6 +680,82 @@ impl From<anyhow::Error> for OpenFailure {
     fn from(err: anyhow::Error) -> Self {
         OpenFailure::Storage(err)
     }
+}
+
+impl State {
+    /// Purges any already-opened UNDELIVERED held records (and buffered `SavedUnopened` rows) whose sequence exceeds
+    /// the installed removal `bounds` (`author_key -> max_seq`), preventing a message opened ahead of a gap from
+    /// ever becoming visible after a winning removal excludes its sequence (Astra H2).
+    pub(crate) fn purge_held_above_final_seqs(&mut self, gid: &[u8], bounds: &[(Bytes, u64)]) -> Result<bool> {
+        if bounds.is_empty() {
+            return Ok(false);
+        }
+        let changed = {
+            let State { provider, groups, .. } = self;
+            let g = groups.get_mut(gid).context("this session is not in that group")?;
+            purge_held_above_final_seqs_in(provider, g, gid, bounds)?
+        };
+        if changed {
+            self.save(gid)?;
+        }
+        Ok(changed)
+    }
+}
+
+/// Disjoint-borrow implementation of [`State::purge_held_above_final_seqs`] usable inside `apply()`'s savepoint.
+pub(crate) fn purge_held_above_final_seqs_in(
+    provider: &SqliteProvider,
+    g: &mut G,
+    gid: &[u8],
+    bounds: &[(Bytes, u64)],
+) -> Result<bool> {
+    if bounds.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for (author_key, max_seq) in bounds {
+        let max_seq = *max_seq;
+        // Purge buffered unopened rows above `max_seq` for active incarnations of `author_key`.
+        let excess_unopened: Vec<(Bytes, u64, u64)> = g
+            .unopened_meta
+            .keys()
+            .filter(|(k, j, seq)| {
+                *k == *author_key
+                    && *seq > max_seq
+                    && g.author(&k.0, *j).is_some_and(|a| !a.ended)
+            })
+            .cloned()
+            .collect();
+        for claim in excess_unopened {
+            provider.delete(&unopened_key(gid, &claim.0.0, claim.1, claim.2))?;
+            g.unopened_meta.remove(&claim);
+            changed = true;
+        }
+        // Purge already-opened UNDELIVERED held records above `max_seq` so they can never release on gap fill or
+        // after `apply()` clears `evict.active_final_seqs`.
+        let above = Ranges::range(max_seq.saturating_add(1), u64::MAX);
+        for author in g.rec.authors.iter_mut().filter(|a| !a.ended && a.key == *author_key) {
+            let undelivered_excess = author.held.difference(&author.delivered).intersection(&above);
+            if undelivered_excess.is_empty() {
+                continue;
+            }
+            let joined = author.joined;
+            for &(lo, hi) in undelivered_excess.ranges() {
+                for seq in lo..=hi {
+                    let sk = seq_key(gid, &author_key.0, joined, seq);
+                    if let Some(raw) = provider.get(&sk)? {
+                        if let Ok(entry) = decode_seq_entry(&raw) {
+                            provider.delete(&record_key(gid, &entry.id.0))?;
+                        }
+                        provider.delete(&sk)?;
+                    }
+                }
+            }
+            author.held = author.held.difference(&undelivered_excess);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 impl Inner {
@@ -1483,6 +1559,9 @@ impl Inner {
             let mut ready = None;
             for author in &g.rec.authors {
                 let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
+                if g.evict.exceeds_final_seq(&author.key.0, seq) {
+                    continue;
+                }
                 if !author.through(seq - 1, own) {
                     continue;
                 }

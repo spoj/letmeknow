@@ -179,6 +179,18 @@ pub(crate) fn parse_admitting_key(key: &[u8]) -> Option<(Vec<u8>, u64)> {
     Some((gid, epoch))
 }
 
+/// Capped backoff ladder for retrying a retained `Admitted` Welcome payload after local SQLite storage faults
+/// (`500 ms -> 1 s -> 2 s -> 5 s -> 10 s -> 30 s`, capping at `30 s` until `PendingJoin` expires, Astra M1).
+const WELCOME_RETRY_BACKOFF_MS: [u64; 6] = [500, 1_000, 2_000, 5_000, 10_000, 30_000];
+
+/// In-memory retained `Admitted` Welcome response whose local `welcomed()` hit a storage fault, kept for capped
+/// local retry without re-uploading a carrier-deduped `SfJoinRequest` (Astra M1).
+#[derive(Clone)]
+pub(crate) struct PendingWelcome {
+    pub(crate) admitted: Admitted,
+    pub(crate) retry: crate::carrier::OutboxLane,
+}
+
 /// Joiner-side durable state persisted at `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PendingJoin {
@@ -406,6 +418,7 @@ impl State {
     pub(crate) fn cancel_pending_join(&mut self, secret_hash: &[u8; 32]) -> Result<()> {
         let Some(pending) = self.pending_joins.get(secret_hash).cloned() else {
             self.joining_retry.remove(secret_hash);
+            self.pending_welcomes.remove(secret_hash);
             return Ok(());
         };
         let sp = self.provider.begin_savepoint()?;
@@ -417,6 +430,7 @@ impl State {
         resolve_savepoint(sp, "cancelling a pending join", body_res)?;
         self.pending_joins.remove(secret_hash);
         self.joining_retry.remove(secret_hash);
+        self.pending_welcomes.remove(secret_hash);
         self.scrub = true;
         self.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok(())
@@ -716,7 +730,7 @@ impl State {
         let due_joins: Vec<[u8; 32]> = self
             .joining_retry
             .iter()
-            .filter(|(_, r)| r.is_due(now_ms))
+            .filter(|(h, r)| r.is_due(now_ms) && !self.pending_welcomes.contains_key(*h))
             .map(|(h, _)| *h)
             .collect();
         for secret_hash in due_joins {
@@ -734,6 +748,19 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Marks every due retained `PendingWelcome` in flight and returns its `secret_hash` for async retry in `polling()`.
+    pub(crate) fn take_due_pending_welcomes(&mut self, now_ms: u64) -> Vec<[u8; 32]> {
+        let mut due = Vec::new();
+        for (&secret_hash, pw) in &mut self.pending_welcomes {
+            if self.pending_joins.contains_key(&secret_hash) && pw.retry.is_due(now_ms) {
+                pw.retry.begin();
+                due.push(secret_hash);
+            }
+        }
+        self.pending_welcomes.retain(|h, _| self.pending_joins.contains_key(h));
+        due
     }
 
     /// Immediately re-enqueues any committed `node/admitting/*` and unexpired `pending_joins` targeting `url`
@@ -936,42 +963,33 @@ impl Inner {
         };
         match resp {
             Answer::Ok(admitted) => {
-                const WELCOME_STORAGE_RETRY_MS: [u64; 5] = [500, 1_000, 2_000, 5_000, 10_000];
-                let mut attempt = 0usize;
-                loop {
-                    let Some(cur_pending) = self.read_state().pending_joins.get(&secret_hash).cloned() else {
-                        return;
-                    };
-                    match self.welcomed(admitted.clone(), &cur_pending, secret_hash).await {
-                        Ok(_) => {
-                            self.join_notify.notify_waiters();
-                            return;
+                // If this Welcome is already retained and being retried locally, avoid racing a duplicate task.
+                if self.read_state().pending_welcomes.contains_key(&secret_hash) {
+                    return;
+                }
+                match self.welcomed(admitted.clone(), &pending, secret_hash).await {
+                    Ok(_) => {
+                        self.join_notify.notify_waiters();
+                    }
+                    Err(error) if is_storage_error(&error) => {
+                        tracing::warn!(
+                            "local storage error joining group from Welcome (retaining Admitted for local retry, KeyPackage preserved): {error:#}"
+                        );
+                        // Retain the valid `Admitted` payload in `pending_welcomes` for continued capped-backoff local
+                        // retry instead of dropping it and re-uploading a carrier-deduped `SfJoinRequest` (Astra M1).
+                        let mut st = self.lock();
+                        let now_ms = st.tick();
+                        if st.pending_joins.contains_key(&secret_hash) {
+                            st.joining_retry.remove(&secret_hash);
+                            let entry = st.pending_welcomes.entry(secret_hash).or_insert_with(|| PendingWelcome {
+                                admitted,
+                                retry: crate::carrier::OutboxLane::default(),
+                            });
+                            entry.retry.finish(false, now_ms, &WELCOME_RETRY_BACKOFF_MS);
                         }
-                        Err(error) if is_storage_error(&error) => {
-                            tracing::warn!(
-                                "local storage error joining group from Welcome (will retry, KeyPackage preserved): {error:#}"
-                            );
-                            if attempt < WELCOME_STORAGE_RETRY_MS.len() && !self.carrier.is_shutdown() {
-                                let delay = WELCOME_STORAGE_RETRY_MS[attempt];
-                                attempt += 1;
-                                tokio::time::sleep(Duration::from_millis(delay)).await;
-                                continue;
-                            }
-                            // Exhausted immediate retries: keep PendingJoin intact and re-arm periodic join retry.
-                            let mut st = self.lock();
-                            let now_ms = st.tick();
-                            if st.pending_joins.contains_key(&secret_hash) {
-                                st.joining_retry
-                                    .entry(secret_hash)
-                                    .or_default()
-                                    .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
-                            }
-                            return;
-                        }
-                        Err(error) => {
-                            tracing::debug!("ignoring invalid SfJoinResponse::Admitted: {error:#}");
-                            return;
-                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!("ignoring invalid SfJoinResponse::Admitted: {error:#}");
                     }
                 }
             }
@@ -993,10 +1011,53 @@ impl Inner {
         }
     }
 
+    /// Retries a retained `PendingWelcome` after a local SQLite storage fault (Astra M1), keeping the `Admitted`
+    /// payload across arbitrarily long storage outages with capped `WELCOME_RETRY_BACKOFF_MS` backoff until
+    /// `welcomed()` succeeds or `PendingJoin` expires/cancels.
+    pub(crate) async fn retry_pending_welcome(self: &Arc<Self>, secret_hash: [u8; 32]) {
+        if self.carrier.is_shutdown() {
+            return;
+        }
+        let target = {
+            let st = self.read_state();
+            match (st.pending_joins.get(&secret_hash), st.pending_welcomes.get(&secret_hash)) {
+                (Some(pending), Some(pw)) => Some((pw.admitted.clone(), pending.clone())),
+                _ => None,
+            }
+        };
+        let Some((admitted, pending)) = target else {
+            let mut st = self.lock();
+            st.pending_welcomes.remove(&secret_hash);
+            st.quiet = true;
+            return;
+        };
+        match self.welcomed(admitted, &pending, secret_hash).await {
+            Ok(_) => {
+                self.join_notify.notify_waiters();
+            }
+            Err(error) if is_storage_error(&error) => {
+                tracing::warn!(
+                    "retried local Welcome join hit storage error (keeping Admitted for next backoff): {error:#}"
+                );
+                let mut st = self.lock();
+                let now_ms = st.tick();
+                if let Some(pw) = st.pending_welcomes.get_mut(&secret_hash) {
+                    pw.retry.finish(false, now_ms, &WELCOME_RETRY_BACKOFF_MS);
+                }
+            }
+            Err(error) => {
+                tracing::debug!("dropping invalid retained PendingWelcome: {error:#}");
+                let mut st = self.lock();
+                st.pending_welcomes.remove(&secret_hash);
+                st.quiet = true;
+            }
+        }
+    }
+
     /// Joins the group a `PendingJoin` names from an `Admitted` response inside ONE outer SQLite savepoint
     /// (enclosing `Group::join()` KeyPackage consumption, epoch keys, first log, `node/groups`, and `node/joining/`
     /// deletion so any storage failure rolls back the consumed KeyPackage and preserves `PendingJoin`), reads the
-    /// group's log, and commits `merge()`.
+    /// group's log to verify head BEFORE marking `initial_head_checked` / subscribing (Astra H2), and commits `merge()`.
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
         let (gid, uses_directory) = {
             let mut st = self.lock();
@@ -1004,6 +1065,7 @@ impl Inner {
                 st.provider.delete(&joining_key(&secret_hash))?;
                 st.pending_joins.remove(&secret_hash);
                 st.joining_retry.remove(&secret_hash);
+                st.pending_welcomes.remove(&secret_hash);
                 st.scrub = true;
                 return Ok(Bytes(pending.group.to_vec()));
             }
@@ -1048,8 +1110,9 @@ impl Inner {
                         .iter()
                         .map(|m| crate::held::Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
                         .collect();
-                    let mut g = G::new(mls, rec);
-                    g.initial_head_checked = true;
+                    // Astra H2: Start newly welcomed groups with `initial_head_checked = false` so delayed Welcomes
+                    // MUST verify the current log head via `read_group()` before subscribing or delivering peer messages!
+                    let g = G::new(mls, rec);
                     groups.insert(gid.clone(), g);
                     inserted_gid = Some(gid.clone());
                     let _ = crate::carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
@@ -1089,10 +1152,13 @@ impl Inner {
             let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
             st.pending_joins.remove(&secret_hash);
             st.joining_retry.remove(&secret_hash);
+            st.pending_welcomes.remove(&secret_hash);
             st.scrub = true;
             if let Err(err) = st.present(&gid) {
                 tracing::warn!("queuing initial intro after join failed: {err:#}");
             }
+            // Drops the retired `join_resp_tag` subscription; does NOT subscribe to the group tag until
+            // `read_group(&gid)` below verifies the current log head and marks `initial_head_checked = true`.
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
             (gid, uses_directory)
         };
@@ -1709,6 +1775,263 @@ mod tests {
             assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
         }
 
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 3 Astra H2 (Path 3): A delayed Welcome MUST start with `initial_head_checked = false` so the joiner
+    /// verifies the current log head via `read_group()` BEFORE subscribing to the carrier tag or delivering peer
+    /// messages above a winning removal's `final_seq`!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_astra_h2_delayed_welcome_gated_on_initial_head_check() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use lmk_core::provider::SqliteProvider;
+        use crate::test_support::TestNet;
+
+        let net = TestNet::new();
+        let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+
+        // Bob's Plane 1 `post` is controllable so we prevent Bob from seeing his removal while keeping his outbox alive.
+        let block_bob_p1 = Arc::new(AtomicBool::new(false));
+        let mut bob_cfg = net.config(2);
+        {
+            let base_post = net.post();
+            let block_cl = block_bob_p1.clone();
+            bob_cfg.post = Arc::new(move |domain, route, body| {
+                let base = base_post.clone();
+                let blocked = block_cl.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if blocked {
+                        anyhow::bail!("simulated Plane 1 block for Bob");
+                    }
+                    base(domain, route, body).await
+                })
+            });
+        }
+        let (bob, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap();
+
+        // Carol's Plane 1 `post` is controllable so we simulate a delayed Welcome arriving before Carol can read
+        // the current log head!
+        let block_carol_p1 = Arc::new(AtomicBool::new(true));
+        let base_post = net.post();
+        let block_cl = block_carol_p1.clone();
+        let mut carol_cfg = net.config(3);
+        carol_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 delay for Carol");
+                }
+                base(domain, route, body).await
+            })
+        });
+        let (carol, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
+
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Carol joins while Plane 1 is blocked for Carol -> Alice admits Carol, Bob sends seq 1, Alice removes Bob
+        // (`final_seq = 1`), and Bob (paused before learning removal) sends excluded seq 2!
+        let invite_carol = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        let carol_join = {
+            let c = carol.clone();
+            let inv = invite_carol.clone();
+            tokio::spawn(async move { c.join(&inv, None).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !carol.groups().contains(&gid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Carol must receive Welcome and register group");
+        let _ = carol_join.await.unwrap().unwrap();
+
+        // Immediately after delayed Welcome while Plane 1 is still unreachable: `initial_head_checked` MUST be `false`!
+        assert!(
+            !carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked,
+            "Astra H2: newly welcomed group MUST stay initial_head_checked = false until read_group verifies log head"
+        );
+
+        // Bob sends seq 1, Alice delivers seq 1 and removes Bob (`final_seq = 1`), then Bob sends excluded seq 2!
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+        let bob_key = bob.key();
+        let id1 = bob
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-1-allowed" }), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Alice must receive Bob seq 1");
+        block_bob_p1.store(true, Ordering::SeqCst);
+        assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+        let id2 = bob
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-2-excluded" }), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bob.only_here(&gid.0).unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // While Carol's Plane 1 is blocked, Carol MUST NOT subscribe to the tag or deliver Bob's seq 2!
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id2),
+            "Astra H2: delayed Welcome must NOT pull/deliver messages before verifying current log head"
+        );
+
+        // Unblock Carol's Plane 1 and catch up -> Carol applies the removal (`final_seq = 1`), sets
+        // `initial_head_checked = true`, and NEVER delivers Bob's excluded seq 2!
+        block_carol_p1.store(false, Ordering::SeqCst);
+        carol.caught_up(&gid.0).await.unwrap();
+        assert!(carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+        assert!(
+            !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id2),
+            "Astra H2: delayed Welcome must NEVER deliver Bob's excluded seq 2 (> final_seq = 1)"
+        );
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+        carol.shutdown().await.unwrap();
+    }
+
+    /// Round 3 Astra M1: When `welcomed()` hits a local SQLite storage fault lasting BEYOND the initial retry
+    /// window, `handle_join_response` MUST retain the received `Admitted` payload in `pending_welcomes` for
+    /// continued local retry without dropping it or re-uploading a carrier-deduped `SfJoinRequest`, and completing
+    /// once the storage fault clears!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_astra_m1_welcome_retained_across_long_storage_fault_without_reupload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, WatchResult};
+        use lmk_core::provider::SqliteProvider;
+        use crate::test_support::TestNet;
+
+        #[derive(Clone)]
+        struct CountingCarrier {
+            inner: lmk_carrier::MemoryCarrier,
+            puts: Arc<AtomicUsize>,
+        }
+        impl EnvelopeCarrier for CountingCarrier {
+            fn put_signed<'a>(
+                &'a self,
+                tag: &'a [u8; 32],
+                write_pk: &'a [u8; 32],
+                put_sig: &'a [u8; 64],
+                wire: Vec<u8>,
+            ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.put_signed(tag, write_pk, put_sig, wire)
+            }
+            fn pull<'a>(
+                &'a self,
+                tag: &'a [u8; 32],
+                cursor: &'a Cursor,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+                self.inner.pull(tag, cursor, limit)
+            }
+            fn watch<'a>(
+                &'a self,
+                tags: &'a [([u8; 32], Cursor)],
+                timeout: Duration,
+            ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+                self.inner.watch(tags, timeout)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob-m1.db");
+        let net = TestNet::new();
+        let bob_puts = Arc::new(AtomicUsize::new(0));
+        let counting = CountingCarrier { inner: net.carrier.clone(), puts: bob_puts.clone() };
+        let mut bob_cfg = net.config(2);
+        let c_cl = counting.clone();
+        bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(c_cl.clone())));
+
+        let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), bob_cfg).await.unwrap();
+
+        let gid = alice.create(net.settings()).unwrap();
+        let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+
+        let trigger_conn = rusqlite::Connection::open(&bob_db).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_bob_m1_groups
+                 BEFORE INSERT ON lmk
+                 WHEN NEW.key = X'6e6f64652f67726f757073'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected persistent storage fault');
+                 END;",
+            )
+            .unwrap();
+
+        let bob_join = {
+            let b = bob.clone();
+            let inv = invite.clone();
+            tokio::spawn(async move { b.join(&inv, None).await })
+        };
+
+        // Wait until Bob receives `Admitted`, hits the storage fault, and retains it in `pending_welcomes`!
+        let secret_hash = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(&h) = bob.inner.read_state().pending_welcomes.keys().next() {
+                    return h;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Astra M1: Bob must retain Admitted in pending_welcomes on storage fault");
+
+        // Record Bob's PUT count now and verify `joining_retry` was disarmed (no re-uploading deduped JoinRequest!).
+        assert!(
+            !bob.inner.read_state().joining_retry.contains_key(&secret_hash),
+            "Astra M1: joining_retry must stop re-uploading deduped SfJoinRequest once Admitted is retained"
+        );
+        let puts_after_admit = bob_puts.load(Ordering::SeqCst);
+
+        // Drive 7 consecutive failed local retries (exceeding the old 5-step / 18.5s retry window!) while fault persists!
+        for _ in 0..7 {
+            bob.inner.retry_pending_welcome(secret_hash).await;
+        }
+        assert!(
+            bob.inner.read_state().pending_welcomes.contains_key(&secret_hash),
+            "Astra M1: retained Admitted MUST survive past the initial 5-step window while PendingJoin is live"
+        );
+        assert_eq!(
+            bob_puts.load(Ordering::SeqCst),
+            puts_after_admit,
+            "Astra M1: local Welcome retries must perform ZERO redundant SfJoinRequest PUTs"
+        );
+
+        // Now clear the long-lived storage fault and drive one local retry -> MUST succeed cleanly!
+        trigger_conn.execute_batch("DROP TRIGGER fail_bob_m1_groups;").unwrap();
+        drop(trigger_conn);
+        bob.inner.retry_pending_welcome(secret_hash).await;
+
+        let joined_gid = tokio::time::timeout(Duration::from_secs(10), bob_join)
+            .await
+            .expect("Astra M1: bob.join must complete cleanly once storage fault clears")
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined_gid, gid);
+        assert!(bob.groups().contains(&gid));
+        assert!(bob.inner.read_state().pending_welcomes.is_empty());
+        assert!(bob.inner.read_state().pending_joins.is_empty());
+
+        alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
     }
 }

@@ -1385,3 +1385,372 @@ fn r2_astra_m2_opus_ln1_neon_h2_evict_strict_position_catchup_and_no_overflow_sp
     evict.clear_overflow_pulled(1);
     assert!(evict.needs_overflow_pull(2, 1, 40), "clearing after window advance re-enables overflow pull");
 }
+
+/// Round 3 Astra H2 (Paths 1 & 2):
+/// - Path 1: A receiver holding an already-opened seq 12 behind missing seq 11 MUST NEVER deliver seq 12 when an
+///   admin removes the author with `final_seq = 11` (neither during `cleared()`/`deliver_ready()` when seq 11
+///   arrives NOR after `apply()` finishes and clears `evict`!).
+/// - Path 2: Startup `polling()` (`poll_group`) MUST NOT open or deliver buffered `SavedUnopened` ciphertext while
+///   `!g.initial_head_checked`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_astra_h2_final_seq_purges_held_record_and_gates_startup_poll() {
+    use std::time::Duration;
+
+    use lmk_carrier::EnvelopeCarrier;
+    use lmk_proto::sf;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let block_bob_p1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut bob_cfg = net.config(2);
+    {
+        let base_post = net.post();
+        let block_cl = block_bob_p1.clone();
+        bob_cfg.post = std::sync::Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Bob");
+                }
+                base(domain, route, body).await
+            })
+        });
+    }
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+
+    // Stop Carol's background carrier/polling tasks so we inject exact held & unopened states cleanly.
+    carol.inner.carrier.shutdown();
+    let tasks: Vec<_> = carol.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    // Bob sends seq 1..=10, delivered on Alice and Carol.
+    let ep = bob.epoch(&gid.0).unwrap();
+    let ec = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let bob_key = bob.key();
+    for i in 1..=10u64 {
+        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m-{i}") }), None)
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(&gid.0).unwrap().len() < 10 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must receive seq 1..=10");
+
+    // Pull seq 1..=10 into Carol so Carol delivers 1..=10.
+    let page1 = net.carrier.pull(&ec.keys.tag, &lmk_carrier::Cursor::from_u64(0), 256).await.unwrap();
+    {
+        let mut st = carol.inner.lock();
+        for item in &page1.items {
+            if let Ok((kind, inner)) = sf::open_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &item.wire)
+                && kind == sf::SF_KIND_HELD_INLINE
+            {
+                let _ = carol.inner.take(&mut st, &gid.0, vec![inner]);
+            }
+        }
+        carol.inner.deliver_ready(&mut st, &gid.0).unwrap();
+    }
+    assert_eq!(carol.messages(&gid.0).unwrap().len(), 10);
+
+    // Bob sends seq 11 and seq 12. Alice sees seq 11 (capture raw ciphertexts so we feed seq 12 before seq 11).
+    let cursor_after_10 = page1.next_cursor;
+    let id11 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "m-11" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let page11 = net.carrier.pull(&ec.keys.tag, &cursor_after_10, 64).await.unwrap();
+    let ct11 = page11
+        .items
+        .iter()
+        .find_map(|it| {
+            sf::open_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &it.wire)
+                .ok()
+                .filter(|(k, _)| *k == sf::SF_KIND_HELD_INLINE)
+                .map(|(_, inner)| inner)
+        })
+        .expect("seq 11 wire on carrier");
+
+    // Wait for Alice to receive seq 11, stop Bob's background tasks so Bob does not learn of his removal yet,
+    // have Alice remove Bob (`final_seq = 11`), and then have Bob send seq 12 in the old epoch!
+    timeout(Duration::from_secs(5), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must receive seq 11");
+    block_bob_p1.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+
+    let cursor_after_11 = page11.next_cursor;
+    let id12 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "m-12-excluded" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let page12 = net.carrier.pull(&ec.keys.tag, &cursor_after_11, 64).await.unwrap();
+    let ct12 = page12
+        .items
+        .iter()
+        .find_map(|it| {
+            sf::open_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &it.wire)
+                .ok()
+                .filter(|(k, _)| *k == sf::SF_KIND_HELD_INLINE)
+                .map(|(_, inner)| inner)
+        })
+        .expect("seq 12 wire on carrier");
+
+    // 1. Carol opens seq 12 BEFORE learning of the removal commit (held behind missing seq 11!).
+    {
+        let mut st = carol.inner.lock();
+        carol.inner.take(&mut st, &gid.0, vec![ct12]).unwrap();
+        carol.inner.deliver_ready(&mut st, &gid.0).unwrap();
+        let bob_joined = st.group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+        let author = st.group(&gid.0).unwrap().author(&bob_key.0, bob_joined).unwrap();
+        assert!(author.held.contains(12), "seq 12 must be opened and held behind missing seq 11");
+        assert!(!author.delivered.contains(12), "seq 12 must NOT be delivered while seq 11 is missing");
+    }
+
+    // 2. Carol's `cleared()` installs `final_seq = 11` -> MUST purge already-opened seq 12 and refuse delivery!
+    //    Then seq 11 arrives during the final pull -> Carol delivers seq 11 and NEVER delivers seq 12!
+    let next_pos = carol.inner.read_state().group(&gid.0).unwrap().rec.position + 1;
+    {
+        let mut st = carol.inner.lock();
+        let _ = carol
+            .inner
+            .cleared(&mut st, &gid.0, next_pos, true, false, false, &[(bob_key.clone(), 11)])
+            .unwrap();
+        let bob_joined = st.group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+        assert!(
+            !st.group(&gid.0).unwrap().author(&bob_key.0, bob_joined).unwrap().held.contains(12),
+            "Astra H2: installing final_seq=11 must purge already-opened undelivered seq 12"
+        );
+        // Now seq 11 arrives and `deliver_ready` runs:
+        carol.inner.take(&mut st, &gid.0, vec![ct11]).unwrap();
+        carol.inner.deliver_ready(&mut st, &gid.0).unwrap();
+        st.save(&gid.0).unwrap();
+    }
+    let msgs_during = carol.messages(&gid.0).unwrap();
+    assert!(msgs_during.iter().any(|m| m.id == id11), "seq 11 (<= final_seq) must be delivered");
+    assert!(
+        !msgs_during.iter().any(|m| m.id == id12),
+        "Astra H2: excluded seq 12 (> final_seq) must NEVER be delivered when seq 11 arrives"
+    );
+
+    // 3. Restart Carol cleanly and let her apply the removal commit (`apply()` clears `evict`) -> seq 12 MUST STILL
+    //    NEVER deliver!
+    carol.shutdown().await.unwrap();
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+    carol.caught_up(&gid.0).await.unwrap();
+    assert!(
+        !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id12),
+        "Astra H2: excluded seq 12 must NEVER become visible after removal apply()"
+    );
+
+    // 4. Path 2 (`polling.rs:161`): Startup `poll_group` MUST NOT open or deliver buffered `SavedUnopened` ciphertext
+    //    while `!g.initial_head_checked`!
+    carol.inner.carrier.shutdown();
+    let tasks2: Vec<_> = carol.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks2 {
+        t.abort();
+    }
+    for t in tasks2 {
+        let _ = t.await;
+    }
+
+    let ep2 = alice.epoch(&gid.0).unwrap();
+    let ec2 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep2].clone();
+    let cursor_ep2_before =
+        net.carrier.pull(&ec2.keys.tag, &lmk_carrier::Cursor::from_u64(0), 64).await.unwrap().next_cursor;
+    let id_alice = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "buffered-before-head-check" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let page_ep2 = net.carrier.pull(&ec2.keys.tag, &cursor_ep2_before, 64).await.unwrap();
+    let ct_alice = page_ep2
+        .items
+        .iter()
+        .find_map(|it| {
+            sf::open_v1(&ec2.keys.tag, &ec2.keys.outer_aead_key, &it.wire)
+                .ok()
+                .filter(|(k, _)| *k == sf::SF_KIND_HELD_INLINE)
+                .map(|(_, inner)| inner)
+        })
+        .expect("Alice's ep2 ciphertext on carrier");
+    let claim = core::claim(&gid.0, &ct_alice).unwrap();
+    {
+        let mut st = carol.inner.lock();
+        st.group_mut(&gid.0).unwrap().initial_head_checked = false;
+        st.put_unopened(&gid.0, claim.key, claim.joined, claim.seq, claim.epoch, claim.epoch_seq, ct_alice).unwrap();
+        let now_ms = st.tick();
+        carol.inner.poll_group(&mut st, &gid.0, now_ms).unwrap();
+        assert!(
+            !st.group(&gid.0).unwrap().unopened_meta.is_empty(),
+            "Astra H2: poll_group must NOT open buffered SavedUnopened while !initial_head_checked"
+        );
+    }
+    assert!(
+        !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_alice),
+        "Astra H2: poll_group must NOT deliver buffered ciphertext before initial_head_checked"
+    );
+    // Once `initial_head_checked = true`, `poll_group` opens and delivers it immediately!
+    {
+        let mut st = carol.inner.lock();
+        st.group_mut(&gid.0).unwrap().initial_head_checked = true;
+        let now_ms = st.tick();
+        carol.inner.poll_group(&mut st, &gid.0, now_ms).unwrap();
+    }
+    assert!(
+        carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_alice),
+        "poll_group must open & deliver buffered ciphertext once initial_head_checked = true"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Round 3 Astra H3 + Opus L5: Reproduces a `> 32 MiB` out-of-window suffix (`5 x 7 MiB = 35 MiB`, exceeding
+/// `MAX_UNOPENED_PER_AUTHOR_BYTES = 32 MiB` while staying under `MAX_AUTHOR_EPOCH_BYTES = 64 MiB`) behind missing
+/// `epoch_seq = 1..=500` during epoch eviction, proving `run_evict_pull`'s bounded quiescence + re-pull loop frees
+/// the `32 MiB` buffer and recovers the entire overflow suffix!
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_astra_h3_opus_l5_evict_quiescence_recovers_over_32mib_overflow_suffix() {
+    use std::time::Duration;
+
+    use crate::held::Bucket;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Shut Bob down cleanly so Alice populates `ep_evict` with a missing gap + >32 MiB out-of-window suffix
+    // and advances 2 epochs while Bob is offline.
+    bob.shutdown().await.unwrap();
+
+    let ep_evict = alice.epoch(&gid.0).unwrap();
+    // 1. Alice sends `epoch_seq = 1..=500` in batches, waits for outbox upload, then WIPES the carrier so
+    //    `epoch_seq = 1..=500` are permanently absent on the carrier (`epoch_seq = 501..=505` are therefore ALL
+    //    out-of-window `>= 1 + WINDOW`, going straight into `SavedUnopened` on Bob!).
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("g-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.wipe();
+
+    // 2. Send 5 large messages (`epoch_seq = 501..=505`), each ~7 MiB (`5 * 7 MiB = 35 MiB > 32 MiB`
+    //    `MAX_UNOPENED_PER_AUTHOR_BYTES`, wire `5 * 8 MiB = 40 MiB < 48 MiB` self-rotate threshold and `< 64 MiB`
+    //    `MAX_AUTHOR_EPOCH_BYTES`).
+    let big_body = "Z".repeat(7 * 1024 * 1024);
+    let mut big_ids = Vec::new();
+    for k in 0..5 {
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        let id = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("{k}:{big_body}") }), None)
+            .await
+            .unwrap();
+        big_ids.push(id);
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_evict, "all 5 large messages must be in ep_evict");
+
+    // 3. Advance Alice by TWO epochs (`ep_evict -> ep_evict + 1 -> ep_evict + 2`) so the second commit EVICTS
+    //    `ep_evict`!
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes().to_vec());
+    let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[72; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+    alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), ep_evict + 2);
+
+    // 4. Restart Bob and let him catch up through `ep_evict + 1` and `ep_evict + 2` (evicting `ep_evict`)!
+    //    During `run_evict_pull`, `501..=504` fill `SavedUnopened` to `~28 MiB`, `505` hits `CapFull` (`> 32 MiB`),
+    //    the bounded quiescence loop skips absent `1..=500` and opens `501..=504` (freeing `28 MiB`), re-pulls `505`,
+    //    and delivers ALL FIVE 7 MiB messages (`big_ids[0..5]`)!
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    timeout(Duration::from_secs(30), bob.caught_up(&gid.0))
+        .await
+        .expect("Bob caught_up must not hang during eviction overflow recovery")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_evict + 2);
+
+    let delivered_ids: std::collections::HashSet<Bytes> =
+        bob.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
+    for (idx, id) in big_ids.iter().enumerate() {
+        assert!(
+            delivered_ids.contains(id),
+            "Astra H3 / Opus L5: Bob MUST recover & deliver >32 MiB overflow suffix message #{idx} during eviction!"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}

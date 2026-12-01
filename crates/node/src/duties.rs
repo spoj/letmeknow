@@ -14,12 +14,14 @@ use lmk_core::group::Change;
 use lmk_proto::Bytes;
 use lmk_proto::clock::corrected;
 use lmk_proto::group::Control;
+use lmk_proto::peer::Seqs;
+use lmk_proto::ranges::Ranges;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
 use crate::admission::{AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key};
 use crate::carrier::{CarrierOp, invite_sk_key, outbox_meta_key, send_failed_prefix};
-use crate::held::delivered_key;
+use crate::held::{MAX_CONTROL_LOST_AUTHORS, MAX_CONTROL_LOST_RANGES, delivered_key};
 use crate::logs::LAPSE_WAIT;
 use crate::reading::commit_key;
 use crate::sending::{PersistedSendFailed, SELF_ROTATE_EPOCH_BYTES, SELF_ROTATE_EPOCH_SEQS};
@@ -224,6 +226,39 @@ fn due(st: &State, g: &G) -> Result<Option<Change>> {
     Ok((update || !change.remove.is_empty()).then_some(Change { leaf: Some(leaf), ..change }))
 }
 
+/// Splits the leading valid `Control::Lost` chunk off `pending`, enforcing both receiver limits
+/// (`MAX_CONTROL_LOST_AUTHORS = 256` entries per control and `MAX_CONTROL_LOST_RANGES = 512` ranges per entry,
+/// Astra M5). Returns `(chunk_to_send, remaining_pending)` so callers retire ONLY queued portions.
+pub(crate) fn split_lost_chunk(pending: &[Seqs]) -> (Vec<Seqs>, Vec<Seqs>) {
+    let mut chunk: Vec<Seqs> = Vec::new();
+    let mut remainder: Vec<Seqs> = Vec::new();
+    for entry in pending {
+        let ranges = entry.seqs.ranges();
+        if ranges.is_empty() {
+            continue;
+        }
+        if chunk.len() >= MAX_CONTROL_LOST_AUTHORS {
+            remainder.push(entry.clone());
+            continue;
+        }
+        if ranges.len() <= MAX_CONTROL_LOST_RANGES {
+            chunk.push(entry.clone());
+        } else {
+            let mut head = Ranges::default();
+            for &(lo, hi) in &ranges[..MAX_CONTROL_LOST_RANGES] {
+                head = head.union(&Ranges::range(lo, hi));
+            }
+            let mut tail = Ranges::default();
+            for &(lo, hi) in &ranges[MAX_CONTROL_LOST_RANGES..] {
+                tail = tail.union(&Ranges::range(lo, hi));
+            }
+            chunk.push(Seqs { key: entry.key.clone(), joined: entry.joined, seqs: head });
+            remainder.push(Seqs { key: entry.key.clone(), joined: entry.joined, seqs: tail });
+        }
+    }
+    (chunk, remainder)
+}
+
 impl Inner {
     /// Runs a pass of a group's duties; if one runs, another once it ends.
     pub(crate) fn duties(self: &Arc<Self>, gid: &[u8]) {
@@ -325,7 +360,7 @@ impl Inner {
                     let leave = serde_json::to_value(Control::Leave { sig })?;
                     let saved_leaves = st.group(gid)?.rec.leaves.clone();
                     st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
-                    match self.send(&mut st, gid, &leave, None, None) {
+                    match self.send_from_duties(&mut st, gid, &leave) {
                         Ok(_) => st.save(gid)?,
                         Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
                             let g = st.group_mut(gid)?;
@@ -340,16 +375,28 @@ impl Inner {
                 }
             }
 
-            let g = st.group(gid)?;
-            if !g.rec.lost.is_empty() {
-                let lost = Control::Lost { lost: g.rec.lost.clone() };
-                match self.send(&mut st, gid, &serde_json::to_value(lost)?, None, None) {
+            loop {
+                let (chunk, remainder) = {
+                    let g = st.group(gid)?;
+                    if g.rec.lost.is_empty() {
+                        break;
+                    }
+                    split_lost_chunk(&g.rec.lost)
+                };
+                if chunk.is_empty() {
+                    st.group_mut(gid)?.rec.lost = remainder;
+                    st.save(gid)?;
+                    break;
+                }
+                let lost = Control::Lost { lost: chunk };
+                match self.send_from_duties(&mut st, gid, &serde_json::to_value(lost)?) {
                     Ok(_) => {
-                        st.group_mut(gid)?.rec.lost.clear();
+                        st.group_mut(gid)?.rec.lost = remainder;
                         st.save(gid)?;
                     }
                     Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
                         st.group_mut(gid)?.self_rotate = true;
+                        break;
                     }
                     Err(err) => return Err(err),
                 }
@@ -815,6 +862,211 @@ mod tests {
             alice2.shutdown().await.unwrap();
             bob2.shutdown().await.unwrap();
         }
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 3 Astra M4 + Opus L8:
+    /// When `duties::pass()` hits `EpochCap` on `Control::Lost` / `Control::Leave` and the subsequent rotation
+    /// commit fails (e.g. Plane 1 down), `send_from_duties` must NOT re-enqueue `Work::Duties` while `pass()` is
+    /// already running — otherwise `passing`'s `again` flag spins in a tight loop instead of honoring `RETRY` backoff!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_astra_m4_opus_l8_epoch_cap_duties_honors_retry_backoff() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::held::{CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_MSGS};
+        use crate::{Event, INVITE_VALID, Node, Seqs};
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::ranges::Ranges;
+
+        let net = TestNet::new();
+        let fail_post = Arc::new(AtomicBool::new(false));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let inner_post = net.post();
+        let mut cfg = net.config(1);
+        {
+            let fail_post = fail_post.clone();
+            let post_calls = post_calls.clone();
+            cfg.post = Arc::new(move |url, route, body| {
+                let fail_post = fail_post.clone();
+                let post_calls = post_calls.clone();
+                let inner_post = inner_post.clone();
+                Box::pin(async move {
+                    if fail_post.load(Ordering::SeqCst) {
+                        post_calls.fetch_add(1, Ordering::SeqCst);
+                        anyhow::bail!("injected plane1 outage during epoch-cap rotation");
+                    }
+                    inner_post(url, route, body).await
+                })
+            });
+        }
+        let (alice, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Pause background periodic tasks so only our `duties()` call runs.
+        for task in alice.inner.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        while events.try_recv().is_ok() {}
+        alice.inner.timers.lock().unwrap().clear();
+
+        // Exhaust full epoch + control headroom cap and queue pending `Control::Lost`, then break Plane 1.
+        let ep = alice.epoch(&gid.0).unwrap();
+        let max_total = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
+        {
+            let mut st = alice.inner.lock();
+            let g = st.group_mut(&gid.0).unwrap();
+            g.rec.own_epoch_state = (ep, max_total, 0, 0);
+            g.rec.lost.push(Seqs { key: bob.key(), joined: 1, seqs: Ranges::range(1, 1) });
+            st.save(&gid.0).unwrap();
+        }
+        fail_post.store(true, Ordering::SeqCst);
+
+        alice.inner.duties(&gid.0);
+        // The failing rotation emits one warning and exits `passing` promptly instead of spinning.
+        let warn = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("duties failure warning must arrive promptly")
+            .unwrap();
+        assert!(
+            matches!(&warn, Event::Warning { group: Some(group), text } if *group == gid && text.contains("injected plane1 outage")),
+            "unexpected warning: {warn:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while alice.inner.passing.lock().unwrap().contains_key(&gid.0) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Astra M4 + Opus L8: duties loop must exit after failure instead of spinning on EpochCap");
+
+        let calls_after_exit = post_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&calls_after_exit),
+            "expected a single failed rotation attempt (1..=2 Plane 1 posts), got {calls_after_exit}"
+        );
+        let due_at = alice.inner.timers.lock().unwrap().get(&gid.0).copied();
+        assert!(
+            due_at.is_some_and(|due| due.abs_diff(now() + RETRY) < 5_000),
+            "expected RETRY backoff timer (~10m), got {due_at:?}"
+        );
+        assert!(
+            alice.inner.read_state().group(&gid.0).unwrap().self_rotate,
+            "self_rotate must remain armed for the next retry"
+        );
+
+        // Sleep 250ms and confirm no further Plane 1 posts occur (no tight spin).
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            post_calls.load(Ordering::SeqCst),
+            calls_after_exit,
+            "no extra Plane 1 calls must occur while backing off for RETRY"
+        );
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 3 Astra M5:
+    /// Outgoing `Control::Lost` MUST be split at receiver limits (`MAX_CONTROL_LOST_AUTHORS = 256` entries and
+    /// `MAX_CONTROL_LOST_RANGES = 512` ranges per author), retiring ONLY queued portions so a 513-range gap list
+    /// is never silently dropped by peers' `held.rs` validation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r3_astra_m5_outgoing_control_lost_chunked_at_receiver_limits() {
+        use crate::{Event, INVITE_VALID, Node, Seqs};
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::ranges::Ranges;
+
+        // Part A: Unit verification of `split_lost_chunk` on >512 ranges and >256 authors.
+        let mut isolated_513 = Ranges::default();
+        for i in 0..513u64 {
+            let s = 1 + i * 2;
+            isolated_513 = isolated_513.union(&Ranges::range(s, s));
+        }
+        assert_eq!(isolated_513.ranges().len(), 513);
+        let (c1, r1) = split_lost_chunk(&[Seqs { key: Bytes(vec![1]), joined: 1, seqs: isolated_513.clone() }]);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].seqs.ranges().len(), MAX_CONTROL_LOST_RANGES);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].seqs.ranges().len(), 1);
+        let (c2, r2) = split_lost_chunk(&r1);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].seqs.ranges().len(), 1);
+        assert!(r2.is_empty());
+
+        let many_authors: Vec<Seqs> = (0..(MAX_CONTROL_LOST_AUTHORS + 1))
+            .map(|i| Seqs { key: Bytes((i as u32).to_be_bytes().to_vec()), joined: 1, seqs: Ranges::range(1, 1) })
+            .collect();
+        let (ac1, ar1) = split_lost_chunk(&many_authors);
+        assert_eq!(ac1.len(), MAX_CONTROL_LOST_AUTHORS);
+        assert_eq!(ar1.len(), 1);
+
+        // Part B: End-to-end delivery of 513 isolated missing sequences from Bob to Alice across two `Control::Lost`
+        // chunks — Alice must accept BOTH chunks and emit `Event::Lost` covering all 513 sequences.
+        let net = TestNet::new();
+        let (alice, mut alice_events) =
+            Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+        let gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+        while alice_events.try_recv().is_ok() {}
+
+        let alice_key = alice.key();
+        let alice_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+        // Record Alice's own seq range up to 1025 so Alice's `Control::Lost` receiver accepts all 513 odd seqs
+        // (1, 3, ..., 1025) within `1..=author.last()`.
+        {
+            let mut st = alice.inner.lock();
+            let g = st.group_mut(&gid.0).unwrap();
+            let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
+            a.held = Ranges::range(1, 1025);
+            a.delivered = Ranges::range(1, 1025);
+            st.save(&gid.0).unwrap();
+        }
+        {
+            let mut st = bob.inner.lock();
+            let g = st.group_mut(&gid.0).unwrap();
+            g.rec.lost = vec![Seqs { key: alice_key.clone(), joined: alice_joined, seqs: isolated_513.clone() }];
+            st.save(&gid.0).unwrap();
+        }
+        bob.inner.pass(&gid.0).await.unwrap();
+        assert!(
+            bob.inner.read_state().group(&gid.0).unwrap().rec.lost.is_empty(),
+            "Bob must queue both chunks and clear pending rec.lost"
+        );
+
+        let mut received = Ranges::default();
+        let mut chunks_seen = 0usize;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while received != isolated_513 {
+                if let Some(ev) = alice_events.recv().await
+                    && let Event::Lost(lost) = ev
+                    && lost.group == gid
+                {
+                    chunks_seen += 1;
+                    for entry in lost.messages {
+                        assert_eq!(entry.from.key, alice_key);
+                        assert!(
+                            entry.seqs.ranges().len() <= MAX_CONTROL_LOST_RANGES,
+                            "each chunk must stay within MAX_CONTROL_LOST_RANGES"
+                        );
+                        received = received.union(&entry.seqs);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Alice must receive all 513 isolated lost sequences across chunked Control::Lost messages");
+        assert_eq!(chunks_seen, 2, "513 isolated ranges must be delivered in exactly 2 chunks (512 + 1)");
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();

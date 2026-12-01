@@ -554,6 +554,25 @@ impl Inner {
         reply_to: Option<&[u8]>,
         pinned: Option<&[Bytes]>,
     ) -> Result<Bytes> {
+        self.send_inner(st, gid, payload, reply_to, pinned, true)
+    }
+
+    /// Like [`Self::send`], used by `duties::pass()` when flushing pending controls so hitting `SendError::EpochCap`
+    /// sets `self_rotate = true` WITHOUT queueing a redundant `Work::Duties` pass (which would bypass `RETRY` backoff
+    /// if the ensuing rotation commit fails during a Plane 1 outage, Astra M4 + Opus L8).
+    pub(crate) fn send_from_duties(&self, st: &mut State, gid: &[u8], payload: &Value) -> Result<Bytes> {
+        self.send_inner(st, gid, payload, None, None, false)
+    }
+
+    fn send_inner(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        payload: &Value,
+        reply_to: Option<&[u8]>,
+        pinned: Option<&[Bytes]>,
+        wake_duties_on_epoch_cap: bool,
+    ) -> Result<Bytes> {
         let now = st.tick();
         let me = st.me().to_vec();
         let control = Control::TYPES.contains(&type_of(payload));
@@ -648,7 +667,9 @@ impl Inner {
         };
         if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
             st.group_mut(gid)?.self_rotate = true;
-            self.work.send(Work::Duties(gid.to_vec())).ok();
+            if wake_duties_on_epoch_cap {
+                self.work.send(Work::Duties(gid.to_vec())).ok();
+            }
             return Err(SendError::EpochCap.into());
         }
 

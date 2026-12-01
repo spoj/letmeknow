@@ -517,6 +517,7 @@ impl Inner {
     ///   current_url || fast_commit_pending`, and `EVICT_WAIT_NORMAL_MS = 5 m` otherwise, sharing `catchup_since`
     ///   across consecutive failing commits.
     /// - Enforces `final_seqs` during pre-removal drain.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cleared(
         &self,
@@ -528,9 +529,54 @@ impl Inner {
         carrier_changed: bool,
         final_seqs: &[(Bytes, u64)],
     ) -> Result<bool> {
+        let removed_bounds = if has_removals && !final_seqs.is_empty() {
+            let map: BTreeMap<Bytes, Option<u64>> = final_seqs.iter().map(|(k, s)| (k.clone(), Some(*s))).collect();
+            Some(map)
+        } else {
+            None
+        };
+        self.cleared_with_bounds(
+            st,
+            gid,
+            position,
+            has_removals,
+            self_removed,
+            carrier_changed,
+            final_seqs,
+            removed_bounds.as_ref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cleared_with_bounds(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        position: u64,
+        has_removals: bool,
+        self_removed: bool,
+        carrier_changed: bool,
+        final_seqs: &[(Bytes, u64)],
+        removed_bounds: Option<&BTreeMap<Bytes, Option<u64>>>,
+    ) -> Result<bool> {
         let now = st.tick();
         if has_removals {
-            st.group_mut(gid)?.evict.set_final_seqs(final_seqs);
+            // Merge `final_seqs` and any tightened `removed_bounds` (`final_seqs` or held `Leave` seq) so both
+            // `evict.exceeds_final_seq` and immediate held-record purging enforce the winning removal bound (Astra H2).
+            let mut merged_bounds: BTreeMap<Bytes, u64> = final_seqs.iter().cloned().collect();
+            if let Some(rb) = removed_bounds {
+                for (k, bound) in rb {
+                    if let Some(max_seq) = bound {
+                        merged_bounds
+                            .entry(k.clone())
+                            .and_modify(|cur| *cur = (*cur).min(*max_seq))
+                            .or_insert(*max_seq);
+                    }
+                }
+            }
+            let effective_final_seqs: Vec<(Bytes, u64)> = merged_bounds.into_iter().collect();
+            st.group_mut(gid)?.evict.set_final_seqs(&effective_final_seqs);
+            st.purge_held_above_final_seqs(gid, &effective_final_seqs)?;
         } else {
             st.group_mut(gid)?.evict.clear_final_seqs();
         }
@@ -589,6 +635,11 @@ impl Inner {
             {
                 let from_cursor_token = overflow_cursor
                     .and_then(|_| self.carrier.store_epoch_gen(&ec.carrier_url).token());
+                let only_authors = if ep == epoch {
+                    removed_bounds.cloned()
+                } else {
+                    None
+                };
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
@@ -597,6 +648,7 @@ impl Inner {
                     from_cursor: overflow_cursor,
                     from_cursor_token,
                     overflow_authors,
+                    only_authors,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -682,20 +734,8 @@ impl Inner {
         removed_keys: Vec<Bytes>,
         final_seqs: Vec<(Bytes, u64)>,
     ) -> Result<bool> {
-        if !self.cleared(st, gid, position, has_removals, self_removed, carrier_changed, &final_seqs)? {
-            return Ok(false);
-        }
-        let now = st.tick();
-        let ending = st.group(gid)?.mls.epoch();
-        let prev_carrier = st.group(gid)?.mls.carrier().to_owned();
-        let ending_log_id = st.group(gid)?.rec.log.0.clone();
-        let ending_head = st.logs.get(&ending_log_id).and_then(|l| l.head.clone());
-
-        // Non-destructive pre-savepoint quiescence drain while evicted epoch and removed authors' MLS keys are still
-        // alive: drains `ending - 1` (if any) for all authors, and on `has_removals` drains strictly the commit's
-        // `removed_keys` in `ending` (using `final_seq` if present, else held `Leave` seq for that incarnation if > 0,
-        // else unbounded full-epoch drain — never touching surviving peers in `g.rec.leaves` and never missing
-        // `take_leaves`-removed peers).
+        // Compute removed_bounds BEFORE `cleared_with_bounds` so both pre-removal `EvictPull` quiescence and
+        // held-record purging enforce the exact same winning removal bounds (Astra H2 + H3).
         let removed_bounds: BTreeMap<Bytes, Option<u64>> = if has_removals {
             let final_map: BTreeMap<&Bytes, u64> = final_seqs.iter().map(|(k, s)| (k, *s)).collect();
             let g = st.group(gid)?;
@@ -712,6 +752,33 @@ impl Inner {
         } else {
             BTreeMap::new()
         };
+        let hard_removed_bounds: Vec<(Bytes, u64)> = removed_bounds
+            .iter()
+            .filter_map(|(k, b)| b.map(|s| (k.clone(), s)))
+            .collect();
+        if !self.cleared_with_bounds(
+            st,
+            gid,
+            position,
+            has_removals,
+            self_removed,
+            carrier_changed,
+            &final_seqs,
+            has_removals.then_some(&removed_bounds),
+        )? {
+            return Ok(false);
+        }
+        let now = st.tick();
+        let ending = st.group(gid)?.mls.epoch();
+        let prev_carrier = st.group(gid)?.mls.carrier().to_owned();
+        let ending_log_id = st.group(gid)?.rec.log.0.clone();
+        let ending_head = st.logs.get(&ending_log_id).and_then(|l| l.head.clone());
+
+        // Non-destructive pre-savepoint quiescence drain while evicted epoch and removed authors' MLS keys are still
+        // alive: drains `ending - 1` (if any) for all authors, and on `has_removals` drains strictly the commit's
+        // `removed_keys` in `ending` (using `final_seq` if present, else held `Leave` seq for that incarnation if > 0,
+        // else unbounded full-epoch drain — never touching surviving peers in `g.rec.leaves` and never missing
+        // `take_leaves`-removed peers).
         if let Some(e_evicted) = ending.checked_sub(1) {
             self.drain_evicting_epoch(st, gid, e_evicted, None)?;
         }
@@ -720,6 +787,7 @@ impl Inner {
             if !removed_bounds.is_empty() {
                 self.drain_evicting_epoch(st, gid, ending, Some(&removed_bounds))?;
             }
+            st.purge_held_above_final_seqs(gid, &hard_removed_bounds)?;
         }
         self.deliver_ready(st, gid)?;
         st.save(gid)?;
@@ -855,6 +923,11 @@ impl Inner {
                     && let Some(head) = ending_head
                 {
                     g.rec.pending_epoch_moved = Some((ending, head));
+                }
+
+                // Ensure no undelivered held records above winning removal bounds survive `apply()` (Astra H2).
+                if !hard_removed_bounds.is_empty() {
+                    let _ = crate::held::purge_held_above_final_seqs_in(provider, g, gid, &hard_removed_bounds)?;
                 }
 
                 // Sync active memberships, end removed authors, drop their unopened rows, and detect eviction `Lost`.

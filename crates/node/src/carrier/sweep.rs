@@ -1,7 +1,7 @@
 //! Single-URL carrier health updates, per-epoch pull sweeps (`pull_current` across ALL retained `{e-1, e}`), and
 //! async `run_evict_pull`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +17,10 @@ use crate::held::OverflowTarget;
 use crate::reading::EvictOutcome;
 use crate::{Inner, hex, now};
 
+/// Maximum quiescence + re-pull rounds inside a single `run_evict_pull` target when `CapFull` overflow recurs
+/// after freeing `SavedUnopened` space (Astra H3 + Opus L5).
+const MAX_EVICT_OVERFLOW_ROUNDS: usize = 16;
+
 #[derive(Clone)]
 pub(crate) struct EvictTarget {
     pub epoch: u64,
@@ -29,6 +33,9 @@ pub(crate) struct EvictTarget {
     pub from_cursor_token: Option<GenToken>,
     /// Specific owning author entries (with `overflow_gen`) for `from_cursor` in `epoch`.
     pub overflow_authors: Vec<OverflowTarget>,
+    /// Optional author filter (`Some(removed_bounds)` when draining the live `ending` epoch during a removal commit,
+    /// `None` when draining an evicting `e - 1` epoch for all authors).
+    pub only_authors: Option<BTreeMap<Bytes, Option<u64>>>,
 }
 
 impl Drop for EvictTarget {
@@ -453,7 +460,6 @@ impl CarrierManager {
         let mut raw_outcomes: Vec<RawEvictOutcome> = Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
         let mut cursors = WatchCursors::default();
-        let now_ms = now();
 
         for target in &targets {
             let epoch_gen = self.store_epoch_gen(&target.carrier_url);
@@ -462,25 +468,139 @@ impl CarrierManager {
                 epoch: target.epoch,
                 outer_aead_key: target.outer_aead_key,
             }];
-            let pull_res = self
-                .pull_single_tag(
-                    inner,
-                    &target.carrier_url,
-                    target.tag,
-                    &roles,
-                    &mut cursors,
-                    EVICT_PULL_TIMEOUT,
-                    now_ms,
-                    target.from_cursor.map(|c| (c, target.from_cursor_token)),
-                    "EvictPull",
-                )
-                .await;
-            let (ok, token, overflows) = match pull_res {
-                Some(res) if res.token.as_ref().is_some_and(|t| epoch_gen.still(t)) => {
-                    (true, res.token, res.overflows)
+
+            let mut cur_from_cursor = target.from_cursor;
+            let mut cur_from_token = target.from_cursor_token;
+            let mut cur_overflow_authors = target.overflow_authors.clone();
+            let mut ok = false;
+            let mut token = None;
+            let mut overflows = HashMap::new();
+            let mut final_from_cursor = cur_from_cursor;
+            let mut final_overflow_authors = cur_overflow_authors.clone();
+
+            for round in 0..MAX_EVICT_OVERFLOW_ROUNDS {
+                let pull_res = self
+                    .pull_single_tag(
+                        inner,
+                        &target.carrier_url,
+                        target.tag,
+                        &roles,
+                        &mut cursors,
+                        EVICT_PULL_TIMEOUT,
+                        now(),
+                        cur_from_cursor.map(|c| (c, cur_from_token)),
+                        "EvictPull",
+                    )
+                    .await;
+                let Some(res) = pull_res.filter(|r| r.token.as_ref().is_some_and(|t| epoch_gen.still(t))) else {
+                    ok = false;
+                    token = None;
+                    overflows.clear();
+                    break;
+                };
+                ok = true;
+                token = res.token;
+                final_from_cursor = cur_from_cursor;
+                final_overflow_authors = cur_overflow_authors.clone();
+                overflows = res.overflows;
+
+                if overflows.is_empty() || self.is_shutdown() {
+                    break;
                 }
-                _ => (false, None, HashMap::new()),
-            };
+                if round + 1 >= MAX_EVICT_OVERFLOW_ROUNDS {
+                    ok = false;
+                    break;
+                }
+
+                // Astra H3 + Opus L5: `EvictPull` reached carrier head but hit `CapFull` on an out-of-window suffix
+                // (e.g. >32 MiB behind a missing gap within the 64 MiB author epoch cap). Run local quiescence
+                // (`drain_evicting_epoch` + `deliver_ready`) right here inside the bounded drain loop to skip absent
+                // blocking gaps and free `SavedUnopened` space, re-pulling the remaining suffix ONLY while strict
+                // progress is made (buffer bytes/items freed or cursor advanced).
+                let next_round = {
+                    let mut st = inner.lock();
+                    if !token.as_ref().is_some_and(|t| epoch_gen.still(t))
+                        || !st
+                            .groups
+                            .get(&gid)
+                            .is_some_and(|g| g.mls.active() && g.evict.is_waiting_at(position))
+                    {
+                        st.quiet = true;
+                        None
+                    } else {
+                        if let Some(g) = st.groups.get_mut(&gid)
+                            && !final_overflow_authors.is_empty()
+                            && reconcile_overflow_cursors(g, &gid, target.epoch, &final_overflow_authors, &overflows)
+                        {
+                            let _ = st.save(&gid);
+                        }
+                        let measure_unopened = |st: &crate::State| -> (usize, usize) {
+                            st.groups.get(&gid).map_or((0, 0), |g| {
+                                g.unopened_meta
+                                    .iter()
+                                    .filter(|((k, _, _), (ep, _, _))| {
+                                        *ep == target.epoch
+                                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(k))
+                                    })
+                                    .fold((0usize, 0usize), |(n, bytes), (_, (_, _, sz))| {
+                                        (n + 1, bytes.saturating_add(*sz))
+                                    })
+                            })
+                        };
+                        let (items_before, bytes_before) = measure_unopened(&st);
+                        let _ = inner.drain_evicting_epoch(&mut st, &gid, target.epoch, target.only_authors.as_ref());
+                        let _ = inner.deliver_ready(&mut st, &gid);
+                        let _ = st.save(&gid);
+                        let (items_after, bytes_after) = measure_unopened(&st);
+                        let freed_space = bytes_after < bytes_before || items_after < items_before;
+
+                        let next_authors: Vec<OverflowTarget> = st
+                            .groups
+                            .get(&gid)
+                            .map(|g| {
+                                g.rec
+                                    .authors
+                                    .iter()
+                                    .filter(|a| {
+                                        !a.ended
+                                            && target.only_authors.as_ref().is_none_or(|b| b.contains_key(&a.key))
+                                    })
+                                    .filter_map(|a| {
+                                        a.overflow_retry_cursor.get(&target.epoch).map(|&c| OverflowTarget {
+                                            key: a.key.clone(),
+                                            joined: a.joined,
+                                            from_cursor: c,
+                                            overflow_gen: a.overflow_gen,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let next_cursor = next_authors.iter().map(|t| t.from_cursor).min();
+                        let cursor_advanced = match (cur_from_cursor, next_cursor) {
+                            (Some(prev), Some(next)) => next > prev,
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if (freed_space || cursor_advanced)
+                            && let Some(c) = next_cursor
+                        {
+                            Some((Some(c), epoch_gen.token(), next_authors))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match next_round {
+                    Some((nc, nt, na)) => {
+                        cur_from_cursor = nc;
+                        cur_from_token = nt;
+                        cur_overflow_authors = na;
+                    }
+                    None => break,
+                }
+            }
+
             if !ok && !failed_urls.contains(&target.carrier_url) {
                 failed_urls.push(target.carrier_url.clone());
             }
@@ -488,8 +608,8 @@ impl CarrierManager {
                 outcome: EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
                 epoch_gen,
                 token,
-                from_cursor: target.from_cursor,
-                overflow_authors: target.overflow_authors.clone(),
+                from_cursor: final_from_cursor,
+                overflow_authors: final_overflow_authors,
                 overflows,
             });
         }

@@ -64,6 +64,11 @@ impl State {
                 bump(at);
             }
         }
+        for pw in self.pending_welcomes.values() {
+            if let Some(at) = pw.retry.wake_at_or_zero() {
+                bump(at);
+            }
+        }
         for pending in self.pending_joins.values() {
             bump(now.saturating_add(pending.expires.saturating_sub(now_corrected)));
         }
@@ -101,7 +106,7 @@ impl Inner {
         }
     }
 
-    fn poll(&self, st: &mut State) -> Result<()> {
+    fn poll(self: &Arc<Self>, st: &mut State) -> Result<()> {
         let now_ms = st.tick();
         if !st.notifications_replayed
             && let Err(error) = st.replay_pending_notifications()
@@ -117,6 +122,13 @@ impl Inner {
         if let Err(error) = st.poll_admission_outbox(now_ms) {
             tracing::warn!("polling admission outbox: {error:#}");
         }
+        let due_welcomes = st.take_due_pending_welcomes(now_ms);
+        for secret_hash in due_welcomes {
+            let inner = self.clone();
+            self.spawn(async move {
+                inner.retry_pending_welcome(secret_hash).await;
+            });
+        }
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in &gids {
             if let Err(error) = self.poll_group(st, gid, now_ms) {
@@ -126,7 +138,7 @@ impl Inner {
         Ok(())
     }
 
-    fn poll_group(&self, st: &mut State, gid: &[u8], now_ms: u64) -> Result<()> {
+    pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], now_ms: u64) -> Result<()> {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         if !g.mls.active() {
             return Ok(());
@@ -158,16 +170,17 @@ impl Inner {
             return Ok(());
         }
 
-        // 3. Open buffered unopened ciphertexts whose window/bucket opened up and trigger any overflow recovery.
-        if has_unopened {
+        // 3. Open buffered unopened ciphertexts ONLY after initial `/heads` verification so startup never opens or
+        //    delivers persisted ciphertext above a pending removal's `final_seq` (Astra H2).
+        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked) && has_unopened {
             self.open_unopened(st, gid)?;
             self.deliver_ready(st, gid)?;
         }
         self.maybe_trigger_overflow_recovery(st, gid)?;
 
-        // 4. Per-epoch pull-gated `give_up()`: if pending messages waited >= HOLD_OFF without a post-open pull of
-        //    all retained epochs `<= req_epoch`, request `PullCurrent`.
-        if st.groups.contains_key(gid) && st.at_head(gid) {
+        // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked` so startup never skips gaps and opens
+        //    buffered ciphertext before verifying the current log head (Astra H2).
+        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked) && st.at_head(gid) {
             let needs_sweep = {
                 let g = st.group(gid)?;
                 g.initial_head_checked

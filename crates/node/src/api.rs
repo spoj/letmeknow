@@ -30,6 +30,7 @@ impl Node {
         }
         st.invite_sks.clear();
         st.pending_joins.clear();
+        st.pending_welcomes.clear();
         st.provider.close()
     }
 

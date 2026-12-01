@@ -3979,6 +3979,7 @@ async fn r3_astra_h4_opus_l6_wipe_clears_overflow_cursors_and_queued_targets() {
             from_cursor: 10_000,
             overflow_gen: 1,
         }],
+        only_authors: None,
     };
     {
         let mut st = bob.inner.lock();
