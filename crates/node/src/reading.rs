@@ -469,7 +469,8 @@ impl Inner {
                     st.present(gid)?;
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
-                if st.group(gid)?.initial_head_checked {
+                let g = st.group(gid)?;
+                if g.initial_head_checked && g.at_log_head {
                     self.work.send(Work::Duties(gid.to_vec())).ok();
                 }
             }
@@ -808,6 +809,7 @@ impl Inner {
             saved_self_rotate,
             saved_leave_reject_streak,
             saved_leave_retry_after,
+            saved_at_log_head,
         ) = {
             let g = st.group(gid)?;
             (
@@ -820,6 +822,7 @@ impl Inner {
                 g.self_rotate,
                 g.leave_reject_streak,
                 g.leave_retry_after,
+                g.at_log_head,
             )
         };
         let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
@@ -986,6 +989,7 @@ impl Inner {
                         g.self_rotate = saved_self_rotate;
                         g.leave_reject_streak = saved_leave_reject_streak;
                         g.leave_retry_after = saved_leave_retry_after;
+                        g.at_log_head = saved_at_log_head;
                         st.load_epoch_keys(gid)?;
                         Ok(())
                     })(),

@@ -197,7 +197,9 @@ pub(crate) fn next_log_in(
         ids.sort();
     }
     put(provider, b"node/logs", &ids)?;
-    let rec = &mut groups.get_mut(gid).context("this session is not in that group")?.rec;
+    let g = groups.get_mut(gid).context("this session is not in that group")?;
+    g.at_log_head = false;
+    let rec = &mut g.rec;
     (rec.log, rec.base) = (Bytes(id.clone()), base);
     put(provider, &crate::rec_key(gid), rec)?;
     let prev = logs.insert(id.clone(), new_log);
@@ -226,19 +228,23 @@ impl State {
         self.save_log(id)
     }
 
-    /// Marks `gid`'s initial startup `/heads` check complete once at head on the current verified log, wakes any
-    /// waiting durable outbox workers, and triggers `SyncSubscriptions`. Returns `true` iff `initial_head_checked`
-    /// transitioned `false -> true`.
+    /// Marks `gid`'s current log verified at head (and initial startup `/heads` check complete if still false),
+    /// wakes any waiting durable outbox workers on first check, and triggers `SyncSubscriptions`. Returns `true`
+    /// iff either `initial_head_checked` or `at_log_head` transitioned `false -> true`.
     pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) -> bool {
         if self.at_head(gid)
             && let Some(g) = self.groups.get_mut(gid)
-            && !g.initial_head_checked
+            && (!g.initial_head_checked || !g.at_log_head)
         {
+            let was_initial = g.initial_head_checked;
             g.initial_head_checked = true;
+            g.at_log_head = true;
             g.initial_heads_retry_step = 0;
-            self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
+            if !was_initial {
+                self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
+                self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
+            }
             self.reset_heads_timer(gid);
-            self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
             return true;
         }
@@ -437,8 +443,20 @@ impl Inner {
                 log.seen_heads.entry(head.length).or_insert((head, observed));
                 log.verified = None;
             }
+            if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
+                && let Some(g) = st.groups.get_mut(&gid)
+                && g.rec.log.0 == log_id
+            {
+                g.at_log_head = false;
+            }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
+            if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
+                && let Some(g) = st.groups.get_mut(&gid)
+                && g.rec.log.0 == log_id
+            {
+                g.at_log_head = false;
+            }
             Ok(HeadVerdict::CatchUp)
         } else if head.length == held {
             if lapsed {
@@ -738,6 +756,12 @@ impl Inner {
             && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
             && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
         if is_current && (fresh || unapplied_idle) {
+            // Astra R5 High #1: entering log catch-up on a running session must defer `deliver_ready()` until
+            // the final log actually reaches verified head, preventing intermediate commits from publishing
+            // sequences above a subsequent removal's `final_seq`.
+            if let Some(g) = st.groups.get_mut(&group) {
+                g.at_log_head = false;
+            }
             self.advance(st, &group)?;
         }
         Ok(())

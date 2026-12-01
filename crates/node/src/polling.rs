@@ -170,17 +170,17 @@ impl Inner {
             return Ok(());
         }
 
-        // 3. Open buffered unopened ciphertexts ONLY after initial `/heads` verification so startup never opens or
-        //    delivers persisted ciphertext above a pending removal's `final_seq` (Astra H2).
-        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked) && has_unopened {
+        // 3. Open buffered unopened ciphertexts ONLY after `/heads` / catch-up confirms head so startup and
+        //    reconnected multi-epoch catch-up never open or deliver ciphertext above a pending removal's `final_seq`.
+        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) && has_unopened {
             self.open_unopened(st, gid)?;
             self.deliver_ready(st, gid)?;
         }
         self.maybe_trigger_overflow_recovery(st, gid)?;
 
-        // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked` so startup never skips gaps and opens
-        //    buffered ciphertext before verifying the current log head (Astra H2).
-        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked) && st.at_head(gid) {
+        // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked && at_log_head` so startup and
+        //    multi-epoch catch-up never skip gaps and open buffered ciphertext before verifying the final log head.
+        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) && st.at_head(gid) {
             let needs_sweep = {
                 let g = st.group(gid)?;
                 g.initial_head_checked
@@ -226,7 +226,7 @@ impl Inner {
                     if !g.mls.active() {
                         continue;
                     }
-                    if !g.initial_head_checked {
+                    if !g.initial_head_checked || !g.at_log_head {
                         let due = g.next_heads_check_at == 0 || now_ms >= g.next_heads_check_at;
                         if due {
                             let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);

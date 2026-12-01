@@ -2241,3 +2241,410 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
     alice.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Round 5 Astra High #1: A running session (`initial_head_checked == true`) that is suspended/partitioned
+/// and then reconnects to catch up across intermediate ordinary updates (`e -> e+1 -> e+2`) followed by an
+/// admin removal (`e+2 -> e+3`, `final_seq = 11`) MUST flip `at_log_head = false` as soon as catch-up starts
+/// and NEVER publish Bob's excluded seq 12 during intermediate `EvictPull` / `apply()`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r5_astra_h1_running_session_multi_epoch_catchup_never_publishes_excluded_seq() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, WatchResult};
+    use tokio::time::{sleep, timeout};
+
+    struct GatedCarrier {
+        inner: Arc<dyn EnvelopeCarrier>,
+        blocked: Arc<AtomicBool>,
+        unblocked: Arc<tokio::sync::Notify>,
+    }
+    impl GatedCarrier {
+        async fn wait_unblocked(blocked: Arc<AtomicBool>, unblocked: Arc<tokio::sync::Notify>) {
+            while blocked.load(Ordering::SeqCst) {
+                unblocked.notified().await;
+            }
+        }
+    }
+    impl EnvelopeCarrier for GatedCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.put_signed(tag, write_pk, put_sig, wire).await
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let inner = self.inner.clone();
+            let blocked = self.blocked.clone();
+            let unblocked = self.unblocked.clone();
+            Box::pin(async move {
+                Self::wait_unblocked(blocked, unblocked).await;
+                inner.watch(tags, timeout).await
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+
+    let block_bob_p1 = Arc::new(AtomicBool::new(false));
+    let mut bob_cfg = net.config(2);
+    {
+        let base_post = net.post();
+        let block_cl = block_bob_p1.clone();
+        bob_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Bob");
+                }
+                base(domain, route, body).await
+            })
+        });
+    }
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+
+    // Carol stays RUNNING throughout (never restarted!), simulating process/network suspend via Plane 1 + carrier gates.
+    let block_carol_p1 = Arc::new(AtomicBool::new(false));
+    let block_carol_carrier = Arc::new(AtomicBool::new(false));
+    let unblocked_carol_carrier = Arc::new(tokio::sync::Notify::new());
+    let mut carol_cfg = net.config(3);
+    {
+        let base_post = net.post();
+        let block_cl = block_carol_p1.clone();
+        carol_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 suspend for Carol");
+                }
+                base(domain, route, body).await
+            })
+        });
+        let base_carriers = carol_cfg.carriers.clone();
+        let cblock = block_carol_carrier.clone();
+        let cunblock = unblocked_carol_carrier.clone();
+        carol_cfg.carriers = Arc::new(move |u: &str| {
+            let inner = (base_carriers)(u)?;
+            Ok(Arc::new(GatedCarrier { inner, blocked: cblock.clone(), unblocked: cunblock.clone() }))
+        });
+    }
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().at_log_head);
+
+    let bob_key = bob.key();
+    for i in 1..=10u64 {
+        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m-{i}") }), None)
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(&gid.0).unwrap().len() < 10 || carol.messages(&gid.0).unwrap().len() < 10 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice and Carol must receive seq 1..=10");
+    while carol_events.try_recv().is_ok() {}
+
+    // Suspend Carol's network while keeping her Node process RUNNING (`initial_head_checked == true`)!
+    let e_start = carol.epoch(&gid.0).unwrap();
+    block_carol_p1.store(true, Ordering::SeqCst);
+    block_carol_carrier.store(true, Ordering::SeqCst);
+
+    // While Carol is suspended:
+    // 1. Alice sends a legitimate message in `e_start`, Bob sends seq 11 in `e_start`.
+    let id_alice_e = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "alice-legit-suspended" }), None)
+        .await
+        .unwrap();
+    let id11 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-11-allowed" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11)
+            || !alice.only_here(&gid.0).unwrap().is_empty()
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Partition Bob from Plane 1; Alice commits 2 ordinary updates + removes Bob (`final_seq = 11`).
+    block_bob_p1.store(true, Ordering::SeqCst);
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes().to_vec());
+    let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[84; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap());
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_start + 3);
+
+    // 3. Bob (still at `e_start`) uploads excluded seq 12 onto `e_start`'s carrier tag!
+    let id12 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-12-excluded" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 4. Resume Carol's Plane 1 FIRST so membership catch-up begins BEFORE the carrier delivers Bob's seq 12
+    //    (exact Astra R5 High #1 interleaving while `carol.initial_head_checked == true`), then unblock carrier!
+    block_carol_p1.store(false, Ordering::SeqCst);
+    carol.inner.check_group_head_once(&gid.0).await;
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+    assert!(
+        !carol.inner.read_state().group(&gid.0).unwrap().at_log_head,
+        "Astra R5 High #1: running session entering catch-up must drop at_log_head to false"
+    );
+    block_carol_carrier.store(false, Ordering::SeqCst);
+    unblocked_carol_carrier.notify_waiters();
+    timeout(Duration::from_secs(15), carol.caught_up(&gid.0))
+        .await
+        .expect("running Carol must finish multi-epoch catch-up after resume")
+        .unwrap();
+    assert_eq!(carol.epoch(&gid.0).unwrap(), e_start + 3);
+    assert!(carol.inner.read_state().group(&gid.0).unwrap().at_log_head);
+
+    let mut emitted_ids = Vec::new();
+    while let Ok(ev) = carol_events.try_recv() {
+        if let crate::Event::Message(msg) = ev {
+            emitted_ids.push(msg.id);
+        }
+    }
+    let stored_ids: Vec<Bytes> = carol.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
+    assert!(
+        !emitted_ids.contains(&id12) && !stored_ids.contains(&id12),
+        "Astra R5 High #1: suspended/reconnected running session must NEVER publish excluded seq 12 during multi-epoch catch-up"
+    );
+    assert!(stored_ids.contains(&id11), "Bob's allowed seq 11 must be delivered once catch-up reaches head");
+    assert!(stored_ids.contains(&id_alice_e), "Alice's legitimate message from e_start must be delivered");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Round 5 Astra Med #1: A cold-restarted session catching up across ordinary updates + admin removal
+/// (`final_seq = 11`) with an excluded `Control::Lost` at seq 12 naming one of Carol's messages MUST NEVER
+/// emit `Event::Lost` for seq 12 (while legitimate `Control::Lost` at head still emits `Event::Lost`).
+#[tokio::test(flavor = "multi_thread")]
+async fn r5_astra_m1_excluded_control_lost_never_emits_event_lost() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use lmk_proto::group::Control;
+    use lmk_proto::peer::Seqs;
+    use lmk_proto::ranges::Ranges;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let block_bob_p1 = Arc::new(AtomicBool::new(false));
+    let mut bob_cfg = net.config(2);
+    {
+        let base_post = net.post();
+        let block_cl = block_bob_p1.clone();
+        bob_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block_cl.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Bob");
+                }
+                base(domain, route, body).await
+            })
+        });
+    }
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+
+    // Carol sends her own seq 1 so a `Control::Lost` naming Carol's seq 1 WOULD emit `Event::Lost` if processed!
+    let carol_key = carol.key();
+    let carol_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&carol_key.0).unwrap();
+    let carol_msg_id = carol
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "carol-msg-1" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !carol.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Bob sends seq 1..=10; Alice and Carol receive them.
+    let bob_key = bob.key();
+    for i in 1..=10u64 {
+        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m-{i}") }), None)
+            .await
+            .unwrap();
+    }
+    timeout(Duration::from_secs(10), async {
+        while alice.messages(&gid.0).unwrap().len() < 10 || carol.messages(&gid.0).unwrap().len() < 10 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Shut Carol down cleanly at `e_start`.
+    let e_start = carol.epoch(&gid.0).unwrap();
+    carol.shutdown().await.unwrap();
+
+    // Bob sends allowed seq 11 in `e_start`; Alice receives it.
+    let id11 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-11-allowed" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11)
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Partition Bob from Plane 1; Alice commits 2 ordinary updates + removes Bob (`final_seq = 11`).
+    block_bob_p1.store(true, Ordering::SeqCst);
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[85; 32]).verifying_key().to_bytes().to_vec());
+    let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[86; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap());
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_start + 3);
+
+    // Bob (still at `e_start`) uploads an EXCLUDED `Control::Lost` at seq 12 naming Carol's `seq = 1`!
+    {
+        let mut st = bob.inner.lock();
+        let lost_ctrl = Control::Lost {
+            lost: vec![Seqs { key: carol_key.clone(), joined: carol_joined, seqs: Ranges::range(1, 1) }],
+        };
+        bob.inner
+            .send_from_duties(&mut st, &gid.0, &serde_json::to_value(lost_ctrl).unwrap())
+            .unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        while !bob.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Cold-restart Carol: catches up through `e_start -> e_start+1 -> e_start+2 -> e_start+3 (remove Bob, final_seq=11)`.
+    // Intermediate eviction opens Bob's seq 12 (`Control::Lost`), which MUST NOT emit `Event::Lost` before head check
+    // and gets purged by the removal commit!
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), carol.caught_up(&gid.0))
+        .await
+        .expect("Carol must finish multi-epoch startup catch-up")
+        .unwrap();
+    assert_eq!(carol.epoch(&gid.0).unwrap(), e_start + 3);
+
+    let mut lost_events = Vec::new();
+    while let Ok(ev) = carol_events.try_recv() {
+        if let crate::Event::Lost(lost) = ev {
+            lost_events.push(lost);
+        }
+    }
+    assert!(
+        lost_events.iter().all(|l| l.member.key != bob_key),
+        "Astra R5 Med #1: excluded Control::Lost at seq 12 behind final_seq=11 MUST NEVER emit Event::Lost (got {lost_events:?})"
+    );
+    assert!(
+        carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id11),
+        "Bob's allowed seq 11 must still be delivered"
+    );
+
+    // Sanity check: a legitimate `Control::Lost` from surviving Alice at head DOES emit `Event::Lost` with `carol_msg_id`!
+    {
+        let mut st = alice.inner.lock();
+        let lost_ctrl = Control::Lost {
+            lost: vec![Seqs { key: carol_key.clone(), joined: carol_joined, seqs: Ranges::range(1, 1) }],
+        };
+        alice
+            .inner
+            .send_from_duties(&mut st, &gid.0, &serde_json::to_value(lost_ctrl).unwrap())
+            .unwrap();
+    }
+    let alice_key = alice.key();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(crate::Event::Lost(lost)) = carol_events.recv().await
+                && lost.member.key == alice_key
+            {
+                assert_eq!(lost.messages.len(), 1);
+                assert_eq!(lost.messages[0].ids, vec![carol_msg_id.clone()]);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("legitimate Control::Lost at head must still emit Event::Lost on delivery");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}

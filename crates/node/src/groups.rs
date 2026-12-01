@@ -64,7 +64,7 @@ impl State {
             let parent_ready = self
                 .groups
                 .get(&sub.parent.0)
-                .filter(|p| p.mls.active() && p.initial_head_checked)
+                .filter(|p| p.mls.active() && p.initial_head_checked && p.at_log_head)
                 .filter(|p| {
                     self.at_head(&sub.parent.0)
                         && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())

@@ -349,6 +349,10 @@ pub(crate) struct G {
     /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created
     /// groups; `false` on reload or delayed Welcome until `/heads` or terminal catch-up verifies the current log).
     pub(crate) initial_head_checked: bool,
+    /// Whether this group's current log is verified at head (`false` on reload/Welcome and whenever a running
+    /// session enters multi-epoch catch-up or switches logs; set `true` only when the final log reaches head,
+    /// Astra R5 High #1).
+    pub(crate) at_log_head: bool,
     /// Retry step for startup `/heads` verification when `!initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
     pub(crate) initial_heads_retry_step: u32,
     /// Coalesced own `Intro` outbox lane.
@@ -388,6 +392,7 @@ impl G {
             carrier_healthy: true,
             last_pull_started_at: BTreeMap::new(),
             initial_head_checked: false,
+            at_log_head: false,
             initial_heads_retry_step: 0,
             intro: carrier::IntroLane::default(),
             epoch_moved: carrier::OutboxLane::default(),
@@ -435,6 +440,7 @@ impl G {
             carrier_healthy,
             last_pull_started_at,
             initial_head_checked,
+            at_log_head,
             initial_heads_retry_step,
             intro,
             epoch_moved,
@@ -460,6 +466,7 @@ impl G {
             carrier_healthy,
             last_pull_started_at,
             initial_head_checked,
+            at_log_head,
             initial_heads_retry_step,
             intro,
             epoch_moved,
@@ -734,10 +741,14 @@ impl State {
                     .collect();
                 let mut g = G::new(mls, rec);
                 g.initial_head_checked = true;
+                g.at_log_head = true;
                 groups.insert(gid.clone(), g);
                 inserted_gid = Some(gid.clone());
                 let _ = carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
                 added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base)?);
+                if let Some(g) = groups.get_mut(&gid) {
+                    g.at_log_head = true;
+                }
                 let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
                 put(provider, b"node/groups", &gids)?;
                 Ok(gid)

@@ -28,7 +28,7 @@ use crate::carrier::{
 };
 use crate::held::{
     CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
-    MAX_AUTHOR_EPOCH_MSGS, Record, control_in_parts, deliver_in_parts, show_in, store_in,
+    MAX_AUTHOR_EPOCH_MSGS, Record, control_on_open_in_parts, deliver_in_parts, show_in, store_in,
 };
 use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
@@ -529,7 +529,7 @@ pub(crate) fn send_terminal_in(
         delivered: None,
     };
     store_in(provider, gid, &record)?;
-    let _ = control_in_parts(provider, &me, g, events, gid, &record.header)?;
+    let _ = control_on_open_in_parts(g, &record.header);
     let _ = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
     put(provider, &rec_key(gid), &g.rec)?;
 
@@ -759,7 +759,7 @@ impl Inner {
                     delivered: None,
                 };
                 store_in(provider, gid, &record)?;
-                let control_duties = control_in_parts(provider, &me, g, events, gid, &record.header)?;
+                let control_duties = control_on_open_in_parts(g, &record.header);
                 let deliver_duties = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
 
                 let meta = OutboxMeta {

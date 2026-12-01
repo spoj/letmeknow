@@ -1238,11 +1238,10 @@ impl Inner {
         let ct_len = ciphertext.len();
         let saved_rec = st.group(gid)?.rec.clone();
         let saved_quotas = st.group(gid)?.epoch_quotas.clone();
-        let saved_events_len = st.events.len();
 
         let body_res: std::result::Result<(Vec<u8>, u64, bool), OpenFailure>;
         let savepoint_res = {
-            let State { provider, groups, events, .. } = st;
+            let State { provider, groups, .. } = st;
             let sp = provider.begin_savepoint()?;
             body_res = (|| {
                 let g = groups.get_mut(gid).context("this session is not in that group")?;
@@ -1488,8 +1487,12 @@ impl Inner {
                     delivered,
                 };
                 store_in(provider, gid, &record)?;
+                // Process `Control::Leave` and `Control::Invite` on open so Leave bounds aren't deferred;
+                // `Control::Lost` is processed strictly at delivery time (`deliver_in_parts`) after head-check
+                // and `purge_held_above_final_seqs` so an excluded `Control::Lost` never emits `Event::Lost`
+                // (Astra R5 Med #1).
                 let wake_duties = if !already_delivered {
-                    control_in_parts(provider, &me, g, events, gid, &record.header)?
+                    control_on_open_in_parts(g, &record.header)
                 } else {
                     false
                 };
@@ -1524,7 +1527,6 @@ impl Inner {
                 Ok(Some((ct, epoch)))
             }
             Err(failure) => {
-                st.events.truncate(saved_events_len);
                 reload_or_abort(
                     "reloading group state after open_one rollback",
                     (|| -> Result<()> {
@@ -1553,11 +1555,12 @@ impl Inner {
     }
 
     /// Delivers every held message whose requirements are resolved, each membership's in seq order.
-    /// Deferred while `!g.initial_head_checked` so an intermediate non-removal commit during startup or
-    /// delayed-Welcome catch-up can never publish a sequence that a subsequent removal commit excludes via
-    /// `final_seq` (Astra R4-1).
+    /// Deferred while `!g.initial_head_checked || !g.at_log_head` so an intermediate non-removal commit during
+    /// startup, delayed-Welcome, or suspended/reconnected multi-epoch catch-up can never publish a sequence
+    /// (message or `Control::Lost`) that a subsequent removal commit excludes via `final_seq` (Astra R4-1 / R5 High #1).
     pub(crate) fn deliver_ready(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        if !st.group(gid)?.initial_head_checked {
+        let g = st.group(gid)?;
+        if !g.initial_head_checked || !g.at_log_head {
             return Ok(());
         }
         self.deliver_ready_unconditional(st, gid)
@@ -1726,18 +1729,14 @@ impl Inner {
     }
 }
 
-pub(crate) fn control_in_parts(
-    provider: &SqliteProvider,
-    me: &[u8],
-    g: &mut G,
-    events: &mut Vec<Event>,
-    gid: &[u8],
-    h: &Header,
-) -> Result<bool> {
+/// Processes internal protocol control effects that must take effect on open (`Control::Leave` bounds and
+/// `Control::Invite` rules). Application-visible `Control::Lost` is processed strictly at delivery time in
+/// [`control_lost_in_parts`] / [`deliver_in_parts`] (Astra R5 Med #1).
+pub(crate) fn control_on_open_in_parts(g: &mut G, h: &Header) -> bool {
     if !Control::TYPES.contains(&type_of(&h.payload)) {
-        return Ok(false);
+        return false;
     }
-    let Ok(control) = serde_json::from_value(h.payload.clone()) else { return Ok(false) };
+    let Ok(control) = serde_json::from_value(h.payload.clone()) else { return false };
     match control {
         Control::Leave { sig } => {
             if sig.0.len() == 64 && g.mls.left(&h.author.0, &sig.0) {
@@ -1752,22 +1751,22 @@ pub(crate) fn control_in_parts(
                     if h.seq < existing.2 {
                         existing.2 = h.seq;
                         existing.3 = sig;
-                        return Ok(true);
+                        return true;
                     }
-                    return Ok(false);
+                    return false;
                 }
                 g.rec.leaves.push((h.author.clone(), h.joined, h.seq, sig));
-                return Ok(true);
+                return true;
             }
         }
         Control::Invite { hash, expires } => {
             let max_expires = lmk_proto::clock::corrected().saturating_add(MAX_INVITE_VALID);
             if hash.0.len() != 32 || expires > max_expires {
-                return Ok(false);
+                return false;
             }
             let rec = &mut g.rec;
             if rec.invites.iter().any(|rule| rule.hash == hash && rule.by == h.author && rule.joined == h.joined) {
-                return Ok(false);
+                return false;
             }
             let author_rules = rec
                 .invites
@@ -1775,64 +1774,96 @@ pub(crate) fn control_in_parts(
                 .filter(|rule| rule.by == h.author && rule.joined == h.joined)
                 .count();
             if author_rules >= MAX_INVITES_PER_AUTHOR {
-                return Ok(false);
+                return false;
             }
             rec.invites.push(Rule { hash, expires, by: h.author.clone(), joined: h.joined, to: None });
         }
-        Control::Lost { lost } if h.author.0 != me => {
-            if lost.len() > MAX_CONTROL_LOST_AUTHORS
-                || lost.iter().any(|l| l.seqs.ranges().len() > MAX_CONTROL_LOST_RANGES)
-            {
-                return Ok(false);
-            }
-            // Coalesce duplicate `(me, joined)` entries and enforce ONE global `MAX_LOST_ID_LOOKUPS` budget across
-            // the entire `Control::Lost` message, scanning only existing `node/seq/` rows in SQLite.
-            let mut by_joined: BTreeMap<u64, Ranges> = BTreeMap::new();
-            for entry in lost.iter().filter(|l| l.key.0 == me) {
-                let merged = by_joined.entry(entry.joined).or_default();
-                *merged = merged.union(&entry.seqs);
-            }
-            let mut remaining = MAX_LOST_ID_LOOKUPS;
-            let mut messages = Vec::new();
-            for (joined, seqs) in by_joined {
-                let Some(last) = g.author(me, joined).map(|a| a.last()) else { continue };
-                let bounded = seqs.intersection(&Ranges::range(1, last));
-                if bounded.is_empty() {
-                    continue;
-                }
-                let mut ids = Vec::new();
-                for &(lo, hi) in bounded.ranges() {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let start = seq_key(gid, me, joined, lo);
-                    let end = seq_key(gid, me, joined, hi);
-                    for (_, raw_val) in provider.list_range(&start, &end, remaining)? {
-                        if remaining == 0 {
-                            break;
-                        }
-                        remaining -= 1;
-                        let Ok(entry) = decode_seq_entry(&raw_val) else { continue };
-                        if !entry.is_control {
-                            ids.push(entry.id);
-                        }
-                    }
-                }
-                messages.push(LostOf {
-                    from: member_by_key_in(g, me),
-                    joined,
-                    seqs: bounded,
-                    ids,
-                });
-            }
-            if !messages.is_empty() {
-                let member = member_by_key_in(g, &h.author.0);
-                events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages }));
-            }
-        }
         Control::Lost { .. } => {}
     }
-    Ok(false)
+    false
+}
+
+/// Evaluates an incoming `Control::Lost` payload at delivery time (after head-check and `purge_held_above_final_seqs`),
+/// resolving non-control own-message IDs via bounded `list_range` over `node/seq/` (Astra R5 Med #1).
+fn control_lost_in_parts(
+    provider: &SqliteProvider,
+    me: &[u8],
+    g: &G,
+    gid: &[u8],
+    h: &Header,
+) -> Result<Option<Lost>> {
+    if type_of(&h.payload) != "lost" || h.author.0 == me {
+        return Ok(None);
+    }
+    let Ok(Control::Lost { lost }) = serde_json::from_value::<Control>(h.payload.clone()) else {
+        return Ok(None);
+    };
+    if lost.len() > MAX_CONTROL_LOST_AUTHORS
+        || lost.iter().any(|l| l.seqs.ranges().len() > MAX_CONTROL_LOST_RANGES)
+    {
+        return Ok(None);
+    }
+    // Coalesce duplicate `(me, joined)` entries and enforce ONE global `MAX_LOST_ID_LOOKUPS` budget across
+    // the entire `Control::Lost` message, scanning only existing `node/seq/` rows in SQLite.
+    let mut by_joined: BTreeMap<u64, Ranges> = BTreeMap::new();
+    for entry in lost.iter().filter(|l| l.key.0 == me) {
+        let merged = by_joined.entry(entry.joined).or_default();
+        *merged = merged.union(&entry.seqs);
+    }
+    let mut remaining = MAX_LOST_ID_LOOKUPS;
+    let mut messages = Vec::new();
+    for (joined, seqs) in by_joined {
+        let Some(last) = g.author(me, joined).map(|a| a.last()) else { continue };
+        let bounded = seqs.intersection(&Ranges::range(1, last));
+        if bounded.is_empty() {
+            continue;
+        }
+        let mut ids = Vec::new();
+        for &(lo, hi) in bounded.ranges() {
+            if remaining == 0 {
+                break;
+            }
+            let start = seq_key(gid, me, joined, lo);
+            let end = seq_key(gid, me, joined, hi);
+            for (_, raw_val) in provider.list_range(&start, &end, remaining)? {
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                let Ok(entry) = decode_seq_entry(&raw_val) else { continue };
+                if !entry.is_control {
+                    ids.push(entry.id);
+                }
+            }
+        }
+        messages.push(LostOf {
+            from: member_by_key_in(g, me),
+            joined,
+            seqs: bounded,
+            ids,
+        });
+    }
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let member = member_by_key_in(g, &h.author.0);
+    Ok(Some(Lost { group: Bytes(gid.to_vec()), member, messages }))
+}
+
+#[cfg(test)]
+pub(crate) fn control_in_parts(
+    provider: &SqliteProvider,
+    me: &[u8],
+    g: &mut G,
+    events: &mut Vec<Event>,
+    gid: &[u8],
+    h: &Header,
+) -> Result<bool> {
+    let wake = control_on_open_in_parts(g, h);
+    if let Some(lost) = control_lost_in_parts(provider, me, g, gid, h)? {
+        events.push(Event::Lost(lost));
+    }
+    Ok(wake)
 }
 
 pub(crate) fn deliver_in_parts(
@@ -1856,7 +1887,7 @@ pub(crate) fn deliver_in_parts(
 
     let saved_rec = g.rec.clone();
     let sp = provider.begin_savepoint()?;
-    let body_res = (|| -> Result<(bool, Option<Message>)> {
+    let body_res = (|| -> Result<(bool, Option<Message>, Option<Lost>)> {
         let mut missing = Vec::new();
         for (key, joined, seq) in requirements.iter().filter(|_| shown) {
             if let Some(author) = g.author_mut(&key.0, *joined) {
@@ -1876,13 +1907,17 @@ pub(crate) fn deliver_in_parts(
         put(provider, &delivered_key(gid, index), &record.id)?;
         store_in(provider, gid, &record)?;
         put(provider, &rec_key(gid), &g.rec)?;
-        Ok((stirred_flipped || is_peer_leave, shown.then(|| record.message(gid)).flatten()))
+        let maybe_lost = control_lost_in_parts(provider, me, g, gid, &h)?;
+        Ok((stirred_flipped || is_peer_leave, shown.then(|| record.message(gid)).flatten(), maybe_lost))
     })();
 
     match resolve_savepoint(sp, "delivering a held message", body_res) {
-        Ok((wake_duties, maybe_msg)) => {
+        Ok((wake_duties, maybe_msg, maybe_lost)) => {
             if let Some(message) = maybe_msg {
                 events.push(Event::Message(message));
+            }
+            if let Some(lost) = maybe_lost {
+                events.push(Event::Lost(lost));
             }
             Ok(wake_duties)
         }

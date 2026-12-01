@@ -842,6 +842,15 @@ impl CarrierManager {
                 && head.verify(&vk)
             {
                 woke_groups.insert((gid.clone(), cur_epoch));
+                {
+                    let mut st = inner.lock();
+                    st.quiet = true;
+                    if let Some(g) = st.groups.get_mut(&gid)
+                        && g.mls.epoch() == cur_epoch
+                    {
+                        g.at_log_head = false;
+                    }
+                }
                 self.trigger_wakeup(inner, gid, cur_epoch);
             }
         }
