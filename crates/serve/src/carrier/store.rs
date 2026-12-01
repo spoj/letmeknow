@@ -201,12 +201,32 @@ impl std::error::Error for PutError {}
 
 impl From<rusqlite::Error> for PutError {
     fn from(err: rusqlite::Error) -> Self {
+        if matches!(
+            err,
+            rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::DiskFull
+        ) {
+            return PutError::StorageFull {
+                trigger_maintain: false,
+                scope: FullScope::Disk,
+            };
+        }
         PutError::Db(err.into())
     }
 }
 
 impl From<anyhow::Error> for PutError {
     fn from(err: anyhow::Error) -> Self {
+        if err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DiskFull
+            )
+        }) {
+            return PutError::StorageFull {
+                trigger_maintain: false,
+                scope: FullScope::Disk,
+            };
+        }
         PutError::Db(err)
     }
 }
@@ -1388,28 +1408,14 @@ impl MailboxStore {
                             });
                         }
                     }
-                    let renew = (|| -> rusqlite::Result<()> {
-                        let tx = state
-                            .conn
-                            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-                        tx.execute(
-                            "UPDATE items SET created_at = ?2 WHERE id = ?1 AND created_at < ?2",
-                            params![id, now_ms as i64],
-                        )?;
-                        tx.commit()
-                    })();
-                    if let Err(err) = renew {
-                        if matches!(
-                            err,
-                            rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::DiskFull
-                        ) {
-                            return Err(PutError::StorageFull {
-                                trigger_maintain: false,
-                                scope: FullScope::Disk,
-                            });
-                        }
-                        return Err(err.into());
-                    }
+                    let tx = state
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "UPDATE items SET created_at = ?2 WHERE id = ?1 AND created_at < ?2",
+                        params![id, now_ms as i64],
+                    )?;
+                    tx.commit()?;
                 }
                 return Ok(PutResult {
                     seq: id as u64,
@@ -2022,5 +2028,47 @@ mod tests {
         assert_eq!(store.source_live_bytes(&src.primary).unwrap(), 0);
         assert_eq!(store.source_live_bytes(&src.group.unwrap()).unwrap(), 0);
         assert!(store.pull(&tag, 0, 10).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn sqlite_disk_full_on_insert_maps_to_disk_scoped_storage_full() {
+        let store = MailboxStore::open(
+            None,
+            StoreConfig {
+                ram_only: true,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        // Force SQLite to raise SQLITE_FULL (`ErrorCode::DatabaseFull`) during `insert_item`
+        // even though preflight checks pass.
+        {
+            let guard = store.writer.lock().unwrap();
+            let cur: i64 = guard
+                .conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            guard
+                .conn
+                .query_row(&format!("PRAGMA max_page_count = {cur}"), [], |_| Ok(()))
+                .unwrap();
+        }
+        let tag = [0x55u8; 32];
+        let sha = [0x66u8; 32];
+        let wire = vec![0xABu8; 128 << 10];
+        let err = store
+            .put(&tag, &sha, &wire, 1_000, || true)
+            .expect_err("insert hitting SQLITE_FULL must fail");
+        assert!(
+            matches!(
+                err,
+                PutError::StorageFull {
+                    scope: FullScope::Disk,
+                    ..
+                }
+            ),
+            "expected Disk-scoped StorageFull (507), got {err:?}"
+        );
+        assert_eq!(store.logical_bytes(), 0);
     }
 }
