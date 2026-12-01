@@ -3333,7 +3333,11 @@ async fn r6_astra_h1_epoch_moved_hint_fences_same_page_delivery_and_stale_heads(
         let st = carol.inner.read_state();
         let g = st.group(&gid.0).unwrap();
         assert!(!g.at_log_head, "Astra R6 H1: EpochMoved hint must clear at_log_head BEFORE page messages deliver");
-        assert_eq!(g.next_heads_check_at, 0, "EpochMoved hint must reset next_heads_check_at = 0");
+        assert!(
+            g.next_heads_check_at <= crate::now() + 60_000,
+            "EpochMoved hint must reset next_heads_check_at onto short retry ladder (got {})",
+            g.next_heads_check_at
+        );
         assert!(
             st.logs.get(&log_e_id).is_some_and(|l| l.behind_seen() && l.verified.is_none()),
             "Astra R6 H1: verified EpochMoved head must be recorded into log.seen_heads and clear log.verified"

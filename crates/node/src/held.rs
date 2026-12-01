@@ -1613,7 +1613,9 @@ impl Inner {
         if let Some(g) = st.groups.get_mut(gid) {
             g.deliver_retry_needed = res.is_err();
         }
-        if res.is_ok() && wake_duties {
+        // Neon R7 L1: signal `Work::Duties` unconditionally whenever an earlier `deliver_in` committed
+        // `wake_duties = true`, even if a later record or `st.save(gid)` failed transiently.
+        if wake_duties {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
         res
