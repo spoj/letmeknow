@@ -137,6 +137,7 @@ impl Evict {
         self.drained.retain(|_, (u, _)| u != url);
         self.failed_epochs.retain(|_, u| u != url);
         self.healthy_urls.remove(url);
+        self.attempted_urls.remove(url);
         self.overflow_pulled.retain(|_, (_, u)| u != url);
     }
 
@@ -259,12 +260,6 @@ impl Evict {
         for u in &all_urls {
             self.catchup_since.entry(u.clone()).or_insert((now, false));
         }
-        if let Some(first) = pull_urls.first() {
-            self.attempted_urls.entry(first.clone()).or_insert(since);
-        }
-        for u in outbox_urls {
-            self.attempted_urls.entry(u.clone()).or_insert(since);
-        }
 
         if same_position {
             let start = all_urls
@@ -275,7 +270,11 @@ impl Evict {
             if now.saturating_sub(start) >= limit {
                 for u in &all_urls {
                     if !self.healthy_urls.contains(u)
-                        && let Some(&attempted_at) = self.attempted_urls.get(u)
+                        && let Some(attempted_at) = self
+                            .attempted_urls
+                            .get(u)
+                            .copied()
+                            .or_else(|| outbox_urls.contains(u).then_some(since))
                         && let Some(entry) = self.catchup_since.get_mut(u)
                     {
                         let effective_wait = if attempted_at <= since.saturating_add(1_000) {
@@ -332,6 +331,9 @@ impl Evict {
             };
             return ArmOutcome::WaitingBackoff;
         }
+        if let Some(first) = pull_urls.first() {
+            self.attempted_urls.entry(first.clone()).or_insert(now);
+        }
         self.gate = EvictGate::Waiting {
             position,
             since,
@@ -385,6 +387,13 @@ impl Evict {
         }
     }
 
+    /// Records that `url` answered a settled carrier PUT while an eviction gate is waiting (Neon R12b M1).
+    pub(crate) fn record_healthy_url_if_waiting(&mut self, url: &str) {
+        if self.is_waiting() {
+            self.healthy_urls.insert(url.to_owned());
+        }
+    }
+
     /// Merges per-epoch outcomes from a completed `EvictPull` for `position`:
     /// - Discards late completions immediately when `position` no longer matches the active gate (preventing stale
     ///   completions from mutating retry backoff, `catchup_since`, or `drained` of another commit).
@@ -424,6 +433,12 @@ impl Evict {
             } else {
                 if outcome.transport_failed && !self.healthy_urls.contains(&outcome.carrier_url) {
                     let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
+                    if !entry.1
+                        && let Some(&attempted_at) = self.attempted_urls.get(&outcome.carrier_url)
+                        && attempted_at > entry.0
+                    {
+                        entry.0 = attempted_at;
+                    }
                     entry.1 = true;
                 }
                 self.failed_epochs.insert(outcome.epoch, outcome.carrier_url);

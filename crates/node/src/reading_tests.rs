@@ -6695,6 +6695,59 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
             !evict.url_budget_exceeded(&url_c, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
             "late-started Carrier C with only 3s elapsed must NOT be charged"
         );
+
+        // Neon R12b M1 / Opus R12b L1: retired own-outbox URL on healthy Carrier B must NOT remain charged after
+        // outbox upload retires while slow Carrier A stalls to deadline!
+        let mut evict2 = Evict::default();
+        assert_eq!(
+            evict2.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], std::slice::from_ref(&url_b)),
+            ArmOutcome::Emit
+        );
+        evict2.record_healthy_url(1, &url_a);
+        // Outbox on B retires at t0 + 50 (`outbox_urls` becomes empty).
+        assert_eq!(
+            evict2.arm(t0 + 50, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
+            ArmOutcome::AlreadyInFlight
+        );
+        assert_eq!(
+            evict2.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
+            ArmOutcome::TimedOut
+        );
+        evict2.on_epoch_applied();
+        assert!(
+            !evict2.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+            "Neon R12b M1 / Opus R12b L1: retired outbox on Carrier B must NOT poison Commit 2"
+        );
+
+        // Opus R12b L2 / Neon R12b L2: late-started Carrier B hitting 1 transient transport error at t0 + 29.3s
+        // rebases its `catchup_since[B]` start to `attempted_at` (t0 + 29.2s) rather than inheriting A's `t0`!
+        let mut evict3 = Evict::default();
+        assert_eq!(
+            evict3.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
+            ArmOutcome::Emit
+        );
+        evict3.record_healthy_url(1, &url_a);
+        evict3.record_attempted_url(1, &url_b, t0 + 29_200);
+        evict3.merge_outcomes(
+            1,
+            vec![EvictOutcome {
+                epoch: 1,
+                carrier_url: url_b.clone(),
+                ok: false,
+                transport_failed: true,
+                token: None,
+            }],
+            t0 + 29_300,
+        );
+        assert_eq!(
+            evict3.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
+            ArmOutcome::TimedOut
+        );
+        evict3.on_epoch_applied();
+        assert!(
+            !evict3.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+            "Opus/Neon R12b L2: late-started Carrier B's first transient error must rebase catchup_since to attempted_at"
+        );
     }
 
     // 2. Full 4-member two-carrier E2E test: group starts on Carrier A (`ep_prev`), switches to Carrier B (`ep_cur`),

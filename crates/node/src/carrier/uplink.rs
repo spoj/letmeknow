@@ -1017,7 +1017,10 @@ impl CarrierManager {
                                     g.leave_reject_streak = 0;
                                     g.leave_retry_after = 0;
                                 }
-                                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                                if let Some(g) = st.groups.get_mut(&gid)
+                                    && g.evict.is_waiting()
+                                {
+                                    g.evict.record_healthy_url_if_waiting(&carrier_url);
                                     let _ = inner.advance_and_follow(&mut st, &gid);
                                 }
                             }

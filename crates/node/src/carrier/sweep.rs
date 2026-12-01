@@ -495,8 +495,9 @@ impl CarrierManager {
         for target in &targets {
             {
                 let mut st = inner.lock();
+                let ts = st.tick();
                 if let Some(g) = st.groups.get_mut(&gid) {
-                    g.evict.record_attempted_url(position, &target.carrier_url, now());
+                    g.evict.record_attempted_url(position, &target.carrier_url, ts);
                 }
                 st.quiet = true;
             }
