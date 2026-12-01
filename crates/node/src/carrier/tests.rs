@@ -3237,9 +3237,9 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     let epoch_gen = mgr.registry.store_epoch_gen(&url);
     let role = TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: [0; 32] };
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
-        .apply(&alice.inner, &epoch_gen, Some(tok_url_a));
+        .apply(&alice.inner, &mgr, &url, Some(tok_url_a));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &epoch_gen, Some(tok_url_a));
+        .apply(&alice.inner, &mgr, &url, Some(tok_url_a));
     mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_a);
 
     {
@@ -3260,9 +3260,9 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
 
     // Now apply with fresh `tok_url_b` -> retires both cleanly and publishes `last_pull_started_at`!
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
-        .apply(&alice.inner, &epoch_gen, Some(tok_url_b));
+        .apply(&alice.inner, &mgr, &url, Some(tok_url_b));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &epoch_gen, Some(tok_url_b));
+        .apply(&alice.inner, &mgr, &url, Some(tok_url_b));
     mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_b);
     {
         let st = alice.inner.read_state();
@@ -5072,19 +5072,10 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
     let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let tok_a = epoch_gen.token().unwrap();
 
-    // Subcase A: While `StoreEpochState::Unhydrated`, `fence_still_settled` MUST refuse `507 Tag`!
-    assert!(
-        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_a),
-        "Astra R6 M1: fence_still_settled must reject Unhydrated"
-    );
-    assert!(
-        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "507 tag while unhydrated", false, Some((&epoch_gen, tok_a)))
-            .unwrap(),
-        "Astra R6 M1: delayed 507 Tag must NOT delete outbox row while store_epoch is Unhydrated"
-    );
-
-    // Subcase B: Replacement store `"ep-B"` claims hydration (`NeedsHydration(guard_b)`).
-    // While `guard_b` is held (`Hydrating`), a headerless ACK (`store_epoch = None`) MUST get `HydrationPending`!
+    // Subcase A: Replacement store `"ep-B"` claims hydration (`NeedsHydration(guard_b)`).
+    // While `guard_b` is held (`Hydrating`):
+    // - `fence_still_settled(&url, &tok_a)` MUST return `false` (rejecting both paused headerless ACKs and `507 Tag`!),
+    // - a headerless ACK (`store_epoch = None`) MUST get `HydrationPending`!
     let tok_b = epoch_gen.token().unwrap();
     let guard_b = match alice
         .inner
@@ -5096,6 +5087,15 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration for first observation of ep-B"),
     };
+    assert!(
+        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_a),
+        "Astra R6+R7 M1: fence_still_settled must reject while Hydrating is in flight"
+    );
+    assert!(
+        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "507 tag during hydration", false, Some((&epoch_gen, tok_a)))
+            .unwrap(),
+        "Astra R6+R7 M1: delayed 507 Tag must NOT delete outbox row while Hydrating is in flight"
+    );
     let headerless_out = alice.inner.carrier.registry.record_success(&url, None, tok_a, now());
     assert!(
         matches!(headerless_out.epoch_action, StoreEpochAction::HydrationPending),
@@ -5107,7 +5107,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         "Astra R6 M1: headerless complete_carrier_success(None) during Hydrating must set hydration_failed = true"
     );
 
-    // Subcase C: Abort `guard_b` (simulating SQLite read failure BEFORE any competing tagged response arrived)!
+    // Subcase B: Abort `guard_b` (simulating SQLite read failure BEFORE any competing tagged response arrived)!
     // Dropping `guard_b` MUST STILL bump `store_epoch_gen`, invalidating `tok_a` so delayed `"ep-A"` PUT and
     // `"ep-A"` `507 Tag` are BOTH rejected!
     drop(guard_b);
@@ -5116,22 +5116,445 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         "Astra R6 M1: dropping aborted HydrationGuard (even with conflict_ep == None) MUST bump store_epoch_gen"
     );
     assert!(
+        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_a),
+        "Astra R6 M1: pre-abort token must fail fence_still_settled after HydrationGuard drop"
+    );
+    assert!(
         !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "delayed 507 after aborted B", false, Some((&epoch_gen, tok_a)))
             .unwrap(),
         "Astra R6 M1: delayed 507 Tag after aborted hydration must remain fenced"
-    );
-
-    // Even with a fresh token sampled while still `Unhydrated`, `fence_still_settled` STILL refuses `507 Tag`
-    // until hydration actually settles into `Known(_)`!
-    let tok_fresh_unhyd = epoch_gen.token().unwrap();
-    assert!(
-        !alice.inner.carrier.registry.fence_still_settled(&url, &tok_fresh_unhyd),
-        "Astra R6 M1: fence_still_settled must keep rejecting until hydration settles into Known(_)"
     );
     assert!(
         alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 11)).unwrap().is_some(),
         "outbox row must remain intact through all fenced attempts"
     );
 
+    // Subcase C: A fresh token sampled when no hydration/reset is in flight (`Unhydrated`, genuinely headerless
+    // carrier) passes `fence_still_settled` so headerless carriers can retire `507 Tag` rows (Astra R7 M2).
+    let tok_fresh_unhyd = epoch_gen.token().unwrap();
+    assert!(
+        alice.inner.carrier.registry.fence_still_settled(&url, &tok_fresh_unhyd),
+        "Astra R7 M2: fresh settled token on Unhydrated headerless carrier must pass fence_still_settled"
+    );
+
     alice.shutdown().await.unwrap();
+}
+
+/// Round 7 Astra M1: A headerless `A` PUT that completed `put_signed_once` (returning `PutOutcome::Ok(tok_a)`)
+/// BEFORE `B` claimed `Hydrating` and paused before acquiring `inner.lock()` MUST NOT retire its outbox row
+/// (in either `outbox_worker_loop` OR `terminal_outbox_loop`) once `B` has claimed `Hydrating`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
+    use super::breaker::StoreEpochAction;
+    use super::keys::{store_epoch_key, terminal_outbox_key, terminal_outbox_wire_key};
+    use crate::sending::TerminalOutboxMeta;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct HeaderlessOnceCarrier {
+        inner: Arc<MemoryCarrier>,
+        put_calls: Arc<AtomicUsize>,
+        first_put_entered: Arc<Notify>,
+        allow_first_put_return: Arc<Notify>,
+        return_b_epoch: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for HeaderlessOnceCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.inner.clone();
+            let call = self.put_calls.fetch_add(1, Ordering::SeqCst);
+            let entered = self.first_put_entered.clone();
+            let allow = self.allow_first_put_return.clone();
+            let return_b = self.return_b_epoch.clone();
+            Box::pin(async move {
+                let _ = inner.put_signed(tag, write_pk, put_sig, wire).await?;
+                if call == 0 {
+                    entered.notify_one();
+                    allow.notified().await;
+                    // First PUT returns headerless (`None`) from store A!
+                    Ok(None)
+                } else if return_b.load(Ordering::SeqCst) {
+                    Ok(Some("ep-B".to_owned()))
+                } else {
+                    Ok(None)
+                }
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let mut page = inner.pull(tag, cursor, limit).await?;
+                page.store_epoch = None;
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                let mut res = inner.watch(tags, timeout).await?;
+                res.store_epoch = None;
+                Ok(res)
+            })
+        }
+    }
+
+    // Part A: `outbox_worker_loop` pauses between `put_signed_once` (`Ok(tok_a)`) and `inner.lock()` while `B`
+    // claims `Hydrating` -> MUST NOT retire the outbox row; once `B` resets, row retries onto `B`!
+    {
+        let net = TestNet::new();
+        let url = "https://r7-m1-outbox.example".to_owned();
+        let mem = Arc::new(MemoryCarrier::new());
+        let put_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let allow = Arc::new(Notify::new());
+        let return_b = Arc::new(AtomicBool::new(false));
+        let carrier = Arc::new(HeaderlessOnceCarrier {
+            inner: mem.clone(),
+            put_calls: put_calls.clone(),
+            first_put_entered: entered.clone(),
+            allow_first_put_return: allow.clone(),
+            return_b_epoch: return_b.clone(),
+        });
+
+        let mut cfg = net.config(1);
+        let base_carriers = cfg.carriers.clone();
+        let url_cl = url.clone();
+        let carrier_cl = carrier.clone();
+        cfg.carriers = Arc::new(move |u: &str| {
+            if u == url_cl {
+                Ok(carrier_cl.clone())
+            } else {
+                (base_carriers)(u)
+            }
+        });
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        let ep = alice.epoch(&gid.0).unwrap();
+        let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+        let wire = lmk_proto::sf::seal_v1(
+            &ec.keys.tag,
+            &ec.keys.outer_aead_key,
+            &ec.keys.nonce_key,
+            1,
+            b"r7-m1-wire-outbox",
+        )
+        .unwrap();
+        let (write_pk, put_sig) = lmk_proto::sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
+        let meta = OutboxMeta {
+            id: Bytes(vec![0x71; 16]),
+            epoch: ep,
+            seq: 1,
+            tag: ec.keys.tag,
+            carrier_url: url.clone(),
+            write_pk,
+            put_sig,
+            wire_len: wire.len(),
+            created_at: now() + 1,
+            is_control: false,
+            what: "message".into(),
+        };
+        {
+            let mut st = alice.inner.lock();
+            put(&st.provider, &store_epoch_key(&url), &"ep-A".to_owned()).unwrap();
+            put(&st.provider, &outbox_meta_key(&gid.0, ep, 1), &meta).unwrap();
+            st.provider.put(&outbox_wire_key(&gid.0, ep, 1), &wire).unwrap();
+            st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+                gid: gid.0.clone(),
+                carrier_url: url.clone(),
+            });
+        }
+
+        // Wait until worker's first headerless PUT is about to return `Ok(None)`.
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+
+        // Hold `inner.lock()` BEFORE releasing the headerless PUT so the worker finishes `put_signed_once`
+        // (receiving `PutOutcome::Ok(tok_a)` under `Unhydrated`) and pauses right at `inner.lock()`!
+        let guard_b = {
+            let _hold_inner = alice.inner.lock();
+            allow.notify_one();
+            // Give the worker task time to pass `complete_carrier_success(None)` and block on `inner.lock()`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let tok_b = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+            match alice
+                .inner
+                .carrier
+                .registry
+                .record_success(&url, Some("ep-B".into()), tok_b, now())
+                .epoch_action
+            {
+                StoreEpochAction::NeedsHydration(g) => g,
+                _ => panic!("expected NeedsHydration for ep-B"),
+            }
+        };
+        // `_hold_inner` dropped while `guard_b` holds `Hydrating`: worker enters `inner.lock()` and MUST NOT retire!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 1)).unwrap().is_some(),
+            "Astra R7 M1 (outbox): paused headerless ACK MUST NOT retire row while B holds Hydrating!"
+        );
+
+        // Now finish `guard_b` hydration (triggers wipe reset A -> B), switch mock to return `ep-B`, and verify
+        // the preserved row is retried onto B and retired cleanly!
+        return_b.store(true, Ordering::SeqCst);
+        let tok_finish = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+        let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&url)).unwrap();
+        match alice
+            .inner
+            .carrier
+            .registry
+            .finish_hydration(guard_b, persisted, tok_finish, now())
+        {
+            super::breaker::HydrationResult::ResetClaimed(claimed) => {
+                alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url, claimed);
+            }
+            _ => panic!("expected ResetClaimed for A -> B"),
+        }
+        alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 1)).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("row preserved across Hydrating must retry onto B and retire cleanly");
+        assert!(put_calls.load(Ordering::SeqCst) >= 2, "row must be re-uploaded onto replacement store B");
+        alice.shutdown().await.unwrap();
+    }
+
+    // Part B: `terminal_outbox_loop` has the exact same retirement check during `Hydrating`!
+    {
+        let net = TestNet::new();
+        let url = "https://r7-m1-terminal.example".to_owned();
+        let mem = Arc::new(MemoryCarrier::new());
+        let put_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let allow = Arc::new(Notify::new());
+        let return_b = Arc::new(AtomicBool::new(false));
+        let carrier = Arc::new(HeaderlessOnceCarrier {
+            inner: mem.clone(),
+            put_calls: put_calls.clone(),
+            first_put_entered: entered.clone(),
+            allow_first_put_return: allow.clone(),
+            return_b_epoch: return_b.clone(),
+        });
+
+        let mut cfg = net.config(2);
+        let base_carriers = cfg.carriers.clone();
+        let url_cl = url.clone();
+        let carrier_cl = carrier.clone();
+        cfg.carriers = Arc::new(move |u: &str| {
+            if u == url_cl {
+                Ok(carrier_cl.clone())
+            } else {
+                (base_carriers)(u)
+            }
+        });
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let row_id = [0x82u8; 16];
+        let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let tag = lmk_proto::sf::tag_from_pk(&sk.verifying_key().to_bytes());
+        let wire = lmk_proto::sf::seal_v1(&tag, &[0x11; 32], &[0x22; 32], 1, b"r7-m1-wire-terminal").unwrap();
+        let (write_pk, put_sig) = lmk_proto::sf::put_signature_bytes(&sk, &tag, &wire);
+        let meta = TerminalOutboxMeta {
+            tag,
+            write_pk,
+            put_sig,
+            carrier_url: url.clone(),
+            expires_at: now() + 60_000,
+            is_leave: true,
+            batch: 1,
+            attempt: 0,
+            next_attempt_at: 0,
+            leave_reserve_at: 0,
+        };
+        {
+            let mut st = bob.inner.lock();
+            put(&st.provider, &store_epoch_key(&url), &"ep-A".to_owned()).unwrap();
+            put(&st.provider, &terminal_outbox_key(&row_id), &meta).unwrap();
+            st.provider.put(&terminal_outbox_wire_key(&row_id), &wire).unwrap();
+            st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        let guard_b = {
+            let _hold_inner = bob.inner.lock();
+            allow.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let tok_b = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
+            match bob
+                .inner
+                .carrier
+                .registry
+                .record_success(&url, Some("ep-B".into()), tok_b, now())
+                .epoch_action
+            {
+                StoreEpochAction::NeedsHydration(g) => g,
+                _ => panic!("expected NeedsHydration for ep-B on terminal outbox"),
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            bob.inner.read_state().provider.get(&terminal_outbox_key(&row_id)).unwrap().is_some(),
+            "Astra R7 M1 (terminal outbox): paused headerless ACK MUST NOT retire terminal row while B holds Hydrating!"
+        );
+
+        return_b.store(true, Ordering::SeqCst);
+        let tok_finish = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
+        let persisted: Option<String> = get(&bob.inner.read_state().provider, &store_epoch_key(&url)).unwrap();
+        match bob
+            .inner
+            .carrier
+            .registry
+            .finish_hydration(guard_b, persisted, tok_finish, now())
+        {
+            super::breaker::HydrationResult::ResetClaimed(claimed) => {
+                bob.inner.carrier.execute_store_epoch_reset(&bob.inner, &url, claimed);
+            }
+            _ => panic!("expected ResetClaimed for A -> B on terminal outbox"),
+        }
+        bob.inner.carrier.dispatch(&bob.inner, CarrierOp::DrainTerminalOutbox);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bob.inner.read_state().provider.get(&terminal_outbox_key(&row_id)).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("terminal row preserved across Hydrating must retry onto B and retire cleanly");
+        assert!(put_calls.load(Ordering::SeqCst) >= 2, "terminal row must be re-uploaded onto replacement store B");
+        bob.shutdown().await.unwrap();
+    }
+}
+
+/// Round 7 Astra M2 (and Opus R7 L1): On a genuinely headerless carrier (`X-Lmk-Store-Epoch` omitted on all
+/// successes, so `StoreEpochState` stays `Unhydrated`), when an old epoch `e`'s tag is full (`507 Tag`) and the
+/// group rotates to `e + 1` on the same URL, the outbox worker MUST accept `fence_still_settled`, fail the full
+/// old-epoch `e` row cleanly, and deliver the queued `e + 1` row instead of permanently stranding new-epoch uploads!
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_astra_m2_headerless_carrier_full_old_tag_fails_and_delivers_new_epoch() {
+    struct HeaderlessWrapper(Arc<MemoryCarrier>);
+    impl EnvelopeCarrier for HeaderlessWrapper {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.0.clone();
+            Box::pin(async move {
+                let _ = inner.put_signed(tag, write_pk, put_sig, wire).await?;
+                Ok(None)
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let inner = self.0.clone();
+            Box::pin(async move {
+                let mut page = inner.pull(tag, cursor, limit).await?;
+                page.store_epoch = None;
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let inner = self.0.clone();
+            Box::pin(async move {
+                let mut res = inner.watch(tags, timeout).await?;
+                res.store_epoch = None;
+                Ok(res)
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let headerless = Arc::new(HeaderlessWrapper(Arc::new(net.carrier.clone())));
+    let make_cfg = |seed: u8| {
+        let mut cfg = net.config(seed);
+        let h = headerless.clone();
+        cfg.carriers = Arc::new(move |_| Ok(h.clone()));
+        cfg
+    };
+
+    let (alice, mut alice_events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(1)).await.unwrap();
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(2)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_old = alice.epoch(&gid.0).unwrap();
+    let tag_old = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_old].keys.tag;
+
+    // Fill `tag_old` on the headerless carrier (`507 Tag`), then send an old-epoch message!
+    net.carrier.set_tag_full(&tag_old, true);
+    let id_old = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "old-full-tag-headerless" }), None)
+        .await
+        .unwrap();
+
+    // Rotate to `ep_old + 1` on the SAME headerless URL and queue a new-epoch message!
+    let d_rot = Bytes(ed25519_dalek::SigningKey::from_bytes(&[97; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d_rot.clone())).await.unwrap());
+    bob.caught_up(&gid.0).await.unwrap();
+    let ep_new = alice.epoch(&gid.0).unwrap();
+    assert_eq!(ep_new, ep_old + 1);
+
+    let id_new = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "new-epoch-must-not-strand" }), None)
+        .await
+        .unwrap();
+
+    // 1. Old-epoch `id_old` MUST fail cleanly via `Event::SendFailed` (NOT spin forever in `Unhydrated`!).
+    let mut saw_old_failed = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = alice_events.recv().await {
+            if let crate::Event::SendFailed { group, id, .. } = ev
+                && group == gid
+                && id == id_old
+            {
+                saw_old_failed = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Astra R7 M2: full old-epoch row on headerless carrier must fail cleanly instead of stranding queue");
+    assert!(saw_old_failed);
+
+    // 2. New-epoch `id_new` MUST upload to `ep_new` and be delivered to Bob!
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id_new) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R7 M2: new-epoch message on headerless carrier must deliver to Bob without stranding");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
 }

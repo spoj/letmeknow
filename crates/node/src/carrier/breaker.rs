@@ -253,16 +253,20 @@ impl ServerRegistry {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().store_epoch_gen.clone()
     }
 
-    /// Returns `true` iff `url`'s `store_epoch_gen` still matches `token` AND `url` has settled into
-    /// `StoreEpochState::Known(_)` (atomically under `servers.lock()`, rejecting both `Unhydrated` and `Hydrating`
-    /// so a delayed `507 Tag` cannot fail an outbox row before hydration settles or across an aborted hydration,
-    /// Astra R6 M1).
+    /// Returns `true` iff `url`'s `store_epoch_gen` still matches `token` (no reset in flight or completed,
+    /// including aborted-hydration bumps) AND `url` is not currently in `StoreEpochState::Hydrating { .. }`
+    /// (atomically under `servers.lock()`).
+    /// - Rejects pre-abort tokens (invalidated by `HydrationGuard::drop`) and any concurrent headerless ACK or
+    ///   `507 Tag` while `Hydrating` or `ResetInFlight` (Astra R6+R7 M1).
+    /// - Allows a fresh settled token on a genuinely headerless carrier (`Unhydrated`, no hydration or reset in
+    ///   flight) so a full old-epoch tag can fail its `507 Tag` row instead of stranding new-epoch uploads
+    ///   (Astra R7 M2 / Opus R7 L1).
     pub(super) fn fence_still_settled(&self, url: &str, token: &GenToken) -> bool {
         let servers = self.servers.lock().unwrap();
         let Some(st) = servers.get(url) else {
             return false;
         };
-        st.store_epoch_gen.still(token) && matches!(st.store_epoch, StoreEpochState::Known(_))
+        st.store_epoch_gen.still(token) && !matches!(st.store_epoch, StoreEpochState::Hydrating { .. })
     }
 
     pub(super) fn breaker_recovery_gen(&self, url: &str) -> u64 {

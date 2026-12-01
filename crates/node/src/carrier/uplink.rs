@@ -18,7 +18,7 @@ use super::keys::{
     outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
     terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
-use super::store_epoch::{GenToken, StoreEpochGen};
+use super::store_epoch::GenToken;
 use super::sweep::{EvictTarget, PendingTargetedPull};
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
 use crate::held::OverflowTarget;
@@ -266,30 +266,30 @@ impl UploadCompletion {
         }
     }
 
-    pub(super) fn apply(self, inner: &Arc<Inner>, epoch_gen: &StoreEpochGen, token: Option<GenToken>) {
+    pub(super) fn apply(self, inner: &Arc<Inner>, mgr: &CarrierManager, carrier_url: &str, token: Option<GenToken>) {
         match self {
             UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
             UploadCompletion::Intro { gid } => {
                 let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
+                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
                 let now_ms = st.tick();
                 st.finish_intro_upload(&gid, ok, now_ms);
             }
             UploadCompletion::EpochMoved { gid, ending_epoch } => {
                 let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
+                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
                 let now_ms = st.tick();
                 st.finish_epoch_moved_upload(&gid, ending_epoch, ok, now_ms);
             }
             UploadCompletion::JoinRequest { secret_hash } => {
                 let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
+                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
                 let now_ms = st.tick();
                 st.finish_join_request_upload(secret_hash, ok, now_ms);
             }
             UploadCompletion::JoinResponse { gid, admitting_epoch: Some(epoch) } => {
                 let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
+                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
                 let now_ms = st.tick();
                 st.finish_join_response_upload(&gid, epoch, ok, now_ms);
             }
@@ -375,7 +375,6 @@ impl CarrierManager {
         let mgr = self.clone();
         let inner = inner.clone();
         let fut = async move {
-            let epoch_gen = mgr.store_epoch_gen(&upload.carrier_url);
             let (write_pk, put_sig) = sf::put_signature_bytes(&upload.write_sk, &upload.tag, &upload.wire);
             let res = mgr
                 .put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire)
@@ -387,7 +386,7 @@ impl CarrierManager {
             if mgr.is_shutdown() {
                 return;
             }
-            then.apply(&inner, &epoch_gen, token);
+            then.apply(&inner, &mgr, &upload.carrier_url, token);
         };
         match scope {
             UploadScope::Group(gid) => self.spawn_group_task(gid, fut),
@@ -1000,12 +999,13 @@ impl CarrierManager {
                 .await
             {
                 PutOutcome::Ok(token) => {
-                    let epoch_gen = self.store_epoch_gen(&carrier_url);
+                    let mut fenced = false;
                     let retire_res = {
                         let mut st = inner.lock();
-                        if !epoch_gen.still(&token) {
-                            // A store-epoch wipe intervened during PUT: keep the row and retry exact wire bytes
-                            // onto the new store!
+                        if !self.registry.fence_still_settled(&carrier_url, &token) {
+                            // A store-epoch wipe OR concurrent hydration intervened before retirement: keep the row
+                            // and retry exact wire bytes onto the settled store (Astra R7 M1)!
+                            fenced = true;
                             Ok(false)
                         } else {
                             let res = st.retire_outbox_row_ok(&gid, meta.epoch, meta.seq, &meta.id);
@@ -1029,6 +1029,20 @@ impl CarrierManager {
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
                         next_io_retry_at = now().saturating_add(wait_ms);
+                        continue;
+                    }
+                    if fenced {
+                        if self.store_epoch_gen(&carrier_url).still(&token) {
+                            let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
+                            let notified = notify.notified();
+                            tokio::select! {
+                                _ = sleep(Duration::from_millis(wait_ms)) => {}
+                                _ = notified => {}
+                            }
+                            attempt = attempt.saturating_add(1);
+                        } else {
+                            attempt = 0;
+                        }
                         continue;
                     }
                     io_err = 0;
@@ -1483,11 +1497,10 @@ impl CarrierManager {
                     }
                     match outcome {
                         PutOutcome::Ok(token) => {
-                            let epoch_gen = mgr.store_epoch_gen(&meta.carrier_url);
                             let retire_res = {
                                 let mut st = inner_task.lock();
                                 st.quiet = true;
-                                if !epoch_gen.still(&token) {
+                                if !mgr.registry.fence_still_settled(&meta.carrier_url, &token) {
                                     Ok(false)
                                 } else {
                                     let out = {

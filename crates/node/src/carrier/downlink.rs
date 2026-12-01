@@ -1076,7 +1076,7 @@ impl CarrierManager {
                 return (IngestOutcome::Ok, HashMap::new());
             }
             let mut st = inner.lock();
-            if !epoch_gen.still(&token) {
+            if !epoch_gen.still(&token) || !self.registry.fence_still_settled(url, &token) {
                 st.quiet = true;
                 return (IngestOutcome::Wiped, HashMap::new());
             }
