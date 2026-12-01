@@ -1024,7 +1024,7 @@ impl Session {
                             pushed["via_group"] = json!(b64(&parent.0));
                         }
                         delivered_new_final = true;
-                    } else if self.config.detached && event_id > 0 && self.logged_event_ids.contains(&event_id) {
+                    } else if !already_queued && self.config.detached {
                         let attachment: Option<Attachment> = message
                             .payload
                             .get("attachment")
@@ -1109,34 +1109,38 @@ impl Session {
             item["via_group"] = json!(b64(&sub.parent.0));
         }
         let wake = wakes(&item, |id| self.mine(id));
+        // Neon R10 M1 / Astra R10 M2: reconstruct detached `held` lines for waking final messages already in
+        // `taken` + `log.jsonl` (e.g. crash between `append(log.jsonl)` and `hand()`, or partial/torn `Removed` log
+        // append before `"removed"` was written), BEFORE `emit()` holds any remaining new finals and `"removed"`.
+        if self.config.detached && !detached_replay_finals.is_empty() {
+            let group_b64 = removed_group_b64.as_deref().unwrap_or("");
+            let mut held_ids = self.held_message_ids(group_b64)?;
+            for (short_id, mut msg_item) in detached_replay_finals {
+                if !held_ids.contains(&short_id) {
+                    msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                    short::compact(&mut msg_item);
+                    short::cut(&mut msg_item);
+                    self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
+                    held_ids.insert(short_id);
+                }
+            }
+        }
         // Crash recovery between `log.jsonl` append and `acked_notify`/`ack_notification`: do not duplicate the
         // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node
         // (only when `can_ack == true`, preserving `node/notify/*` if final delivery or `keep_leave` failed).
         if let Some((eid, can_ack)) = durable_event_id
             && self.logged_event_ids.contains(&eid)
         {
-            if self.config.detached {
-                if !detached_replay_finals.is_empty() {
-                    let group_b64 = removed_group_b64.as_deref().unwrap_or("");
-                    let mut held_ids = self.held_message_ids(group_b64)?;
-                    for (short_id, mut msg_item) in detached_replay_finals {
-                        if !held_ids.contains(&short_id) {
-                            msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                            short::compact(&mut msg_item);
-                            short::cut(&mut msg_item);
-                            self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
-                            held_ids.insert(short_id);
-                        }
-                    }
-                }
-                if wake && !self.held_has_event_id(eid)? {
-                    let mut held_item = item;
-                    held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                    held_item["event_id"] = json!(eid);
-                    short::compact(&mut held_item);
-                    short::cut(&mut held_item);
-                    self.hand(short::line(&held_item)).context("holding a line for a reader")?;
-                }
+            if self.config.detached
+                && wake
+                && !self.held_has_event_id(eid)?
+            {
+                let mut held_item = item;
+                held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                held_item["event_id"] = json!(eid);
+                short::compact(&mut held_item);
+                short::cut(&mut held_item);
+                self.hand(short::line(&held_item)).context("holding a line for a reader")?;
             }
             if delivered_new_final {
                 if let Some((_, _, slot)) = self.out.last_mut() {

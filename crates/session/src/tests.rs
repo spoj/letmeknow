@@ -5311,3 +5311,133 @@ fn r10_m2_m3_transient_removed_failure_retries_in_process_without_restart() {
     });
 }
 
+/// Round 10 Neon M1 / Astra M2: When a detached session already recorded final urgent message `M1` in `taken` and
+/// `log.jsonl` but crashed BEFORE `hand(M1)` and BEFORE appending `"removed"` (either a clean crash between
+/// `append()` and `hand()` prior to removal, or a partial/torn `Event::Removed` log append), restarting detached
+/// MUST reconstruct `M1` in `held` (before `M2` and `"removed"`), NOT duplicate `M1` in `log.jsonl`, and deliver
+/// `[M1, M2, removed]` in exact order to a detached reader!
+#[test]
+fn r10_m1_m2_detached_partial_log_append_reconstructs_held_before_removed() {
+    local(async {
+        let world = world("r10-m1-m2-detached-held").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.stop().await;
+
+        let text1 = "r10-detached-final-m1-logged-before-crash";
+        let text2 = "r10-detached-final-m2-unlogged";
+        alice.cmd(&["send", "--group", &group, "--urgent", text1]).await.unwrap();
+        alice.cmd(&["send", "--group", &group, "--urgent", text2]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        // Let Bob's node commit forget() and capture `Event::Removed` (with both final messages) without ACKing it,
+        // completing `publish()` so `groups.json` is already updated.
+        let (mut raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let msg1 = loop {
+            if let lmk_node::Event::Removed { final_messages, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                break final_messages
+                    .into_iter()
+                    .find(|m| m.payload["content"] == text1)
+                    .expect("final_messages must contain M1");
+            }
+        };
+        drop(raw_events);
+        raw_session.publish();
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let log_path = bob_dir.join("log.jsonl");
+
+        // Simulate crash right after `taken(M1)` + `append(M1 to log.jsonl)`, BEFORE `hand(M1)` and BEFORE `M2` or
+        // `"removed"` was written to `log.jsonl` (so `event_id` is NOT in `logged_event_ids` or `acked_event_ids`).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO taken (id, gid, at) VALUES (?, ?, ?)",
+                rusqlite::params![&msg1.id.0, &msg1.group.0, lmk_proto::clock::now() as i64],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM held", []).unwrap();
+        }
+        let m1_short_id = crate::short::id(&msg1.id.0);
+        let m1_log_line = serde_json::json!({
+            "type": "message",
+            "group": group,
+            "id": m1_short_id,
+            "from": { "fp": alice.fp },
+            "content": text1,
+            "urgent": true,
+            "at": crate::short::iso(lmk_proto::clock::now()),
+        });
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
+            writeln!(f, "{m1_log_line}").unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // Restart detached Bob: replay MUST reconstruct `M1` in `held`, deliver `M2` + `"removed"`, and ACK!
+        let mut bob2 = world.launch(Config { detached: true, ..world.config("bob", "bob") }, usize::MAX).await;
+        let acked = until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+        assert_eq!(acked, json!(true), "detached replay must ACK Event::Removed");
+
+        // Verify `log.jsonl` has M1 exactly ONCE (no duplicate), plus M2 and removed!
+        let log_entries: Vec<Value> = bob2
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        let m1_log_count = log_entries
+            .iter()
+            .filter(|v| v["type"] == "message" && v["content"] == text1)
+            .count();
+        assert_eq!(m1_log_count, 1, "M1 must appear exactly once in log.jsonl: {log_entries:?}");
+        assert!(
+            log_entries.iter().any(|v| v["type"] == "message" && v["content"] == text2),
+            "M2 must be logged: {log_entries:?}"
+        );
+        assert!(
+            log_entries.iter().any(|v| v["type"] == "removed" && v["group"] == group),
+            "removed must be logged: {log_entries:?}"
+        );
+
+        // Verify detached `held` table contains `[M1, M2, removed]` in exact seq order!
+        let held_lines: Vec<Value> = {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let mut stmt = conn.prepare("SELECT line FROM held ORDER BY seq ASC").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
+                .collect()
+        };
+        let h1 = held_lines
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == text1)
+            .unwrap_or_else(|| panic!("Neon R10 M1 / Astra R10 M2: M1 MUST be reconstructed in detached held: {held_lines:?}"));
+        let h2 = held_lines
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == text2)
+            .unwrap_or_else(|| panic!("M2 must be in detached held: {held_lines:?}"));
+        let hr = held_lines
+            .iter()
+            .position(|v| v["type"] == "removed" && v["group"] == group)
+            .unwrap_or_else(|| panic!("removed must be in detached held: {held_lines:?}"));
+        assert!(
+            h1 < h2 && h2 < hr,
+            "detached held lines must preserve exact [M1, M2, removed] order: {held_lines:?}"
+        );
+
+        bob2.stop().await;
+    });
+}
+
