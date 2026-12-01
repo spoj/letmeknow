@@ -348,12 +348,17 @@ impl CarrierManager {
             }
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
+                let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
-                let any_epoch_drained = g.evict.merge_outcomes(position, outcomes, now_ms);
-                let timed_out = g.evict.timed_out(now_ms);
-                // Arm retry backoff whenever ANY target failed (including partial multi-target success)
-                // so `cleared()` respects backoff instead of hammering the failing URL in a tight loop.
-                if !failed_urls.is_empty() && !timed_out {
+                let any_epoch_drained = if is_active {
+                    g.evict.merge_outcomes(position, outcomes, now_ms)
+                } else {
+                    false
+                };
+                let timed_out = is_active && g.evict.timed_out(now_ms);
+                // Arm retry backoff ONLY for the active commit when ANY target failed (including partial multi-target
+                // success) so a late completion from an older timed-out commit never delays a newer commit (Astra M2).
+                if is_active && !failed_urls.is_empty() && !timed_out {
                     let breaker_wait = failed_urls
                         .iter()
                         .filter_map(|u| self.next_open_wait(u, now_ms))

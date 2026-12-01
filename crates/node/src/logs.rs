@@ -176,7 +176,9 @@ pub(crate) fn entry_key(id: &[u8], position: u64) -> Vec<u8> {
 }
 
 /// Starts the log of a group's current epoch inside a disjoint-borrow savepoint closure.
-/// Returns `(new_log_id, previous_log_if_replaced)` so the caller can restore `logs` cleanly on rollback.
+/// Performs all SQLite writes BEFORE mutating `logs` so a late write error never leaves a phantom log ID in memory.
+/// Returns `(new_log_id, previous_log_if_replaced)` so the caller can restore `logs` cleanly if an outer savepoint
+/// later rolls back.
 pub(crate) fn next_log_in(
     provider: &SqliteProvider,
     groups: &mut BTreeMap<Vec<u8>, crate::G>,
@@ -189,12 +191,16 @@ pub(crate) fn next_log_in(
     let id = head::reference(&authority(&service)?, &g.mls.capability(provider)?).to_vec();
     let new_log = Log::new(Bytes(gid.to_vec()), service);
     put(provider, &log_key(&id), &new_log)?;
-    let prev = logs.insert(id.clone(), new_log);
-    let ids: Vec<Bytes> = logs.keys().map(|lid| Bytes(lid.clone())).collect();
+    let mut ids: Vec<Bytes> = logs.keys().map(|lid| Bytes(lid.clone())).collect();
+    if !logs.contains_key(&id) {
+        ids.push(Bytes(id.clone()));
+        ids.sort();
+    }
     put(provider, b"node/logs", &ids)?;
     let rec = &mut groups.get_mut(gid).context("this session is not in that group")?.rec;
     (rec.log, rec.base) = (Bytes(id.clone()), base);
     put(provider, &crate::rec_key(gid), rec)?;
+    let prev = logs.insert(id.clone(), new_log);
     Ok((id, prev))
 }
 
@@ -709,7 +715,11 @@ impl Inner {
         }
         st.save_log(id)?;
         let group = st.log(id)?.group.0.clone();
-        if fresh && st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id) {
+        let is_current = st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id);
+        let unapplied_idle = is_current
+            && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
+            && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
+        if is_current && (fresh || unapplied_idle) {
             self.advance(st, &group)?;
         }
         Ok(())

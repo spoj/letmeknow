@@ -2472,7 +2472,10 @@ async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_clos
         let tag_ep0 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep0].keys.tag;
         fault.set_put_hook(Some(Arc::new(move |tag, _| {
             if *tag == tag_ep0 {
-                Some(CarrierError::StorageFull)
+                Some(CarrierError::StorageFull {
+                    scope: lmk_carrier::StorageFullScope::Tag,
+                    retry_after: Some(Duration::from_millis(50)),
+                })
             } else {
                 None
             }

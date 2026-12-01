@@ -49,6 +49,8 @@ impl State {
             }
             if let Some(at) = g.evict.next_wakeup() {
                 bump(at);
+            } else if self.held_to(gid).is_ok_and(|h| g.rec.position < h) {
+                bump(g.apply_retry_at.unwrap_or(now));
             }
         }
         for r in self.admitting_retry.values() {
@@ -120,8 +122,11 @@ impl Inner {
         if !g.mls.active() {
             return Ok(());
         }
-        let (evict_due, has_unopened, retry_intro, retry_epoch_moved) = (
+        let (evict_due, apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
             g.evict.should_poll_advance(now_ms),
+            !g.evict.is_waiting()
+                && st.held_to(gid).is_ok_and(|h| g.rec.position < h)
+                && g.apply_retry_at.is_none_or(|at| now_ms >= at),
             !g.unopened_meta.is_empty(),
             g.intro.is_due(now_ms),
             g.rec.pending_epoch_moved.is_some() && g.epoch_moved.is_due(now_ms),
@@ -135,8 +140,9 @@ impl Inner {
             st.enqueue_pending_epoch_moved(gid)?;
         }
 
-        // 2. Re-check waiting EvictPull ONLY when backoff elapsed or deadline expired (no 1 Hz polling storm).
-        if evict_due {
+        // 2. Re-check waiting EvictPull ONLY when backoff elapsed or deadline expired (no 1 Hz polling storm),
+        //    and retry durable unapplied log entries after a clean `apply()` rollback (Astra H2).
+        if evict_due || apply_due {
             self.advance(st, gid)?;
         }
         if !st.groups.contains_key(gid) {

@@ -1324,7 +1324,7 @@ impl CarrierManager {
                 self.record_error(inner, url, &err);
                 if is_semantic_put_rejection(&err) {
                     PutOutcome::SemanticRejected(err.to_string())
-                } else if matches!(err, CarrierError::StorageFull) {
+                } else if matches!(err, CarrierError::StorageFull { .. }) {
                     PutOutcome::StorageFull
                 } else {
                     PutOutcome::Retry

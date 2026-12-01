@@ -218,17 +218,19 @@ async fn evict_pull_bounds_offline_wait_and_skips_only_prior_stale_epochs() {
         alice.inner.cleared(&mut st, &gid.0, pos, false, false, true, &[]).unwrap(),
         "carrier_changed clears at >=30 s"
     );
-    // Stale (> 8 d) prior epoch skips immediately for normal commits...
+    // Astra H9: Never skip prior-epoch `EvictPull` based on local transition age (>8 days), respecting carriers
+    // configured up to 30d TTL and late `e - 1` uploads!
     st.group_mut(&gid.0).unwrap().evict.clear_catchup();
-    st.group_mut(&gid.0).unwrap().rec.prev_epoch_ended_at = corrected().saturating_sub(EVICT_TTL_SKIP_MS + 10_000);
+    st.group_mut(&gid.0).unwrap().rec.prev_epoch_ended_at =
+        corrected().saturating_sub((lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000 + 10_000);
     assert!(
-        alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-        ">8d stale prior epoch skips immediately on normal commit"
+        !alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
+        "Astra H9: >8d local transition age must still attempt bounded EvictPull for prior epoch"
     );
-    // ...but NEVER skips `current` on `has_removals`!
+    st.group_mut(&gid.0).unwrap().evict.clear_gate();
     assert!(
         !alice.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(),
-        ">8d TTL skip must apply ONLY to ep < current, never current on has_removals"
+        "removal commit must still attempt bounded EvictPull regardless of transition age"
     );
     drop(st);
     for node in [alice, bob] {
@@ -896,6 +898,7 @@ async fn r1_astra_h3_removal_quiescence_drains_ending_epoch_seq_501_under_final_
                     true,
                     false,
                     false,
+                    vec![bob_key.clone()],
                     vec![(bob_key.clone(), 501)],
                 )
                 .unwrap(),

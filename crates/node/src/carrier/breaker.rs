@@ -259,6 +259,13 @@ impl ServerRegistry {
                 st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until };
                 transitioned_open = true;
             }
+        } else if matches!(err, CarrierError::StorageFull { .. }) {
+            // Opus N2: 507 StorageFull is a quota refusal, NEVER a carrier outage or URL-wide rate limit.
+            // Never set URL-wide `rate_limited_until` and never trip or escalate the circuit breaker so
+            // `/sf/1/watch`, `/sf/1/pull`, and `EvictPull` keep running uninterrupted on full tags/sources.
+            if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until.max(now_ms) };
+            }
         } else if let Some(retry_after) = err.retry_after() {
             let ms = retry_after.as_millis().min(600_000) as u64;
             st.rate_limited_until = st.rate_limited_until.max(now_ms.saturating_add(ms.max(1_000)));

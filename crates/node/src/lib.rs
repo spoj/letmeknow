@@ -350,6 +350,10 @@ pub(crate) struct G {
     pub(crate) last_carrier_proposal_epoch: Option<u64>,
     /// Set when repeated `507 StorageFull` responses hit the current epoch's tag, requesting an epoch rotation commit.
     pub(crate) self_rotate: bool,
+    /// Bounded local retry schedule when durable stored log entries exceed `rec.position` after a transient
+    /// `apply()` failure (`1s -> 2s -> 5s -> 15s`).
+    pub(crate) apply_retry_at: Option<u64>,
+    pub(crate) apply_retry_step: u32,
 }
 
 impl G {
@@ -374,6 +378,8 @@ impl G {
             next_heads_check_at: 0,
             last_carrier_proposal_epoch: None,
             self_rotate: false,
+            apply_retry_at: None,
+            apply_retry_step: 0,
         }
     }
 
@@ -417,6 +423,8 @@ impl G {
             next_heads_check_at,
             last_carrier_proposal_epoch,
             self_rotate,
+            apply_retry_at,
+            apply_retry_step,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -438,6 +446,8 @@ impl G {
             next_heads_check_at,
             last_carrier_proposal_epoch,
             self_rotate,
+            apply_retry_at,
+            apply_retry_step,
         })
     }
 }

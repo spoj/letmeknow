@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::SigningKey;
-use lmk_core::group::{Change, Group, Invited, delete_key_package, key_package_leaf, key_package_reference};
+use lmk_core::group::{Change, Group, Invited, delete_key_package, is_storage_error, key_package_leaf, key_package_reference};
 use lmk_proto::clock::corrected;
 use lmk_proto::directory;
 use lmk_proto::group::{Carrier, Control, Leaf, Service};
@@ -38,7 +38,7 @@ use crate::carrier::{
 };
 use crate::groups::CommitRejected;
 use crate::reading::commit_key;
-use crate::{G, Inner, Node, Rec, Rule, State, get, now, put};
+use crate::{G, Inner, Node, Rec, Rule, State, get, now, put, resolve_savepoint};
 
 /// How long `Node::join()` awaits an answer before returning a timeout error (the persisted `PendingJoin` continues
 /// watching in the background until expiry or `cancel_join`).
@@ -927,12 +927,42 @@ impl Inner {
         };
         match resp {
             Answer::Ok(admitted) => {
-                match self.welcomed(admitted, &pending, secret_hash).await {
-                    Ok(_) => {
-                        self.join_notify.notify_waiters();
-                    }
-                    Err(error) => {
-                        tracing::debug!("ignoring invalid SfJoinResponse::Admitted: {error:#}");
+                const WELCOME_STORAGE_RETRY_MS: [u64; 5] = [500, 1_000, 2_000, 5_000, 10_000];
+                let mut attempt = 0usize;
+                loop {
+                    let Some(cur_pending) = self.read_state().pending_joins.get(&secret_hash).cloned() else {
+                        return;
+                    };
+                    match self.welcomed(admitted.clone(), &cur_pending, secret_hash).await {
+                        Ok(_) => {
+                            self.join_notify.notify_waiters();
+                            return;
+                        }
+                        Err(error) if is_storage_error(&error) => {
+                            tracing::warn!(
+                                "local storage error joining group from Welcome (will retry, KeyPackage preserved): {error:#}"
+                            );
+                            if attempt < WELCOME_STORAGE_RETRY_MS.len() && !self.carrier.is_shutdown() {
+                                let delay = WELCOME_STORAGE_RETRY_MS[attempt];
+                                attempt += 1;
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                continue;
+                            }
+                            // Exhausted immediate retries: keep PendingJoin intact and re-arm periodic join retry.
+                            let mut st = self.lock();
+                            let now_ms = st.tick();
+                            if st.pending_joins.contains_key(&secret_hash) {
+                                st.joining_retry
+                                    .entry(secret_hash)
+                                    .or_default()
+                                    .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::debug!("ignoring invalid SfJoinResponse::Admitted: {error:#}");
+                            return;
+                        }
                     }
                 }
             }
@@ -952,15 +982,17 @@ impl Inner {
         }
     }
 
-    /// Joins the group a `PendingJoin` names from an `Admitted` response, deletes `node/joining/<secret_hash>`, reads
-    /// the group's log, and commits `merge()`.
+    /// Joins the group a `PendingJoin` names from an `Admitted` response inside ONE outer SQLite savepoint
+    /// (enclosing `Group::join()` KeyPackage consumption, epoch keys, first log, `node/groups`, and `node/joining/`
+    /// deletion so any storage failure rolls back the consumed KeyPackage and preserves `PendingJoin`), reads the
+    /// group's log, and commits `merge()`.
     async fn welcomed(self: &Arc<Self>, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<Bytes> {
         let (gid, uses_directory) = {
             let mut st = self.lock();
             if st.groups.contains_key(pending.group.as_slice()) {
+                st.provider.delete(&joining_key(&secret_hash))?;
                 st.pending_joins.remove(&secret_hash);
                 st.joining_retry.remove(&secret_hash);
-                st.provider.delete(&joining_key(&secret_hash))?;
                 st.scrub = true;
                 return Ok(Bytes(pending.group.to_vec()));
             }
@@ -972,21 +1004,84 @@ impl Inner {
                 carrier: admitted.carrier,
                 sig: admitted.sig.0,
             };
-            let mls = Group::join(
-                &st.provider,
-                &admitted.commit.0,
-                &admission,
-                &pending.key_package_ref,
-                &pending.group,
-                &pending.domain,
-                &pending.service_key,
-            )?;
-            let gid = st.add_group(mls, Rec { stirred: true, created: now(), ..Rec::default() })?;
+            let saved_events_len = st.events.len();
+            let saved_carrier_out_len = st.carrier_out.len();
+            let saved_scrub = st.scrub;
+            let mut inserted_gid: Option<Vec<u8>> = None;
+            let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
+
+            let sp_res = {
+                let State { provider, groups, logs, .. } = st;
+                let sp = provider.begin_savepoint()?;
+                let body_res = (|| -> Result<Vec<u8>> {
+                    let mls = Group::join(
+                        provider,
+                        &admitted.commit.0,
+                        &admission,
+                        &pending.key_package_ref,
+                        &pending.group,
+                        &pending.domain,
+                        &pending.service_key,
+                    )?;
+                    let gid = mls.id().to_vec();
+                    let own = mls.epoch();
+                    let mut rec = Rec {
+                        stirred: true,
+                        created: now(),
+                        since: own,
+                        own_epoch_state: (own, 0, 0, 0),
+                        ..Rec::default()
+                    };
+                    rec.authors = mls
+                        .memberships()
+                        .iter()
+                        .map(|m| crate::held::Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
+                        .collect();
+                    let mut g = G::new(mls, rec);
+                    g.initial_head_checked = true;
+                    groups.insert(gid.clone(), g);
+                    inserted_gid = Some(gid.clone());
+                    let _ = crate::carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
+                    added_log = Some(crate::logs::next_log_in(provider, groups, logs, &gid, 0)?);
+                    let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
+                    put(provider, b"node/groups", &gids)?;
+                    provider.delete(&joining_key(&secret_hash))?;
+                    Ok(gid)
+                })();
+                resolve_savepoint(sp, "joining a group from Welcome", body_res)
+            };
+
+            let gid = match sp_res {
+                Ok(gid) => gid,
+                Err(err) => {
+                    st.events.truncate(saved_events_len);
+                    st.carrier_out.truncate(saved_carrier_out_len);
+                    st.scrub = saved_scrub;
+                    if let Some(gid) = inserted_gid {
+                        st.groups.remove(&gid);
+                    }
+                    if let Some((log_id, prev_log)) = added_log {
+                        match prev_log {
+                            Some(prev) => {
+                                st.logs.insert(log_id, prev);
+                            }
+                            None => {
+                                st.logs.remove(&log_id);
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+            // Outer savepoint committed cleanly: publish in-memory retirement and deferred side effects.
             let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
             st.pending_joins.remove(&secret_hash);
             st.joining_retry.remove(&secret_hash);
-            st.provider.delete(&joining_key(&secret_hash))?;
             st.scrub = true;
+            if let Err(err) = st.present(&gid) {
+                tracing::warn!("queuing initial intro after join failed: {err:#}");
+            }
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
             (gid, uses_directory)
         };
