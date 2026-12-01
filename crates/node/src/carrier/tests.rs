@@ -1972,3 +1972,1041 @@ async fn v028_outbox_cap_returns_outbox_full_without_consuming_mls_generation() 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }
+
+/// Round 1 Neon C1: A single transient `EvictPull` error MUST NOT set `st.quiet = true` or stall until the 30s/5m
+/// timeout; `Step::drop` wakes `polling()`, retrying promptly (~1s backoff) and draining `e - 1` cleanly.
+/// Also verifies partial multi-target failure arms retry backoff instead of stalling.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_neon_c1_evict_pull_transient_error_retries_promptly_and_partial_backoff() {
+    let net = TestNet::new();
+    let fault = FaultCarrier::new();
+    let fault_c = fault.clone();
+    let mut alice_cfg = net.config(1);
+    alice_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fault_c.clone())));
+    let fault_b = fault.clone();
+    let mut bob_cfg = net.config(2);
+    bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fault_b.clone())));
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Advance epoch once so `e >= 2` (next commit will need `EvictPull` on `e - 1`).
+    let d1 = Bytes(SigningKey::from_bytes(&[101; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    let ep_before = bob.epoch(&gid.0).unwrap();
+
+    // Inject ONE single transient pull failure (not enough to trip breaker!) right before Alice commits `e -> e+1`.
+    fault.set_error(CarrierError::Transport("single transient blip".into()));
+    fault.fail_pulls.store(1, Ordering::SeqCst);
+
+    let d2 = Bytes(SigningKey::from_bytes(&[102; 32]).verifying_key().to_bytes().to_vec());
+    let started = Instant::now();
+    timeout(Duration::from_secs(10), async {
+        alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+    })
+    .await
+    .expect("single transient EvictPull error must retry promptly via polling() without 30s/5m stall");
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_before + 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "retry must complete in ~1s backoff, not 30s/5m timeout (took {:?})",
+        started.elapsed()
+    );
+
+    // Part B: Verify partial multi-target EvictPull failure (`any_epoch_drained && !failed_urls.is_empty()`)
+    // arms retry backoff rather than leaving `retry_at == None`.
+    {
+        let mut evict = crate::reading::Evict::default();
+        let url_ok = "https://ok.example".to_owned();
+        let url_bad = "https://bad.example".to_owned();
+        let t0 = 50_000u64;
+        assert_eq!(
+            evict.arm(t0, 30_000, 5, &[url_ok.clone(), url_bad.clone()], &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        let any_drained = evict.merge_outcomes(
+            5,
+            vec![
+                crate::reading::EvictOutcome { epoch: 1, carrier_url: url_ok, ok: true },
+                crate::reading::EvictOutcome { epoch: 2, carrier_url: url_bad, ok: false },
+            ],
+            t0 + 10,
+        );
+        assert!(any_drained);
+        evict.pull_done(5);
+        evict.arm_retry_backoff(t0 + 10, None);
+        assert!(evict.next_wakeup().is_some_and(|w| w < t0 + 5_000), "partial failure must arm short retry backoff");
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra H1 + Neon C2 + Opus L2:
+/// - Part A: An unjudged/invalid entry appended to `log_e` (growing signed head) MUST NOT destroy a pending `e - 1`
+///   outbox row; once PUT unblocks, the valid `e - 1` row uploads cleanly with zero `SendFailed`.
+/// - Part B (`Opus L2`): When `fail_outbox_row` permanently rejects an own outbox row blocking a waiting `EvictPull`,
+///   `outbox_worker_loop` immediately calls `advance()` so the commit applies without waiting out the 30s/5m timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h1_neon_c2_opus_l2_unjudged_log_preserves_outbox_and_fail_wakes_evict() {
+    let net = TestNet::new();
+    let fault = FaultCarrier::new();
+    let fc = fault.clone();
+    let mut alice_cfg = net.config(1);
+    alice_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+    let shared_mem = fault.inner.clone();
+    let mut bob_cfg = net.config(2);
+    bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(shared_mem.clone())));
+
+    let (alice, mut alice_events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap();
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Part A: Block Alice's PUTs, send `m_prev` in epoch `e_prev`, then advance 1 epoch (`e_prev -> e_cur`).
+    fault.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold put".into())))));
+    let m_prev = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "survive-unjudged-head" }), None)
+        .await
+        .unwrap();
+    let d1 = Bytes(SigningKey::from_bytes(&[103; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    let e_cur = alice.epoch(&gid.0).unwrap();
+
+    // Append a garbage/unjudged entry directly to Alice's current log `log_{e_cur}` so `/heads` reports longer head!
+    let (cap, svc) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        (st.capability(&g.rec.log.0).unwrap(), g.mls.settings().membership)
+    };
+    alice.inner.clients.client(&svc).unwrap().append(&cap, &[b"not-a-valid-commit".to_vec()]).await.unwrap();
+
+    // Trigger `/heads` check + `read_group` on Alice: `judge()` skips the garbage entry, applied epoch stays `e_cur`,
+    // and `m_prev` in `e_cur - 1` MUST STILL be in `outbox_meta` (NOT prematurely destroyed!).
+    alice.inner.check_group_head_once(&gid.0).await;
+    alice.caught_up(&gid.0).await.unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_cur);
+    {
+        let st = alice.inner.read_state();
+        let rows = st.provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap();
+        assert!(
+            rows.iter().any(|(_, v)| serde_json::from_slice::<OutboxMeta>(v).is_ok_and(|m| m.id == m_prev)),
+            "unjudged/skipped log entry must NEVER destroy a valid e - 1 outbox row"
+        );
+    }
+    // Unblock PUTs -> `m_prev` uploads cleanly with zero `SendFailed`!
+    fault.set_put_hook(None);
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    timeout(Duration::from_secs(5), async {
+        while !alice.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("e - 1 outbox row must upload once PUT unblocks");
+    while let Ok(ev) = alice_events.try_recv() {
+        assert!(!matches!(ev, Event::SendFailed { id, .. } if id == m_prev), "valid row must not SendFailed");
+    }
+
+    // Part B (Opus L2): Hold a new outbox row in `e_cur`, have Bob advance TWICE (`e_cur -> e_cur + 1 -> e_cur + 2`,
+    // so `e_cur + 1 -> e_cur + 2` evicts `e_cur` and Alice's `EvictPull` waits on own outbox row `_m_block`!), then
+    // inject semantic `400` on PUT -> `fail_outbox_row` MUST wake `advance()` immediately so Alice reaches `e_cur + 2`
+    // in < 5s (NOT 5 minutes!).
+    let reject_now = Arc::new(AtomicBool::new(false));
+    let rej_flag = reject_now.clone();
+    fault.set_put_hook(Some(Arc::new(move |_, _| {
+        if rej_flag.load(Ordering::SeqCst) {
+            Some(CarrierError::Rejected(400, "semantic reject".into()))
+        } else {
+            Some(CarrierError::Transport("hold until evict waiting".into()))
+        }
+    })));
+    let _m_block = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "block-then-400" }), None)
+        .await
+        .unwrap();
+    let d2 = Bytes(SigningKey::from_bytes(&[104; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_cur + 1);
+    let d3 = Bytes(SigningKey::from_bytes(&[105; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid.0, |s| s.admitted.push(d3.clone())).await.unwrap();
+
+    // Trigger Alice to read Bob's `e_cur + 1 -> e_cur + 2` commit so Alice enters `g.evict.is_waiting()` blocked on `_m_block`.
+    let _ = alice.inner.read_group(&gid.0).await;
+    timeout(Duration::from_secs(5), async {
+        while !alice.inner.read_state().group(&gid.0).unwrap().evict.is_waiting() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Alice must wait on own pending outbox row");
+
+    // Now switch PUT hook to semantic `400` and wake worker: `fail_outbox_row` MUST immediately wake `advance()`!
+    reject_now.store(true, Ordering::SeqCst);
+    alice.inner.carrier.registry.clear_rate_limit_for_test(&alice.carrier(&gid.0).unwrap());
+    alice.inner.carrier.registry.set_breaker_for_test(&alice.carrier(&gid.0).unwrap(), Breaker::Closed { failures: 0 });
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    timeout(Duration::from_secs(5), alice.caught_up(&gid.0))
+        .await
+        .expect("Opus L2: fail_outbox_row must wake waiting EvictPull immediately")
+        .unwrap();
+    assert_eq!(alice.epoch(&gid.0).unwrap(), e_cur + 2);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra H5 + Opus L3: A local SQLite error inside the FIFO outbox worker (e.g. failing delete/retirement)
+/// MUST NOT treat the error as missing payload or exit the worker; it backs off cleanly (`1s..5s`) and retires the
+/// exact row once SQLite recovers.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h5_opus_l3_sqlite_error_backs_off_and_retries_without_destroying_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let fault = FaultCarrier::new();
+    let fc = fault.clone();
+    let mut cfg = net.config(1);
+    cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+
+    let (alice, mut events) = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+
+    // Pause PUT briefly while we install a SQLite trigger blocking deletion of `node/outbox_meta/`.
+    fault.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold briefly".into())))));
+    let msg_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "sqlite-io-retry" }), None)
+        .await
+        .unwrap();
+
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+    // `node/outbox_meta/` in hex = `6e6f64652f6f7574626f785f6d6574612f` (17 bytes).
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_outbox_delete
+             BEFORE DELETE ON lmk
+             WHEN SUBSTR(OLD.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected sqlite delete failure');
+             END;",
+        )
+        .unwrap();
+
+    // Unblock PUT: PUT succeeds, retirement hits SQLite error -> worker MUST back off (not spin or fail_outbox_row!).
+    fault.set_put_hook(None);
+    alice.inner.carrier.registry.set_breaker_for_test(&alice.carrier(&gid.0).unwrap(), Breaker::Closed { failures: 0 });
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    sleep(Duration::from_millis(600)).await;
+    assert!(
+        !alice.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty(),
+        "outbox row must remain intact when SQLite retirement fails"
+    );
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, Event::SendFailed { id, .. } if id == msg_id), "SQLite error must NOT emit SendFailed");
+    }
+
+    // Drop the SQLite trigger -> worker wakes after backoff and retires cleanly!
+    trigger_conn.execute_batch("DROP TRIGGER fail_outbox_delete;").unwrap();
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    timeout(Duration::from_secs(6), async {
+        while !alice.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("outbox worker must recover and retire row once SQLite error clears");
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra H6:
+/// - Part A: A store-epoch wipe occurring during an in-flight PUT prevents the stale pre-wipe ACK from retiring the
+///   outbox row OR reverting `last_store_epoch` backwards; the worker retries exact wire bytes onto the new store.
+/// - Part B: An injected SQLite error during `on_store_epoch_changed` rolls back `store_epoch_key`, cursors, and
+///   `last_store_epoch` atomically so the next RPC retries and succeeds once SQLite recovers.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h6_put_fenced_against_store_epoch_wipe_and_atomic_reset_rollback() {
+    #[derive(Clone)]
+    struct PauseFirstPutCarrier {
+        inner: MemoryCarrier,
+        put_calls: Arc<AtomicUsize>,
+        first_entered: Arc<Notify>,
+        first_release: Arc<Notify>,
+        store_epoch: Arc<Mutex<String>>,
+    }
+    impl EnvelopeCarrier for PauseFirstPutCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            Box::pin(async move {
+                let n = self.put_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let pre_wipe_ep = self.store_epoch.lock().unwrap().clone();
+                    self.first_entered.notify_one();
+                    self.first_release.notified().await;
+                    return Ok(Some(pre_wipe_ep));
+                }
+                let _ = self.inner.put_signed(tag, write_pk, put_sig, wire).await?;
+                Ok(Some(self.store_epoch.lock().unwrap().clone()))
+            })
+        }
+        fn pull<'a>(&'a self, tag: &'a [u8; 32], cursor: &'a Cursor, limit: usize) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+            Box::pin(async move {
+                let mut page = self.inner.pull(tag, cursor, limit).await?;
+                page.store_epoch = Some(self.store_epoch.lock().unwrap().clone());
+                Ok(page)
+            })
+        }
+        fn watch<'a>(&'a self, tags: &'a [([u8; 32], Cursor)], t: Duration) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                let mut res = self.inner.watch(tags, t).await?;
+                res.store_epoch = Some(self.store_epoch.lock().unwrap().clone());
+                Ok(res)
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let pause_carrier = PauseFirstPutCarrier {
+        inner: MemoryCarrier::new(),
+        put_calls: Arc::new(AtomicUsize::new(0)),
+        first_entered: Arc::new(Notify::new()),
+        first_release: Arc::new(Notify::new()),
+        store_epoch: Arc::new(Mutex::new("ep-A".into())),
+    };
+    let pc = pause_carrier.clone();
+    let mut cfg = net.config(1);
+    cfg.carriers = Arc::new(move |_| Ok(Arc::new(pc.clone())));
+
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let _ = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("ep-A".into()), None);
+
+    let entered = pause_carrier.first_entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let _msg_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "survive-wipe-during-put" }), None)
+        .await
+        .unwrap();
+    if pause_carrier.put_calls.load(Ordering::SeqCst) == 0 {
+        timeout(Duration::from_secs(5), entered).await.expect("first PUT must enter");
+    }
+
+    *pause_carrier.store_epoch.lock().unwrap() = "ep-B".into();
+    assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-B"), "store wipe to ep-B must execute");
+
+    pause_carrier.first_release.notify_one();
+    timeout(Duration::from_secs(5), async {
+        while !alice.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("outbox row must retry onto ep-B and retire cleanly");
+
+    assert!(
+        pause_carrier.put_calls.load(Ordering::SeqCst) >= 2,
+        "stale pre-wipe ACK must NOT retire row; exact wire must retry on ep-B"
+    );
+    assert_eq!(
+        get::<String>(&alice.inner.read_state().provider, &super::keys::store_epoch_key(&url)).unwrap().as_deref(),
+        Some("ep-B"),
+        "stale pre-wipe ACK must NOT revert store_epoch backwards to ep-A"
+    );
+
+    // Part B: Inject SQLite abort on `node/carrier/cursor/` during `on_store_epoch_changed("ep-C")`.
+    let ep = alice.epoch(&gid.0).unwrap();
+    {
+        let st = alice.inner.lock();
+        put(&st.provider, &cursor_key(&gid.0, ep, &url), &99u64).unwrap();
+    }
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+    // `node/carrier/cursor/` in hex = `6e6f64652f636172726965722f637572736f722f` (20 bytes).
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_cursor_reset
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 20) = X'6e6f64652f636172726965722f637572736f722f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected cursor reset failure');
+             END;",
+        )
+        .unwrap();
+    assert!(!alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-C"));
+    {
+        let st = alice.inner.read_state();
+        assert_eq!(get::<String>(&st.provider, &super::keys::store_epoch_key(&url)).unwrap().as_deref(), Some("ep-B"));
+        assert_eq!(get::<u64>(&st.provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(99));
+    }
+    trigger_conn.execute_batch("DROP TRIGGER fail_cursor_reset;").unwrap();
+    assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-C"));
+    {
+        let st = alice.inner.read_state();
+        assert_eq!(get::<String>(&st.provider, &super::keys::store_epoch_key(&url)).unwrap().as_deref(), Some("ep-C"));
+        assert_eq!(get::<u64>(&st.provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(0));
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 1 Neon H5 + Opus M4: After restart during a Plane 1 outage (`!initial_head_checked`), pre-startup outbox rows
+/// stay fail-closed while brand-new sends upload immediately to the carrier, and `heads_safety_loop` retries quickly
+/// (~5s, NOT 15m) once Plane 1 returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_neon_h5_opus_m4_brand_new_send_uploads_during_p1_outage_and_fast_heads_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let fault = FaultCarrier::new();
+
+    // 1. Start Alice, create group, queue a pre-startup outbox row while PUTs are paused, then shut down.
+    let gid = {
+        let fc = fault.clone();
+        let mut cfg = net.config(1);
+        cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+        let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        fault.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold before restart".into())))));
+        let _pre = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "pre-startup-row" }), None)
+            .await
+            .unwrap();
+        alice.shutdown().await.unwrap();
+        gid
+    };
+
+    // 2. Restart Alice with carrier HEALTHY (`put_hook = None`) but Plane 1 DOWN!
+    fault.set_put_hook(None);
+    let p1_down = Arc::new(AtomicBool::new(true));
+    let p1_flag = p1_down.clone();
+    let real_post = net.post();
+    let fc2 = fault.clone();
+    let mut cfg2 = net.config(1);
+    cfg2.carriers = Arc::new(move |_| Ok(Arc::new(fc2.clone())));
+    cfg2.post = Arc::new(move |domain, route, body| {
+        if p1_flag.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(anyhow::anyhow!("plane 1 outage")) });
+        }
+        real_post(domain, route, body)
+    });
+
+    let alice2 = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg2).await.unwrap().0;
+    sleep(Duration::from_millis(200)).await;
+    assert!(!alice2.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+    assert_eq!(
+        alice2.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().len(),
+        1,
+        "pre-startup row must stay held while !initial_head_checked"
+    );
+
+    // Brand-new send on a restarted group with empty outbox and `!initial_head_checked` uploads IMMEDIATELY!
+    let gid2 = {
+        let gid2 = alice2.create(net.settings()).unwrap();
+        alice2.inner.lock().group_mut(&gid2.0).unwrap().initial_head_checked = false;
+        gid2
+    };
+    let _new_id = alice2
+        .send(&gid2.0, &serde_json::json!({ "type": "message", "content": "new-during-p1-outage" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice2.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid2.0)).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("brand-new post-startup send must upload immediately even while !initial_head_checked during P1 outage");
+
+    // 3. Bring Plane 1 back up: fast `INITIAL_HEADS_BACKOFF_MS` (5s, NOT 15m!) must verify `/heads` and drain `gid`'s pre-startup row!
+    p1_down.store(false, Ordering::SeqCst);
+    timeout(Duration::from_secs(10), async {
+        while !alice2.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fast initial /heads retry must recover within ~5s and upload pre-startup row");
+    assert!(alice2.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
+
+    alice2.shutdown().await.unwrap();
+}
+
+/// Round 1 Opus M5 + Opus L5:
+/// - Part A (`Opus M5`): Repeated `507 StorageFull` on a current-epoch outbox row triggers `self_rotate` and
+///   rotates the group to `epoch + 1`.
+/// - Part B (`Opus L5`): An outbox row targeting an old carrier URL whose breaker has been `Open` past
+///   `EVICT_WAIT_FAST_MS` (`30s`) after failover fails closed promptly with `Event::SendFailed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_closed() {
+    // Part A (Opus M5): 2 consecutive `507 StorageFull` on current epoch sets `self_rotate` and commits rotation.
+    {
+        let net = TestNet::new();
+        let fault = FaultCarrier::new();
+        let fc = fault.clone();
+        let mut cfg = net.config(1);
+        cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        let ep0 = alice.epoch(&gid.0).unwrap();
+
+        let tag_ep0 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep0].keys.tag;
+        fault.set_put_hook(Some(Arc::new(move |tag, _| {
+            if *tag == tag_ep0 {
+                Some(CarrierError::StorageFull)
+            } else {
+                None
+            }
+        })));
+        let _id = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "trigger-507-rotate" }), None)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while alice.epoch(&gid.0).unwrap() == ep0 {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Opus M5: repeated 507 StorageFull must trigger self_rotate and advance epoch");
+        assert!(alice.epoch(&gid.0).unwrap() > ep0);
+        alice.shutdown().await.unwrap();
+    }
+
+    // Part B (Opus L5): Old carrier URL breaker Open past `EVICT_WAIT_FAST_MS` fails closed with `Event::SendFailed`.
+    {
+        let net = TestNet::new();
+        let url_a = "https://old-dead.example".to_owned();
+        let url_b = "https://new-live.example".to_owned();
+        let _ca = net.add_carrier(&url_a);
+        let _cb = net.add_carrier(&url_b);
+        let (alice, mut events) =
+            Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let mut settings = net.settings();
+        settings.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
+        let gid = alice.create(settings).unwrap();
+
+        // Park an outbox row on `url_a` while breaker is already Open since `now() - 31s`, then fail over to `url_b`!
+        let opened_past = now().saturating_sub(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
+        alice.inner.carrier.registry.set_breaker_for_test(
+            &url_a,
+            Breaker::Open { trips: 3, opened_at: opened_past, probe_at: now() + 600_000 },
+        );
+        let msg_id = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "stuck-on-old-carrier" }), None)
+            .await
+            .unwrap();
+        assert!(
+            alice
+                .set_carrier(&gid.0, Carrier::Mailbox { url: url_b.clone(), rest: Default::default() })
+                .await
+                .unwrap()
+        );
+        alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(Event::SendFailed { group, id, reason }) = events.recv().await
+                    && group == gid
+                    && id == msg_id
+                {
+                    assert!(reason.contains("failover"), "expected failover reason, got {reason}");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Opus L5: dead old carrier after failover must emit SendFailed promptly");
+        alice.shutdown().await.unwrap();
+    }
+}
+
+/// Round 1 Opus H1 + Neon H6 + Neon M4:
+/// - `Node::set_carrier(..., Carrier::Directory)` on an existing `Carrier::Directory` group resolves the rotated URL
+///   and commits immediately (`Ok(true)`).
+/// - Split-host `Mailbox -> Directory` actively resolves the advertised carrier URL (failing clearly if unreachable
+///   and uncached rather than committing a broken fallback).
+/// - Stale persisted `dir_carrier` (`verified_at < prev_epoch_ended_at` or not verified in-process) never reverts
+///   a moved carrier, and non-admins never propose carrier changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_opus_h1_neon_h6_set_carrier_directory_rotation_and_anti_flapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice_db = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let url_a = "https://sf-a.example".to_owned();
+    let url_b = "https://sf-b.example".to_owned();
+    let _ca = net.add_carrier(&url_a);
+    let _cb = net.add_carrier(&url_b);
+    let svc_key = {
+        let lmk_proto::group::Service::Serve { key, .. } = &net.service else { panic!() };
+        let arr: [u8; 32] = key.0.as_slice().try_into().unwrap();
+        arr
+    };
+    net.directories.lock().unwrap().insert(
+        net.domain.clone(),
+        lmk_proto::directory::Directory { key: svc_key, carriers: vec![url_a.clone()] },
+    );
+
+    // 1. Split-host `Mailbox -> Directory`: fails clearly if directory is unreachable & uncached!
+    let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let mut settings = net.settings();
+    settings.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
+    let gid = alice.create(settings).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Remove directory entry temporarily so resolve fails and there is NO cached `dir_carrier` yet.
+    let saved_dir = net.directories.lock().unwrap().remove(&net.domain).unwrap();
+    let err = alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("directory") || format!("{err:#}").contains("resolve") || format!("{err:#}").contains("no directory"),
+        "unreachable & uncached Mailbox->Directory must fail clearly: {err:#}"
+    );
+    assert_eq!(alice.carrier(&gid.0).unwrap(), url_a, "carrier must remain unchanged on failed resolve");
+
+    // Restore directory advertising `url_b`: Mailbox -> Directory resolves & commits `url_b` immediately!
+    net.directories.lock().unwrap().insert(
+        net.domain.clone(),
+        lmk_proto::directory::Directory { key: svc_key, carriers: vec![url_b.clone()] },
+    );
+    assert!(alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap());
+    assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
+
+    // 2. Existing `Carrier::Directory` group rotates to `url_c` via `set_carrier(..., Carrier::Directory)`:
+    //    MUST commit `Ok(true)` even though `settings.carrier` is already `Some(Carrier::Directory)`!
+    let url_c = "https://sf-c.example".to_owned();
+    let _cc = net.add_carrier(&url_c);
+    net.directories.lock().unwrap().insert(
+        net.domain.clone(),
+        lmk_proto::directory::Directory { key: svc_key, carriers: vec![url_c.clone()] },
+    );
+    assert!(
+        alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap(),
+        "Neon H6: set_carrier(Directory) on existing Directory group must adopt rotated URL"
+    );
+    assert_eq!(alice.carrier(&gid.0).unwrap(), url_c);
+    bob.caught_up(&gid.0).await.unwrap();
+    assert_eq!(bob.carrier(&gid.0).unwrap(), url_c);
+
+    // Non-admin Bob must never propose carrier changes (`desired_carrier_for_adoption` returns current carrier).
+    net.directories.lock().unwrap().insert(net.domain.clone(), saved_dir);
+    bob.inner.refresh_directories().await;
+    assert_eq!(
+        bob.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+        url_c,
+        "non-admin must never propose carrier adoption"
+    );
+
+    // 3. Opus H1 anti-flapping: restart Alice with stale persisted `dir_carrier` pointing to retired `url_a` while
+    //    directory fetch fails -> MUST NOT revert carrier away from `url_c`!
+    {
+        let st = alice.inner.lock();
+        put(
+            &st.provider,
+            &dir_carrier_key(&net.domain),
+            &serde_json::json!({ "url": url_a, "verified_at": 1u64 }),
+        )
+        .unwrap();
+    }
+    alice.shutdown().await.unwrap();
+    net.directories.lock().unwrap().remove(&net.domain);
+    let alice2 = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    alice2.inner.refresh_directories().await;
+    assert_eq!(
+        alice2.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+        url_c,
+        "Opus H1: stale/retired dir_carrier cache must NEVER flap/revert carrier"
+    );
+    assert_eq!(alice2.carrier(&gid.0).unwrap(), url_c);
+
+    alice2.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra H9 + H10 + Neon M1 + Opus L8:
+/// - Part A (`Astra H9` + `Neon M1` + `Opus L8`): A terminal predecessor blocked in `AdmissionWait` on backed-off
+///   `CarrierA` does NOT head-of-line block a terminal `Control::Leave` on healthy `CarrierB`, and the predecessor
+///   is retained (not prematurely dropped) until `CarrierA` recovers.
+/// - Part B (`Astra H10`): Injecting a SQLite abort on `node/groups` during subgroup `terminal_exit` rolls back the
+///   entire exit atomically (zero terminal rows, group still active, `outbox_meta` intact, zero `Event::Removed`);
+///   dropping the trigger and retrying succeeds AND reports pending chat ID in `Event::Removed { not_kept }`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h9_h10_neon_m1_opus_l8_terminal_non_hol_and_atomic_exit() {
+    use lmk_proto::group::{Settings, Subgroup};
+
+    // Part A: Non-HOL-blocking across CarrierA (backed off / AdmissionWait) and CarrierB (healthy Control::Leave).
+    {
+        let net = TestNet::new();
+        let url_a = "https://term-a.example".to_owned();
+        let url_b = "https://term-b.example".to_owned();
+        let ca = net.add_carrier(&url_a);
+        let cb = net.add_carrier(&url_b);
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+
+        // Open breaker on `url_a` (causing `AdmissionWait`!) while `url_b` is healthy!
+        alice.inner.carrier.registry.set_breaker_for_test(
+            &url_a,
+            Breaker::Open { trips: 5, opened_at: now(), probe_at: now() + 600_000 },
+        );
+
+        let sk_a = SigningKey::from_bytes(&[111; 32]);
+        let sk_b = SigningKey::from_bytes(&[112; 32]);
+        let derive_tag = |sk: &SigningKey| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update(sf::SF_TAG_DOMAIN);
+            h.update(sk.verifying_key().as_bytes());
+            h.finalize().into()
+        };
+        let tag_a = derive_tag(&sk_a);
+        let tag_b = derive_tag(&sk_b);
+        let wire_a = vec![0xAAu8; sf::SF_BUCKETS[0]];
+        let wire_b = vec![0xBBu8; sf::SF_BUCKETS[0]];
+        let (pk_a, sig_a) = sf::put_signature_bytes(&sk_a, &tag_a, &wire_a);
+        let (pk_b, sig_b) = sf::put_signature_bytes(&sk_b, &tag_b, &wire_b);
+        {
+            let st = alice.inner.lock();
+            let batch = 777_777u64;
+            let t_now = now();
+            let tid0 = terminal_outbox_id(batch, 0);
+            let tid1 = terminal_outbox_id(batch, 1);
+            put(
+                &st.provider,
+                &terminal_outbox_key(&tid0),
+                &TerminalOutboxMeta {
+                    tag: tag_a,
+                    write_pk: pk_a,
+                    put_sig: sig_a,
+                    carrier_url: url_a.clone(),
+                    expires_at: t_now + 600_000,
+                    is_leave: false,
+                    batch,
+                    attempt: 0,
+                    next_attempt_at: 0,
+                    leave_reserve_at: t_now + 300_000,
+                },
+            )
+            .unwrap();
+            st.provider.put(&terminal_outbox_wire_key(&tid0), &wire_a).unwrap();
+            put(
+                &st.provider,
+                &terminal_outbox_key(&tid1),
+                &TerminalOutboxMeta {
+                    tag: tag_b,
+                    write_pk: pk_b,
+                    put_sig: sig_b,
+                    carrier_url: url_b.clone(),
+                    expires_at: t_now + 600_000,
+                    is_leave: true,
+                    batch,
+                    attempt: 0,
+                    next_attempt_at: 0,
+                    leave_reserve_at: t_now + 300_000,
+                },
+            )
+            .unwrap();
+            st.provider.put(&terminal_outbox_wire_key(&tid1), &wire_b).unwrap();
+        }
+        alice.inner.carrier.dispatch(&alice.inner, CarrierOp::DrainTerminalOutbox);
+
+        // `Control::Leave` on healthy `url_b` MUST upload IMMEDIATELY despite `url_a` being backed off!
+        timeout(Duration::from_secs(5), async {
+            while cb.tag_item_count(&tag_b) == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Neon M1 / Opus L8: Control::Leave on healthy CarrierB must not HOL-block behind CarrierA");
+        // Predecessor on `url_a` MUST remain queued (not prematurely dropped) and upload once `url_a` recovers!
+        assert!(crate::has_pending_terminal_outbox(&alice.inner.read_state().provider).unwrap());
+        alice.inner.carrier.registry.set_breaker_for_test(&url_a, Breaker::Closed { failures: 0 });
+        alice.inner.carrier.notify_terminal_outbox();
+        timeout(Duration::from_secs(5), async {
+            while ca.tag_item_count(&tag_a) == 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Astra H9: predecessor on CarrierA must upload once CarrierA recovers");
+        alice.shutdown().await.unwrap();
+    }
+
+    // Part B (`Astra H10`): Atomic `terminal_exit` savepoint rollback & `not_kept` preservation!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.db");
+        let net = TestNet::new();
+        let fault = FaultCarrier::new();
+        let fc = fault.clone();
+        let mut alice_cfg = net.config(1);
+        alice_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+        let shared_mem = fault.inner.clone();
+        let mut bob_cfg = net.config(2);
+        bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(shared_mem.clone())));
+        let (alice, mut alice_events) = Node::start(SqliteProvider::open(&alice_db).unwrap(), alice_cfg).await.unwrap();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+
+        let parent_gid = alice.create(net.settings()).unwrap();
+        bob.join(&alice.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&parent_gid.0).await.unwrap();
+        bob.caught_up(&parent_gid.0).await.unwrap();
+
+        let mut members = vec![alice.key(), bob.key()];
+        members.sort();
+        let sub_settings = Settings {
+            carrier: None,
+            subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
+            ..net.settings()
+        };
+        let sub_gid = alice.create(sub_settings).unwrap();
+        bob.join(&alice.invite(&sub_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&sub_gid.0).await.unwrap();
+        bob.caught_up(&sub_gid.0).await.unwrap();
+
+        // Hold PUTs so Alice has an unconfirmed pending chat message in `sub_gid`'s outbox!
+        fault.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold sub put".into())))));
+        let pending_id = alice
+            .send(&sub_gid.0, &serde_json::json!({ "type": "message", "content": "unconfirmed-before-exit" }), None)
+            .await
+            .unwrap();
+        stop_node_tasks(&alice).await;
+        while alice_events.try_recv().is_ok() {}
+
+        // Inject SQLite failure on `node/groups` (`6e6f64652f67726f757073`) during `terminal_exit`!
+        let trigger_conn = rusqlite::Connection::open(&alice_db).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_terminal_exit_groups
+                 BEFORE INSERT ON lmk
+                 WHEN NEW.key = X'6e6f64652f67726f757073'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected terminal exit failure');
+                 END;",
+            )
+            .unwrap();
+        {
+            let mut st = alice.inner.lock();
+            let err = alice.inner.terminal_exit(&mut st, &sub_gid.0).unwrap_err();
+            assert!(format!("{err:#}").contains("injected terminal exit failure"), "got {err:#}");
+            assert!(st.groups.contains_key(&sub_gid.0), "subgroup must stay active on rollback");
+            assert!(
+                st.provider.list_prefix(terminal_outbox_prefix()).unwrap().is_empty(),
+                "terminal_outbox rows must roll back on failure"
+            );
+            assert!(
+                !st.provider.list_prefix(&outbox_meta_prefix(&sub_gid.0)).unwrap().is_empty(),
+                "group outbox_meta must remain intact on rollback"
+            );
+            assert!(st.events.is_empty(), "Event::Removed must not emit on rollback");
+            assert!(st.carrier_out.is_empty(), "AbortOutboxWorkers/DrainTerminalOutbox must not dispatch on rollback");
+        }
+
+        // Drop trigger and retry `terminal_exit`: MUST succeed, populate terminal_outbox, AND report `pending_id` in `not_kept`!
+        trigger_conn.execute_batch("DROP TRIGGER fail_terminal_exit_groups;").unwrap();
+        {
+            let mut st = alice.inner.lock();
+            alice.inner.terminal_exit(&mut st, &sub_gid.0).unwrap();
+            assert!(!st.groups.contains_key(&sub_gid.0));
+            assert_eq!(st.provider.list_prefix(terminal_outbox_prefix()).unwrap().len(), 2, "pending chat + Leave transferred");
+            let removed = st.events.iter().find_map(|e| match e {
+                Event::Removed { group, not_kept, .. } if *group == sub_gid => Some(not_kept.clone()),
+                _ => None,
+            }).expect("Event::Removed must be emitted");
+            assert!(
+                removed.contains(&pending_id),
+                "Astra H10: Event::Removed.not_kept must preserve pending chat ID snapshotted before terminal transfer: {removed:?}"
+            );
+        }
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+}
+
+/// Round 1 Astra M2 + Astra M3 + Neon M2:
+/// - Part A (`Astra M2`): Durable `SendFailed` replays across restart until `ack_send_failed`, stops replaying once
+///   acked, AND remains included in `not_kept` when sole member calls `node.leave()` (which emits `Event::Removed`).
+/// - Part B (`Astra M3` + `Neon M2`): Ordinary `Control::Leave` recovers automatically via `Work::Duties` BOTH after
+///   `SemanticRejected` on an idle group AND after `StoreEpochWipe` of an already-ACKed `Control::Leave`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_m2_m3_neon_m2_durable_send_failed_and_ordinary_leave_recovery() {
+    // Part A (Astra M2): Durable `SendFailed` replay + `ack_send_failed` + sole-member `leave()` `Event::Removed { not_kept }`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("alice.db");
+        let net = TestNet::new();
+        let fault = FaultCarrier::new();
+        fault.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Rejected(400, "permanent reject".into())))));
+
+        let (gid, failed_id) = {
+            let fc = fault.clone();
+            let mut cfg = net.config(1);
+            cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+            let (alice, mut events) = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg).await.unwrap();
+            let gid = alice.create(net.settings()).unwrap();
+            let id = alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": "fail-persist" }), None)
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Event::SendFailed { group, id: ev_id, .. }) = events.recv().await
+                        && group == gid
+                        && ev_id == id
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("first SendFailed");
+            // Shut down WITHOUT calling `ack_send_failed` (simulates crash before session logged it!).
+            alice.shutdown().await.unwrap();
+            (gid, id)
+        };
+
+        // Restart #1: un-acked `SendFailed` MUST replay on startup!
+        fault.set_put_hook(None);
+        {
+            let (alice2, mut events2) =
+                Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Event::SendFailed { group, id, .. }) = events2.recv().await
+                        && group == gid
+                        && id == failed_id
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Astra M2: un-acked SendFailed must replay after crash/restart");
+
+            // Now acknowledge it so it won't replay again.
+            alice2.ack_send_failed(&gid.0, &failed_id.0).unwrap();
+            alice2.shutdown().await.unwrap();
+        }
+
+        // Restart #2: acked `SendFailed` must NOT replay, AND sole-member `leave()` MUST emit `Event::Removed`
+        // whose `not_kept` STILL includes `failed_id`!
+        {
+            let (alice3, mut events3) =
+                Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+            sleep(Duration::from_millis(200)).await;
+            while let Ok(ev) = events3.try_recv() {
+                assert!(!matches!(ev, Event::SendFailed { id, .. } if id == failed_id), "acked SendFailed must not replay");
+            }
+            assert!(alice3.leave(&gid.0).unwrap().is_none(), "sole-member leave returns None");
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(Event::Removed { group, not_kept, .. }) = events3.recv().await
+                        && group == gid
+                    {
+                        assert!(
+                            not_kept.contains(&failed_id),
+                            "sole-member leave must emit Event::Removed with failed_id in not_kept: {not_kept:?}"
+                        );
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("Astra M2: sole-member leave must emit Event::Removed");
+            alice3.shutdown().await.unwrap();
+        }
+    }
+
+    // Part B (Astra M3 + Neon M2): Ordinary `Control::Leave` recovery on `SemanticRejected` AND `StoreEpochWipe`.
+    {
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let fault = FaultCarrier::new();
+        let reject_once = Arc::new(AtomicBool::new(true));
+        let r_flag = reject_once.clone();
+        fault.set_put_hook(Some(Arc::new(move |_, _| {
+            if r_flag.swap(false, Ordering::SeqCst) {
+                Some(CarrierError::Rejected(400, "one-shot semantic reject on leave".into()))
+            } else {
+                None
+            }
+        })));
+        let fc = fault.clone();
+        let mut bob_cfg = net.config(2);
+        bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+        let mut alice_cfg = net.config(1);
+        let fc_a = fault.clone();
+        alice_cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc_a.clone())));
+
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        // Temporarily disable reject during join so join succeeds cleanly.
+        reject_once.store(false, Ordering::SeqCst);
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+
+        // Pause Alice's tasks while we verify Bob's `SemanticRejected` recovery + `StoreEpochWipe` recovery!
+        stop_node_tasks(&alice).await;
+
+        // 1. Enable one-shot semantic 400 on Bob's ordinary `Control::Leave` on an otherwise idle group:
+        //    `fail_outbox_row` MUST wake `Work::Duties(gid)` and re-send a fresh `Control::Leave`!
+        let bob_key = bob.key();
+        reject_once.store(true, Ordering::SeqCst);
+        let leave_id1 = bob.leave(&gid.0).unwrap().expect("multi-member leave returns Some(id)");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let st = bob.inner.read_state();
+                let own_leave_seq = st.group(&gid.0).unwrap().left(&bob_key.0).map(|(s, _)| s);
+                let first_failed = st.record(&gid.0, &leave_id1.0).unwrap().is_some_and(|r| r.send_failed);
+                let outbox_empty = st.provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty();
+                if first_failed && own_leave_seq.is_some() && outbox_empty {
+                    break;
+                }
+                drop(st);
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Astra M3 / Neon M2: SemanticRejected on Control::Leave must wake Duties and re-send a fresh Leave");
+        let leave_seq_before_wipe = bob.inner.read_state().group(&gid.0).unwrap().left(&bob_key.0).unwrap().0;
+
+        // 2. Now simulate `StoreEpochWipe` on Bob's carrier AFTER his Leave ACKed:
+        //    `on_store_epoch_changed` MUST clear own leave and wake `Work::Duties(gid)` to re-send a fresh Leave!
+        assert!(bob.inner.carrier.on_store_epoch_changed(&bob.inner, &url, "wipe-after-leave"));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let cur_seq = bob.inner.read_state().group(&gid.0).unwrap().left(&bob_key.0).map(|(s, _)| s);
+                if cur_seq.is_some_and(|s| s > leave_seq_before_wipe) {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Neon M2: StoreEpochWipe while leaving must clear own leave and re-send fresh Control::Leave");
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+}

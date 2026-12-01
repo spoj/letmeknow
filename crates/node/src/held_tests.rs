@@ -963,3 +963,541 @@ async fn v028_forged_dep_1e9_cannot_mute_or_oom_and_author_jump_is_compact() {
         node.shutdown().await.unwrap();
     }
 }
+
+/// Round 1 Astra H4: `deliver_in_parts()` runs inside its own SQLite savepoint, restoring in-memory `Rec`/`Author`
+/// and withholding `Event::Message` on failure at EITHER the `node/delivered/` index write OR the `node/message/`
+/// record write, and delivering EXACTLY ONCE on retry.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h4_deliver_in_parts_savepoint_rolls_back_and_delivers_once_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let bob_db = dir.path().join("bob.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    for node in [&alice, &bob] {
+        stop_tasks(node).await;
+    }
+
+    let (id1, ct1) = seal(&alice, &gid, 1, None, "atomic-deliver");
+    // Open `ct1` cleanly on Bob (putting `Record` in SQLite without delivering yet by calling `open_one`).
+    let (rec, index_before) = {
+        let mut st = bob.inner.lock();
+        assert!(bob.inner.open_one(&mut st, &gid.0, ct1).unwrap().is_some());
+        (st.record(&gid.0, &id1.0).unwrap().unwrap(), st.group(&gid.0).unwrap().rec.index)
+    };
+    let trigger_conn = rusqlite::Connection::open(&bob_db).unwrap();
+
+    // Part A: Fail write to `node/delivered/` inside `deliver_in_parts()`.
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_delivered_idx
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 15) = X'6e6f64652f64656c6976657265642f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected delivered index failure');
+             END;",
+        )
+        .unwrap();
+    {
+        let mut st = bob.inner.lock();
+        let err = bob.inner.deliver_in(&mut st, &gid.0, rec.clone()).unwrap_err();
+        assert!(format!("{err:#}").contains("injected delivered index failure"), "got {err:#}");
+        let g = st.group(&gid.0).unwrap();
+        let a = g.author(&alice.key().0, 1).unwrap();
+        assert!(!a.delivered.contains(1), "in-memory delivered must roll back on index write failure");
+        assert_eq!(g.rec.index, index_before, "rec.index must roll back");
+        assert!(st.events.is_empty(), "Event::Message must not be pushed on rollback");
+        assert!(st.message(&gid.0, &id1.0).unwrap().is_none());
+    }
+
+    // Part B: Fail write to `node/message/` inside `deliver_in_parts()` (after `node/delivered/` already wrote!).
+    trigger_conn
+        .execute_batch(
+            "DROP TRIGGER fail_delivered_idx;
+             CREATE TRIGGER fail_message_store
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 13) = X'6e6f64652f6d6573736167652f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected message store failure');
+             END;",
+        )
+        .unwrap();
+    {
+        let mut st = bob.inner.lock();
+        let err = bob.inner.deliver_in(&mut st, &gid.0, rec.clone()).unwrap_err();
+        assert!(format!("{err:#}").contains("injected message store failure"), "got {err:#}");
+        let g = st.group(&gid.0).unwrap();
+        let a = g.author(&alice.key().0, 1).unwrap();
+        assert!(!a.delivered.contains(1), "in-memory delivered must roll back on record store failure");
+        assert_eq!(g.rec.index, index_before, "rec.index must roll back");
+        assert!(st.events.is_empty(), "Event::Message must not be pushed on rollback");
+        assert!(st.provider.get(&delivered_key(&gid.0, index_before + 1)).unwrap().is_none(), "delivered index must roll back");
+    }
+
+    // Drop trigger -> retry `deliver_ready()` delivers EXACTLY ONCE!
+    trigger_conn.execute_batch("DROP TRIGGER fail_message_store;").unwrap();
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.deliver_ready(&mut st, &gid.0).unwrap();
+        let msg_events = st.events.iter().filter(|e| matches!(e, Event::Message(m) if m.id == id1)).count();
+        assert_eq!(msg_events, 1, "retry must emit exactly one Event::Message");
+        let msg = st.message(&gid.0, &id1.0).unwrap().expect("message must be delivered in SQLite");
+        assert_eq!(msg.index, index_before + 1);
+        assert!(st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().delivered.contains(1));
+    }
+
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 1 Astra H8 + Neon H3: Evicting or timing out one dependency MUST NOT release a second live-epoch
+/// dependency on the same record (including when the live-epoch author still has `known = 0`).
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h8_neon_h3_per_dep_eviction_and_timeout_release_preserves_live_dep() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+    let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(4)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    for joiner in [&bob, &carol, &dave] {
+        joiner.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    }
+    for node in [&alice, &bob, &carol, &dave] {
+        node.caught_up(&gid.0).await.unwrap();
+    }
+    let e_old = alice.epoch(&gid.0).unwrap();
+    let dev2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+    for node in [&alice, &bob, &carol, &dave] {
+        node.caught_up(&gid.0).await.unwrap();
+        stop_tasks(node).await;
+    }
+    let e_cur = alice.epoch(&gid.0).unwrap();
+    assert_eq!(e_cur, e_old + 1);
+    let (bob_j, carol_j, dave_j) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        (
+            g.mls.joined(&bob.key().0).unwrap(),
+            g.mls.joined(&carol.key().0).unwrap(),
+            g.mls.joined(&dave.key().0).unwrap(),
+        )
+    };
+    let (c1_id, c1_ct) = seal_with(&carol, &gid, carol_j, 1, 1, 0, None, "carol-live-cur");
+
+    // Dave seals `d1` depending on BOTH `(bob, e_old, seq=1)` AND `(carol, e_cur, seq=1)`!
+    let dave_key = dave.key();
+    let (d1_id, d1_ct) = {
+        let mut st = dave.inner.lock();
+        let h = Header {
+            group: gid.clone(),
+            author: dave_key,
+            joined: dave_j,
+            seq: 1,
+            epoch: e_cur,
+            epoch_seq: 1,
+            prior_epoch: 0,
+            prev: None,
+            deps: vec![
+                lmk_proto::held::Ref {
+                    key: bob.key(),
+                    joined: bob_j,
+                    seq: 1,
+                    id: Bytes(vec![0xBB; 32]),
+                    epoch: e_old,
+                },
+                lmk_proto::held::Ref {
+                    key: carol.key(),
+                    joined: carol_j,
+                    seq: 1,
+                    id: c1_id.clone(),
+                    epoch: e_cur,
+                },
+            ],
+            reply_to: None,
+            payload: serde_json::json!({ "type": "message", "content": "dave-two-deps" }),
+        };
+        let pt = h.encode();
+        let State { provider, session, groups, .. } = &mut *st;
+        let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
+        (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+    };
+
+    {
+        let mut st = alice.inner.lock();
+        st.time = crate::now() + 60_000;
+        assert!(alice.inner.open_one(&mut st, &gid.0, d1_ct).unwrap().is_some());
+        assert_eq!(st.group(&gid.0).unwrap().author(&carol.key().0, carol_j).unwrap().known, 0);
+
+        // Evict ONLY `e_old` (releasing Bob's expired dep) while `e_cur` is STILL LIVE and NOT yet swept!
+        st.group_mut(&gid.0).unwrap().rec.evicted_epoch = Some(e_old);
+        st.time += GIVE_UP + 1_000;
+        // Mark `e_old` swept, leave `e_cur` UNSWEPT -> `give_up` and `deliver_ready` MUST keep `d1` HELD for Carol's live dep!
+        {
+            let t = st.time;
+            let g = st.group_mut(&gid.0).unwrap();
+            g.carrier_healthy = true;
+            g.last_pull_started_at.insert(e_old, t);
+            g.last_pull_started_at.remove(&e_cur);
+        }
+        alice.inner.give_up(&mut st, &gid.0).unwrap();
+        alice.inner.deliver_ready(&mut st, &gid.0).unwrap();
+        assert!(
+            st.message(&gid.0, &d1_id.0).unwrap().is_none(),
+            "evicted dep in e_old must NEVER release unrelated live dep in e_cur (Carol known=0)"
+        );
+
+        // Now Carol's live message `c1` arrives -> BOTH deliver in exact causal order: `c1` BEFORE `d1`!
+        alice.inner.take(&mut st, &gid.0, vec![c1_ct]).unwrap();
+        let m_c1 = st.message(&gid.0, &c1_id.0).unwrap().expect("Carol's live dep must deliver");
+        let m_d1 = st.message(&gid.0, &d1_id.0).unwrap().expect("Dave's message must deliver after Carol's dep");
+        assert!(m_c1.index < m_d1.index, "causal order preserved: c1 ({}) before d1 ({})", m_c1.index, m_d1.index);
+        assert!(!m_c1.late, "Carol's live dep must NOT be marked late");
+    }
+
+    for node in [alice, bob, carol, dave] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 1 Neon H2 + H4 + Opus L6 + L7:
+/// - Neon H2: exact `baseline` cannot be mutated by a malicious pre-join author sending an `epoch_seq = 1` equivocation.
+/// - Neon H4: `!baseline_exact` with `prior_epoch >= own` uses `gating_floor(own) = base_seq - 1`, holding for the
+///   post-join sentinel `base_seq` (reporting it `missing` on timeout and admitting it `late: true` if it arrives later).
+/// - Opus L6: learning `epoch_bases[ep]` AFTER `give_up` remaps previously given-up seqs into `epoch_skipped[ep]`.
+/// - Opus L7: rejects cross-epoch equivocation `h.seq == other_base && other_prior != h.epoch`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_neon_h2_h4_opus_l6_l7_joiner_baseline_gating_floor_remap_and_equivocation() {
+    // Part A (Neon H2 + Opus L7): exact baseline immutability & cross-epoch equivocation rejection.
+    {
+        let net = TestNet::new();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+        let gid = bob.create(net.settings()).unwrap();
+        alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        carol.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        for node in [&bob, &alice, &carol] {
+            node.caught_up(&gid.0).await.unwrap();
+        }
+        let own_ep = carol.inner.read_state().group(&gid.0).unwrap().rec.since;
+        let ep1 = carol.epoch(&gid.0).unwrap();
+        let alice_key = alice.key();
+        let alice_j = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+        // Alice seals seq 501 in `ep1` (`prior_epoch = own_ep - 1 < own`) -> proves exact baseline 500!
+        let (_id501, ct501) = seal_with(&alice, &gid, alice_j, 501, 1, own_ep - 1, Some((Bytes(vec![0x11; 32]), own_ep - 1)), "exact-501");
+        let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[93; 32]).verifying_key().to_bytes().to_vec());
+        bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+        for node in [&bob, &alice, &carol] {
+            node.caught_up(&gid.0).await.unwrap();
+            stop_tasks(node).await;
+        }
+        let ep2 = carol.epoch(&gid.0).unwrap();
+        assert_eq!(ep2, ep1 + 1);
+
+        // Malicious Alice seals in `ep2` claiming `epoch_seq = 1, prior_epoch = own_ep - 1, seq = 401` (trying to lower
+        // exact baseline from 500 -> 400!) AND seals `seq = 502, epoch_seq = 1, prior_epoch = own_ep - 1` (claiming
+        // `base_seq = 501, prior_epoch != ep1` — Opus L7!).
+        let (_id_bad_base, ct_bad_base) = seal_with(&alice, &gid, alice_j, 401, 1, own_ep - 1, Some((Bytes(vec![0x12; 32]), own_ep - 1)), "lower-baseline-attack");
+        let (_id_l7, ct_l7) = seal_with(&alice, &gid, alice_j, 502, 1, own_ep - 1, Some((Bytes(vec![0x13; 32]), own_ep - 1)), "l7-wrong-prior-attack");
+        {
+            let mut st = carol.inner.lock();
+            carol.inner.take(&mut st, &gid.0, vec![ct501]).unwrap();
+            let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_j).unwrap();
+            assert!(a.baseline_exact && a.baseline == 500);
+
+            // Neon H2: exact baseline attack must be rejected without mutating baseline!
+            assert!(carol.inner.open_one(&mut st, &gid.0, ct_bad_base).unwrap().is_none());
+            let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_j).unwrap();
+            assert!(a.baseline_exact && a.baseline == 500, "exact baseline must NEVER mutate");
+
+            // Opus L7: `other_base = 501` in `ep2` claims `prior_epoch = own_ep - 1 != ep1` while `seq = 501` was opened in `ep1`!
+            assert!(carol.inner.open_one(&mut st, &gid.0, ct_l7).unwrap().is_none(), "Opus L7 equivocation must be rejected");
+        }
+        for node in [bob, alice, carol] {
+            node.shutdown().await.unwrap();
+        }
+    }
+
+    // Part B (Neon H4 timeout + late admission + Opus L6 remap):
+    {
+        let (alice, bob, gid, _) = members().await;
+        let cur_ep = bob.epoch(&gid.0).unwrap();
+        let (id2, ct2) = seal(&alice, &gid, 2, Some((Bytes(vec![0x21; 32]), cur_ep)), "seq-2");
+        let (id501, ct501) = seal(&alice, &gid, WINDOW + 1, Some((Bytes(vec![0x22; 32]), cur_ep)), "seq-501");
+        {
+            let mut st = bob.inner.lock();
+            // Simulate `seq = 1` already in `given_up` BEFORE `epoch_bases[cur_ep]` is learned (Opus L6).
+            {
+                let a = st.group_mut(&gid.0).unwrap().author_mut(&alice.key().0, 1).unwrap();
+                a.given_up.insert(1);
+                assert!(!a.epoch_bases.contains_key(&cur_ep));
+            }
+            // Buffer 501 (past window while `epoch_skipped[cur_ep]` has no entry yet).
+            assert!(bob.inner.take_one(&mut st, &gid.0, ct501).unwrap().is_none());
+            assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 1);
+            // Opening `ct2` learns `epoch_bases[cur_ep] = (0, 0)` -> MUST remap `given_up = {1}` into
+            // `epoch_skipped[cur_ep]`, allowing `open_unopened()` to immediately open buffered `501`!
+            bob.inner.take(&mut st, &gid.0, vec![ct2]).unwrap();
+            assert!(st.record(&gid.0, &id2.0).unwrap().is_some());
+            assert!(
+                st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().epoch_skipped.get(&cur_ep).is_some_and(|s| s.contains(1)),
+                "Opus L6: learning epoch_bases must remap existing given_up into epoch_skipped"
+            );
+            assert!(st.record(&gid.0, &id501.0).unwrap().is_some(), "Opus L6: buffered 501 must open immediately after remap");
+        }
+        for node in [alice, bob] {
+            node.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Round 1 Astra M4 + Opus L9: Per-author `(epoch)` quota counters (`msgs`, `bytes`, `chat_msgs`, `chat_bytes`)
+/// persist in SQLite across restart, and receiver enforces chat cap (`2_000` / `64 MiB`) post-decrypt while
+/// allowing `Control::Leave` / `Control::Lost` inside `+32` slots / `+256 KiB` control headroom.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_m4_opus_l9_persisted_epoch_quotas_survive_restart_and_control_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let bob_db = dir.path().join("bob.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    for node in [&alice, &bob] {
+        stop_tasks(node).await;
+    }
+
+    let ep = bob.epoch(&gid.0).unwrap();
+    let (id1, ct1) = seal(&alice, &gid, 1, None, "quota-msg-1");
+    let ct1_len = ct1.len();
+    {
+        let mut st = bob.inner.lock();
+        bob.inner.take(&mut st, &gid.0, vec![ct1]).unwrap();
+        assert!(st.message(&gid.0, &id1.0).unwrap().is_some());
+        let q = st.group(&gid.0).unwrap().epoch_quotas.get(&(alice.key(), 1, ep)).cloned().unwrap();
+        assert_eq!(q.msgs, 1);
+        assert_eq!(q.chat_msgs, 1);
+        assert_eq!(q.bytes, ct1_len);
+        assert_eq!(q.chat_bytes, ct1_len);
+    }
+    bob.shutdown().await.unwrap();
+
+    // Reopen Bob from SQLite: persisted `epoch_quotas` MUST reload exact counts (no fresh allowance on restart!).
+    let bob2 = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
+    stop_tasks(&bob2).await;
+    {
+        let mut st = bob2.inner.lock();
+        let q = st
+            .group(&gid.0)
+            .unwrap()
+            .epoch_quotas
+            .get(&(alice.key(), 1, ep))
+            .cloned()
+            .expect("persisted epoch_quotas must survive restart");
+        assert_eq!((q.msgs, q.chat_msgs, q.bytes, q.chat_bytes), (1, 1, ct1_len, ct1_len));
+
+        // Push Alice's chat quota to the exact chat ceiling (`MAX_AUTHOR_EPOCH_MSGS`), leaving control headroom open!
+        let ceiling = AuthorEpochQuota {
+            msgs: MAX_AUTHOR_EPOCH_MSGS,
+            bytes: MAX_AUTHOR_EPOCH_BYTES,
+            chat_msgs: MAX_AUTHOR_EPOCH_MSGS,
+            chat_bytes: MAX_AUTHOR_EPOCH_BYTES,
+        };
+        st.group_mut(&gid.0).unwrap().epoch_quotas.insert((alice.key(), 1, ep), ceiling);
+
+        // Chat message at ceiling MUST be rejected post-decrypt, while `Control::Leave` inside control headroom MUST succeed!
+        let (chat_id, chat_ct) = seal(&alice, &gid, 2, Some((id1.clone(), ep)), "over-chat-cap");
+        assert!(bob2.inner.take_one(&mut st, &gid.0, chat_ct).unwrap().is_none(), "chat above 2000/64MiB cap must reject");
+        assert!(st.record(&gid.0, &chat_id.0).unwrap().is_none());
+
+        let leave_sig = {
+            let st_a = alice.inner.lock();
+            st_a.group(&gid.0).unwrap().mls.leave(&st_a.session).unwrap()
+        };
+        let alice_key = alice.key();
+        let (leave_id, leave_ct) = {
+            let mut st_a = alice.inner.lock();
+            let h = Header {
+                group: gid.clone(),
+                author: alice_key,
+                joined: 1,
+                seq: 2,
+                epoch: ep,
+                epoch_seq: 2,
+                prior_epoch: 0,
+                prev: Some((id1, ep)),
+                deps: vec![],
+                reply_to: None,
+                payload: serde_json::to_value(Control::Leave { sig: leave_sig }).unwrap(),
+            };
+            let pt = h.encode();
+            let State { provider, session, groups, .. } = &mut *st_a;
+            let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
+            (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+        };
+        assert!(
+            bob2.inner.take_one(&mut st, &gid.0, leave_ct).unwrap().is_some(),
+            "Control::Leave must be accepted inside receiver control headroom even at chat cap"
+        );
+        assert!(st.record(&gid.0, &leave_id.0).unwrap().is_some());
+    }
+
+    alice.shutdown().await.unwrap();
+    bob2.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra M5 + Neon L3 + Opus L4: `Control::Lost` coalesces duplicate `(me, joined)` entries, enforces ONE
+/// global `MAX_LOST_ID_LOOKUPS` budget across the entire message, and queries existing `node/seq/` rows via prefix
+/// scan so expired low seqs do not starve lookup of still-retained high seqs.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_m5_neon_l3_opus_l4_control_lost_coalesces_and_finds_retained_high_seq() {
+    let (alice, bob, gid, _) = members().await;
+    let ep = bob.epoch(&gid.0).unwrap();
+    let bob_key = bob.key();
+
+    {
+        let mut st = bob.inner.lock();
+        let me = st.me().to_vec();
+        let bob_joined = st.group(&gid.0).unwrap().mls.joined(&me).unwrap();
+
+        // Store ONE real retained own chat record at high seq `10_000` (simulating seqs `1..5_000` already expired!).
+        let retained_id = Bytes(vec![0xAA; 32]);
+        let retained_rec = Record {
+            id: retained_id.clone(),
+            header: Header {
+                group: gid.clone(),
+                author: bob_key.clone(),
+                joined: bob_joined,
+                seq: 10_000,
+                epoch: ep,
+                epoch_seq: 1,
+                prior_epoch: 0,
+                prev: None,
+                deps: vec![],
+                reply_to: None,
+                payload: serde_json::json!({ "type": "message", "content": "still-retained-high-seq" }),
+            },
+            opened: st.tick(),
+            released_deps: Vec::new(),
+            send_failed: false,
+            delivered: None,
+        };
+        st.store(&gid.0, &retained_rec).unwrap();
+        {
+            let own_author = st.group_mut(&gid.0).unwrap().author_mut(&me, bob_joined).unwrap();
+            own_author.held.insert(10_000);
+            own_author.known = 10_000;
+        }
+
+        // Craft `Control::Lost` with 256 duplicate entries for `(me, bob_joined)` covering `[1..=20_000]`.
+        let entries: Vec<Seqs> = (0..256)
+            .map(|_| Seqs {
+                key: bob_key.clone(),
+                joined: bob_joined,
+                seqs: Ranges::range(1, 20_000),
+            })
+            .collect();
+        let h_lost = Header {
+            group: gid.clone(),
+            author: alice.key(),
+            joined: 1,
+            seq: 1,
+            epoch: ep,
+            epoch_seq: 1,
+            prior_epoch: 0,
+            prev: None,
+            deps: vec![],
+            reply_to: None,
+            payload: serde_json::to_value(Control::Lost { lost: entries }).unwrap(),
+        };
+        let State { provider, groups, events, .. } = &mut *st;
+        let g = groups.get_mut(&gid.0).unwrap();
+        control_in_parts(provider, &me, g, events, &gid.0, &h_lost).unwrap();
+
+        // Must emit ONE coalesced `LostOf` containing our retained high seq ID (not starved by expired 1..5_000!).
+        let lost_ev = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Lost(l) => Some(l),
+                _ => None,
+            })
+            .expect("Event::Lost must be emitted");
+        assert_eq!(lost_ev.messages.len(), 1, "256 duplicate (me, joined) entries must coalesce into 1");
+        assert_eq!(lost_ev.messages[0].ids, vec![retained_id], "prefix scan must find retained seq 10_000 despite expired 1..5_000");
+    }
+
+    for node in [alice, bob] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// Round 1 Astra H7: Per-author `SavedUnopened` accepts `> 500` items (up to `MAX_AUTHOR_EPOCH_MSGS = 2_000`), and
+/// when the `32 MiB` byte cap overflows on an out-of-window item, records `overflow_retry_cursor` so once the window
+/// advances (`give_up` / eviction) a targeted pull recovers the dropped suffix without stalling other authors.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
+    let (bob, alice, carol, gid) = three().await;
+    let ep = carol.epoch(&gid.0).unwrap();
+
+    // 1. Per-author unopened buffer accepts > 500 items (e.g. 600 items, since cap raised to `MAX_AUTHOR_EPOCH_MSGS = 2_000`).
+    {
+        let mut st = carol.inner.lock();
+        for i in 1..=600u64 {
+            assert_eq!(
+                st.put_unopened(&gid.0, bob.key(), 0, WINDOW + i, ep, WINDOW + i, vec![0u8; 64]).unwrap(),
+                PutUnopened::Stored,
+                "item {i} (> 500) must be stored under 2000-item per-author cap"
+            );
+        }
+    }
+
+    // 2. Byte-cap (`32 MiB`) overflow records `overflow_retry_cursor` and triggers `CarrierOp::TargetedPull` once the
+    //    author's window advances!
+    let (_id_ovf, ct_ovf) = seal(&alice, &gid, WINDOW + 2, Some((Bytes(vec![0x55; 32]), ep)), "overflow-suffix");
+    {
+        let mut st = carol.inner.lock();
+        assert_eq!(
+            st.put_unopened(&gid.0, alice.key(), 1, WINDOW + 1, ep, WINDOW + 1, vec![0u8; MAX_UNOPENED_PER_AUTHOR_BYTES])
+                .unwrap(),
+            PutUnopened::Stored
+        );
+        let paused = carol.inner.take_from_carrier(&mut st, &gid.0, ct_ovf, Some(42)).unwrap();
+        assert!(!paused, "byte-cap overflow must not stall the shared tag cursor for other authors");
+        let a = st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap();
+        assert_eq!(a.overflow_retry_cursor, Some((ep, 41)), "byte-cap overflow must record item_cursor - 1 for targeted recovery");
+
+        // Free space by clearing the 32 MiB blocker (simulating window advance / open_unopened freeing buffer) ->
+        // `maybe_trigger_overflow_recovery` emits `CarrierOp::TargetedPull` starting at cursor `41` (`42 - 1`)!
+        st.drop_unopened(&gid.0, &(alice.key(), 1, WINDOW + 1)).unwrap();
+        st.carrier_out.clear();
+        carol.inner.maybe_trigger_overflow_recovery(&mut st, &gid.0).unwrap();
+        assert!(
+            st.carrier_out.iter().any(|op| matches!(
+                op,
+                crate::carrier::CarrierOp::TargetedPull { epoch, from_cursor, .. } if *epoch == ep && *from_cursor == 41
+            )),
+            "must emit TargetedPull from cursor 41 to recover overflow-dropped suffix"
+        );
+        assert_eq!(
+            st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().overflow_retry_cursor,
+            None,
+            "overflow_retry_cursor cleared once TargetedPull is scheduled"
+        );
+    }
+
+    for node in [bob, alice, carol] {
+        node.shutdown().await.unwrap();
+    }
+}

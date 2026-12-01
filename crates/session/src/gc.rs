@@ -617,4 +617,33 @@ mod tests {
         crate::remove_empty_session(&live_dir, lock).unwrap();
         assert!(live_dir.exists(), "remove_empty_session must preserve unexpired terminal_outbox");
     }
+
+    #[tokio::test]
+    async fn delete_stopped_preserves_sessions_with_pending_ordinary_outbox() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let dir = sessions.join("ordinary-outbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
+        lmk_node::create(&provider).unwrap();
+        provider.put(b"node/groups", b"[]").unwrap();
+        provider.put(b"node/outbox_meta/gid/00000000/00000001", b"{}").unwrap();
+        assert!(
+            lmk_node::has_pending_outbox(&provider).unwrap(),
+            "has_pending_outbox must return true for pending ordinary outbox_meta"
+        );
+        drop(provider);
+        std::fs::write(dir.join("groups.json"), "[]").unwrap();
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(dir.exists(), "pending ordinary outbox_meta must prevent GC deletion");
+
+        let lock = std::sync::Arc::new(SessionLock::try_acquire(&dir).unwrap());
+        crate::remove_empty_session(&dir, lock).unwrap();
+        assert!(dir.exists(), "remove_empty_session must preserve pending ordinary outbox_meta");
+    }
 }

@@ -587,3 +587,455 @@ async fn v028_deterministic_lost_on_epoch_eviction_and_message_missing_union() {
         node.shutdown().await.unwrap();
     }
 }
+
+/// Round 1 Astra C1: `reading.rs::apply()` wraps the entire epoch transition (MLS merge, epoch keys, Welcome write,
+/// admission state, membership/author sync, `rec.position`, `next_log`, and `Rec` save) in ONE atomic SQLite
+/// savepoint. Injected failures at BOTH the Welcome write (`node/commit/...`) AND `next_log` (`node/log/...`) roll
+/// back cleanly across memory and reopened SQLite, and retry cleanly once the failure clears.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_c1_apply_savepoint_rolls_back_on_welcome_and_next_log_failure() {
+    use lmk_core::group::{Change, Session};
+    use lmk_proto::group::Leaf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    // Stop background tasks so we drive `apply()` deterministically.
+    alice.inner.carrier.shutdown();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+
+    // Build a real Add commit on Alice (which produces a `Welcome` -> writes `node/commit/<gid>/<epoch>` during apply!).
+    let joiner_prov = SqliteProvider::open(":memory:".as_ref()).unwrap();
+    let joiner_sess = Session::create(&joiner_prov, |_| Leaf { device: None }).unwrap();
+    let kp = joiner_sess.key_package(&joiner_prov).unwrap();
+    let (entry, log_before, pos_before, ep_before) = {
+        let mut st = alice.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        let log_before = g.rec.log.clone();
+        let pos_before = g.rec.position;
+        let ep_before = g.mls.epoch();
+        let carrier = g.mls.carrier().to_owned();
+        let State { provider, session, groups, .. } = &mut *st;
+        let me = Bytes(session.key().to_vec());
+        let commit = groups
+            .get_mut(&gid.0)
+            .unwrap()
+            .mls
+            .commit(
+                provider,
+                session,
+                Change {
+                    add: vec![kp],
+                    invite: Some(core::Invited { by: me, joined: 0, used: Bytes(vec![7; 32]) }),
+                    carrier,
+                    ..Change::default()
+                },
+            )
+            .unwrap();
+        (commit.entry, log_before, pos_before, ep_before)
+    };
+    let cap = alice.inner.read_state().capability(&log_before.0).unwrap();
+    let svc = alice.settings(&gid.0).unwrap().membership;
+    alice.inner.clients.client(&svc).unwrap().append(&cap, std::slice::from_ref(&entry)).await.unwrap();
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    // Part A: Inject SQLite abort on `node/commit/` (Welcome write) during `apply()`.
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_welcome_write
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 12) = X'6e6f64652f636f6d6d69742f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected welcome write failure');
+             END;",
+        )
+        .unwrap();
+
+    // Read log from service: `read()` stores the entry and calls `advance()` -> `apply()` hits our trigger!
+    let err = alice.inner.read(&log_before.0).await.unwrap_err();
+    assert!(format!("{err:#}").contains("injected welcome write failure"), "unexpected err: {err:#}");
+
+    {
+        let st = alice.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.mls.epoch(), ep_before, "MLS epoch must roll back on Welcome write failure");
+        assert_eq!(g.rec.log, log_before, "rec.log must roll back on Welcome write failure");
+        assert_eq!(g.rec.position, pos_before, "rec.position must roll back on Welcome write failure");
+        assert!(st.events.is_empty(), "events must not leak on savepoint rollback");
+    }
+    // Reopen DB in a fresh SqliteProvider to prove persisted MLS + Rec match rollback!
+    {
+        let check_prov = SqliteProvider::open(&db_path).unwrap();
+        let persisted_mls = core::Group::load(&check_prov, &gid.0).unwrap();
+        let persisted_rec: crate::Rec = crate::get(&check_prov, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        assert_eq!(persisted_mls.epoch(), ep_before);
+        assert_eq!(persisted_rec.log, log_before);
+        assert_eq!(persisted_rec.position, pos_before);
+        assert!(check_prov.get(&commit_key(&gid.0, ep_before)).unwrap().is_none());
+    }
+
+    // Part B: Drop Welcome trigger and inject abort on `node/log/` (`next_log` write) during `apply()`.
+    trigger_conn
+        .execute_batch(
+            "DROP TRIGGER fail_welcome_write;
+             CREATE TRIGGER fail_next_log_write
+             BEFORE INSERT ON lmk
+             WHEN SUBSTR(NEW.key, 1, 9) = X'6e6f64652f6c6f672f'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected next_log write failure');
+             END;",
+        )
+        .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let err = alice.inner.advance(&mut st, &gid.0).unwrap_err();
+        assert!(format!("{err:#}").contains("injected next_log write failure"), "unexpected err: {err:#}");
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.mls.epoch(), ep_before, "MLS epoch must roll back on next_log failure");
+        assert_eq!(g.rec.log, log_before, "rec.log must roll back on next_log failure");
+        assert_eq!(g.rec.position, pos_before, "rec.position must roll back on next_log failure");
+        assert!(st.provider.get(&commit_key(&gid.0, ep_before)).unwrap().is_none(), "Welcome write must roll back too");
+    }
+
+    // Drop trigger -> retry `advance()` succeeds atomically and persists BOTH new epoch AND Welcome!
+    trigger_conn.execute_batch("DROP TRIGGER fail_next_log_write;").unwrap();
+    {
+        let mut st = alice.inner.lock();
+        alice.inner.advance(&mut st, &gid.0).unwrap();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.mls.epoch(), ep_before + 1, "retry after rollback must apply cleanly");
+        assert_ne!(g.rec.log, log_before);
+        assert!(st.provider.get(&commit_key(&gid.0, ep_before)).unwrap().is_some(), "Welcome must be persisted on retry");
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 1 Astra H2 + Opus M1: A removal commit `e -> e+1` drains `e`, then `on_epoch_applied()` MUST clear
+/// `Evict.drained` so the subsequent commit `e+1 -> e+2` still drains `e` before destroying its key (catching
+/// delayed surviving-sender messages in `e`).
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h2_opus_m1_removal_drain_cleared_before_next_commit_eviction() {
+    let mut evict = Evict::default();
+    let url = "https://carrier.example".to_owned();
+    let t0 = 10_000u64;
+
+    // Commit at position 1 (removal at e=1 -> e=2) drains both e-1=0 and e=1.
+    assert_eq!(evict.arm(t0, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(evict.merge_outcomes(
+        1,
+        vec![
+            EvictOutcome { epoch: 0, carrier_url: url.clone(), ok: true },
+            EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true },
+        ],
+        t0 + 50,
+    ));
+    assert!(evict.is_drained(1, 0) && evict.is_drained(1, 1));
+
+    // Late completion for older position 1 MUST be discarded after apply clears drained.
+    evict.on_epoch_applied();
+    assert!(!evict.is_drained(1, 1), "on_epoch_applied must clear drained for e=1");
+    assert!(!evict.is_drained(2, 1), "next commit at e=2 -> e=3 must NOT skip draining e=1");
+
+    // Arm next commit at position 2 (evicting e=1): late completion for position 1 MUST be ignored!
+    assert_eq!(evict.arm(t0 + 100, EVICT_WAIT_NORMAL_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(
+        !evict.merge_outcomes(1, vec![EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true }], t0 + 110),
+        "stale EvictPull completion for older position 1 must be discarded"
+    );
+    assert!(!evict.is_drained(2, 1), "position 2 must still require its own fresh drain of e=1");
+    assert!(evict.merge_outcomes(2, vec![EvictOutcome { epoch: 1, carrier_url: url, ok: true }], t0 + 120));
+    assert!(evict.is_drained(2, 1));
+}
+
+/// Round 1 Astra M1 + Opus M2: Per-URL `catchup_since` shares ONE budget across consecutive failing log switches
+/// under `429` (not cleared when switching to an empty local log while backed off), while a subsequent fast commit
+/// targeting healthy Carrier B STILL attempts Carrier B even after dead Carrier A timed out!
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_m1_opus_m2_per_url_catchup_budget_429_and_healthy_carrier_b() {
+    let mut evict = Evict::default();
+    let url_a = "https://carrier-a.example".to_owned();
+    let url_b = "https://carrier-b.example".to_owned();
+    let t0 = 100_000u64;
+
+    // Commit 1 on Carrier A fails (e.g. 429) and waits until fast budget (30s) elapses.
+    assert_eq!(evict.arm(t0, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url_a), &[]), ArmOutcome::Emit);
+    assert!(!evict.merge_outcomes(1, vec![EvictOutcome { epoch: 1, carrier_url: url_a.clone(), ok: false }], t0 + 500));
+    assert_eq!(
+        evict.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url_a), &[]),
+        ArmOutcome::TimedOut
+    );
+    // Log switches (`on_epoch_applied`): `catchup_since[url_a]` MUST survive across commits!
+    evict.on_epoch_applied();
+    assert!(
+        evict.url_budget_exceeded(&url_a, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+        "consecutive commit on failing Carrier A must share the single budget without resetting"
+    );
+
+    // Next fast commit targets healthy Carrier B: Carrier B has NO prior failure, so it MUST NOT time out immediately!
+    assert!(
+        !evict.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+        "healthy Carrier B must NOT inherit dead Carrier A's expired budget"
+    );
+    assert_eq!(
+        evict.arm(t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS, 2, std::slice::from_ref(&url_b), &[]),
+        ArmOutcome::Emit,
+        "fast commit on healthy Carrier B after Carrier A timeout must still emit EvictPull for B"
+    );
+    assert!(evict.merge_outcomes(2, vec![EvictOutcome { epoch: 2, carrier_url: url_b.clone(), ok: true }], t0 + EVICT_WAIT_FAST_MS + 50));
+    assert!(evict.is_drained(2, 2));
+}
+
+/// Round 1 Astra H3: Removal quiescence drains removed authors across BOTH `ending - 1` and `ending`, opening
+/// buffered `epoch_seq >= 501` messages beneath `final_seq` before membership ends while rejecting `seq > final_seq`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_astra_h3_removal_quiescence_drains_ending_epoch_seq_501_under_final_seq() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    for node in [&alice, &bob] {
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    let cur_ep = alice.epoch(&gid.0).unwrap();
+    let bob_key = bob.key();
+    let bob_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+
+    // Bob seals seq 501 (epoch_seq = 501) and seq 502 (epoch_seq = 502) in `ending = cur_ep` while seqs 1..500 are missing.
+    let seal_bob = |seq: u64, text: &str| {
+        let mut st = bob.inner.lock();
+        let h = lmk_proto::held::Header {
+            group: gid.clone(),
+            author: bob_key.clone(),
+            joined: bob_joined,
+            seq,
+            epoch: cur_ep,
+            epoch_seq: seq,
+            prior_epoch: 0,
+            prev: Some((Bytes(vec![seq as u8; 32]), cur_ep)),
+            deps: vec![],
+            reply_to: None,
+            payload: serde_json::json!({ "type": "message", "content": text }),
+        };
+        let pt = h.encode();
+        let State { provider, session, groups, .. } = &mut *st;
+        let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
+        (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+    };
+    let (id501, ct501) = seal_bob(501, "under-final-seq-501");
+    let (id502, ct502) = seal_bob(502, "above-final-seq-502");
+
+    // Buffer BOTH 501 and 502 in Alice's `SavedUnopened` (both past window while 1..500 missing).
+    {
+        let mut st = alice.inner.lock();
+        alice.inner.take(&mut st, &gid.0, vec![ct501, ct502]).unwrap();
+        assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
+
+        // Alice commits removal of Bob with `final_seqs = [(bob, 501)]`.
+        let bob_idx = st
+            .group(&gid.0)
+            .unwrap()
+            .mls
+            .members()
+            .into_iter()
+            .find(|m| m.key == bob_key.0)
+            .unwrap()
+            .index;
+        let carrier = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        let State { provider, session, groups, .. } = &mut *st;
+        let commit = groups
+            .get_mut(&gid.0)
+            .unwrap()
+            .mls
+            .commit(
+                provider,
+                session,
+                core::Change {
+                    remove: vec![bob_idx],
+                    carrier,
+                    final_seqs: vec![(bob_key.clone(), 501)],
+                    ..core::Change::default()
+                },
+            )
+            .unwrap();
+        // Pre-mark `cur_ep` and `cur_ep - 1` drained for position 1 so `apply()` runs immediately.
+        let pos = st.group(&gid.0).unwrap().rec.position + 1;
+        let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            g.evict.mark_drained(pos, cur_ep, &url);
+            if let Some(prev) = cur_ep.checked_sub(1) {
+                g.evict.mark_drained(pos, prev, &url);
+            }
+        }
+        assert!(
+            alice
+                .inner
+                .apply(
+                    &mut st,
+                    &gid.0,
+                    pos,
+                    &commit.entry,
+                    true,
+                    false,
+                    false,
+                    vec![(bob_key.clone(), 501)],
+                )
+                .unwrap(),
+            "removal apply must succeed"
+        );
+        assert!(
+            st.record(&gid.0, &id501.0).unwrap().is_some(),
+            "buffered epoch_seq=501 <= final_seq must open before membership ends"
+        );
+        assert!(
+            st.record(&gid.0, &id502.0).unwrap().is_none(),
+            "buffered epoch_seq=502 > final_seq must be dropped"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 1 Neon H1 + Opus M3: Evicting `e_evicted = 6` finalizes a joiner's `!baseline_exact` author from
+/// `epoch_bases[6]` (`e_prime = 6 <= e_evicted`, `prior_ep = 5 <= 6`) BEFORE pruning `epoch_bases <= 6`, preventing
+/// gating-floor collapse to `0` and false pre-join `missing: [[1, 41]]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_neon_h1_opus_m3_eviction_finalizes_e_prime_le_evicted_without_floor_collapse() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for node in [&alice, &bob, &carol] {
+        node.caught_up(&gid.0).await.unwrap();
+        node.inner.carrier.shutdown();
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    let alice_key = alice.key();
+    let bob_key = bob.key();
+    let mut st = carol.inner.lock();
+    let memberships = st.group(&gid.0).unwrap().mls.memberships().to_vec();
+    let alice_joined = st.group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+    let bob_joined = st.group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+
+    // Simulate Carol joined at `own = 5`, opened Alice's seq 42 in epoch 6 (`base_seq = 41, prior_epoch = 5`),
+    // while `!baseline_exact` and `baseline = 0`.
+    {
+        let g = st.group_mut(&gid.0).unwrap();
+        g.rec.since = 5;
+        let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
+        a.baseline = 0;
+        a.baseline_exact = false;
+        a.epoch_bases.clear();
+        a.epoch_opened.clear();
+        a.epoch_bases.insert(6, (41, 5));
+        a.epoch_opened.insert(6, [1u64].into_iter().collect());
+        a.held.insert(42);
+        a.delivered.insert(42);
+        a.known = 42;
+    }
+
+    // Evict epoch 6 (`ending = 7` -> `e_evicted = 6`): `epoch_bases[6]` has `e_prime = 6 <= 6` and `prior_ep = 5 <= 6`.
+    let applied = core::Applied {
+        by: 0,
+        added: vec![],
+        removed: vec![],
+        gone: false,
+        own: false,
+        updated: false,
+        admission: None,
+        carrier: st.group(&gid.0).unwrap().mls.carrier().to_owned(),
+        memberships: memberships.to_vec(),
+        final_seqs: vec![],
+    };
+    carol.inner.sync_memberships_and_evict_lost(&mut st, &gid.0, &applied, 7).unwrap();
+
+    {
+        let g = st.group(&gid.0).unwrap();
+        let a = g.author(&alice_key.0, alice_joined).unwrap();
+        assert!(a.baseline_exact, "eviction of e_evicted=6 must finalize baseline_exact from epoch_bases[6]");
+        // Because `prior_ep = 5 >= own = 5`, seq 41 was post-join (now lost in evicted epoch 5), while pre-join
+        // seqs `1..=40` are excluded (`baseline = 40`) — floor never collapses to `0`!
+        assert_eq!(a.baseline, 40, "baseline must pin to 40 (excluding pre-join 1..=40) before pruning epoch_bases[6]");
+        assert_eq!(a.gating_floor(5), 40, "gating floor must stay 40 (never collapse to 0)");
+        assert_eq!(a.lost, Ranges::range(41, 41), "only post-join seq 41 is lost, NOT pre-join 1..=40");
+        assert!(a.through(42, 5), "Alice's seq 42 must remain resolved after epoch 6 eviction");
+    }
+
+    // Bob's epoch-7 message depending on `Alice:42` delivers cleanly with ONLY lost post-join `[41]` (ZERO pre-join `1..=40`).
+    let rec_bob = crate::held::Record {
+        id: Bytes(vec![0x77; 32]),
+        header: lmk_proto::held::Header {
+            group: gid.clone(),
+            author: bob_key.clone(),
+            joined: bob_joined,
+            seq: 1,
+            epoch: 7,
+            epoch_seq: 1,
+            prior_epoch: 0,
+            prev: None,
+            deps: vec![lmk_proto::held::Ref {
+                key: alice_key.clone(),
+                joined: alice_joined,
+                seq: 42,
+                id: Bytes(vec![0x42; 32]),
+                epoch: 6,
+            }],
+            reply_to: None,
+            payload: serde_json::json!({ "type": "message", "content": "depends-on-alice-42" }),
+        },
+        opened: st.tick(),
+        released_deps: Vec::new(),
+        send_failed: false,
+        delivered: None,
+    };
+    st.store(&gid.0, &rec_bob).unwrap();
+    {
+        let b = st.group_mut(&gid.0).unwrap().author_mut(&bob_key.0, bob_joined).unwrap();
+        b.held.insert(1);
+        b.known = 1;
+    }
+    carol.inner.deliver_ready(&mut st, &gid.0).unwrap();
+    let msg = st.message(&gid.0, &[0x77; 32]).unwrap().expect("Bob's message must deliver immediately");
+    assert_eq!(
+        msg.missing,
+        vec![Seqs {
+            key: alice_key,
+            joined: alice_joined,
+            seqs: Ranges::range(41, 41),
+        }],
+        "must NOT report false pre-join missing 1..=40: {:?}",
+        msg.missing
+    );
+    drop(st);
+
+    for node in [alice, bob, carol] {
+        node.shutdown().await.unwrap();
+    }
+}
