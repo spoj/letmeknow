@@ -158,6 +158,8 @@ pub struct LostOf {
 pub enum SendError {
     #[error("rate: more held messages than members take for now; wait a little")]
     Rate,
+    #[error("epoch cap: sender reached per-epoch message or byte limit; rotating epoch")]
+    EpochCap,
     #[error("size: {0}")]
     Size(String),
     #[error("outbox full: {0}")]
@@ -288,9 +290,10 @@ struct Rec {
     /// Highest epoch whose keys have been evicted by this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_epoch: Option<u64>,
-    /// Carrier URLs this group has already moved away from (anti-flapping for automatic directory adoption).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    retired_carriers: Vec<String>,
+    /// Carrier URLs this group has already moved away from (`url -> retired_at_ms`), preventing stale directory
+    /// caches from flapping back while allowing explicit/freshly-verified rollbacks (`verified_at > retired_at`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired_carriers: BTreeMap<String, u64>,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.

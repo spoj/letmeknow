@@ -782,14 +782,23 @@ impl Inner {
                 g.self_rotate = false;
                 g.leave_reject_streak = 0;
                 g.leave_retry_after = 0;
-                g.rec.prev_epoch_ended_at = corrected();
+                let ended_at = corrected();
+                g.rec.prev_epoch_ended_at = ended_at;
                 let new_carrier = g.mls.carrier().to_owned();
                 if new_carrier != prev_carrier {
-                    g.rec.retired_carriers.retain(|u| u != &new_carrier);
-                    if !g.rec.retired_carriers.contains(&prev_carrier) {
-                        g.rec.retired_carriers.push(prev_carrier);
-                        if g.rec.retired_carriers.len() > 32 {
-                            g.rec.retired_carriers.remove(0);
+                    g.rec.retired_carriers.remove(&new_carrier);
+                    g.rec.retired_carriers.insert(prev_carrier, ended_at);
+                    while g.rec.retired_carriers.len() > 32 {
+                        if let Some(oldest) = g
+                            .rec
+                            .retired_carriers
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(url, _)| url.clone())
+                        {
+                            g.rec.retired_carriers.remove(&oldest);
+                        } else {
+                            break;
                         }
                     }
                 }

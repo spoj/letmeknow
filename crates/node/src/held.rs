@@ -293,10 +293,21 @@ pub(crate) fn seq_key(gid: &[u8], key: &[u8], joined: u64, seq: u64) -> Vec<u8> 
     [seq_author_prefix(gid, key, joined).as_slice(), &seq.to_be_bytes()].concat()
 }
 
-fn parse_seq_tail(prefix: &[u8], key: &[u8]) -> Option<u64> {
-    let rest = key.strip_prefix(prefix)?;
-    let bytes: [u8; 8] = rest.try_into().ok()?;
-    Some(u64::from_be_bytes(bytes))
+/// Compact `node/seq/` index entry so `Control::Lost` resolves non-control IDs via bounded `list_range` without
+/// reading full `node/message/` record blobs (Astra M5 / Opus L-N4).
+#[derive(Clone, Serialize, Deserialize)]
+struct SeqEntry {
+    id: Bytes,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_control: bool,
+}
+
+fn decode_seq_entry(raw: &[u8]) -> Result<SeqEntry> {
+    if let Ok(entry) = serde_json::from_slice::<SeqEntry>(raw) {
+        return Ok(entry);
+    }
+    let id: Bytes = serde_json::from_slice(raw)?;
+    Ok(SeqEntry { id, is_control: false })
 }
 
 pub(crate) fn delivered_key(gid: &[u8], index: u64) -> Vec<u8> {
@@ -394,7 +405,8 @@ pub(crate) fn record_in(provider: &SqliteProvider, gid: &[u8], id: &[u8]) -> Res
 }
 
 pub(crate) fn id_at_in(provider: &SqliteProvider, gid: &[u8], key: &[u8], joined: u64, seq: u64) -> Result<Option<Bytes>> {
-    get(provider, &seq_key(gid, key, joined, seq))
+    let Some(raw) = provider.get(&seq_key(gid, key, joined, seq))? else { return Ok(None) };
+    Ok(Some(decode_seq_entry(&raw)?.id))
 }
 
 pub(crate) fn record_at_in(
@@ -408,10 +420,11 @@ pub(crate) fn record_at_in(
     record_in(provider, gid, &id.0)
 }
 
-/// Saves a record under its id, and its membership and seq, using a disjoint `SqliteProvider` borrow.
+/// Saves a record under its id, and its membership and seq (with `is_control` flag), using a disjoint `SqliteProvider` borrow.
 pub(crate) fn store_in(provider: &SqliteProvider, gid: &[u8], record: &Record) -> Result<()> {
     let h = &record.header;
-    put(provider, &seq_key(gid, &h.author.0, h.joined, h.seq), &record.id)?;
+    let is_control = Control::TYPES.contains(&type_of(&h.payload));
+    put(provider, &seq_key(gid, &h.author.0, h.joined, h.seq), &SeqEntry { id: record.id.clone(), is_control })?;
     put(provider, &record_key(gid, &record.id.0), record)
 }
 
@@ -742,10 +755,14 @@ impl Inner {
             if author.held.contains(unverified.seq) || author.lost.contains(unverified.seq) {
                 return Ok((TakeResult::Done, None, None));
             }
+            let already_buffered = g
+                .unopened_meta
+                .contains_key(&(unverified.key.clone(), unverified.joined, unverified.seq));
             let quota = g.epoch_quotas.get(&(unverified.key.clone(), unverified.joined, unverified.epoch));
-            let flood_capped = quota.is_some_and(|q| {
-                q.msgs >= total_max_msgs || q.bytes.saturating_add(ciphertext.len()) > total_max_bytes
-            });
+            let flood_capped = !already_buffered
+                && quota.is_some_and(|q| {
+                    q.msgs >= total_max_msgs || q.bytes.saturating_add(ciphertext.len()) > total_max_bytes
+                });
             if flood_capped {
                 return Ok((TakeResult::Done, None, None));
             }
@@ -825,7 +842,20 @@ impl Inner {
             }
         }
 
-        let opened = self.open_one_internal(st, gid, ciphertext, None)?;
+        // If this `(author, joined, seq)` was already buffered in `SavedUnopened` (and charged to `epoch_quotas` on
+        // buffer insertion), consume the buffered row through the `Some(&claim_key)` path so total `msgs`/`bytes`
+        // quotas are never double-charged across restart or `seen` eviction (Astra M4).
+        let claim_key = (claim.key.clone(), claim.joined, claim.seq);
+        let (open_ct, buffered_claim) = if st.group(gid)?.unopened_meta.contains_key(&claim_key) {
+            let ct = match st.peek_unopened(gid, &claim_key)? {
+                Some(saved) => saved.ciphertext.0,
+                None => ciphertext,
+            };
+            (ct, Some(claim_key))
+        } else {
+            (ciphertext, None)
+        };
+        let opened = self.open_one_internal(st, gid, open_ct, buffered_claim.as_ref())?;
         remember(&mut st.group_mut(gid)?.seen, hash);
         Ok((TakeResult::Done, opened, None))
     }
@@ -1579,28 +1609,6 @@ impl Inner {
     }
 }
 
-#[derive(Deserialize)]
-struct RecordKindOnly {
-    header: HeaderKindOnly,
-}
-
-#[derive(Deserialize)]
-struct HeaderKindOnly {
-    payload: PayloadKindOnly,
-}
-
-#[derive(Deserialize)]
-struct PayloadKindOnly {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-}
-
-fn record_is_control_in(provider: &SqliteProvider, gid: &[u8], id: &[u8]) -> Result<bool> {
-    let Some(raw) = provider.get(&record_key(gid, id))? else { return Ok(false) };
-    let Ok(min) = serde_json::from_slice::<RecordKindOnly>(&raw) else { return Ok(false) };
-    Ok(min.header.payload.kind.as_deref().is_some_and(|t| Control::TYPES.contains(&t)))
-}
-
 pub(crate) fn control_in_parts(
     provider: &SqliteProvider,
     me: &[u8],
@@ -1676,20 +1684,20 @@ pub(crate) fn control_in_parts(
                     continue;
                 }
                 let mut ids = Vec::new();
-                if remaining > 0 {
-                    let prefix = seq_author_prefix(gid, me, joined);
-                    for (raw_key, raw_val) in provider.list_prefix(&prefix)? {
+                for &(lo, hi) in bounded.ranges() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let start = seq_key(gid, me, joined, lo);
+                    let end = seq_key(gid, me, joined, hi);
+                    for (_, raw_val) in provider.list_range(&start, &end, remaining)? {
                         if remaining == 0 {
                             break;
                         }
-                        let Some(seq) = parse_seq_tail(&prefix, &raw_key) else { continue };
-                        if !bounded.contains(seq) {
-                            continue;
-                        }
                         remaining -= 1;
-                        let Ok(id) = serde_json::from_slice::<Bytes>(&raw_val) else { continue };
-                        if !record_is_control_in(provider, gid, &id.0)? {
-                            ids.push(id);
+                        let Ok(entry) = decode_seq_entry(&raw_val) else { continue };
+                        if !entry.is_control {
+                            ids.push(entry.id);
                         }
                     }
                 }

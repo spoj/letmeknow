@@ -23,7 +23,7 @@ use crate::held::delivered_key;
 use crate::logs::LAPSE_WAIT;
 use crate::reading::commit_key;
 use crate::sending::{PersistedSendFailed, SELF_ROTATE_EPOCH_BYTES, SELF_ROTATE_EPOCH_SEQS};
-use crate::{G, Inner, State, Work, days, get, hex, now};
+use crate::{G, Inner, SendError, State, Work, days, get, hex, now};
 
 /// How soon a pass runs again after it failed, as while the service is down.
 const RETRY: u64 = 10 * 60 * 1000;
@@ -323,18 +323,36 @@ impl Inner {
                 } else {
                     let sig = st.group(gid)?.mls.leave(&st.session)?;
                     let leave = serde_json::to_value(Control::Leave { sig })?;
+                    let saved_leaves = st.group(gid)?.rec.leaves.clone();
                     st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
-                    self.send(&mut st, gid, &leave, None, None)?;
-                    st.save(gid)?;
+                    match self.send(&mut st, gid, &leave, None, None) {
+                        Ok(_) => st.save(gid)?,
+                        Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
+                            let g = st.group_mut(gid)?;
+                            g.rec.leaves = saved_leaves;
+                            g.self_rotate = true;
+                        }
+                        Err(err) => {
+                            st.group_mut(gid)?.rec.leaves = saved_leaves;
+                            return Err(err);
+                        }
+                    }
                 }
             }
 
             let g = st.group(gid)?;
             if !g.rec.lost.is_empty() {
                 let lost = Control::Lost { lost: g.rec.lost.clone() };
-                self.send(&mut st, gid, &serde_json::to_value(lost)?, None, None)?;
-                st.group_mut(gid)?.rec.lost.clear();
-                st.save(gid)?;
+                match self.send(&mut st, gid, &serde_json::to_value(lost)?, None, None) {
+                    Ok(_) => {
+                        st.group_mut(gid)?.rec.lost.clear();
+                        st.save(gid)?;
+                    }
+                    Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
+                        st.group_mut(gid)?.self_rotate = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             let mut sole_expire = u64::MAX;
             let g = st.group(gid)?;
@@ -622,17 +640,18 @@ mod tests {
         alice.shutdown().await.unwrap();
     }
 
-    /// Gate 7: Subgroup `local_exit` MUST propagate `send_with_mode(..., UploadMode::Terminal)` errors
-    /// instead of forgetting the subgroup without emitting `Control::Leave`, and succeed cleanly on retry.
+    /// Gate 7 + Neon M4: Subgroup `local_exit` rolls back cleanly on genuine SQLite errors without forgetting the
+    /// subgroup, and once storage recovers succeeds even when the local `g.sending` burst bucket is completely empty!
     #[tokio::test(flavor = "multi_thread")]
     async fn path_b_gate7_terminal_leave_does_not_forget_on_send_error() {
-        use crate::held::Bucket;
-        use crate::{INVITE_VALID, Node, SendError};
+        use crate::{INVITE_VALID, Node};
         use lmk_core::provider::SqliteProvider;
         use lmk_proto::group::{Settings, Subgroup};
 
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.db");
         let net = TestNet::new();
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
         let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
 
         let parent_gid = alice.create(net.settings()).unwrap();
@@ -659,23 +678,42 @@ mod tests {
         alice.caught_up(&sub_gid.0).await.unwrap();
         bob.caught_up(&sub_gid.0).await.unwrap();
 
+        // Inject a SQLite failure on terminal_outbox writes so `terminal_exit` fails mid-savepoint.
+        let trigger_conn = rusqlite::Connection::open(&alice_db).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_terminal_outbox_write
+                 BEFORE INSERT ON lmk
+                 WHEN hex(substr(NEW.key, 1, 21)) = '6E6F64652F7465726D696E616C5F6F7574626F782F'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected terminal outbox failure');
+                 END;",
+            )
+            .unwrap();
+
         {
             let mut st = alice.inner.lock();
             alice.inner.forget(&mut st, &parent_gid.0).unwrap();
-            let g = st.group_mut(&sub_gid.0).unwrap();
-            while g.sending.take(0, 1.0, u64::MAX) {}
         }
 
         let err = alice.inner.pass(&sub_gid.0).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Rate)), "expected SendError::Rate, got {err:#}");
-        assert!(alice.groups().contains(&sub_gid), "subgroup must NOT be forgotten when terminal Leave send fails");
+        assert!(
+            format!("{err:#}").contains("injected terminal outbox failure"),
+            "expected injected terminal outbox failure, got {err:#}"
+        );
+        assert!(alice.groups().contains(&sub_gid), "subgroup must NOT be forgotten when terminal Leave fails");
 
+        // Drop the trigger AND drain `g.sending` completely — Neon M4 requires terminal Leave to bypass the local
+        // outbound chat burst bucket so exit always succeeds!
+        trigger_conn.execute_batch("DROP TRIGGER fail_terminal_outbox_write;").unwrap();
+        drop(trigger_conn);
         {
             let mut st = alice.inner.lock();
-            st.group_mut(&sub_gid.0).unwrap().sending = Bucket::default();
+            let g = st.group_mut(&sub_gid.0).unwrap();
+            while g.sending.take(0, 1.0, u64::MAX) {}
         }
         alice.inner.pass(&sub_gid.0).await.unwrap();
-        assert!(!alice.groups().contains(&sub_gid), "subgroup must be forgotten once terminal Leave succeeds");
+        assert!(!alice.groups().contains(&sub_gid), "subgroup must be forgotten even with drained sending bucket");
 
         tokio::time::timeout(Duration::from_secs(10), async {
             while !bob.left(&sub_gid.0, &alice.key().0).unwrap_or(false)

@@ -149,7 +149,8 @@ impl Node {
             next.carrier != current.carrier
         };
         let _fast = carrier_will_change.then(|| self.inner.begin_fast_commit(gid));
-        let change = |_: &State, g: &G| {
+        let change = |st: &State, g: &G| {
+            ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let mut settings = g.mls.settings();
             edit(&mut settings);
             Ok((settings != g.mls.settings()).then(|| Change { settings: Some(settings), ..Change::default() }))
@@ -184,7 +185,8 @@ impl Node {
             Carrier::Newer(_) => bail!("unsupported carrier kind"),
         };
         let _fast = self.inner.begin_fast_commit(gid);
-        let change = move |_: &State, g: &G| {
+        let change = move |st: &State, g: &G| {
+            ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let mut next_settings = g.mls.settings();
             next_settings.carrier = Some(target.clone());
             let settings_changed = next_settings != g.mls.settings();
@@ -214,7 +216,8 @@ impl Node {
         let members = self.inner.read_state().group(gid)?.mls.members();
         ensure!(keys.iter().all(|key| members.iter().any(|m| m.key == key.0)), "not a member");
         let _fast = self.inner.begin_fast_commit(gid);
-        let remove = |_: &State, g: &G| {
+        let remove = |st: &State, g: &G| {
+            ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let remove: Vec<u32> = g.mls.members().into_iter().filter(|m| keys.iter().any(|key| key.0 == m.key)).map(|m| m.index).collect();
             Ok((!remove.is_empty()).then(|| Change { remove, ..Change::default() }))
         };
@@ -225,7 +228,8 @@ impl Node {
     pub async fn remove_others(&self, gid: &[u8]) -> Result<()> {
         self.ensure_admin(gid)?;
         let _fast = self.inner.begin_fast_commit(gid);
-        let others = |_: &State, g: &G| {
+        let others = |st: &State, g: &G| {
+            ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let remove: Vec<u32> = g.mls.members().into_iter().map(|m| m.index).filter(|index| *index != g.mls.own_index()).collect();
             Ok((!remove.is_empty()).then(|| Change { remove, ..Change::default() }))
         };
@@ -278,8 +282,15 @@ impl Node {
             Some(id) => id,
             None => {
                 let leave = serde_json::to_value(Control::Leave { sig: g.mls.leave(&st.session)? })?;
+                let saved_leaves = st.group(gid)?.rec.leaves.clone();
                 st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
-                self.inner.send(&mut st, gid, &leave, None, None)?
+                match self.inner.send(&mut st, gid, &leave, None, None) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        st.group_mut(gid)?.rec.leaves = saved_leaves;
+                        return Err(err);
+                    }
+                }
             }
         };
         st.group_mut(gid)?.rec.leaving = true;

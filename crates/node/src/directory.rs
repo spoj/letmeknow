@@ -108,7 +108,11 @@ impl Inner {
                         && matches!(g.mls.settings().carrier, Some(Carrier::Directory))
                         && matches!(&g.mls.settings().membership, Service::Serve { domain: d, .. } if *d == domain)
                 })
-                .map(|g| g.rec.prev_epoch_ended_at)
+                .map(|g| {
+                    g.rec
+                        .prev_epoch_ended_at
+                        .max(g.rec.retired_carriers.values().copied().max().unwrap_or(0))
+                })
                 .max()
                 .unwrap_or(0);
             let prev = st.dir_carriers.get(&domain);

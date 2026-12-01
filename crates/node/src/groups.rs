@@ -19,7 +19,7 @@ use crate::carrier::{
 use crate::held::unopened_prefix;
 use crate::logs::Log;
 use crate::sending::{send_terminal_in, transfer_to_terminal_outbox_in};
-use crate::{Event, G, Inner, Leave, Member, State, Work, rec_key, reload_or_abort, resolve_savepoint};
+use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
 
@@ -73,7 +73,10 @@ impl State {
                     && let Some(dc) = self.dir_carriers.get(domain)
                     && dc.verified_in_process
                     && dc.verified_at > g.rec.prev_epoch_ended_at
-                    && !g.rec.retired_carriers.contains(&dc.url)
+                    && g.rec
+                        .retired_carriers
+                        .get(&dc.url)
+                        .is_none_or(|&retired_at| dc.verified_at > retired_at)
                 {
                     return Ok(dc.url.clone());
                 }
@@ -85,6 +88,8 @@ impl State {
 
     /// Resolves `Change.carrier` for a commit on `gid`, accounting for an optional `Settings` change.
     /// Non-admins always retain `g.mls.carrier()` (`rules()` forbids non-admin carrier moves).
+    /// Carrier-neutral `Settings` edits (`next.carrier == g.mls.settings().carrier`) always retain `g.mls.carrier()`
+    /// rather than consulting `dir_carriers` (Astra M3).
     pub(crate) fn commit_carrier(&self, gid: &[u8], next_settings: Option<&Settings>) -> Result<String> {
         let g = self.group(gid)?;
         if !g.mls.admin(self.me()) {
@@ -95,6 +100,9 @@ impl State {
         };
         if next.subgroup.is_some() {
             return self.desired_carrier_for_adoption(gid);
+        }
+        if next.carrier == g.mls.settings().carrier {
+            return Ok(g.mls.carrier().to_owned());
         }
         match &next.carrier {
             Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
@@ -194,7 +202,11 @@ impl Inner {
                             && let Err(err) = hook(st, epoch)
                         {
                             // Never leave a staged MLS Add persisted without its pre-append PendingAdmission.
-                            let _ = st.groups.get_mut(gid).unwrap().mls.cancel(&st.provider);
+                            let g = st.groups.get_mut(gid).unwrap();
+                            let _ = g.mls.cancel(&st.provider);
+                            if g.last_carrier_proposal_epoch == Some(epoch) {
+                                g.last_carrier_proposal_epoch = None;
+                            }
                             return Err(err);
                         }
                         built = Some(commit.entry.clone());
@@ -209,7 +221,11 @@ impl Inner {
                 Err(error) if error.is::<Refused>() => {
                     let mut st = self.lock();
                     let st = &mut *st;
-                    st.groups.get_mut(gid).context("left the group")?.mls.cancel(&st.provider)?;
+                    let g = st.groups.get_mut(gid).context("left the group")?;
+                    g.mls.cancel(&st.provider)?;
+                    if g.last_carrier_proposal_epoch == Some(epoch) {
+                        g.last_carrier_proposal_epoch = None;
+                    }
                     // Retain any pre-append `node/admitting/<gid>/<epoch>` until the epoch advances:
                     // `mls.cancel()` keeps the staged commit in `state.cancelled` (F23), so if an untrusted
                     // membership service appends the refused Add anyway, `reading.rs::apply()` merges it and
@@ -331,7 +347,7 @@ fn forget_db_in(
     provider.delete_prefix(&admitting_prefix(gid))?;
     provider.delete_prefix(&invite_sk_prefix(gid))?;
     for (hash, kp) in &plan.matching_joins {
-        let _ = lmk_core::group::delete_key_package(provider, kp);
+        lmk_core::group::delete_key_package(provider, kp)?;
         provider.delete(&crate::admission::joining_key(hash))?;
     }
     provider.delete(&rec_key(gid))?;
@@ -469,10 +485,22 @@ impl Inner {
             let State { provider, session, groups, events, logs, .. } = st;
             let sp = provider.begin_savepoint()?;
             let mut reattach_slot: Option<Box<dyn FnOnce(Group) -> G>> = None;
-            let body_res = (|| -> Result<()> {
+            let body_res = (|| -> Result<bool> {
+                let mut wrote_terminal = false;
                 if let Some(payload) = &leave_payload {
-                    let prepared = send_terminal_in(provider, session, groups, events, now_ms, gid, payload)?;
-                    transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
+                    let prepared = match send_terminal_in(provider, session, groups, events, now_ms, gid, payload) {
+                        Ok(prepared) => Some(prepared),
+                        Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
+                            // Control epoch cap already exhausted: still transfer pending outbox rows and finish
+                            // local subgroup exit cleanly instead of wedging `terminal_exit` forever (Astra H12).
+                            tracing::warn!(
+                                "subgroup terminal_exit skipped Control::Leave due to epoch cap; finishing local exit"
+                            );
+                            None
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    wrote_terminal = transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
                 }
                 let (mls, reattach) = groups
                     .remove(gid)
@@ -480,37 +508,40 @@ impl Inner {
                     .take_mls();
                 reattach_slot = Some(Box::new(reattach));
                 forget_db_in(provider, logs, gid, mls, &plan)?;
-                Ok(())
+                Ok(wrote_terminal)
             })();
             match resolve_savepoint(sp, "terminal subgroup exit", body_res) {
-                Ok(()) => Ok(()),
+                Ok(wrote_terminal) => Ok(wrote_terminal),
                 Err(err) => Err((err, reattach_slot)),
             }
         };
 
-        if let Err((err, reattach_slot)) = sp_res {
-            st.events.truncate(saved_events_len);
-            st.carrier_out.truncate(saved_carrier_out_len);
-            reload_or_abort(
-                "reloading group state after terminal_exit rollback",
-                (|| -> Result<()> {
-                    let reloaded = Group::load(&st.provider, gid)?;
-                    if let Some(reattach) = reattach_slot {
-                        let mut g = reattach(reloaded);
-                        g.rec = saved_rec;
-                        g.sending = saved_sending;
-                        st.groups.insert(gid.to_vec(), g);
-                    } else if let Some(g) = st.groups.get_mut(gid) {
-                        g.mls = reloaded;
-                        g.rec = saved_rec;
-                        g.sending = saved_sending;
-                    }
-                    st.load_epoch_keys(gid)?;
-                    Ok(())
-                })(),
-            );
-            return Err(err);
-        }
+        let wrote_terminal = match sp_res {
+            Ok(wrote_terminal) => wrote_terminal,
+            Err((err, reattach_slot)) => {
+                st.events.truncate(saved_events_len);
+                st.carrier_out.truncate(saved_carrier_out_len);
+                reload_or_abort(
+                    "reloading group state after terminal_exit rollback",
+                    (|| -> Result<()> {
+                        let reloaded = Group::load(&st.provider, gid)?;
+                        if let Some(reattach) = reattach_slot {
+                            let mut g = reattach(reloaded);
+                            g.rec = saved_rec;
+                            g.sending = saved_sending;
+                            st.groups.insert(gid.to_vec(), g);
+                        } else if let Some(g) = st.groups.get_mut(gid) {
+                            g.mls = reloaded;
+                            g.rec = saved_rec;
+                            g.sending = saved_sending;
+                        }
+                        st.load_epoch_keys(gid)?;
+                        Ok(())
+                    })(),
+                );
+                return Err(err);
+            }
+        };
 
         // Deferred side effects emitted ONLY AFTER the outer savepoint committed cleanly.
         self.finish_forget_mem(st, gid, plan);
@@ -518,7 +549,7 @@ impl Inner {
             st.carrier_out.push(CarrierOp::AbortOutboxWorkers(gid.to_vec()));
         }
         st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
-        if members_len > 1 {
+        if wrote_terminal {
             st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
         }
         st.events.push(Event::Removed { group: Bytes(gid.to_vec()), by: None, not_kept, leave: leave_artifact, parent });

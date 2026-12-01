@@ -311,14 +311,15 @@ impl State {
 }
 
 /// Transfers all pending `node/outbox_meta/<gid>/*` + `node/outbox_wire/<gid>/*` rows (in ascending `(epoch, seq)`
-/// order) followed by `leave` into durable group-independent `node/terminal_outbox/*` with `expires_at = now + 15m`
-/// and `leave_reserve_at = expires_at - 5m`, deleting the group outbox rows inside the caller's outer savepoint.
+/// order) followed by an optional terminal `leave` into durable group-independent `node/terminal_outbox/*` with
+/// `expires_at = now + 15m` and `leave_reserve_at = expires_at - 5m`, deleting the group outbox rows inside the
+/// caller's outer savepoint. Returns `Ok(true)` iff at least one terminal outbox row was persisted.
 pub(crate) fn transfer_to_terminal_outbox_in(
     provider: &SqliteProvider,
     now_ms: u64,
     gid: &[u8],
-    leave: PreparedTerminalUpload,
-) -> Result<()> {
+    leave: Option<PreparedTerminalUpload>,
+) -> Result<bool> {
     let expires_at = now_ms.saturating_add(TERMINAL_OUTBOX_TTL_MS);
     let leave_reserve_at = expires_at.saturating_sub(TERMINAL_LEAVE_RESERVE_MS);
     let seq_tag = TERMINAL_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -347,25 +348,30 @@ pub(crate) fn transfer_to_terminal_outbox_in(
         provider.put(&terminal_outbox_wire_key(&id), &wire)?;
     }
 
-    let leave_id = terminal_outbox_id(batch, idx);
-    let leave_meta = TerminalOutboxMeta {
-        tag: leave.tag,
-        write_pk: leave.write_pk,
-        put_sig: leave.put_sig,
-        carrier_url: leave.carrier_url,
-        expires_at,
-        is_leave: true,
-        batch,
-        attempt: 0,
-        next_attempt_at: 0,
-        leave_reserve_at,
+    let wrote_leave = if let Some(leave) = leave {
+        let leave_id = terminal_outbox_id(batch, idx);
+        let leave_meta = TerminalOutboxMeta {
+            tag: leave.tag,
+            write_pk: leave.write_pk,
+            put_sig: leave.put_sig,
+            carrier_url: leave.carrier_url,
+            expires_at,
+            is_leave: true,
+            batch,
+            attempt: 0,
+            next_attempt_at: 0,
+            leave_reserve_at,
+        };
+        put(provider, &terminal_outbox_key(&leave_id), &leave_meta)?;
+        provider.put(&terminal_outbox_wire_key(&leave_id), &leave.wire)?;
+        true
+    } else {
+        false
     };
-    put(provider, &terminal_outbox_key(&leave_id), &leave_meta)?;
-    provider.put(&terminal_outbox_wire_key(&leave_id), &leave.wire)?;
 
     provider.delete_prefix(&outbox_meta_prefix(gid))?;
     provider.delete_prefix(&outbox_wire_prefix(gid))?;
-    Ok(())
+    Ok(idx > 0 || wrote_leave)
 }
 
 /// Seals and prepares a terminal `Control::Leave` envelope inside the caller's outer SQLite savepoint without writing
@@ -421,10 +427,7 @@ pub(crate) fn send_terminal_in(
     let max_seqs = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
     let max_bytes = (MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES) as u64;
     if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
-        return Err(SendError::Rate.into());
-    }
-    if !groups.get_mut(gid).context("this session is not in that group")?.sending.take(plaintext.len(), 1.0, now) {
-        return Err(SendError::Rate.into());
+        return Err(SendError::EpochCap.into());
     }
 
     let id = Bytes(held::id(&plaintext).to_vec());
@@ -583,8 +586,9 @@ impl Inner {
             MAX_AUTHOR_EPOCH_BYTES as u64
         };
         if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
+            st.group_mut(gid)?.self_rotate = true;
             self.work.send(Work::Duties(gid.to_vec())).ok();
-            return Err(SendError::Rate.into());
+            return Err(SendError::EpochCap.into());
         }
 
         // Check per-group durable outbox cap (`256` items / `64 MiB` wire bytes) BEFORE sealing / consuming MLS gen.
