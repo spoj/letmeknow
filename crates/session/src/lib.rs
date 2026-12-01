@@ -305,7 +305,8 @@ pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<Sys
     }
     let cached: CachedDirectory = serde_json::from_slice(&bytes).ok()?;
     let observed = if cached.fetched_at_ms > 0 {
-        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(cached.fetched_at_ms))
+        let embedded = SystemTime::UNIX_EPOCH + Duration::from_millis(cached.fetched_at_ms);
+        Some(file_modified.map_or(embedded, |mtime| embedded.min(mtime)))
     } else {
         file_modified
     };
