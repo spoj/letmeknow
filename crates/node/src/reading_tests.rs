@@ -2143,7 +2143,7 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
     assert_eq!(alice.epoch(&gid.0).unwrap(), ep_cur);
 
     // 2. Alice removes Carol (`removed_keys = [carol_key]`, Alice survives!).
-    assert!(alice.remove(&gid.0, &[carol_key.clone()]).await.unwrap());
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
     assert_eq!(alice.epoch(&gid.0).unwrap(), ep_cur + 1);
 
     // 3. Persist 4 x 7 MiB = 28 MiB of unopened rows for Alice in `ep_prev` in Carol's SQLite DB so Alice's
