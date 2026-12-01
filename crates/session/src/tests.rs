@@ -5441,3 +5441,84 @@ fn r10_m1_m2_detached_partial_log_append_reconstructs_held_before_removed() {
     });
 }
 
+/// Round 11 Astra M3: If a crash leaves a complete `removed` JSON object at the end of `log.jsonl` missing ONLY its
+/// terminating `\n` while the node notification is still unacknowledged, startup's `forget_old()` discards the
+/// unterminated tail, `logged_event_ids` MUST NOT remember that discarded event_id, and replay MUST write a complete
+/// newline-terminated `removed` line and ACK cleanly without erasing the record!
+#[test]
+fn r11_astra_m3_torn_final_newline_replays_removed_without_erasure() {
+    local(async {
+        let world = world("r11-astra-m3-torn-newline").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.stop().await;
+
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        // Let Bob's node commit forget() and capture `Event::Removed` (with its real `event_id`) without ACKing it.
+        let (mut raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let event_id = loop {
+            if let lmk_node::Event::Removed { event_id, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                assert!(event_id > 0);
+                break event_id;
+            }
+        };
+        drop(raw_events);
+        raw_session.publish();
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let log_path = bob_dir.join("log.jsonl");
+
+        // Append a complete `"removed"` JSON object with `event_id` WITHOUT the trailing `\n`!
+        let torn_line = serde_json::to_string(&json!({
+            "type": "removed",
+            "group": group,
+            "at": crate::short::iso(lmk_proto::clock::now()),
+            "event_id": event_id,
+        }))
+        .unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
+            f.write_all(torn_line.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Reopen foreground Bob: `forget_old()` discards the unterminated tail, `logged_event_ids` MUST NOT remember
+        // `event_id`, and replay MUST re-log the complete newline-terminated `"removed"` record and ACK cleanly!
+        let mut bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        let acked = until(
+            || async {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let count: i64 = conn
+                    .query_row("SELECT count(*) FROM acked_notify WHERE event_id = ?1", [event_id as i64], |r| r.get(0))
+                    .unwrap();
+                json!(count > 0)
+            },
+            |v| v == &json!(true),
+        )
+        .await;
+        assert_eq!(acked, json!(true), "foreground replay must ACK Event::Removed");
+
+        let final_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(final_log.ends_with('\n'), "replayed log.jsonl must end with a newline");
+        let removed_count = final_log
+            .lines()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .is_ok_and(|v| v["type"] == "removed" && v["event_id"] == json!(event_id))
+            })
+            .count();
+        assert_eq!(
+            removed_count, 1,
+            "Astra R11 M3: torn final newline MUST replay and durably log the removed record exactly once: {final_log}"
+        );
+
+        bob2.stop().await;
+    });
+}
+

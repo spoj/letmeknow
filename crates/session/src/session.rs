@@ -144,23 +144,45 @@ fn b64(bytes: &[u8]) -> String {
     serde_json::to_value(Bytes(bytes.to_vec())).expect("JSON").as_str().expect("a string").to_owned()
 }
 
+/// Iterates over complete newline-terminated lines in `log.jsonl`, discarding any unterminated trailing line so
+/// scanners match `rewrite_log()`'s committed-line boundary byte-for-byte (Astra R11 M3).
+fn for_each_committed_log_line(path: &Path, mut f: impl FnMut(&str)) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        buf.pop();
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            f(line);
+        }
+    }
+}
+
 /// Scans `log.jsonl` for durable `event_id`s already appended to disk on `removed` / `send_failed` lines so a crash
 /// between `log.jsonl` append and `acked_notify` / `ack_notification` never produces duplicate log entries on replay.
 fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
     let mut ids = HashSet::new();
-    let Ok(file) = std::fs::File::open(path) else {
-        return ids;
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
+    for_each_committed_log_line(path, |line| {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
             && matches!(v["type"].as_str(), Some("removed" | "send_failed"))
             && let Some(eid) = v["event_id"].as_u64()
             && eid > 0
         {
             ids.insert(eid);
         }
-    }
+    });
     ids
 }
 
@@ -168,19 +190,15 @@ fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
 /// `emit()`, Astra R8 M1 / Opus R8 L2).
 fn scan_logged_message_ids(path: &Path, group_b64: &str) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let Ok(file) = std::fs::File::open(path) else {
-        return ids;
-    };
-    let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
+    for_each_committed_log_line(path, |line| {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
             && v["type"] == "message"
             && v["group"].as_str() == Some(group_b64)
             && let Some(id) = v["id"].as_str()
         {
             ids.insert(id.to_owned());
         }
-    }
+    });
     ids
 }
 
@@ -227,7 +245,6 @@ impl Session {
             .query_map([], |row| row.get::<_, i64>(0))?
             .filter_map(|r| r.ok().and_then(|v| u64::try_from(v).ok()))
             .collect();
-        let logged_event_ids = scan_logged_event_ids(&config.dir.join("log.jsonl"));
         let (closed, _) = watch::channel(false);
         let mut session = Self {
             db,
@@ -243,7 +260,7 @@ impl Session {
             config,
             out: Vec::new(),
             acked_event_ids,
-            logged_event_ids,
+            logged_event_ids: HashSet::new(),
             pending_removed: Vec::new(),
             removed_retry_at: None,
             reader: None,
@@ -252,6 +269,7 @@ impl Session {
             running: JoinSet::new(),
         };
         session.forget_old()?;
+        session.logged_event_ids = scan_logged_event_ids(&session.log_path());
         session.held.heartbeat()?;
         match std::fs::read(session.config.dir.join("groups.json")) {
             Ok(groups) => session.groups = serde_json::from_slice(&groups)?,
