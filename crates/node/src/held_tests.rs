@@ -1702,19 +1702,23 @@ async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
     let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
 
     {
+        use crate::held::OverflowTarget;
+
         let mut st = carol.inner.lock();
         let g = st.group_mut(&gid.0).unwrap();
         let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
         a.overflow_retry_cursor.insert(ep0, 10);
         a.overflow_retry_cursor.insert(ep1, 25);
+        a.overflow_gen = 7;
         let b = g.author_mut(&bob_key.0, bob_joined).unwrap();
         b.overflow_retry_cursor.insert(ep1, 30);
+        b.overflow_gen = 3;
 
         let changed = crate::carrier::sweep::reconcile_overflow_cursors(
             g,
             &gid.0,
             ep1,
-            &[(alice_key.clone(), alice_joined, 25)],
+            &[OverflowTarget { key: alice_key.clone(), joined: alice_joined, from_cursor: 25, overflow_gen: 7 }],
             &std::collections::HashMap::new(),
         );
         assert!(changed);
@@ -1730,7 +1734,7 @@ async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
             g,
             &gid.0,
             ep1,
-            &[(bob_key.clone(), bob_joined, 30)],
+            &[OverflowTarget { key: bob_key.clone(), joined: bob_joined, from_cursor: 30, overflow_gen: 3 }],
             &re_ovf,
         );
         assert!(!changed2);
@@ -1738,6 +1742,23 @@ async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
             g.author(&bob_key.0, bob_joined).unwrap().overflow_retry_cursor.get(&ep1),
             Some(&30),
             "re-overflow at cursor 30 must retain durable overflow_retry_cursor"
+        );
+
+        // Round 3 Opus L7: If a concurrent watcher hits CapFull at the EXACT same cursor while a clean pull is in
+        // flight (bumping `overflow_gen` 3 -> 4), `reconcile_overflow_cursors` MUST NOT erase Bob's overflow marker!
+        g.author_mut(&bob_key.0, bob_joined).unwrap().overflow_gen = 4;
+        let changed3 = crate::carrier::sweep::reconcile_overflow_cursors(
+            g,
+            &gid.0,
+            ep1,
+            &[OverflowTarget { key: bob_key.clone(), joined: bob_joined, from_cursor: 30, overflow_gen: 3 }],
+            &std::collections::HashMap::new(),
+        );
+        assert!(!changed3, "Opus L7: stale overflow_gen must not mutate cursor");
+        assert_eq!(
+            g.author(&bob_key.0, bob_joined).unwrap().overflow_retry_cursor.get(&ep1),
+            Some(&30),
+            "Opus L7: concurrent watcher overflow at same cursor must NOT be erased by clean pull"
         );
     }
 

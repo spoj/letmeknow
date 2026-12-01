@@ -3057,7 +3057,12 @@ async fn r1_astra_m2_m3_neon_m2_durable_send_failed_and_ordinary_leave_recovery(
 /// Round 2 Astra H4 + H5 + Neon M1 + L4:
 /// - `ServerRegistry::record_success` atomically validates the dispatch token AND claims `ResetInFlight` under ONE
 ///   registry lock acquisition (zero window where `token()` returns `Some` after `Changed(B)` is observed);
-/// - First-contact `PersistFirst` refuses to overwrite a newer wipe's `store_epoch_key` in SQLite;
+/// Round 2+3 Astra H4 + H5 + M2 + Low 1 + Neon M1 + L4 + Opus L10:
+/// - `record_success` atomically claims `ResetInFlight` under ONE `servers.lock()` acquisition;
+/// - First-contact hydration holds `HydratingFirst` behind `FirstHydrationGuard` until SQLite commits (concurrent
+///   pulls get `HydrationPending` / `hydration_failed = true` instead of `Unchanged`!);
+/// - Active (non-shutdown!) `complete_carrier_success` on `PersistFirst` refuses to overwrite a concurrently written
+///   newer `store_epoch_key` in SQLite;
 /// - State-locked `UploadCompletion::apply` (EpochMoved / PendingAdmission) and `note_group_pull_completed` reject
 ///   stale `GenToken`s across a concurrent wipe!
 #[tokio::test(flavor = "multi_thread")]
@@ -3069,56 +3074,114 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     let url = format!("https://{}", net.domain);
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
     let gid = alice.create(net.settings()).unwrap();
-    stop_node_tasks(&alice).await;
+    // Abort background tasks while keeping `carrier` manager ACTIVE (`!is_shutdown()`, fixing Astra Low 1!).
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
 
-    // 1. Astra H4: Atomic `record_success` detects `Changed("ep-B")` and immediately transitions `epoch_gen` into
-    //    `ResetInFlight` before releasing the registry lock -> concurrent `token()` returns `None`!
+    // 1. Astra M2 + Opus L10: First-contact `finish_hydration` holds `HydratingFirst("ep-A")` behind
+    //    `FirstHydrationGuard` so NO concurrent pull can take `Unchanged` before `store_epoch_key` commits!
     let mgr = &alice.inner.carrier;
-    let tok_init = mgr.registry.store_epoch_gen(&url).token().expect("initial token before hydration");
-    let out1 = mgr.registry.record_success(&url, Some("ep-A".to_owned()), tok_init, now());
+    assert!(!mgr.is_shutdown(), "Astra Low 1: carrier manager must remain active during fencing assertions");
+    let url_h = "https://hydration-fence.example";
+    let tok_init = mgr.registry.store_epoch_gen(url_h).token().expect("initial token before hydration");
+    let out1 = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), tok_init, now());
     assert!(matches!(out1.epoch_action, StoreEpochAction::NeedsHydration(_)));
-    let hyd_tok = mgr.registry.store_epoch_gen(&url).token().unwrap();
-    assert!(matches!(
-        mgr.registry.finish_hydration(&url, None, "ep-A".to_owned(), hyd_tok, now()),
-        HydrationResult::PersistFirst(_)
-    ));
-    let tok_a = mgr.registry.store_epoch_gen(&url).token().expect("token in epoch A");
-    let out2 = mgr.registry.record_success(&url, Some("ep-B".to_owned()), tok_a, now());
+    let hyd_tok = mgr.registry.store_epoch_gen(url_h).token().unwrap();
+    let first_guard = match mgr.registry.finish_hydration(url_h, None, "ep-A".to_owned(), hyd_tok, now()) {
+        HydrationResult::PersistFirst(g) => g,
+        _ => panic!("expected PersistFirst guard"),
+    };
+    // Concurrent pull observing the exact same `"ep-A"` while `first_guard` is uncommitted MUST see `HydrationPending`
+    // (NOT `Unchanged`!), and `complete_carrier_success` MUST report `hydration_failed == true`!
+    let concurrent_out = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
+    assert!(
+        matches!(concurrent_out.epoch_action, StoreEpochAction::HydrationPending),
+        "Astra M2: concurrent pull during HydratingFirst must get HydrationPending, not Unchanged"
+    );
+    let concurrent_comp = mgr.complete_carrier_success(&alice.inner, url_h, Some("ep-A".to_owned()), hyd_tok);
+    assert!(
+        concurrent_comp.hydration_failed && !concurrent_comp.wiped,
+        "Astra M2: concurrent complete_carrier_success during HydratingFirst must report hydration_failed"
+    );
+    // Commit first hydration -> subsequent RPCs on `"ep-A"` now take `Unchanged`!
+    first_guard.commit();
+    let after_commit = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
+    assert!(matches!(after_commit.epoch_action, StoreEpochAction::Unchanged));
+
+    // 2. Astra H4: Atomic `record_success` detects `Changed("ep-B")` and immediately transitions `epoch_gen` into
+    //    `ResetInFlight` before releasing the registry lock -> concurrent `token()` returns `None`!
+    let tok_a = mgr.registry.store_epoch_gen(url_h).token().expect("token in epoch A");
+    let out2 = mgr.registry.record_success(url_h, Some("ep-B".to_owned()), tok_a, now());
     let claimed = match out2.epoch_action {
         StoreEpochAction::ResetClaimed(c) => c,
         _ => panic!("Astra H4: expected atomic ResetClaimed on ep-A -> ep-B"),
     };
     assert!(
-        mgr.registry.store_epoch_gen(&url).token().is_none(),
+        mgr.registry.store_epoch_gen(url_h).token().is_none(),
         "Astra H4: epoch_gen must already be ResetInFlight immediately after record_success returns"
     );
     assert!(
-        !mgr.registry.store_epoch_gen(&url).still(&tok_a),
+        !mgr.registry.store_epoch_gen(url_h).still(&tok_a),
         "old token from epoch A must be invalidated immediately"
     );
     drop(claimed.reset_guard);
-    let tok_b = mgr.registry.store_epoch_gen(&url).token().expect("new token after commit");
-    assert!(!mgr.registry.store_epoch_gen(&url).still(&tok_a));
-    assert!(mgr.registry.store_epoch_gen(&url).still(&tok_b));
+    let tok_b = mgr.registry.store_epoch_gen(url_h).token().expect("new token after commit");
+    assert!(!mgr.registry.store_epoch_gen(url_h).still(&tok_a));
+    assert!(mgr.registry.store_epoch_gen(url_h).still(&tok_b));
 
-    // 2. Neon L4: `complete_carrier_success` on `PersistFirst` MUST NOT overwrite a newer wipe's persisted
-    //    `store_epoch_key` in SQLite!
-    let url2 = "https://neon-l4.example";
-    {
-        let mut st = alice.inner.lock();
-        put(&st.provider, &store_epoch_key(url2), &"ep-newer".to_owned()).unwrap();
-        st.quiet = true;
-    }
-    let tok_u2 = mgr.registry.store_epoch_gen(url2).token().unwrap();
-    let _ = mgr.complete_carrier_success(&alice.inner, url2, Some("ep-older".to_owned()), tok_u2);
+    // 3. Astra Low 1 + Neon L4: Real active `complete_carrier_success` persistence & interleaving assertions!
+    //    (a) First contact on `url_fresh` persists `"ep-first"` cleanly into SQLite and sets `Known("ep-first")`.
+    let url_fresh = "https://neon-l4-fresh.example";
+    let tok_fresh = mgr.registry.store_epoch_gen(url_fresh).token().unwrap();
+    let comp_fresh = mgr.complete_carrier_success(&alice.inner, url_fresh, Some("ep-first".to_owned()), tok_fresh);
+    assert!(!comp_fresh.hydration_failed && !comp_fresh.wiped);
     {
         let st = alice.inner.read_state();
-        let saved: String = get(&st.provider, &store_epoch_key(url2)).unwrap().unwrap();
-        assert_eq!(saved, "ep-newer", "Neon L4: PersistFirst must never overwrite existing store_epoch_key");
+        let saved: String = get(&st.provider, &store_epoch_key(url_fresh)).unwrap().unwrap();
+        assert_eq!(saved, "ep-first", "active PersistFirst must actually persist first store_epoch to SQLite");
+    }
+    //    (b) On `url_race`, simulate a pre-existing `"ep-newer"` in SQLite while `registry` is `Unhydrated`:
+    //        if `finish_hydration` saw `None` right before `"ep-newer"` landed in SQLite (interleaving),
+    //        dropping uncommitted `FirstHydrationGuard` rolls back to `Unhydrated` and preserves `"ep-newer"`!
+    let url_race = "https://neon-l4-race.example";
+    let tok_race = mgr.registry.store_epoch_gen(url_race).token().unwrap();
+    let race_guard = match mgr.registry.finish_hydration(url_race, None, "ep-older".to_owned(), tok_race, now()) {
+        HydrationResult::PersistFirst(g) => g,
+        _ => panic!("expected PersistFirst on unhydrated url_race"),
+    };
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(url_race), &"ep-newer".to_owned()).unwrap();
+        st.quiet = true;
+    }
+    drop(race_guard);
+    let next_action = mgr.registry.record_success(url_race, Some("ep-newer".to_owned()), tok_race, now());
+    assert!(
+        matches!(next_action.epoch_action, StoreEpochAction::NeedsHydration(_)),
+        "dropped uncommitted FirstHydrationGuard must roll back HydratingFirst -> Unhydrated"
+    );
+    let comp_race = mgr.complete_carrier_success(&alice.inner, url_race, Some("ep-newer".to_owned()), tok_race);
+    assert!(!comp_race.hydration_failed && !comp_race.wiped);
+    {
+        let st = alice.inner.read_state();
+        let saved: String = get(&st.provider, &store_epoch_key(url_race)).unwrap().unwrap();
+        assert_eq!(saved, "ep-newer", "Neon L4: PersistFirst interleaving must preserve ep-newer");
     }
 
-    // 3. Astra H5 + Neon M1: State-locked `UploadCompletion::apply` AND `note_group_pull_completed` MUST reject
-    //    stale `tok_a` after the wipe to `tok_b`!
+    // 4. Astra H5 + Neon M1: State-locked `UploadCompletion::apply` AND `note_group_pull_completed` MUST reject
+    //    stale `tok_url_a` after a wipe on `url` to `tok_url_b`!
+    let tok_pre = mgr.registry.store_epoch_gen(&url).token().unwrap();
+    let _ = mgr.complete_carrier_success(&alice.inner, &url, Some("url-ep-A".to_owned()), tok_pre);
+    let tok_url_a = mgr.registry.store_epoch_gen(&url).token().unwrap();
+    let comp_wipe = mgr.complete_carrier_success(&alice.inner, &url, Some("url-ep-B".to_owned()), tok_url_a);
+    assert!(comp_wipe.wiped, "active complete_carrier_success must actually execute wipe branch");
+    let tok_url_b = mgr.registry.store_epoch_gen(&url).token().unwrap();
+
     let ep = alice.epoch(&gid.0).unwrap();
     let dummy_head = Head::sign(&SigningKey::from_bytes(&[1; 32]), &[0; 32], 1, [0; 32], 1);
     {
@@ -3144,12 +3207,11 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     }
     let epoch_gen = mgr.registry.store_epoch_gen(&url);
     let role = TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: [0; 32] };
-    UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }.apply(&alice.inner, &epoch_gen, Some(tok_a));
+    UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
+        .apply(&alice.inner, &epoch_gen, Some(tok_url_a));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &epoch_gen, Some(tok_a));
-    // Re-open shutdown flag temporarily so `note_group_pull_completed` executes its generation check.
-    mgr.shutdown.store(false, Ordering::SeqCst);
-    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_a);
+        .apply(&alice.inner, &epoch_gen, Some(tok_url_a));
+    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_a);
 
     {
         let st = alice.inner.read_state();
@@ -3167,11 +3229,12 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         );
     }
 
-    // Now apply with fresh `tok_b` -> retires both cleanly and publishes `last_pull_started_at`!
-    UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }.apply(&alice.inner, &epoch_gen, Some(tok_b));
+    // Now apply with fresh `tok_url_b` -> retires both cleanly and publishes `last_pull_started_at`!
+    UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
+        .apply(&alice.inner, &epoch_gen, Some(tok_url_b));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &epoch_gen, Some(tok_b));
-    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_b);
+        .apply(&alice.inner, &epoch_gen, Some(tok_url_b));
+    mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_b);
     {
         let st = alice.inner.read_state();
         assert!(st.group(&gid.0).unwrap().rec.pending_epoch_moved.is_none());
@@ -3864,6 +3927,351 @@ async fn r2_astra_low1_sqlite_io_backoff_persists_across_scan_until_progress() {
     })
     .await
     .expect("outbox row must retire cleanly once SQLite recovers");
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Round 3 Astra H4 + Opus L6: A store-epoch wipe for `url` MUST atomically clear every author's
+/// `overflow_retry_cursor` for epochs hosted on `url`, invalidate `Evict::overflow_pulled`, drop queued
+/// pre-wipe `PendingTargetedPull` targets, and generation-fence any pre-wipe `EvictTarget` cursor so a
+/// replacement store with lower item IDs (e.g. seq 1 vs old cursor 10,000) is fully drained!
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_astra_h4_opus_l6_wipe_clears_overflow_cursors_and_queued_targets() {
+    use super::sweep::{EvictTarget, PendingTargetedPull};
+    use crate::held::OverflowTarget;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Pause Bob's background tasks while keeping `carrier` active so we control the wipe + EvictPull precisely.
+    let tasks: Vec<_> = bob.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let ep = bob.epoch(&gid.0).unwrap();
+    let ec = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let alice_key = alice.key();
+    let alice_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // 1. Seed old-store `overflow_retry_cursor = 10_000`, a queued `PendingTargetedPull`, and a pre-wipe
+    //    `EvictTarget` captured at old generation `tok_before_wipe`!
+    let tok_before_wipe = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let pre_wipe_evict_target = EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: Some(10_000),
+        from_cursor_token: Some(tok_before_wipe),
+        overflow_authors: vec![OverflowTarget {
+            key: alice_key.clone(),
+            joined: alice_joined,
+            from_cursor: 10_000,
+            overflow_gen: 1,
+        }],
+    };
+    {
+        let mut st = bob.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
+        a.overflow_retry_cursor.insert(ep, 10_000);
+        a.overflow_gen = 1;
+        st.save(&gid.0).unwrap();
+    }
+    {
+        let mut tp = bob.inner.carrier.targeted_pulls.lock().unwrap();
+        tp.in_flight.insert(
+            (gid.0.clone(), ep),
+            Some(PendingTargetedPull {
+                tag: ec.keys.tag,
+                outer_aead_key: ec.keys.outer_aead_key,
+                carrier_url: url.clone(),
+                from_cursor: 10_000,
+                gen_token: Some(tok_before_wipe),
+                authors: vec![OverflowTarget {
+                    key: alice_key.clone(),
+                    joined: alice_joined,
+                    from_cursor: 10_000,
+                    overflow_gen: 1,
+                }],
+            }),
+        );
+    }
+
+    // 2. Wipe the carrier store (new store starts item IDs from 1, way below old cursor 10,000!)
+    //    and have Alice send a message that lands at item ID 1 on the replacement store.
+    net.carrier.wipe();
+    let msg_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "post-wipe-seq-1" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice's post-wipe message must upload to replacement store");
+
+    // 3. Trigger unified store-epoch wipe reset on Bob for `url`.
+    assert!(bob.inner.carrier.on_store_epoch_changed(&bob.inner, &url, "replacement-store-epoch-2"));
+
+    // Verify wipe atomically cleared `overflow_retry_cursor` AND dropped queued `PendingTargetedPull`!
+    {
+        let st = bob.inner.read_state();
+        let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
+        assert!(
+            !a.overflow_retry_cursor.contains_key(&ep),
+            "Astra H4 / Opus L6: store wipe must clear author.overflow_retry_cursor for epochs using url"
+        );
+        let tp = bob.inner.carrier.targeted_pulls.lock().unwrap();
+        assert!(
+            tp.in_flight.get(&(gid.0.clone(), ep)).is_some_and(Option::is_none),
+            "Astra H4: store wipe must drop queued PendingTargetedPull targets for url"
+        );
+    }
+
+    // 4. Even if the PRE-WIPE `EvictTarget` (with `from_cursor = Some(10_000)` and `tok_before_wipe`) is dispatched
+    //    now, `pull_tag_from` MUST generation-fence it to cursor 0 and drain item ID 1 from the replacement store!
+    let mut cursors = WatchCursors::default();
+    let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
+    let carrier_handle = bob.inner.carrier.get_carrier(&url).unwrap();
+    let _ = bob
+        .inner
+        .carrier
+        .pull_tag_from(
+            &bob.inner,
+            &url,
+            &carrier_handle,
+            pre_wipe_evict_target.tag,
+            &roles,
+            &mut cursors,
+            Some(Duration::from_secs(5)),
+            pre_wipe_evict_target.from_cursor.map(|c| (c, pre_wipe_evict_target.from_cursor_token)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id),
+        "Astra H4: pre-wipe EvictTarget with cursor 10_000 must clamp to 0 after wipe and drain item ID 1"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 3 Astra H5 + Opus L1:
+/// Filling a tag to `120 MiB` (cap `128 MiB`), queueing an oversized (`~10 MiB` -> `16 MiB` bucket) row and a
+/// small (`1 KiB`) row in epoch `e`, and rotating to `e + 1` MUST fail ONLY the oversized row (`FailPastTagFull`),
+/// while the `1 KiB` row gets its own PUT attempt and SUCCEEDS!
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_pre_wipe() {
+    use lmk_carrier::StorageFullScope;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let fault = FaultCarrier::new();
+    let fc = fault.clone();
+    let mut cfg1 = net.config(1);
+    cfg1.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+    let fc2 = fault.clone();
+    let mut cfg2 = net.config(2);
+    cfg2.carriers = Arc::new(move |_| Ok(Arc::new(fc2.clone())));
+
+    let (alice, mut alice_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg1).await.unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg2).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_e = alice.epoch(&gid.0).unwrap();
+    let tag_e = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep_e].keys.tag;
+
+    // Model a `128 MiB` tag already filled to `120 MiB`: `> 8 MiB` PUTs on `tag_e` return `507 Tag`, while small
+    // PUTs (`<= 8 MiB`, e.g. our `1 KiB` message) fit cleanly and succeed!
+    let used_bytes = Arc::new(AtomicUsize::new(120 * 1024 * 1024));
+    let tag_cap: usize = 128 * 1024 * 1024;
+    let block_small_initially = Arc::new(AtomicBool::new(true));
+    let big_hit_507 = Arc::new(AtomicBool::new(false));
+    let used_cl = used_bytes.clone();
+    let block_cl = block_small_initially.clone();
+    let hit_cl = big_hit_507.clone();
+    fault.set_put_hook(Some(Arc::new(move |tag, wire| {
+        if *tag != tag_e {
+            return None;
+        }
+        let cur = used_cl.load(Ordering::SeqCst);
+        if cur.saturating_add(wire.len()) > tag_cap {
+            hit_cl.store(true, Ordering::SeqCst);
+            return Some(CarrierError::StorageFull {
+                scope: StorageFullScope::Tag,
+                retry_after: Some(Duration::from_millis(60_000)),
+            });
+        }
+        // Hold the small row briefly until after the group rotates to `e + 1` so BOTH rows are in past epoch `e`!
+        if block_cl.load(Ordering::SeqCst) {
+            return Some(CarrierError::Transport("hold small row until after rotation".into()));
+        }
+        used_cl.fetch_add(wire.len(), Ordering::SeqCst);
+        None
+    })));
+
+    // Queue the large (~10 MiB plaintext -> 16 MiB bucket) row first, then the small (1 KiB) row in epoch `e`.
+    let big_text = "x".repeat(10 * 1024 * 1024);
+    let big_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_text }), None)
+        .await
+        .unwrap();
+    let small_text = "s".repeat(1024);
+    let small_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": small_text }), None)
+        .await
+        .unwrap();
+
+    // Wait until the large row actually hits `507 Tag` AND Alice's `self_rotate` rotates the group to `e + 1`!
+    timeout(Duration::from_secs(15), async {
+        while !big_hit_507.load(Ordering::SeqCst) || alice.epoch(&gid.0).unwrap() <= ep_e {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("large row must hit 507 Tag and trigger rotation to e + 1");
+
+    // Release the transport hold on the small row in past epoch `e` and reset breaker if tripped.
+    block_small_initially.store(false, Ordering::SeqCst);
+    alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Closed { failures: 0 });
+    alice.inner.carrier.registry.clear_rate_limit_for_test(&url);
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+
+    let mut big_failed = false;
+    let mut small_failed = false;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            while let Ok(ev) = alice_events.try_recv() {
+                if let Event::SendFailed { id, .. } = ev {
+                    if id == big_id {
+                        big_failed = true;
+                    } else if id == small_id {
+                        small_failed = true;
+                    }
+                }
+            }
+            if big_failed && bob.messages(&gid.0).unwrap().iter().any(|m| m.id == small_id) {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra H5: large row must fail FailPastTagFull while small 1 KiB row in epoch e succeeds and delivers");
+    assert!(big_failed, "large 16 MiB row must fail FailPastTagFull after rotation");
+    assert!(!small_failed, "Astra H5: small 1 KiB row in epoch e must NOT be failed by big row's 507 Tag");
+    assert!(
+        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == small_id),
+        "Astra H5: Bob must receive the 1 KiB message from epoch e"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Round 3 Opus L3 + Neon L2: Same-epoch overtaking past a pre-startup held row MUST stop once
+/// `row.seq - earliest_held_seq >= MAX_SAME_EPOCH_OVERTAKE (400)` and trigger `self_rotate = true`
+/// so fresh sends move to `e + 1` instead of stranding the held row past OpenMLS's 1,000-gen window!
+#[tokio::test(flavor = "multi_thread")]
+async fn r3_opus_l3_neon_l2_overtaking_cap_triggers_self_rotate() {
+    use super::keys::{outbox_meta_key, outbox_wire_key};
+    use super::uplink::MAX_SAME_EPOCH_OVERTAKE;
+    use crate::sending::OutboxMeta;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let fault = FaultCarrier::new();
+    let fc = fault.clone();
+    let mut cfg = net.config(1);
+    cfg.carriers = Arc::new(move |_| Ok(Arc::new(fc.clone())));
+    let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    let ep = alice.epoch(&gid.0).unwrap();
+    let tag = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].keys.tag;
+
+    // Pause background duties/polling so we can observe `self_rotate = true` deterministically without a commit racing.
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    // Simulate a pre-startup held row at `seq = 1` (`!initial_head_checked`) and a fresh row at
+    // `seq = 1 + MAX_SAME_EPOCH_OVERTAKE` (401) in the same epoch `ep`!
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = false;
+        g.self_rotate = false;
+        let held_meta = OutboxMeta {
+            id: Bytes(vec![1; 32]),
+            seq: 1,
+            epoch: ep,
+            tag,
+            write_pk: [1; 32],
+            put_sig: [1; 64],
+            carrier_url: url.clone(),
+            what: "message".into(),
+            created_at: 1,
+            is_control: false,
+            wire_len: 64,
+        };
+        let over_meta = OutboxMeta {
+            id: Bytes(vec![2; 32]),
+            seq: 1 + MAX_SAME_EPOCH_OVERTAKE,
+            epoch: ep,
+            tag,
+            write_pk: [2; 32],
+            put_sig: [2; 64],
+            carrier_url: url.clone(),
+            what: "message".into(),
+            created_at: now().saturating_add(10_000),
+            is_control: false,
+            wire_len: 64,
+        };
+        st.pre_startup_outbox.insert((gid.0.clone(), ep, 1));
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, 1), &held_meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, 1), &[0u8; 64]).unwrap();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, over_meta.seq), &over_meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, over_meta.seq), &[0u8; 64]).unwrap();
+    }
+
+    let puts_before = fault.put_count.load(Ordering::SeqCst);
+    alice.inner.carrier.ensure_outbox_worker(&alice.inner, gid.0.clone(), url.clone());
+    timeout(Duration::from_secs(5), async {
+        while !alice.inner.read_state().group(&gid.0).unwrap().self_rotate {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Opus L3: hitting MAX_SAME_EPOCH_OVERTAKE must set g.self_rotate = true");
+
+    // Verify the overtaking row at seq 401 was NOT uploaded!
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fault.put_count.load(Ordering::SeqCst),
+        puts_before,
+        "Opus L3: row >= MAX_SAME_EPOCH_OVERTAKE ahead of pre-startup held row must NOT upload in the same epoch"
+    );
 
     alice.shutdown().await.unwrap();
 }

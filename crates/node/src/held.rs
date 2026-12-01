@@ -98,6 +98,10 @@ pub(crate) struct Author {
     /// to the per-author `SavedUnopened` cap; triggers a targeted pull once the author's buffer frees space.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overflow_retry_cursor: BTreeMap<u64, u64>,
+    /// Monotonic in-memory generation bumped on every `CapFull` overflow hit (or wipe reset) so a clean targeted/evict
+    /// pull cannot erase an overflow marker that a concurrent watcher recorded at the same cursor (Opus L7).
+    #[serde(skip)]
+    pub overflow_gen: u64,
     /// Highest seq known from author-authenticated evidence ONLY (never mutated by third-party `dep`s).
     pub known: u64,
     /// Per-epoch `(base_seq, prior_epoch)` established by opened messages of this author in `epoch`,
@@ -647,6 +651,16 @@ type OpenedHeld = Option<(Vec<u8>, u64)>;
 /// `(author_key, joined, from_cursor)` recorded when an out-of-window item hits per-author `SavedUnopened` cap.
 pub(crate) type OverflowAuthor = (Bytes, u64, u64);
 
+/// Dispatch-time snapshot of an author's overflow recovery obligation for a retained epoch, carrying both the cursor
+/// and the author's `overflow_gen` so `reconcile_overflow_cursors` never erases a newer concurrent overflow (Opus L7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverflowTarget {
+    pub key: Bytes,
+    pub joined: u64,
+    pub from_cursor: u64,
+    pub overflow_gen: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum TakeResult {
     Done,
@@ -829,6 +843,7 @@ impl Inner {
                         recorded_overflow = Some((claim.key.clone(), claim.joined, from_cursor));
                         let g = st.group_mut(gid)?;
                         if let Some(author) = g.rec.authors.iter_mut().find(|a| a.key == claim.key && a.joined == claim.joined) {
+                            author.overflow_gen = author.overflow_gen.wrapping_add(1);
                             let prev = author.overflow_retry_cursor.get(&claim.epoch).copied();
                             let next = prev.map_or(from_cursor, |c| c.min(from_cursor));
                             if prev != Some(next) {
@@ -864,7 +879,7 @@ impl Inner {
     /// `overflow_retry_cursor` and its `SavedUnopened` buffer has since freed room.
     /// NEVER clears `overflow_retry_cursor` before a generation-valid pull completes cleanly (Astra H6).
     pub(crate) fn maybe_trigger_overflow_recovery(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        let mut by_epoch: BTreeMap<u64, (u64, Vec<OverflowAuthor>)> = BTreeMap::new();
+        let mut by_epoch: BTreeMap<u64, (u64, Vec<OverflowTarget>)> = BTreeMap::new();
         {
             let g = st.group(gid)?;
             if !g.mls.active() || !g.initial_head_checked {
@@ -891,7 +906,12 @@ impl Inner {
                     }
                     let entry = by_epoch.entry(ep).or_insert((from_cursor, Vec::new()));
                     entry.0 = entry.0.min(from_cursor);
-                    entry.1.push((author.key.clone(), author.joined, from_cursor));
+                    entry.1.push(OverflowTarget {
+                        key: author.key.clone(),
+                        joined: author.joined,
+                        from_cursor,
+                        overflow_gen: author.overflow_gen,
+                    });
                 }
             }
         }
@@ -900,6 +920,7 @@ impl Inner {
         }
         for (ep, (from_cursor, authors)) in by_epoch {
             if let Some(ec) = st.group(gid)?.epochs.get(&ep).cloned() {
+                let gen_token = self.carrier.store_epoch_gen(&ec.carrier_url).token();
                 st.carrier_out.push(CarrierOp::TargetedPull {
                     gid: gid.to_vec(),
                     epoch: ep,
@@ -907,6 +928,7 @@ impl Inner {
                     outer_aead_key: ec.keys.outer_aead_key,
                     carrier_url: ec.carrier_url,
                     from_cursor,
+                    gen_token,
                     authors,
                 });
             }

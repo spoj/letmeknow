@@ -560,15 +560,22 @@ impl Inner {
         let mut targets = Vec::new();
         let mut own_outbox_urls: Vec<String> = Vec::new();
         for &ep in &candidate_epochs {
-            let overflow_authors: Vec<(Bytes, u64, u64)> = st
+            let overflow_authors: Vec<crate::held::OverflowTarget> = st
                 .group(gid)?
                 .rec
                 .authors
                 .iter()
                 .filter(|a| !a.ended)
-                .filter_map(|a| a.overflow_retry_cursor.get(&ep).map(|&c| (a.key.clone(), a.joined, c)))
+                .filter_map(|a| {
+                    a.overflow_retry_cursor.get(&ep).map(|&c| crate::held::OverflowTarget {
+                        key: a.key.clone(),
+                        joined: a.joined,
+                        from_cursor: c,
+                        overflow_gen: a.overflow_gen,
+                    })
+                })
                 .collect();
-            let overflow_cursor = overflow_authors.iter().map(|&(_, _, c)| c).min();
+            let overflow_cursor = overflow_authors.iter().map(|t| t.from_cursor).min();
             // Only unmark `ep` drained if we have NOT already completed a clean overflow EvictPull at `<= c`
             // for `(position, ep)`, breaking the 0 ms CapFull spin loop (Neon H2), and NEVER clearing durable
             // `overflow_retry_cursor` until a generation-valid pull completes cleanly (Astra H6)!
@@ -580,12 +587,15 @@ impl Inner {
             if !st.group(gid)?.evict.is_drained(position, ep)
                 && let Some(ec) = st.group(gid)?.epochs.get(&ep)
             {
+                let from_cursor_token = overflow_cursor
+                    .and_then(|_| self.carrier.store_epoch_gen(&ec.carrier_url).token());
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
                     outer_aead_key: ec.keys.outer_aead_key,
                     carrier_url: ec.carrier_url.clone(),
                     from_cursor: overflow_cursor,
+                    from_cursor_token,
                     overflow_authors,
                 });
             }

@@ -284,7 +284,7 @@ impl CarrierManager {
         self.registry.try_acquire_attempt(url, now_ms)
     }
 
-    fn store_epoch_gen(&self, url: &str) -> StoreEpochGen {
+    pub(crate) fn store_epoch_gen(&self, url: &str) -> StoreEpochGen {
         self.registry.store_epoch_gen(url)
     }
 

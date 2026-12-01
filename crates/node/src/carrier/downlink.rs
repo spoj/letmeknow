@@ -485,9 +485,14 @@ impl CarrierManager {
         roles: &[TagRole],
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
-        mut explicit_cursor: Option<u64>,
+        explicit_cursor: Option<(u64, Option<GenToken>)>,
     ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
+        let mut explicit_cursor = explicit_cursor.map(|(c, tok)| {
+            // Unified carrier wipe fence (Astra H4): if an explicit numeric cursor was captured before or during
+            // a store-epoch wipe, clamp immediately to `0` so the replacement store is drained from scratch!
+            if tok.is_some_and(|t| epoch_gen.still(&t)) { c } else { 0 }
+        });
         let mut pass_token: Option<GenToken> = None;
         let mut sweep_started = now();
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();

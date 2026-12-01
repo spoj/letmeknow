@@ -21,15 +21,15 @@ const STORE_EPOCH_IN_FLIGHT_STEP: u64 = 1u64 << 32;
 
 /// Packed atomic generation word tracking in-flight and completed store-epoch resets for one carrier URL.
 #[derive(Clone, Debug, Default)]
-pub(super) struct StoreEpochGen(Arc<AtomicU64>);
+pub(crate) struct StoreEpochGen(Arc<AtomicU64>);
 
 /// Generation snapshot sampled before a network pull when no reset was in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct GenToken(u64);
+pub(crate) struct GenToken(u64);
 
 impl StoreEpochGen {
     /// Samples a [`GenToken`] iff no reset is currently in flight; returns `None` while a reset is in flight.
-    pub(super) fn token(&self) -> Option<GenToken> {
+    pub(crate) fn token(&self) -> Option<GenToken> {
         let v = self.0.load(Ordering::Acquire);
         if (v & STORE_EPOCH_IN_FLIGHT_MASK) != 0 {
             None
@@ -39,7 +39,7 @@ impl StoreEpochGen {
     }
 
     /// Returns `true` iff neither an in-flight reset nor a completed reset has occurred since `token` was sampled.
-    pub(super) fn still(&self, token: &GenToken) -> bool {
+    pub(crate) fn still(&self, token: &GenToken) -> bool {
         self.0.load(Ordering::Acquire) == token.0
     }
 
@@ -304,6 +304,10 @@ impl CarrierManager {
         let mut hydration_failed = false;
         let claimed = match outcome.epoch_action {
             StoreEpochAction::Unchanged => None,
+            StoreEpochAction::HydrationPending => {
+                hydration_failed = true;
+                None
+            }
             StoreEpochAction::ResetClaimed(c) => Some(c),
             StoreEpochAction::NeedsHydration(new_ep) => {
                 if self.is_shutdown() {
@@ -332,10 +336,12 @@ impl CarrierManager {
                             None
                         }
                         HydrationResult::ResetClaimed(c) => Some(c),
-                        HydrationResult::PersistFirst(ep) => {
+                        HydrationResult::PersistFirst(guard) => {
                             if self.is_shutdown() {
+                                drop(guard);
                                 return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
                             }
+                            let ep = guard.epoch().to_owned();
                             let epoch_gen = self.store_epoch_gen(url);
                             enum FirstWrite {
                                 Persisted,
@@ -351,7 +357,12 @@ impl CarrierManager {
                                     FirstWrite::Superseded
                                 } else {
                                     match get::<String>(&st.provider, &store_epoch_key(url)) {
-                                        Ok(Some(_)) => FirstWrite::Persisted,
+                                        Ok(Some(existing)) if existing == ep => FirstWrite::Persisted,
+                                        Ok(Some(_)) => {
+                                            // A different store_epoch was concurrently written to SQLite: do NOT
+                                            // overwrite it; drop guard and re-hydrate on the next RPC! (Neon L4)
+                                            FirstWrite::Superseded
+                                        }
                                         Ok(None) => match put(&st.provider, &store_epoch_key(url), &ep) {
                                             Ok(()) => FirstWrite::Persisted,
                                             Err(err) => {
@@ -366,13 +377,15 @@ impl CarrierManager {
                                     }
                                 }
                             };
+                            // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote
+                            // `HydratingFirst(ep) -> Known(ep)` so no concurrent pull could commit cursors before
+                            // first-contact durability (Astra M2 / Opus L10).
                             match write_res {
-                                FirstWrite::Persisted => {}
-                                FirstWrite::Superseded => {
-                                    hydration_failed = true;
+                                FirstWrite::Persisted => {
+                                    guard.commit();
                                 }
-                                FirstWrite::Failed => {
-                                    self.registry.rollback_first_hydration(url, &ep);
+                                FirstWrite::Superseded | FirstWrite::Failed => {
+                                    drop(guard);
                                     hydration_failed = true;
                                 }
                             }
@@ -460,10 +473,13 @@ impl CarrierManager {
                     Some((gid.clone(), epochs, leave_joined))
                 })
                 .collect();
-            let saved_leaves: Vec<_> = affected
+            let saved_recs: Vec<_> = affected
                 .iter()
-                .filter(|(_, _, lj)| lj.is_some())
-                .filter_map(|(gid, _, _)| st.groups.get(gid).map(|g| (gid.clone(), g.rec.leaves.clone())))
+                .filter_map(|(gid, _, _)| {
+                    st.groups
+                        .get(gid)
+                        .map(|g| (gid.clone(), g.rec.leaves.clone(), g.rec.authors.clone()))
+                })
                 .collect();
 
             let db_res = {
@@ -478,15 +494,30 @@ impl CarrierManager {
                                 for &ep in epochs {
                                     put(provider, &cursor_key(gid, ep, url), &0u64)?;
                                 }
-                                if let Some(joined) = leave_joined
-                                    && let Some(g) = groups.get_mut(gid)
-                                {
-                                    let before = g.rec.leaves.len();
-                                    g.rec.leaves.retain(|(by, at, _, _)| !(by.0 == me && *at == *joined));
-                                    if g.rec.leaves.len() != before {
+                                if let Some(g) = groups.get_mut(gid) {
+                                    let mut rec_dirty = false;
+                                    // Unified carrier wipe reset (Astra H4 + Opus L6): clear every author's
+                                    // `overflow_retry_cursor` for epochs hosted on `url` atomically with `cursor_key = 0`
+                                    // so a replacement store with lower item IDs is never declared drained prematurely.
+                                    for author in &mut g.rec.authors {
+                                        for &ep in epochs {
+                                            if author.overflow_retry_cursor.remove(&ep).is_some() {
+                                                author.overflow_gen = author.overflow_gen.wrapping_add(1);
+                                                rec_dirty = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some(joined) = leave_joined {
+                                        let before = g.rec.leaves.len();
+                                        g.rec.leaves.retain(|(by, at, _, _)| !(by.0 == me && *at == *joined));
+                                        if g.rec.leaves.len() != before {
+                                            rec_dirty = true;
+                                        }
+                                        wake_duties.push(gid.clone());
+                                    }
+                                    if rec_dirty {
                                         put(provider, &rec_key(gid), &g.rec)?;
                                     }
-                                    wake_duties.push(gid.clone());
                                 }
                             }
                             Ok(wake_duties)
@@ -502,6 +533,21 @@ impl CarrierManager {
                     for (gid, _, _) in &affected {
                         let _ = st.rearm_for_url(gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue, now_ms);
                     }
+                    // Drop any queued pre-wipe `PendingTargetedPull` targeting `url` so stale numeric cursors
+                    // from the wiped store are never dispatched against the replacement store (Astra H4).
+                    {
+                        let mut tp = self.targeted_pulls.lock().unwrap();
+                        for slot in tp.in_flight.values_mut() {
+                            if slot.as_ref().is_some_and(|p| p.carrier_url == url) {
+                                *slot = None;
+                            }
+                        }
+                        for (gid, epochs, _) in &affected {
+                            for &ep in epochs {
+                                tp.cooldowns.remove(&(gid.clone(), ep));
+                            }
+                        }
+                    }
                     for gid in wake_duties {
                         inner.work.send(Work::Duties(gid)).ok();
                     }
@@ -513,9 +559,10 @@ impl CarrierManager {
                     None
                 }
                 Err(err) => {
-                    for (gid, leaves) in saved_leaves {
+                    for (gid, leaves, authors) in saved_recs {
                         if let Some(g) = st.groups.get_mut(&gid) {
                             g.rec.leaves = leaves;
+                            g.rec.authors = authors;
                         }
                     }
                     tracing::warn!("store-epoch reset savepoint for {url} failed; will retry on next RPC: {err:#}");

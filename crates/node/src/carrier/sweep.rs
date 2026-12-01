@@ -13,6 +13,7 @@ use super::downlink::{PullResult, TagRole};
 use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
 use super::uplink::advance_backoff;
 use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
+use crate::held::OverflowTarget;
 use crate::reading::EvictOutcome;
 use crate::{Inner, hex, now};
 
@@ -24,8 +25,10 @@ pub(crate) struct EvictTarget {
     pub carrier_url: String,
     /// Optional explicit start cursor to re-pull an author's overflow-dropped suffix before evicting `epoch`.
     pub from_cursor: Option<u64>,
-    /// Specific `(author_key, joined, started_cursor)` entries owning `from_cursor` for `epoch`.
-    pub overflow_authors: Vec<(Bytes, u64, u64)>,
+    /// Store-epoch generation sampled when `from_cursor` was captured; invalidates pre-wipe numeric cursors (Astra H4).
+    pub from_cursor_token: Option<GenToken>,
+    /// Specific owning author entries (with `overflow_gen`) for `from_cursor` in `epoch`.
+    pub overflow_authors: Vec<OverflowTarget>,
 }
 
 impl Drop for EvictTarget {
@@ -46,7 +49,8 @@ pub(super) struct PendingTargetedPull {
     pub(super) outer_aead_key: [u8; 32],
     pub(super) carrier_url: String,
     pub(super) from_cursor: u64,
-    pub(super) authors: Vec<(Bytes, u64, u64)>,
+    pub(super) gen_token: Option<GenToken>,
+    pub(super) authors: Vec<OverflowTarget>,
 }
 
 impl Drop for PendingTargetedPull {
@@ -56,13 +60,25 @@ impl Drop for PendingTargetedPull {
 }
 
 impl PendingTargetedPull {
-    pub(super) fn merge(&mut self, from_cursor: u64, authors: Vec<(Bytes, u64, u64)>) {
+    pub(super) fn merge(&mut self, from_cursor: u64, gen_token: Option<GenToken>, authors: Vec<OverflowTarget>) {
+        if self.gen_token != gen_token {
+            // A newer store generation superseded an older queued target: replace with the newer target.
+            self.from_cursor = from_cursor;
+            self.gen_token = gen_token;
+            self.authors = authors;
+            return;
+        }
         self.from_cursor = self.from_cursor.min(from_cursor);
-        for (k, j, c) in authors {
-            if let Some(existing) = self.authors.iter_mut().find(|(ek, ej, _)| *ek == k && *ej == j) {
-                existing.2 = existing.2.min(c);
+        for target in authors {
+            if let Some(existing) = self
+                .authors
+                .iter_mut()
+                .find(|e| e.key == target.key && e.joined == target.joined)
+            {
+                existing.from_cursor = existing.from_cursor.min(target.from_cursor);
+                existing.overflow_gen = existing.overflow_gen.max(target.overflow_gen);
             } else {
-                self.authors.push((k, j, c));
+                self.authors.push(target);
             }
         }
     }
@@ -78,30 +94,33 @@ pub(super) struct TargetedPullState {
 
 /// Reconciles durable `author.overflow_retry_cursor[epoch]` for `owning_authors` after a generation-valid pull
 /// completed cleanly from `<= started_cursor`: clears an author's cursor ONLY if it did NOT re-hit `CapFull` during
-/// this pull and no strictly earlier cursor arrived concurrently (Astra H6 + Opus L-N3). Returns `true` iff any
-/// author's persisted cursor changed.
+/// this pull, its `overflow_gen` matches the value captured at dispatch (so a concurrent watcher overflow at the
+/// same cursor is never erased, Opus L7), and no strictly earlier cursor arrived concurrently (Astra H6 + Opus L-N3).
+/// Returns `true` iff any author's persisted cursor changed.
 pub(crate) fn reconcile_overflow_cursors(
     g: &mut crate::G,
     gid: &[u8],
     epoch: u64,
-    owning_authors: &[(Bytes, u64, u64)],
+    owning_authors: &[OverflowTarget],
     overflows: &HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
 ) -> bool {
     let mut changed = false;
-    for (author_key, joined, started_cursor) in owning_authors {
-        let Some(author) = g.author_mut(&author_key.0, *joined) else { continue };
-        let ovf_key = (gid.to_vec(), epoch, author_key.clone(), *joined);
+    for target in owning_authors {
+        let Some(author) = g.author_mut(&target.key.0, target.joined) else { continue };
+        let ovf_key = (gid.to_vec(), epoch, target.key.clone(), target.joined);
         if let Some(&new_ovf_cursor) = overflows.get(&ovf_key) {
             let cur = author.overflow_retry_cursor.get(&epoch).copied();
             let keep = match cur {
-                Some(c) if c < *started_cursor => c.min(new_ovf_cursor),
+                Some(c) if c < target.from_cursor => c.min(new_ovf_cursor),
                 _ => new_ovf_cursor,
             };
             if cur != Some(keep) {
                 author.overflow_retry_cursor.insert(epoch, keep);
                 changed = true;
             }
-        } else if author.overflow_retry_cursor.get(&epoch).is_some_and(|&c| c >= *started_cursor) {
+        } else if author.overflow_gen == target.overflow_gen
+            && author.overflow_retry_cursor.get(&epoch).is_some_and(|&c| c >= target.from_cursor)
+        {
             author.overflow_retry_cursor.remove(&epoch);
             changed = true;
         }
@@ -181,7 +200,7 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         limit: Duration,
         now_ms: u64,
-        from_cursor: Option<u64>,
+        from_cursor: Option<(u64, Option<GenToken>)>,
         context: &str,
     ) -> Option<PullResult> {
         let _attempt = self.try_acquire_attempt(url, now_ms)?;
@@ -226,9 +245,24 @@ impl CarrierManager {
             let outer_aead_key = current.outer_aead_key;
             let carrier_url = current.carrier_url.clone();
             let from_cursor = current.from_cursor;
+            let gen_token = current.gen_token;
             let authors = current.authors.clone();
             drop(current);
             let epoch_gen = self.store_epoch_gen(&carrier_url);
+            // Unified wipe fence (Astra H4): drop pre-wipe queued `TargetedPull` targets before hitting the new store.
+            if !gen_token.is_some_and(|t| epoch_gen.still(&t)) {
+                let next_pending = {
+                    let mut tp = self.targeted_pulls.lock().unwrap();
+                    tp.in_flight.get_mut(&(gid.clone(), epoch)).and_then(Option::take)
+                };
+                match next_pending {
+                    Some(next) => {
+                        current = next;
+                        continue;
+                    }
+                    None => return,
+                }
+            }
             let roles = vec![TagRole::GroupEpoch { gid: gid.clone(), epoch, outer_aead_key }];
             let mut cursors = WatchCursors::default();
             let pull_res = self
@@ -240,7 +274,7 @@ impl CarrierManager {
                     &mut cursors,
                     EVICT_PULL_TIMEOUT,
                     now(),
-                    Some(from_cursor),
+                    Some((from_cursor, gen_token)),
                     "TargetedPull",
                 )
                 .await;
@@ -412,7 +446,7 @@ impl CarrierManager {
             epoch_gen: StoreEpochGen,
             token: Option<GenToken>,
             from_cursor: Option<u64>,
-            overflow_authors: Vec<(Bytes, u64, u64)>,
+            overflow_authors: Vec<OverflowTarget>,
             overflows: HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
         }
 
@@ -437,7 +471,7 @@ impl CarrierManager {
                     &mut cursors,
                     EVICT_PULL_TIMEOUT,
                     now_ms,
-                    target.from_cursor,
+                    target.from_cursor.map(|c| (c, target.from_cursor_token)),
                     "EvictPull",
                 )
                 .await;

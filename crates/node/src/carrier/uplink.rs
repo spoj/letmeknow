@@ -21,12 +21,17 @@ use super::keys::{
 use super::store_epoch::{GenToken, StoreEpochGen};
 use super::sweep::{EvictTarget, PendingTargetedPull};
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
+use crate::held::OverflowTarget;
 use crate::reading::EVICT_WAIT_FAST_MS;
 use crate::sending::{OutboxMeta, TERMINAL_LEAVE_RESERVE_MS, TerminalOutboxMeta};
 use crate::{Inner, Work, hex, now, put, resolve_savepoint};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
+/// Maximum same-epoch sequence overtaking allowed past a pre-startup held row before pausing same-epoch overtaking
+/// and triggering `self_rotate = true` so fresh sends move to `e + 1` well below receiver `WINDOW = 500` and
+/// OpenMLS's 1,000-generation out-of-order decryption window (Opus L3 + Neon L2).
+pub(crate) const MAX_SAME_EPOCH_OVERTAKE: u64 = 400;
 /// Bounded concurrent destinations in `terminal_outbox_loop`: 4 general slots + 4 additional slots reserved for
 /// unattempted or reserve-window `Control::Leave` rows so slow destinations never starve healthy Leaves (Astra H11).
 const TERMINAL_MAX_CONCURRENT_GENERAL: usize = 4;
@@ -47,10 +52,12 @@ pub(super) enum PutOutcome {
     AdmissionWait,
     /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
-    /// Carrier returned `507 Insufficient Storage` (scoped by `X-Lmk-Full`; never trips breaker or URL rate limit).
+    /// Carrier returned `507 Insufficient Storage` (scoped by `X-Lmk-Full`; never trips breaker or URL rate limit),
+    /// fenced by the pre-PUT `GenToken` so a delayed pre-wipe `507` never fails rows or rotates after wipe (Opus L1).
     StorageFull {
         scope: StorageFullScope,
         retry_after: Option<Duration>,
+        token: GenToken,
     },
     /// Semantic client rejection (`400`, `413`, `415`, `422`): fail permanently.
     SemanticRejected(String),
@@ -324,7 +331,8 @@ pub(crate) enum CarrierOp {
         outer_aead_key: [u8; 32],
         carrier_url: String,
         from_cursor: u64,
-        authors: Vec<(lmk_proto::Bytes, u64, u64)>,
+        gen_token: Option<GenToken>,
+        authors: Vec<OverflowTarget>,
     },
     SyncSubscriptions,
     ForgetGroup(Vec<u8>),
@@ -457,7 +465,7 @@ impl CarrierManager {
                     drop(guard);
                 });
             }
-            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor, authors } => {
+            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor, gen_token, authors } => {
                 let key = (gid.clone(), epoch);
                 let now_ms = now();
                 {
@@ -465,13 +473,14 @@ impl CarrierManager {
                     if let Some(pending_slot) = tp.in_flight.get_mut(&key) {
                         // Already running for `(gid, epoch)`: merge earlier cursor & authors instead of dropping!
                         match pending_slot {
-                            Some(pending) => pending.merge(from_cursor, authors),
+                            Some(pending) => pending.merge(from_cursor, gen_token, authors),
                             None => {
                                 *pending_slot = Some(PendingTargetedPull {
                                     tag,
                                     outer_aead_key,
                                     carrier_url,
                                     from_cursor,
+                                    gen_token,
                                     authors,
                                 });
                             }
@@ -485,7 +494,7 @@ impl CarrierManager {
                     }
                     tp.in_flight.insert(key.clone(), None);
                 }
-                let initial = PendingTargetedPull { tag, outer_aead_key, carrier_url, from_cursor, authors };
+                let initial = PendingTargetedPull { tag, outer_aead_key, carrier_url, from_cursor, gen_token, authors };
                 let mgr = self.clone();
                 let inner = inner.clone();
                 let gid_task = gid.clone();
@@ -632,9 +641,11 @@ impl CarrierManager {
         let mut io_err: u32 = 0;
         let mut next_io_retry_at: u64 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
-        // Per-epoch `Tag`-scoped `507 StorageFull` backoff (`epoch -> retry_at_ms`).
-        // Also marks epochs whose tag returned `Tag`-scoped `507` so past-epoch rows fail closed immediately.
-        let mut tag_full_until: HashMap<u64, u64> = HashMap::new();
+        // Per-row `Tag`-scoped `507 StorageFull` backoff + store generation (`(epoch, seq) -> (retry_at_ms, token)`).
+        // Scoped per attempted row AND store generation (never epoch-wide!) so one oversized 16 MiB refusal never
+        // fails smaller queued rows in the same epoch without giving them their own PUT attempt, and a store wipe
+        // immediately invalidates pre-wipe `507` decisions (Astra H5 + Opus L1).
+        let mut row_tag_full_until: HashMap<(u64, u64), (u64, GenToken)> = HashMap::new();
         // Worker-local backoff for `Other`-scoped `507 StorageFull` (global disk / source cap; never triggers rotation).
         let mut other_full_until: u64 = 0;
 
@@ -652,11 +663,16 @@ impl CarrierManager {
             }
 
             // Select the FIRST actionable or upload-eligible row for `(gid, carrier_url)` (Opus N2 + N3 + Astra M1):
-            // - Immediate fail-closed rows (stale epoch, past epoch with known full tag, dead old carrier) run first.
+            // - Immediate fail-closed rows (stale epoch, a specific past-epoch row that already received `507 Tag` on
+            //   the current store generation, dead old carrier) run first.
             // - Held pre-startup rows (while `!initial_head_checked`), held old-epoch rows (while `!at_head && !evict_waiting`),
-            //   and epochs currently backed off on `Tag`-scoped `507` are skipped instead of head-of-line blocking later
-            //   eligible rows (fresh sends and post-rotation `e+1` rows upload immediately; within-epoch reordering is
-            //   strictly bounded by `MAX_OUTBOX_ITEMS + CONTROL_HEADROOM = 288 < WINDOW = 500 < OpenMLS 1000`).
+            //   and individual rows currently backed off on `Tag`-scoped `507` are skipped instead of head-of-line
+            //   blocking later eligible rows (fresh sends, smaller same-epoch rows, and post-rotation `e+1` rows upload
+            //   immediately). Because fresh sends retire on `200 OK`, `MAX_OUTBOX_ITEMS` does NOT bound cumulative
+            //   overtaking; instead we explicitly cap same-epoch overtaking past any pre-startup held row at
+            //   `MAX_SAME_EPOCH_OVERTAKE = 400 < WINDOW = 500 < OpenMLS 1000` and request `self_rotate` so subsequent
+            //   fresh sends move to `e + 1` rather than stranding the held row beyond OpenMLS's ratchet window
+            //   (Opus L3 + Neon L2).
             enum RowAction {
                 FailStale,
                 FailPastTagFull,
@@ -670,14 +686,18 @@ impl CarrierManager {
                 Deferred {
                     wake_at: Option<u64>,
                     wait_for_head: bool,
+                    request_self_rotate: bool,
+                    applied_epoch: u64,
                 },
                 Row {
                     meta: Box<OutboxMeta>,
                     applied_epoch: u64,
                     action: RowAction,
+                    request_self_rotate: bool,
                 },
             }
 
+            let epoch_gen = self.store_epoch_gen(&carrier_url);
             let dead_old_carrier = self
                 .open_since(&carrier_url)
                 .is_some_and(|opened| now_ms.saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
@@ -699,11 +719,16 @@ impl CarrierManager {
                     match st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
                         Err(err) => PeekOutcome::IoErr(err),
                         Ok(rows) => {
+                            // Drop any pre-wipe `507 Tag` entries immediately.
+                            row_tag_full_until.retain(|_, (_, tok)| epoch_gen.still(tok));
+
                             let mut any_matching = false;
-                            let mut present_epochs: HashSet<u64> = HashSet::new();
+                            let mut present_rows: HashSet<(u64, u64)> = HashSet::new();
+                            let mut earliest_held_in_epoch: HashMap<u64, u64> = HashMap::new();
                             let mut immediate_fail: Option<(OutboxMeta, RowAction)> = None;
                             let mut eligible_upload: Option<OutboxMeta> = None;
                             let mut wait_for_head = false;
+                            let mut request_self_rotate = false;
                             let mut min_backoff_until: Option<u64> = None;
 
                             for (_, val) in rows {
@@ -712,14 +737,17 @@ impl CarrierManager {
                                     continue;
                                 }
                                 any_matching = true;
-                                present_epochs.insert(meta.epoch);
+                                let row_key = (meta.epoch, meta.seq);
+                                present_rows.insert(row_key);
 
                                 if immediate_fail.is_none() {
                                     if meta.epoch.saturating_add(1) < applied_epoch {
                                         immediate_fail = Some((meta, RowAction::FailStale));
                                         break;
                                     }
-                                    if meta.epoch < applied_epoch && tag_full_until.contains_key(&meta.epoch) {
+                                    if meta.epoch < applied_epoch && row_tag_full_until.contains_key(&row_key) {
+                                        // Only THIS exact row already got `507 Tag` on this store generation; other
+                                        // untouched queued rows in `meta.epoch` still get their own PUT attempt!
                                         immediate_fail = Some((meta, RowAction::FailPastTagFull));
                                         break;
                                     }
@@ -728,20 +756,36 @@ impl CarrierManager {
                                         break;
                                     }
                                 }
-                                if eligible_upload.is_some() {
-                                    continue;
-                                }
                                 let is_pre_startup = meta.created_at < inner.started_at
                                     || st.pre_startup_outbox.contains(&(gid.clone(), meta.epoch, meta.seq));
                                 if !initial_head_checked && is_pre_startup {
+                                    earliest_held_in_epoch
+                                        .entry(meta.epoch)
+                                        .and_modify(|s| *s = (*s).min(meta.seq))
+                                        .or_insert(meta.seq);
                                     wait_for_head = true;
+                                    continue;
+                                }
+                                if eligible_upload.is_some() {
+                                    continue;
+                                }
+                                // Bound same-epoch overtaking past a pre-startup held row well below OpenMLS's
+                                // 1,000-generation window (Opus L3 + Neon L2); request `self_rotate` so fresh sends
+                                // move to `e + 1`.
+                                if let Some(&held_seq) = earliest_held_in_epoch.get(&meta.epoch)
+                                    && meta.seq.saturating_sub(held_seq) >= MAX_SAME_EPOCH_OVERTAKE
+                                {
+                                    wait_for_head = true;
+                                    if meta.epoch == applied_epoch {
+                                        request_self_rotate = true;
+                                    }
                                     continue;
                                 }
                                 if !at_head && !evict_waiting && meta.epoch < applied_epoch {
                                     wait_for_head = true;
                                     continue;
                                 }
-                                if let Some(&until) = tag_full_until.get(&meta.epoch)
+                                if let Some(&(until, _)) = row_tag_full_until.get(&row_key)
                                     && now_ms < until
                                 {
                                     min_backoff_until = Some(min_backoff_until.map_or(until, |m| m.min(until)));
@@ -755,21 +799,47 @@ impl CarrierManager {
                                 eligible_upload = Some(meta);
                             }
 
-                            tag_full_until.retain(|&ep, &mut until| {
-                                present_epochs.contains(&ep) || (ep.saturating_add(1) >= applied_epoch && until > now_ms)
-                            });
+                            row_tag_full_until.retain(|row_key, _| present_rows.contains(row_key));
 
                             if let Some((meta, action)) = immediate_fail {
-                                PeekOutcome::Row { meta: Box::new(meta), applied_epoch, action }
+                                PeekOutcome::Row {
+                                    meta: Box::new(meta),
+                                    applied_epoch,
+                                    action,
+                                    request_self_rotate,
+                                }
                             } else if let Some(meta) = eligible_upload {
-                                PeekOutcome::Row { meta: Box::new(meta), applied_epoch, action: RowAction::Upload }
+                                PeekOutcome::Row {
+                                    meta: Box::new(meta),
+                                    applied_epoch,
+                                    action: RowAction::Upload,
+                                    request_self_rotate,
+                                }
                             } else if !any_matching {
                                 PeekOutcome::Empty
                             } else {
-                                PeekOutcome::Deferred { wake_at: min_backoff_until, wait_for_head }
+                                PeekOutcome::Deferred {
+                                    wake_at: min_backoff_until,
+                                    wait_for_head,
+                                    request_self_rotate,
+                                    applied_epoch,
+                                }
                             }
                         }
                     }
+                }
+            };
+
+            let trigger_self_rotate = |rotate_epoch: u64| {
+                let mut st = inner.lock();
+                if let Some(g) = st.groups.get_mut(&gid)
+                    && g.mls.epoch() == rotate_epoch
+                    && !g.self_rotate
+                {
+                    g.self_rotate = true;
+                    inner.work.send(Work::Duties(gid.clone())).ok();
+                } else {
+                    st.quiet = true;
                 }
             };
 
@@ -798,7 +868,10 @@ impl CarrierManager {
                     }
                     return;
                 }
-                PeekOutcome::Deferred { wake_at, wait_for_head } => {
+                PeekOutcome::Deferred { wake_at, wait_for_head, request_self_rotate, applied_epoch } => {
+                    if request_self_rotate {
+                        trigger_self_rotate(applied_epoch);
+                    }
                     let sleep_ms = match (wake_at, wait_for_head) {
                         (Some(at), true) => at.saturating_sub(now()).clamp(10, 500),
                         (Some(at), false) => at.saturating_sub(now()).clamp(10, OUTBOX_RETRY_MAX_MS),
@@ -813,7 +886,12 @@ impl CarrierManager {
                     }
                     continue;
                 }
-                PeekOutcome::Row { meta, applied_epoch, action } => (meta, applied_epoch, action),
+                PeekOutcome::Row { meta, applied_epoch, action, request_self_rotate } => {
+                    if request_self_rotate {
+                        trigger_self_rotate(applied_epoch);
+                    }
+                    (meta, applied_epoch, action)
+                }
             };
 
             if last_row_id != Some((meta.epoch, meta.seq)) {
@@ -874,6 +952,7 @@ impl CarrierManager {
                         next_io_retry_at = now().saturating_add(wait_ms);
                         continue;
                     }
+                    row_tag_full_until.remove(&(meta.epoch, meta.seq));
                     io_err = 0;
                     next_io_retry_at = 0;
                     attempt = 0;
@@ -965,7 +1044,7 @@ impl CarrierManager {
                     io_err = 0;
                     next_io_retry_at = 0;
                     attempt = 0;
-                    tag_full_until.remove(&meta.epoch);
+                    row_tag_full_until.remove(&(meta.epoch, meta.seq));
                     other_full_until = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
@@ -991,7 +1070,7 @@ impl CarrierManager {
                         _ = notified => {}
                     }
                 }
-                PutOutcome::StorageFull { scope, retry_after } => {
+                PutOutcome::StorageFull { scope, retry_after, token } => {
                     if self.is_shutdown() {
                         return;
                     }
@@ -1000,13 +1079,20 @@ impl CarrierManager {
                         .unwrap_or_else(|| self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt));
                     match scope {
                         StorageFullScope::Tag => {
+                            let epoch_gen = self.store_epoch_gen(&carrier_url);
+                            if !epoch_gen.still(&token) {
+                                // Delayed `507 Tag` from a store wiped while PUT was in flight: ignore completely so
+                                // the replacement store gets a clean retry without failing the row or rotating (Opus L1).
+                                continue;
+                            }
                             let live_epoch = inner
                                 .read_state()
                                 .groups
                                 .get(&gid)
                                 .map_or(applied_epoch, |g| g.mls.epoch());
                             if meta.epoch < live_epoch {
-                                // A full past tag stays full until TTL: fail closed immediately (Opus N2).
+                                // Only fail THIS attempted row in the past epoch; smaller queued rows in `meta.epoch`
+                                // still get their own PUT attempt (Astra H5 + Opus L1).
                                 if let Err(err) = fail_row_and_wake("carrier tag full in past epoch", false) {
                                     tracing::warn!(
                                         "failing past-epoch tag-full row for {} failed: {err:#}",
@@ -1017,23 +1103,17 @@ impl CarrierManager {
                                     next_io_retry_at = now().saturating_add(io_wait);
                                     continue;
                                 }
+                                row_tag_full_until.remove(&(meta.epoch, meta.seq));
                                 io_err = 0;
                                 next_io_retry_at = 0;
                                 attempt = 0;
                             } else {
-                                // Current epoch tag is full: back off ONLY this epoch so post-rotation `e+1` rows
-                                // upload immediately, and trigger self-rotation!
-                                tag_full_until.insert(meta.epoch, now().saturating_add(wait_ms));
-                                {
-                                    let mut st = inner.lock();
-                                    if let Some(g) = st.groups.get_mut(&gid)
-                                        && g.mls.epoch() == meta.epoch
-                                        && !g.self_rotate
-                                    {
-                                        g.self_rotate = true;
-                                        inner.work.send(Work::Duties(gid.clone())).ok();
-                                    }
-                                }
+                                // Current epoch tag rejected THIS row: back off ONLY `(meta.epoch, meta.seq)` fenced
+                                // by `token` so smaller rows in the same epoch and post-rotation `e+1` rows upload
+                                // immediately, and trigger self-rotation!
+                                row_tag_full_until
+                                    .insert((meta.epoch, meta.seq), (now().saturating_add(wait_ms), token));
+                                trigger_self_rotate(meta.epoch);
                                 attempt = attempt.saturating_add(1);
                             }
                         }
@@ -1612,7 +1692,7 @@ impl CarrierManager {
                 if is_semantic_put_rejection(&err) {
                     PutOutcome::SemanticRejected(err.to_string())
                 } else if let CarrierError::StorageFull { scope, retry_after } = err {
-                    PutOutcome::StorageFull { scope, retry_after }
+                    PutOutcome::StorageFull { scope, retry_after, token }
                 } else {
                     PutOutcome::Retry
                 }

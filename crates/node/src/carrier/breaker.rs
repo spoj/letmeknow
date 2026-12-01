@@ -27,12 +27,35 @@ impl Default for Breaker {
     }
 }
 
+/// Explicit store-epoch hydration state machine for one carrier URL (Astra M2 / Opus L10).
+///
+/// Prevents concurrent pulls from taking `Unchanged` and committing durable cursors before first-contact
+/// `PersistFirst` has durably committed `store_epoch_key(url)` to SQLite.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum StoreEpochState {
+    #[default]
+    Unhydrated,
+    /// First-contact persistence of `ep` is currently in flight (held by [`FirstHydrationGuard`]).
+    HydratingFirst(String),
+    /// Store epoch `ep` is durably persisted in SQLite (or a wipe reset to `ep` has been claimed under `ResetInFlight`).
+    Known(String),
+}
+
+impl StoreEpochState {
+    fn as_known(&self) -> Option<&str> {
+        match self {
+            StoreEpochState::Known(ep) => Some(ep.as_str()),
+            StoreEpochState::Unhydrated | StoreEpochState::HydratingFirst(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct ServerState {
     breaker: Breaker,
     rate_limited_until: u64,
     breaker_recovery_gen: u64,
-    last_store_epoch: Option<String>,
+    store_epoch: StoreEpochState,
     /// Rate limit ONLY for expensive post-wipe re-enqueue (Intro, EpochMoved, Admission, Join), NEVER cursor reset.
     last_store_epoch_reenqueue_at: Option<u64>,
     store_epoch_gen: StoreEpochGen,
@@ -66,6 +89,46 @@ impl Drop for AttemptGuard {
     }
 }
 
+/// RAII guard for first-contact `PersistFirst` hydration (`StoreEpochState::HydratingFirst`).
+/// Calling [`Self::commit`] AFTER `Step::drop` commits `store_epoch_key(url)` to SQLite promotes
+/// `HydratingFirst(ep) -> Known(ep)`. Dropping without `commit()` rolls back `HydratingFirst(ep) -> Unhydrated`.
+pub(super) struct FirstHydrationGuard {
+    registry: Arc<ServerRegistry>,
+    url: String,
+    epoch: String,
+    committed: bool,
+}
+
+impl FirstHydrationGuard {
+    pub(super) fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+        if let Ok(mut servers) = self.registry.servers.lock()
+            && let Some(st) = servers.get_mut(&self.url)
+            && st.store_epoch == StoreEpochState::HydratingFirst(self.epoch.clone())
+        {
+            st.store_epoch = StoreEpochState::Known(self.epoch.clone());
+        }
+    }
+}
+
+impl Drop for FirstHydrationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Ok(mut servers) = self.registry.servers.lock()
+            && let Some(st) = servers.get_mut(&self.url)
+            && st.store_epoch == StoreEpochState::HydratingFirst(self.epoch.clone())
+        {
+            st.store_epoch = StoreEpochState::Unhydrated;
+        }
+    }
+}
+
 pub(super) struct ClaimedReset {
     pub(super) reset_guard: ResetInFlight,
     pub(super) new_epoch: String,
@@ -76,7 +139,8 @@ pub(super) struct ClaimedReset {
 
 impl ServerState {
     fn claim_reset(&mut self, new_epoch: String, now_ms: u64) -> ClaimedReset {
-        let prev_epoch = self.last_store_epoch.replace(new_epoch.clone());
+        let prev_epoch = self.store_epoch.as_known().map(str::to_owned);
+        self.store_epoch = StoreEpochState::Known(new_epoch.clone());
         let prev_reenqueue_at = self.last_store_epoch_reenqueue_at;
         let allow_expensive_reenqueue = self
             .last_store_epoch_reenqueue_at
@@ -85,7 +149,7 @@ impl ServerState {
             self.last_store_epoch_reenqueue_at = Some(now_ms);
         }
         // Mark reset in-flight BEFORE releasing `servers.lock()` so no concurrent PUT or pull can observe
-        // `last_store_epoch == new_epoch` or pass `store_epoch_gen.still(&tok)` before `inner.lock()` runs.
+        // `Known(new_epoch)` or pass `store_epoch_gen.still(&tok)` before `inner.lock()` runs.
         ClaimedReset {
             reset_guard: self.store_epoch_gen.begin_reset(),
             new_epoch,
@@ -99,6 +163,9 @@ impl ServerState {
 pub(super) enum StoreEpochAction {
     Unchanged,
     NeedsHydration(String),
+    /// Another task is currently persisting first-contact `store_epoch_key(url)` in SQLite: caller must NOT commit
+    /// cursors or retire outbox rows yet (treat as `hydration_failed = true` and retry).
+    HydrationPending,
     ResetClaimed(ClaimedReset),
 }
 
@@ -111,7 +178,7 @@ pub(super) enum HydrationResult {
     Unchanged,
     Superseded,
     ResetClaimed(ClaimedReset),
-    PersistFirst(String),
+    PersistFirst(FirstHydrationGuard),
 }
 
 #[derive(Default)]
@@ -228,34 +295,24 @@ impl ServerRegistry {
         } else {
             match store_epoch {
                 None => StoreEpochAction::Unchanged,
-                Some(new_ep) => {
-                    if st.last_store_epoch.is_none() {
-                        StoreEpochAction::NeedsHydration(new_ep)
-                    } else if st.last_store_epoch.as_deref() != Some(new_ep.as_str()) {
+                Some(new_ep) => match &st.store_epoch {
+                    StoreEpochState::Unhydrated => StoreEpochAction::NeedsHydration(new_ep),
+                    StoreEpochState::HydratingFirst(_) => StoreEpochAction::HydrationPending,
+                    StoreEpochState::Known(cur) if cur.as_str() != new_ep.as_str() => {
                         StoreEpochAction::ResetClaimed(st.claim_reset(new_ep, now_ms))
-                    } else {
-                        StoreEpochAction::Unchanged
                     }
-                }
+                    StoreEpochState::Known(_) => StoreEpochAction::Unchanged,
+                },
             }
         };
         SuccessOutcome { recovered, epoch_action }
     }
 
-    /// Reverts `last_store_epoch` when persisting first-contact hydration failed in SQLite so the next RPC retries.
-    pub(super) fn rollback_first_hydration(&self, url: &str, expected_ep: &str) {
-        let mut servers = self.servers.lock().unwrap();
-        if let Some(st) = servers.get_mut(url)
-            && st.last_store_epoch.as_deref() == Some(expected_ep)
-        {
-            st.last_store_epoch = None;
-        }
-    }
-
-    /// Re-validates `token` and `last_store_epoch` after hydrating `persisted` from SQLite outside `servers.lock()`,
-    /// atomically claiming `ResetInFlight` under the same lock if a rotation is detected (Astra H4).
+    /// Re-validates `token` and `store_epoch` after hydrating `persisted` from SQLite outside `servers.lock()`,
+    /// atomically claiming `ResetInFlight` under the same lock if a rotation is detected (Astra H4) or holding
+    /// first-contact persistence behind `HydratingFirst` until SQLite commits (Astra M2 / Opus L10).
     pub(super) fn finish_hydration(
-        &self,
+        self: &Arc<Self>,
         url: &str,
         persisted: Option<String>,
         new_ep: String,
@@ -267,22 +324,33 @@ impl ServerRegistry {
         if !st.store_epoch_gen.still(&token) {
             return HydrationResult::Superseded;
         }
-        if let Some(cur) = st.last_store_epoch.as_deref() {
-            if cur != new_ep {
-                HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
-            } else {
-                HydrationResult::Unchanged
+        match &st.store_epoch {
+            StoreEpochState::HydratingFirst(_) => HydrationResult::Superseded,
+            StoreEpochState::Known(cur) => {
+                if cur.as_str() != new_ep.as_str() {
+                    HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
+                } else {
+                    HydrationResult::Unchanged
+                }
             }
-        } else if let Some(prev) = persisted {
-            st.last_store_epoch = Some(prev.clone());
-            if prev != new_ep {
-                HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
-            } else {
-                HydrationResult::Unchanged
+            StoreEpochState::Unhydrated => {
+                if let Some(prev) = persisted {
+                    st.store_epoch = StoreEpochState::Known(prev.clone());
+                    if prev != new_ep {
+                        HydrationResult::ResetClaimed(st.claim_reset(new_ep, now_ms))
+                    } else {
+                        HydrationResult::Unchanged
+                    }
+                } else {
+                    st.store_epoch = StoreEpochState::HydratingFirst(new_ep.clone());
+                    HydrationResult::PersistFirst(FirstHydrationGuard {
+                        registry: self.clone(),
+                        url: url.to_owned(),
+                        epoch: new_ep,
+                        committed: false,
+                    })
+                }
             }
-        } else {
-            st.last_store_epoch = Some(new_ep.clone());
-            HydrationResult::PersistFirst(new_ep)
         }
     }
 
@@ -360,13 +428,13 @@ impl ServerRegistry {
     ) -> Option<ClaimedReset> {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(url.to_owned()).or_default();
-        if st.last_store_epoch.as_deref() == Some(new_epoch) {
+        if st.store_epoch.as_known() == Some(new_epoch) {
             return None;
         }
         Some(st.claim_reset(new_epoch.to_owned(), now_ms))
     }
 
-    /// Reverts `last_store_epoch` and `last_store_epoch_reenqueue_at` if persisting the store-epoch reset savepoint
+    /// Reverts `store_epoch` and `last_store_epoch_reenqueue_at` if persisting the store-epoch reset savepoint
     /// failed in SQLite so the next RPC retries the reset cleanly.
     pub(super) fn rollback_store_epoch_reset(
         &self,
@@ -377,9 +445,12 @@ impl ServerRegistry {
     ) {
         let mut servers = self.servers.lock().unwrap();
         if let Some(st) = servers.get_mut(url)
-            && st.last_store_epoch.as_deref() == Some(expected_new_epoch)
+            && st.store_epoch.as_known() == Some(expected_new_epoch)
         {
-            st.last_store_epoch = prev_epoch;
+            st.store_epoch = match prev_epoch {
+                Some(ep) => StoreEpochState::Known(ep),
+                None => StoreEpochState::Unhydrated,
+            };
             st.last_store_epoch_reenqueue_at = prev_reenqueue_at;
         }
     }
