@@ -697,16 +697,22 @@ async fn v028_11_subgroup_adopts_parent_carrier_failover_cleanly() {
     r1.unwrap();
     r2.unwrap();
 
-    // Parent wakes child subgroup -> subgroup commits automatically to adopt `url2`!
-    eventually("Alice subgroup adopts parent's new carrier url2", || {
-        alice.carrier(&sub_gid.0).ok().as_deref() == Some(url2)
+    // Parent wakes child subgroup -> subgroup commits automatically to adopt `url2` (with `EVICT_WAIT_FAST_MS = 30s`
+    // while `c1` is offline, so allow a 45s timeout for scheduling + commit overhead under parallel test load).
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while alice.carrier(&sub_gid.0).ok().as_deref() != Some(url2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
-    .await;
-    eventually("Bob subgroup adopts parent's new carrier url2", || {
-        let _ = bob.carrier(&sub_gid.0);
-        bob.carrier(&sub_gid.0).ok().as_deref() == Some(url2)
+    .await
+    .expect("timed out waiting for: Alice subgroup adopts parent's new carrier url2");
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while bob.carrier(&sub_gid.0).ok().as_deref() != Some(url2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
-    .await;
+    .await
+    .expect("timed out waiting for: Bob subgroup adopts parent's new carrier url2");
 
     // Subsequent subgroup messages flow cleanly over `url2` (`c2`)!
     alice.send(&sub_gid.0, &json!({ "type": "message", "content": "sub-on-new-carrier" }), None).await.unwrap();
