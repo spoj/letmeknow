@@ -51,6 +51,7 @@ pub const HEADER_TAG: &str = "x-lmk-tag";
 pub const HEADER_PK: &str = "x-lmk-pk";
 pub const HEADER_SIG: &str = "x-lmk-sig";
 pub const HEADER_STORE_EPOCH: &str = "x-lmk-store-epoch";
+pub const HEADER_FULL: &str = "x-lmk-full";
 
 /// Maximum body length of a binary `/sf/1/pull` response (`16 MiB + 128 KiB`).
 pub const SF_PULL_MAX_BYTES: usize = (16 << 20) + (128 << 10);

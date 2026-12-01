@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, HttpTransport, PullPage,
-    PulledItem, WatchResult, http::check_carrier_url_egress,
+    PulledItem, StorageFullScope, WatchResult, http::check_carrier_url_egress,
 };
 
 /// Default per-request timeout for `POST /sf/1/put` (covers up to `16 MiB + 64 KiB` uploads over Tor/slow links).
@@ -412,20 +412,37 @@ fn map_reqwest_err(err: reqwest::Error) -> CarrierError {
     }
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Duration {
+fn parse_retry_after_opt(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map(|secs| Duration::from_secs(secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)))
-        .unwrap_or(DEFAULT_RETRY_AFTER)
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Duration {
+    parse_retry_after_opt(headers).unwrap_or(DEFAULT_RETRY_AFTER)
+}
+
+fn parse_storage_full_scope(headers: &HeaderMap) -> StorageFullScope {
+    match headers
+        .get(sf::HEADER_FULL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        Some(v) if v.eq_ignore_ascii_case("tag") => StorageFullScope::Tag,
+        _ => StorageFullScope::Other,
+    }
 }
 
 fn map_status_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> CarrierError {
     match status.as_u16() {
         429 => CarrierError::RateLimited { retry_after: Some(parse_retry_after(headers)) },
         503 => CarrierError::Overloaded { retry_after: Some(parse_retry_after(headers)) },
-        507 => CarrierError::StorageFull,
+        507 => CarrierError::StorageFull {
+            scope: parse_storage_full_scope(headers),
+            retry_after: parse_retry_after_opt(headers),
+        },
         408 => CarrierError::Timeout,
         500..=599 => CarrierError::Transport(format!("HTTP {}", status.as_u16())),
         300..=399 => {
@@ -719,15 +736,23 @@ mod tests {
 
     #[tokio::test]
     async fn http_mailbox_maps_status_codes_and_rejects_bad_inputs() {
-        let status_to_return = Arc::new(Mutex::new((200u16, Option::<String>::None, Vec::<u8>::new())));
+        let status_to_return = Arc::new(Mutex::new((
+            200u16,
+            Option::<String>::None,
+            Option::<String>::None,
+            Vec::<u8>::new(),
+        )));
         let st_clone = status_to_return.clone();
         let handler: Handler = Arc::new(move |_req: Request<HyperBytes>| {
             let st_clone = st_clone.clone();
             Box::pin(async move {
-                let (code, retry, body) = st_clone.lock().unwrap().clone();
+                let (code, retry, full_scope, body) = st_clone.lock().unwrap().clone();
                 let mut builder = Response::builder().status(code);
                 if let Some(ra) = retry {
                     builder = builder.header("retry-after", ra);
+                }
+                if let Some(full) = full_scope {
+                    builder = builder.header(sf::HEADER_FULL, full);
                 }
                 if code == 302 {
                     builder = builder.header("location", "https://169.254.169.254/");
@@ -770,67 +795,103 @@ mod tests {
         ));
 
         // 429 with Retry-After
-        *status_to_return.lock().unwrap() = (429, Some("17".into()), b"slow down".to_vec());
+        *status_to_return.lock().unwrap() = (429, Some("17".into()), None, b"slow down".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::RateLimited { retry_after: Some(Duration::from_secs(17)) });
         assert!(!err.is_breaker_trip());
 
         // 503 -> Overloaded (does NOT trip breaker; parses Retry-After with default fallback)
-        *status_to_return.lock().unwrap() = (503, None, b"busy".to_vec());
+        *status_to_return.lock().unwrap() = (503, None, None, b"busy".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(30)) });
         assert!(!err.is_breaker_trip());
         assert_eq!(err.retry_after(), Some(Duration::from_secs(30)));
 
-        *status_to_return.lock().unwrap() = (503, Some("9".into()), b"busy".to_vec());
+        *status_to_return.lock().unwrap() = (503, Some("9".into()), None, b"busy".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(9)) });
         assert!(!err.is_breaker_trip());
         assert_eq!(err.retry_after(), Some(Duration::from_secs(9)));
 
-        *status_to_return.lock().unwrap() = (503, Some("0".into()), b"busy".to_vec());
+        *status_to_return.lock().unwrap() = (503, Some("0".into()), None, b"busy".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(1)) });
         assert!(!err.is_breaker_trip());
 
-        *status_to_return.lock().unwrap() = (503, Some("999999".into()), b"busy".to_vec());
+        *status_to_return.lock().unwrap() = (503, Some("999999".into()), None, b"busy".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Overloaded { retry_after: Some(Duration::from_secs(3600)) });
         assert!(!err.is_breaker_trip());
 
-        // 507 -> StorageFull
-        *status_to_return.lock().unwrap() = (507, None, b"full".to_vec());
+        // 507 -> StorageFull (Opus N2: parses X-Lmk-Full + Retry-After, NEVER trips breaker)
+        *status_to_return.lock().unwrap() = (507, None, None, b"full".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
-        assert_eq!(err, CarrierError::StorageFull);
-        assert!(err.is_breaker_trip());
+        assert_eq!(err, CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: None });
+        assert!(!err.is_breaker_trip());
+        assert!(!err.is_tag_full());
+
+        *status_to_return.lock().unwrap() = (507, Some("60".into()), Some("tag".into()), b"full".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull { scope: StorageFullScope::Tag, retry_after: Some(Duration::from_secs(60)) }
+        );
+        assert!(!err.is_breaker_trip());
+        assert!(err.is_tag_full());
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(60)));
+
+        *status_to_return.lock().unwrap() = (507, Some("0".into()), Some(" TAG ".into()), b"full".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull { scope: StorageFullScope::Tag, retry_after: Some(Duration::from_secs(1)) }
+        );
+        assert!(!err.is_breaker_trip());
+
+        *status_to_return.lock().unwrap() = (507, Some("45".into()), Some("source".into()), b"full".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(45)) }
+        );
+        assert!(!err.is_breaker_trip());
+        assert!(!err.is_tag_full());
+
+        *status_to_return.lock().unwrap() = (507, Some("999999".into()), Some("disk".into()), b"full".to_vec());
+        let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(3600)) }
+        );
+        assert!(!err.is_breaker_trip());
 
         // 408 -> Timeout
-        *status_to_return.lock().unwrap() = (408, None, b"".to_vec());
+        *status_to_return.lock().unwrap() = (408, None, None, b"".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Timeout);
 
         // 502 -> Transport
-        *status_to_return.lock().unwrap() = (502, None, b"".to_vec());
+        *status_to_return.lock().unwrap() = (502, None, None, b"".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert!(matches!(err, CarrierError::Transport(_)));
         assert!(err.is_breaker_trip());
 
         // 403 -> Rejected (does NOT trip breaker)
-        *status_to_return.lock().unwrap() = (403, None, b"forbidden".to_vec());
+        *status_to_return.lock().unwrap() = (403, None, None, b"forbidden".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::Rejected(403, "forbidden".into()));
         assert!(!err.is_breaker_trip());
 
         // 404 / 405 / 410 -> Rejected (endpoint dead; DOES trip breaker per F13)
         for code in [404u16, 405, 410] {
-            *status_to_return.lock().unwrap() = (code, None, b"gone".to_vec());
+            *status_to_return.lock().unwrap() = (code, None, None, b"gone".to_vec());
             let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
             assert_eq!(err, CarrierError::Rejected(code, "gone".into()));
             assert!(err.is_breaker_trip(), "expected HTTP {code} to trip breaker");
         }
 
         // 302 redirect is NOT followed (redirect::Policy::none()) and yields Protocol error.
-        *status_to_return.lock().unwrap() = (302, None, b"".to_vec());
+        *status_to_return.lock().unwrap() = (302, None, None, b"".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
         assert!(matches!(err, CarrierError::Protocol(_)));
 
@@ -840,7 +901,7 @@ mod tests {
             sha256: "00".repeat(32),
         })
         .unwrap();
-        *status_to_return.lock().unwrap() = (200, None, bad_put);
+        *status_to_return.lock().unwrap() = (200, None, None, bad_put);
         let err = carrier.put(&keys.tag, &keys.write_sk, wire).await.unwrap_err();
         assert!(matches!(err, CarrierError::Protocol(_)));
 
@@ -849,7 +910,7 @@ mod tests {
             ready: vec![sf::WatchReady { tag: hex::encode(other.tag), head: 1 }],
         })
         .unwrap();
-        *status_to_return.lock().unwrap() = (200, None, unsolicited);
+        *status_to_return.lock().unwrap() = (200, None, None, unsolicited);
         let err = carrier
             .watch(&[(keys.tag, Cursor::empty())], Duration::from_secs(1))
             .await
@@ -861,7 +922,7 @@ mod tests {
             ready: vec![sf::WatchReady { tag: hex::encode(keys.tag), head: 5 }],
         })
         .unwrap();
-        *status_to_return.lock().unwrap() = (200, None, stale_eq);
+        *status_to_return.lock().unwrap() = (200, None, None, stale_eq);
         let err = carrier
             .watch(&[(keys.tag, Cursor::from_u64(5))], Duration::from_secs(1))
             .await
@@ -872,7 +933,7 @@ mod tests {
             ready: vec![sf::WatchReady { tag: hex::encode(keys.tag), head: 4 }],
         })
         .unwrap();
-        *status_to_return.lock().unwrap() = (200, None, stale_lt);
+        *status_to_return.lock().unwrap() = (200, None, None, stale_lt);
         let err = carrier
             .watch(&[(keys.tag, Cursor::from_u64(5))], Duration::from_secs(1))
             .await

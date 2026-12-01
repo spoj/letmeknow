@@ -88,6 +88,15 @@ pub struct WatchResult {
     pub store_epoch: Option<String>,
 }
 
+/// Cause reported by `507 Insufficient Storage` via the `X-Lmk-Full` response header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageFullScope {
+    /// The targeted mailbox tag hit its byte or item cap (`X-Lmk-Full: tag`).
+    Tag,
+    /// Per-source live-byte cap (`source`), disk/free-space ceiling (`disk`), or unspecified `507`.
+    Other,
+}
+
 /// Errors produced by an [`EnvelopeCarrier`] operation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CarrierError {
@@ -99,8 +108,11 @@ pub enum CarrierError {
     RateLimited { retry_after: Option<Duration> },
     #[error("carrier overloaded")]
     Overloaded { retry_after: Option<Duration> },
-    #[error("carrier storage full")]
-    StorageFull,
+    #[error("carrier storage full ({scope:?})")]
+    StorageFull {
+        scope: StorageFullScope,
+        retry_after: Option<Duration>,
+    },
     #[error("carrier rejected request (HTTP {0}): {1}")]
     Rejected(u16, String),
     #[error("carrier protocol error: {0}")]
@@ -110,29 +122,47 @@ pub enum CarrierError {
 impl CarrierError {
     /// Whether this error should count toward tripping a per-URL circuit breaker.
     ///
-    /// - `Transport`, `Timeout`, `StorageFull` (507), `Protocol`, `Rejected(3xx)`,
-    ///   endpoint-dead statuses `Rejected(404 | 405 | 410)`, and `Rejected(>=500)` trip the
-    ///   breaker so a broken, retired, disabled, or redirecting endpoint fails over.
+    /// - `Transport`, `Timeout`, `Protocol`, `Rejected(3xx)`, endpoint-dead statuses
+    ///   `Rejected(404 | 405 | 410)`, and `Rejected(>=500)` trip the breaker so a broken,
+    ///   retired, disabled, or redirecting endpoint fails over.
+    /// - `StorageFull` (507) does NOT trip the breaker: a full tag, per-source quota, or global
+    ///   PUT ceiling must never blind `/sf/1/watch`, `/sf/1/pull`, or `EvictPull` for groups on
+    ///   that carrier.
     /// - `RateLimited` (429) and `Overloaded` (503) honor `Retry-After` and do NOT trip the breaker.
     /// - Other `Rejected(4xx)` (e.g. `400`, `403`, `413`) do NOT trip the breaker.
     pub fn is_breaker_trip(&self) -> bool {
         match self {
-            Self::Transport(_)
-            | Self::Timeout
-            | Self::StorageFull
-            | Self::Protocol(_) => true,
+            Self::Transport(_) | Self::Timeout | Self::Protocol(_) => true,
             Self::Rejected(status, _) => {
                 *status >= 500 || (300..=399).contains(status) || matches!(status, 404 | 405 | 410)
             }
-            Self::RateLimited { .. } | Self::Overloaded { .. } => false,
+            Self::RateLimited { .. } | Self::Overloaded { .. } | Self::StorageFull { .. } => false,
         }
     }
 
-    /// Returns the server-advised backoff duration if this error is [`CarrierError::RateLimited`]
-    /// or [`CarrierError::Overloaded`].
+    /// Whether this error is a tag-scoped `507 Insufficient Storage` (`X-Lmk-Full: tag`).
+    pub fn is_tag_full(&self) -> bool {
+        matches!(self, Self::StorageFull { scope: StorageFullScope::Tag, .. })
+    }
+
+    /// Returns the `507 Insufficient Storage` scope if this error is [`CarrierError::StorageFull`].
+    pub fn storage_full_scope(&self) -> Option<StorageFullScope> {
+        match self {
+            Self::StorageFull { scope, .. } => Some(*scope),
+            _ => None,
+        }
+    }
+
+    /// Returns the server-advised backoff duration if this error carries `Retry-After`
+    /// ([`CarrierError::RateLimited`], [`CarrierError::Overloaded`], or [`CarrierError::StorageFull`]).
+    ///
+    /// Note: for [`CarrierError::StorageFull`], `Retry-After` applies only to PUT retries on the
+    /// affected tag or quota and must NOT block `/sf/1/pull` or `/sf/1/watch` on the carrier URL.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::RateLimited { retry_after } | Self::Overloaded { retry_after } => *retry_after,
+            Self::RateLimited { retry_after }
+            | Self::Overloaded { retry_after }
+            | Self::StorageFull { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
@@ -211,7 +241,6 @@ mod tests {
     fn breaker_trip_classification() {
         assert!(CarrierError::Transport("reset".into()).is_breaker_trip());
         assert!(CarrierError::Timeout.is_breaker_trip());
-        assert!(CarrierError::StorageFull.is_breaker_trip());
         assert!(CarrierError::Protocol("bad frame".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(302, "redirect".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(404, "not found".into()).is_breaker_trip());
@@ -219,8 +248,29 @@ mod tests {
         assert!(CarrierError::Rejected(410, "gone".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(502, "bad gateway".into()).is_breaker_trip());
 
+        // Opus N2: 507 StorageFull (both Tag and Other) MUST NEVER trip the per-URL breaker.
+        let sf_tag = CarrierError::StorageFull {
+            scope: StorageFullScope::Tag,
+            retry_after: Some(Duration::from_secs(60)),
+        };
+        assert!(!sf_tag.is_breaker_trip());
+        assert!(sf_tag.is_tag_full());
+        assert_eq!(sf_tag.storage_full_scope(), Some(StorageFullScope::Tag));
+        assert_eq!(sf_tag.retry_after(), Some(Duration::from_secs(60)));
+
+        let sf_other = CarrierError::StorageFull {
+            scope: StorageFullScope::Other,
+            retry_after: None,
+        };
+        assert!(!sf_other.is_breaker_trip());
+        assert!(!sf_other.is_tag_full());
+        assert_eq!(sf_other.storage_full_scope(), Some(StorageFullScope::Other));
+        assert_eq!(sf_other.retry_after(), None);
+
         let rl = CarrierError::RateLimited { retry_after: Some(Duration::from_secs(7)) };
         assert!(!rl.is_breaker_trip());
+        assert!(!rl.is_tag_full());
+        assert_eq!(rl.storage_full_scope(), None);
         assert_eq!(rl.retry_after(), Some(Duration::from_secs(7)));
         let ov = CarrierError::Overloaded { retry_after: Some(Duration::from_secs(12)) };
         assert!(!ov.is_breaker_trip());

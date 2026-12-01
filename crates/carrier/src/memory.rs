@@ -10,7 +10,10 @@ use lmk_proto::sf;
 use sha2::{Digest, Sha256};
 use tokio::{sync::Notify, time::Instant};
 
-use crate::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, PulledItem, WatchResult};
+use crate::{
+    BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, PulledItem, StorageFullScope,
+    WatchResult,
+};
 
 #[derive(Default)]
 struct TagBucket {
@@ -29,6 +32,8 @@ struct State {
     epoch_counter: u64,
     next_seq: u64,
     offline: bool,
+    full_tags: HashSet<[u8; 32]>,
+    storage_full: Option<(StorageFullScope, Option<Duration>)>,
     tags: HashMap<[u8; 32], TagBucket>,
 }
 
@@ -38,6 +43,8 @@ impl State {
             epoch_counter: 1,
             next_seq: 1,
             offline: false,
+            full_tags: HashSet::new(),
+            storage_full: None,
             tags: HashMap::new(),
         }
     }
@@ -98,12 +105,37 @@ impl MemoryCarrier {
         let epoch = {
             let mut st = self.inner.state.lock().unwrap();
             st.tags.clear();
+            st.full_tags.clear();
             st.next_seq = 1;
             st.epoch_counter = st.epoch_counter.wrapping_add(1).max(1);
             st.store_epoch()
         };
         self.inner.notify.notify_waiters();
         epoch
+    }
+
+    /// Toggles simulated per-tag `507 Insufficient Storage` (`StorageFullScope::Tag`) for `tag`.
+    /// Non-duplicate PUTs to `tag` return `StorageFull { scope: Tag, retry_after: Some(60s) }`,
+    /// while idempotent dedup, other tags, `pull`, and `watch` continue working normally.
+    pub fn set_tag_full(&self, tag: &[u8; 32], full: bool) {
+        let mut st = self.inner.state.lock().unwrap();
+        if full {
+            st.full_tags.insert(*tag);
+        } else {
+            st.full_tags.remove(tag);
+        }
+    }
+
+    /// Toggles simulated carrier-wide `507 Insufficient Storage` on non-duplicate PUTs with the
+    /// given `scope` (`Tag` or `Other`) and optional `retry_after`, while `pull` and `watch`
+    /// continue working normally. Pass `None` to clear.
+    pub fn set_storage_full(
+        &self,
+        scope: Option<StorageFullScope>,
+        retry_after: Option<Duration>,
+    ) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.storage_full = scope.map(|s| (s, retry_after));
     }
 
     /// Toggles simulated transport outage (`CarrierError::Transport` on all operations) and wakes watchers.
@@ -222,6 +254,13 @@ impl MemoryCarrier {
             let epoch = st.store_epoch();
             if st.tags.get(tag).and_then(|b| b.dedup.get(&sha256)).is_some() {
                 (epoch, false)
+            } else if let Some((scope, retry_after)) = st.storage_full {
+                return Err(CarrierError::StorageFull { scope, retry_after });
+            } else if st.full_tags.contains(tag) {
+                return Err(CarrierError::StorageFull {
+                    scope: StorageFullScope::Tag,
+                    retry_after: Some(Duration::from_secs(60)),
+                });
             } else {
                 let seq = st.next_seq;
                 st.next_seq += 1;
@@ -572,5 +611,59 @@ mod tests {
         assert_eq!(p2.items.len(), 1);
         assert!(!p2.has_more);
         assert_eq!(p2.next_cursor, Cursor::from_u64(2));
+    }
+
+    #[tokio::test]
+    async fn storage_full_fault_injection_distinguishes_tag_and_other_and_keeps_reads_alive() {
+        let mem = MemoryCarrier::new();
+        let k1 = sf::CarrierKeys::from_ikm(&[0x81; 32]);
+        let k2 = sf::CarrierKeys::from_ikm(&[0x82; 32]);
+        let w1 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m1").unwrap();
+        let w2 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m2").unwrap();
+        let w3 = sf::seal_v1(&k2.tag, &k2.outer_aead_key, &k2.nonce_key, 1, b"m3").unwrap();
+
+        mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap();
+
+        // Mark only k1's tag full: new PUT to k1 fails with Tag scope; dedup, k2 PUT, pull, and watch succeed.
+        mem.set_tag_full(&k1.tag, true);
+        let err = mem.put(&k1.tag, &k1.write_sk, w2.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull {
+                scope: StorageFullScope::Tag,
+                retry_after: Some(Duration::from_secs(60)),
+            }
+        );
+        assert!(!err.is_breaker_trip());
+        assert!(err.is_tag_full());
+        assert!(mem.put(&k1.tag, &k1.write_sk, w1).await.is_ok());
+        assert!(mem.put(&k2.tag, &k2.write_sk, w3.clone()).await.is_ok());
+        assert_eq!(mem.pull(&k1.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
+        assert_eq!(
+            mem.watch(&[(k2.tag, Cursor::empty())], Duration::from_millis(50))
+                .await
+                .unwrap()
+                .ready
+                .len(),
+            1
+        );
+
+        // Global Other-scoped storage full rejects new PUTs on all tags, keeps reads alive.
+        mem.set_tag_full(&k1.tag, false);
+        mem.set_storage_full(Some(StorageFullScope::Other), Some(Duration::from_secs(30)));
+        let err = mem.put(&k1.tag, &k1.write_sk, w2.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            CarrierError::StorageFull {
+                scope: StorageFullScope::Other,
+                retry_after: Some(Duration::from_secs(30)),
+            }
+        );
+        assert!(!err.is_breaker_trip());
+        assert!(!err.is_tag_full());
+        assert_eq!(mem.pull(&k2.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
+
+        mem.set_storage_full(None, None);
+        assert!(mem.put(&k1.tag, &k1.write_sk, w2).await.is_ok());
     }
 }
