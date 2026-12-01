@@ -971,6 +971,7 @@ impl Inner {
                 if !applied.gone {
                     added_log = Some(next_log_in(provider, groups, logs, gid, position)?);
                 } else {
+                    g.rec.removed_by = Some(by.clone());
                     put(provider, &rec_key(gid), &g.rec)?;
                 }
 
@@ -1039,15 +1040,11 @@ impl Inner {
 
         let core::Applied { added, removed, gone, own, .. } = committed.applied;
         if gone {
-            // Astra R5 Med #7: propagate any transient `deliver_ready_unconditional` failure BEFORE `gone()` /
-            // `forget()` runs so ready held messages are NEVER permanently destroyed on a transient delivery fault;
-            // `poll_group` (and startup `Work::Gone`) will retry final delivery and `forget()` cleanly!
-            if let Err(err) = self.deliver_ready_unconditional(st, gid) {
-                if let Some(g) = st.groups.get_mut(gid) {
-                    g.removed_by = Some(committed.by);
-                }
-                return Err(err);
-            }
+            // Astra R5 Med #7 / Neon R6 L1: `g.rec.removed_by` is already persisted inside the apply savepoint, and
+            // propagating any transient `deliver_ready_unconditional` failure BEFORE `gone()` / `forget()` runs
+            // ensures ready held messages are never destroyed and both `poll_group` and post-restart `Work::Gone`
+            // preserve `Event::Removed { by }` on retry.
+            self.deliver_ready_unconditional(st, gid)?;
             self.gone(st, gid, Some(committed.by));
             return Ok(false);
         }

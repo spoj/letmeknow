@@ -48,7 +48,7 @@ impl State {
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
             let has_overflow = g.initial_head_checked
                 && g.rec.authors.iter().any(|a| !a.ended && !a.overflow_retry_cursor.is_empty());
-            if pending || !g.unopened_meta.is_empty() || has_overflow {
+            if pending || g.deliver_retry_needed || !g.unopened_meta.is_empty() || has_overflow {
                 bump(now + 1_000);
             }
             if let Some(at) = g.evict.next_wakeup() {
@@ -145,8 +145,8 @@ impl Inner {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         if !g.mls.active() {
             // Retry final delivery + `forget()` for a self-removed group whose `deliver_ready_unconditional`
-            // or `forget()` failed transiently (Astra R5 Med #7).
-            let by = g.removed_by.clone();
+            // or `forget()` failed transiently (Astra R5 Med #7 / Neon R6 L1).
+            let by = g.rec.removed_by.clone();
             self.gone_checked(st, gid, by)?;
             return Ok(());
         }
@@ -179,19 +179,14 @@ impl Inner {
 
         // 3. Open buffered unopened ciphertexts ONLY after `/heads` / catch-up confirms head so startup and
         //    reconnected multi-epoch catch-up never open or deliver ciphertext above a pending removal's `final_seq`.
-        //    Also retry `deliver_ready()` whenever any author has undelivered held records (even with empty
-        //    `unopened_meta` and no gaps) so a transient error at head-check handoff never strands ready records
-        //    (Astra R5 Med #7 / Neon L1).
+        //    Only retry `deliver_ready()` on poll when a prior delivery attempt failed (`g.deliver_retry_needed`)
+        //    so transient errors recover cleanly without per-second SQLite rewrites during normal gap waits
+        //    (Astra R5 Med #7 / Neon L1 / Opus R6 L1).
         let ready_at_head = st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head);
         if ready_at_head && has_unopened {
             self.open_unopened(st, gid)?;
             self.deliver_ready(st, gid)?;
-        } else if ready_at_head
-            && st
-                .groups
-                .get(gid)
-                .is_some_and(|g| g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty()))
-        {
+        } else if ready_at_head && st.groups.get(gid).is_some_and(|g| g.deliver_retry_needed) {
             self.deliver_ready(st, gid)?;
         }
         self.maybe_trigger_overflow_recovery(st, gid)?;

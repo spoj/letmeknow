@@ -1571,46 +1571,52 @@ impl Inner {
     /// `purge_held_above_final_seqs_in` already enforced this commit's bounds).
     pub(crate) fn deliver_ready_unconditional(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         let mut wake_duties = false;
-        loop {
-            let g = st.group(gid)?;
-            let own = g.rec.since;
-            let evicted_epoch = g.rec.evicted_epoch;
-            let mut ready = None;
-            for author in &g.rec.authors {
-                let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
-                if g.evict.exceeds_final_seq(&author.key.0, seq) {
-                    continue;
-                }
-                if !author.through(seq - 1, own) {
-                    continue;
-                }
-                let record = st.record_at(gid, &author.key.0, author.joined, seq)?.context("a held message without its record")?;
-                let reach = |dep: &lmk_proto::held::Ref, a: &Author| {
-                    let dep_released = record.released_deps.iter().any(|(k, j)| *k == dep.key && *j == dep.joined);
-                    if dep_released || evicted_epoch.is_some_and(|ev| dep.epoch <= ev) {
-                        dep.seq.min(a.known)
-                    } else {
-                        dep.seq
+        let res = (|| -> Result<()> {
+            loop {
+                let g = st.group(gid)?;
+                let own = g.rec.since;
+                let evicted_epoch = g.rec.evicted_epoch;
+                let mut ready = None;
+                for author in &g.rec.authors {
+                    let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
+                    if g.evict.exceeds_final_seq(&author.key.0, seq) {
+                        continue;
                     }
-                };
-                let met = |dep: &lmk_proto::held::Ref| {
-                    g.author(&dep.key.0, dep.joined).is_none_or(|a| a.through(reach(dep, a), own))
-                };
-                if g.deps(&record.header).all(met) {
-                    ready = Some(record);
-                    break;
+                    if !author.through(seq - 1, own) {
+                        continue;
+                    }
+                    let record = st.record_at(gid, &author.key.0, author.joined, seq)?.context("a held message without its record")?;
+                    let reach = |dep: &lmk_proto::held::Ref, a: &Author| {
+                        let dep_released = record.released_deps.iter().any(|(k, j)| *k == dep.key && *j == dep.joined);
+                        if dep_released || evicted_epoch.is_some_and(|ev| dep.epoch <= ev) {
+                            dep.seq.min(a.known)
+                        } else {
+                            dep.seq
+                        }
+                    };
+                    let met = |dep: &lmk_proto::held::Ref| {
+                        g.author(&dep.key.0, dep.joined).is_none_or(|a| a.through(reach(dep, a), own))
+                    };
+                    if g.deps(&record.header).all(met) {
+                        ready = Some(record);
+                        break;
+                    }
+                }
+                let Some(record) = ready else { break };
+                if self.deliver_in(st, gid, record)? {
+                    wake_duties = true;
                 }
             }
-            let Some(record) = ready else { break };
-            if self.deliver_in(st, gid, record)? {
-                wake_duties = true;
-            }
+            st.save(gid)?;
+            Ok(())
+        })();
+        if let Some(g) = st.groups.get_mut(gid) {
+            g.deliver_retry_needed = res.is_err();
         }
-        st.save(gid)?;
-        if wake_duties {
+        if res.is_ok() && wake_duties {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
-        Ok(())
+        res
     }
 
     /// Delivers a held message atomically inside its own nested savepoint: assigns its index, computes `missing`

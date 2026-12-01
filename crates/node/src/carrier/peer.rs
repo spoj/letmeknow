@@ -229,6 +229,7 @@ pub(crate) fn ensure_epoch_keys_in(
     gid: &[u8],
 ) -> Result<(EpochCarrier, bool)> {
     let g = groups.get(gid).context("this session is not in that group")?;
+    ensure!(g.mls.active(), "this session was removed from the group");
     let epoch = g.mls.epoch();
     if let Some(existing) = g.epochs.get(&epoch).cloned() {
         return Ok((existing, false));

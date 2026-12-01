@@ -302,6 +302,11 @@ struct Rec {
     /// caches from flapping back while allowing explicit/freshly-verified rollbacks (`verified_at > retired_at`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired_carriers: BTreeMap<String, u64>,
+    /// Committer who removed this session, persisted inside `apply()`'s savepoint when `applied.gone` so both
+    /// in-process `poll_group` retries and post-restart `Work::Gone` preserve `Event::Removed { by }` (Neon R6 L1 /
+    /// Opus R6 L3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_by: Option<Member>,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -374,9 +379,9 @@ pub(crate) struct G {
     pub(crate) leave_reject_streak: u32,
     /// Earliest local timestamp (ms) before `duties::pass` may re-send a replacement `Control::Leave` after rejection.
     pub(crate) leave_retry_after: u64,
-    /// Committer who removed this session if `deliver_ready_unconditional` failed transiently before `gone()`
-    /// so the subsequent poll retry preserves `Event::Removed { by }` (Astra R5 Med #7).
-    pub(crate) removed_by: Option<Member>,
+    /// Set when `deliver_ready_unconditional` returned an error so `poll_group` retries delivery without causing
+    /// redundant per-second SQLite rewrites during normal gap waits (Opus R6 L1 / Astra R5 Med #7).
+    pub(crate) deliver_retry_needed: bool,
 }
 
 impl G {
@@ -406,7 +411,7 @@ impl G {
             apply_retry_step: 0,
             leave_reject_streak: 0,
             leave_retry_after: 0,
-            removed_by: None,
+            deliver_retry_needed: false,
         }
     }
 
@@ -464,7 +469,7 @@ impl G {
             apply_retry_step,
             leave_reject_streak,
             leave_retry_after,
-            removed_by,
+            deliver_retry_needed,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -491,7 +496,7 @@ impl G {
             apply_retry_step,
             leave_reject_streak,
             leave_retry_after,
-            removed_by,
+            deliver_retry_needed,
         })
     }
 }

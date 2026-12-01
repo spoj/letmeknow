@@ -220,7 +220,12 @@ impl State {
         let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
         for gid in gids {
             state.load_epoch_keys(&gid)?;
-            state.ensure_epoch_keys(&gid)?;
+            // Astra R6 H3: an inactive (`!mls.active()`) group pending final delivery / `forget()` has already been
+            // evicted from MLS and MUST NOT call `export_secret` (`UseAfterEviction`), or `Node::start()` would fail
+            // before `Work::Gone` / `poll_group` can finish recovery and would block every other group in this DB.
+            if state.groups.get(&gid).is_some_and(|g| g.mls.active()) {
+                state.ensure_epoch_keys(&gid)?;
+            }
             state.load_unopened_meta(&gid)?;
             state.load_epoch_quotas(&gid)?;
         }
@@ -230,7 +235,7 @@ impl State {
         let mut seen_workers: HashSet<(Vec<u8>, String)> = HashSet::new();
         for (raw_key, value) in state.provider.list_prefix(outbox_meta_all_prefix())? {
             let Some((gid, epoch, seq)) = parse_outbox_meta_key(&raw_key) else { continue };
-            if !state.groups.contains_key(&gid) {
+            if !state.groups.get(&gid).is_some_and(|g| g.mls.active()) {
                 continue;
             }
             state.pre_startup_outbox.insert((gid.clone(), epoch, seq));
@@ -384,7 +389,11 @@ impl Inner {
         while let Some(item) = work.recv().await {
             match item {
                 Work::Duties(gid) => self.duties(&gid),
-                Work::Gone(group) => self.gone(&mut self.lock(), &group, None),
+                Work::Gone(group) => {
+                    let mut st = self.lock();
+                    let by = st.groups.get(&group).and_then(|g| g.rec.removed_by.clone());
+                    self.gone(&mut st, &group, by);
+                }
             }
         }
     }

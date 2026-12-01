@@ -3446,3 +3446,166 @@ async fn r6_astra_h1_epoch_moved_hint_fences_same_page_delivery_and_stale_heads(
     bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
+
+/// Round 6 Astra H3 + Neon L1 + Opus L1/L3:
+/// 1. When a session stops and restarts with an inactive (`!mls.active()`) group pending final delivery / `forget()`
+///    alongside a second healthy group, `Node::start()` MUST skip `ensure_epoch_keys` on the inactive group so the
+///    session opens cleanly, the healthy group stays fully operational, and the inactive group finishes delivering
+///    its final message, forgets cleanly, and preserves `Event::Removed { by: Some(alice) }`!
+/// 2. If `deliver_ready_unconditional` succeeds during self-removal and `forget_with_removed` fails transiently,
+///    poll retry MUST still preserve `Event::Removed { by: Some(alice) }` (Neon R6 L1).
+/// 3. `deliver_retry_needed` stays `false` when no delivery error occurred (Opus R6 L1).
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_astra_h3_restart_with_pending_self_removal_and_second_group() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid1 = alice.create(net.settings()).unwrap();
+    let gid2 = alice.create(net.settings()).unwrap();
+    carol.join(&alice.invite(&gid1.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid2.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for g in [&gid1, &gid2] {
+        alice.caught_up(&g.0).await.unwrap();
+        carol.caught_up(&g.0).await.unwrap();
+    }
+    assert!(
+        !carol.inner.read_state().group(&gid2.0).unwrap().deliver_retry_needed,
+        "Opus R6 L1: healthy group must start with deliver_retry_needed = false"
+    );
+
+    let alice_key = alice.key();
+    let carol_key = carol.key();
+    carol.shutdown().await.unwrap();
+
+    // Alice sends final message in `gid1` and removes Carol from `gid1` (while `gid2` stays healthy).
+    let msg_final = alice
+        .send(&gid1.0, &serde_json::json!({ "type": "message", "content": "final-before-restart" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.only_here(&gid1.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(alice.remove(&gid1.0, std::slice::from_ref(&carol_key)).await.unwrap());
+
+    // Inject transient delivery failure so `gid1` applies self-removal (`!mls.active()`) and stays unforgotten.
+    let conn = rusqlite::Connection::open(&carol_db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_delivered_write BEFORE INSERT ON lmk
+         WHEN substr(NEW.key, 1, 15) = CAST('node/delivered/' AS BLOB)
+         BEGIN
+             SELECT RAISE(ABORT, 'injected transient self-removal delivery failure');
+         END;",
+    )
+    .unwrap();
+
+    let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if carol
+                .inner
+                .read_state()
+                .groups
+                .get(&gid1.0)
+                .is_some_and(|g| !g.mls.active() && g.deliver_retry_needed)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must persist inactive gid1 after transient delivery failure");
+
+    // STOP Carol while `gid1` is `!mls.active()` and clear the SQLite trigger!
+    carol.shutdown().await.unwrap();
+    conn.execute_batch("DROP TRIGGER fail_delivered_write;").unwrap();
+
+    // Inject a one-phase `node/notify/` failure first to also test Neon R6 L1 (delivery succeeds, forget fails,
+    // then next poll succeeds and STILL preserves `Event::Removed { by: Some(alice) }`)!
+    conn.execute_batch(
+        "CREATE TRIGGER fail_notify_write BEFORE INSERT ON lmk
+         WHEN substr(NEW.key, 1, 12) = CAST('node/notify/' AS BLOB)
+         BEGIN
+             SELECT RAISE(ABORT, 'injected transient forget notify failure');
+         END;",
+    )
+    .unwrap();
+
+    // RESTART Carol -> MUST SUCCEED without `UseAfterEviction`!
+    let (carol, mut carol_events) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3))
+        .await
+        .expect("Astra R6 H3: Node::start() must succeed when an inactive self-removed group is pending recovery");
+
+    // Wait until `gid1` delivered `msg_final` cleanly (even while `forget` is still blocked by `fail_notify_write`).
+    let mut saw_final_msg = false;
+    timeout(Duration::from_secs(10), async {
+        while let Some(ev) = carol_events.recv().await {
+            if let crate::Event::Message(m) = ev
+                && m.group == gid1
+                && m.id == msg_final
+            {
+                saw_final_msg = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("restarted Carol must deliver gid1's final message");
+    assert!(saw_final_msg);
+    assert!(
+        carol.inner.read_state().groups.contains_key(&gid1.0),
+        "gid1 must remain until forget_with_removed succeeds"
+    );
+
+    // Clear the notify trigger -> poll retry MUST forget `gid1` and preserve `by: Some(alice)` (Neon R6 L1 / Opus L3)!
+    conn.execute_batch("DROP TRIGGER fail_notify_write;").unwrap();
+    let mut saw_removed_by_alice = false;
+    timeout(Duration::from_secs(10), async {
+        while let Some(ev) = carol_events.recv().await {
+            if let crate::Event::Removed { group, by, .. } = ev
+                && group == gid1
+            {
+                saw_removed_by_alice = by.as_ref().is_some_and(|m| m.key == alice_key);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("restarted Carol must finish forgetting gid1 once notify trigger drops");
+    assert!(
+        saw_removed_by_alice,
+        "Neon R6 L1 / Opus R6 L3: Event::Removed must preserve committer `by` across restart and forget retry"
+    );
+    assert!(!carol.inner.read_state().groups.contains_key(&gid1.0));
+
+    // Verify healthy `gid2` works completely normally!
+    let msg_g2 = alice
+        .send(&gid2.0, &serde_json::json!({ "type": "message", "content": "hello-healthy-gid2" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !carol.messages(&gid2.0).unwrap().iter().any(|m| m.id == msg_g2) {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Astra R6 H3: healthy second group gid2 must load and deliver normally after restart");
+    assert!(
+        !carol.inner.read_state().group(&gid2.0).unwrap().deliver_retry_needed,
+        "Opus R6 L1: deliver_retry_needed must remain false after healthy delivery"
+    );
+
+    alice.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
