@@ -542,3 +542,66 @@ async fn what_a_member_sends_alone_retires_after_ack_and_reaches_no_joiner() {
     alice.node.shutdown().await.unwrap();
     bob.node.shutdown().await.unwrap();
 }
+
+/// Round 8 Astra H4: Valid non-chat application payloads (`{"type":"receipt","value":1}`) delivered before
+/// self-removal `forget()` MUST be preserved in `PersistedNotification::Removed.final_messages` across a crash
+/// before the consumer marks them shown!
+#[tokio::test(flavor = "multi_thread")]
+async fn r8_astra_h4_non_chat_application_payload_preserved_in_final_messages() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let bob_db = dir.path().join("bob.db");
+
+    let alice = world.session().await;
+    let bob = world.stored(&bob_db, 2).await;
+    let bob_key = bob.node.key();
+
+    let gid = alice.node.create(world.settings()).unwrap();
+    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.node.caught_up(&gid.0).await.unwrap();
+    bob.node.caught_up(&gid.0).await.unwrap();
+    bob.node.shutdown().await.unwrap();
+    drop(bob);
+
+    // While Bob is stopped, Alice sends a custom non-control application payload and removes Bob.
+    let receipt = json!({ "type": "receipt", "value": 1 });
+    let receipt_id = alice.node.send(&gid.0, &receipt, None).await.unwrap();
+    eventually("Alice's receipt upload confirms", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
+    assert!(alice.node.remove(&gid.0, from_ref(&bob_key)).await.unwrap());
+
+    // Bob restarts, catches up and commits forget(), then stops BEFORE ACKing `Event::Removed`.
+    let mut bob2 = world.stored(&bob_db, 2).await;
+    let first_ev_id = bob2
+        .until(|e| match e {
+            Event::Removed { event_id, group, final_messages, .. } if group == gid => {
+                assert!(
+                    final_messages.iter().any(|m| m.id == receipt_id && m.payload == receipt),
+                    "Astra R8 H4: non-chat application payload must be in final_messages: {final_messages:?}"
+                );
+                Some(event_id)
+            }
+            _ => None,
+        })
+        .await;
+    assert!(first_ev_id >= 1);
+    bob2.node.shutdown().await.unwrap();
+    drop(bob2);
+
+    // Reopen Bob after simulated crash before consumer read/ACK: durable notification MUST replay `receipt`!
+    let mut bob3 = world.stored(&bob_db, 2).await;
+    bob3.until(|e| match e {
+        Event::Removed { event_id, group, final_messages, .. } if group == gid && event_id == first_ev_id => {
+            assert!(
+                final_messages.iter().any(|m| m.id == receipt_id && m.payload == receipt),
+                "Astra R8 H4: replayed Event::Removed after crash must still carry receipt payload: {final_messages:?}"
+            );
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    bob3.node.ack_notification(first_ev_id).unwrap();
+
+    alice.node.shutdown().await.unwrap();
+    bob3.node.shutdown().await.unwrap();
+}

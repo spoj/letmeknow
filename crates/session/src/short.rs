@@ -6,6 +6,13 @@ use serde_json::Value;
 /// How many characters of a message id show; commands take any unique beginning of one.
 pub const ID: usize = 12;
 
+/// The short display form of a message id (first `ID` hex characters when 32 bytes, matching [`compact`]).
+pub fn id(bytes: &[u8]) -> String {
+    let mut hex_id = hex::encode(bytes);
+    short(&mut hex_id);
+    hex_id
+}
+
 /// Makes `value` short: a member shows as "you" or its fingerprint ([`shown`]); a message id by its first `ID`
 /// characters; and neither a group's membership service, where it is letmeknow.dev, nor a field that is false, null or
 /// empty shows at all.

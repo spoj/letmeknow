@@ -200,10 +200,13 @@ pub enum Event {
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
         parent: Option<Bytes>,
-        /// Unshown incoming user chat messages delivered before `forget()` purged group state, persisted atomically
+        /// Unshown incoming non-control payloads delivered before `forget()` purged group state, persisted atomically
         /// inside `PersistedNotification::Removed` so a crash before consumer logging never loses final delivery
-        /// (Astra R7 H3).
+        /// (Astra R7 H3 / R8 H4).
         final_messages: Vec<Message>,
+        /// IDs of entries in `final_messages` whose `reply_to` points to a message in `group` authored by this
+        /// session, captured before `forget()` deletes `node/message/<gid>/*` (Neon R8 M1 / Astra R8 M2).
+        final_reply_to_me: Vec<Bytes>,
     },
     /// A held payload, delivered, in causal order; never one of this session's own.
     Message(Message),

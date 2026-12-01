@@ -84,6 +84,8 @@ pub(crate) enum PersistedNotification {
         parent: Option<Bytes>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         final_messages: Vec<crate::Message>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        final_reply_to_me: Vec<Bytes>,
     },
 }
 
@@ -100,9 +102,16 @@ impl PersistedNotification {
             PersistedNotification::SendFailed { event_id, group, id, reason } => {
                 Event::SendFailed { event_id, group, id, reason }
             }
-            PersistedNotification::Removed { event_id, group, by, not_kept, leave, parent, final_messages } => {
-                Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages }
-            }
+            PersistedNotification::Removed {
+                event_id,
+                group,
+                by,
+                not_kept,
+                leave,
+                parent,
+                final_messages,
+                final_reply_to_me,
+            } => Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me },
         }
     }
 }

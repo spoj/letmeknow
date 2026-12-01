@@ -154,21 +154,24 @@ fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
     ids
 }
 
-/// Returns whether `log.jsonl` already contains a logged `"message"` line with hex `id_hex`.
-fn log_contains_message_id(path: &Path, id_hex: &str) -> bool {
+/// Scans `log.jsonl` ONCE for `"message"` line IDs belonging to `group_b64` (12-char compacted IDs written by
+/// `emit()`, Astra R8 M1 / Opus R8 L2).
+fn scan_logged_message_ids(path: &Path, group_b64: &str) -> HashSet<String> {
+    let mut ids = HashSet::new();
     let Ok(file) = std::fs::File::open(path) else {
-        return false;
+        return ids;
     };
     let reader = BufReader::new(file);
     for line in reader.lines().map_while(Result::ok) {
         if let Ok(v) = serde_json::from_str::<Value>(&line)
             && v["type"] == "message"
-            && v["id"].as_str() == Some(id_hex)
+            && v["group"].as_str() == Some(group_b64)
+            && let Some(id) = v["id"].as_str()
         {
-            return true;
+            ids.insert(id.to_owned());
         }
     }
-    false
+    ids
 }
 
 /// Snapshot of per-group retention cutoffs and an optional removed group for one [`Session::prune`]
@@ -864,67 +867,87 @@ impl Session {
         let me = node.key();
         let mut durable_event_id: Option<(u64, bool)> = None;
         let mut delivered_new_final = false;
+        let mut removed_group_b64: Option<String> = None;
         let mut detached_replay_finals: Vec<(String, Value)> = Vec::new();
         let mut item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
-            Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages } => {
+            Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me } => {
                 if event_id > 0 && self.acked_event_ids.contains(&event_id) {
                     if let Err(error) = self.node.ack_notification(event_id) {
                         self.warn(format!("acknowledging notification: {error:#}"));
                     }
                     return Ok(());
                 }
-                // Run pre-removal group cleanup (`forget(&group)`) BEFORE queuing `final_messages` so a subsequent
-                // `publish()` never prunes newly delivered final messages from `self.out` or `log.jsonl`.
-                if !final_messages.is_empty()
-                    && !self.node.groups().contains(&group)
-                    && self.groups.contains(&group)
-                {
-                    self.publish();
+                let group_b64 = b64(&group.0);
+                removed_group_b64 = Some(group_b64.clone());
+                let has_final_chat = final_messages
+                    .iter()
+                    .any(|m| m.payload["type"] == "message" && m.sender.key != me);
+                // Astra R8 H5 / Neon R8 L1: complete any pre-removal cleanup (`publish` / `pending_forget`) BEFORE
+                // delivering `final_messages`. If cleanup fails, abort `Event::Removed` WITHOUT delivering any final
+                // message, logging `"removed"`, or ACKing `event_id` so a later `retry_pending_forgets()` can NEVER
+                // prune delivered final chat after `node/notify/*` was ACKed!
+                if has_final_chat && !self.node.groups().contains(&group) {
+                    if self.groups.contains(&group) {
+                        self.publish();
+                    }
+                    ensure!(
+                        !self.groups.contains(&group),
+                        "departed group cleanup must be recorded before delivering final messages"
+                    );
+                    let has_pending_forget = self
+                        .db
+                        .query_row("SELECT 1 FROM pending_forget WHERE gid = ?", [&group.0], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                    if has_pending_forget {
+                        let group_json = json!(group);
+                        self.out.retain(|(item, _, _)| {
+                            item["group"] != group_json || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
+                        });
+                        self.complete_forget(&group)?;
+                    }
                 }
-                // Astra R7 H3: deliver any unshown final incoming user messages carried atomically inside
-                // `PersistedNotification::Removed` BEFORE emitting `"removed"` or ACKing `event_id`.
+                // Astra R7 H3 / R8 M1 / R8 M8 / Neon R8 M1 / Opus R8 L2: deliver any unshown final incoming user chat
+                // messages carried atomically inside `PersistedNotification::Removed` BEFORE emitting `"removed"` or
+                // ACKing `event_id`, scanning `log.jsonl` ONCE with 12-char `short::id` dedup and stopping immediately
+                // on any error so message ordering is never reversed!
+                let logged_message_ids = if has_final_chat {
+                    scan_logged_message_ids(&self.log_path(), &group_b64)
+                } else {
+                    HashSet::new()
+                };
+                let reply_to_me_ids: HashSet<&[u8]> = final_reply_to_me.iter().map(|id| id.0.as_slice()).collect();
                 let mut ack_allowed = true;
                 for message in &final_messages {
                     if message.payload["type"] != "message" || message.sender.key == me {
                         continue;
                     }
                     let id_hex = hex::encode(&message.id.0);
+                    let short_id = short::id(&message.id.0);
                     let already_queued = self
                         .out
                         .iter()
                         .any(|(it, _, _)| it["type"] == "message" && it["id"] == id_hex);
                     let already_delivered = if already_queued {
                         true
+                    } else if self.taken(&message.id.0)? {
+                        logged_message_ids.contains(&short_id) || logged_message_ids.contains(&id_hex)
                     } else {
-                        match self.taken(&message.id.0) {
-                            Ok(true) => log_contains_message_id(&self.log_path(), &id_hex),
-                            Ok(false) => false,
-                            Err(error) => {
-                                ack_allowed = false;
-                                self.warn(format!("checking final message before removal: {error:#}"));
-                                continue;
-                            }
-                        }
+                        false
                     };
+                    let reply_is_mine = reply_to_me_ids.contains(message.id.0.as_slice());
                     if !already_delivered {
                         let out_before = self.out.len();
-                        match self.received(message) {
-                            Ok(()) => {
-                                if let Some(parent) = &parent
-                                    && let Some((pushed, _, _)) = self.out.get_mut(out_before)
-                                    && pushed.get("via_group").is_none()
-                                {
-                                    pushed["via_group"] = json!(b64(&parent.0));
-                                }
-                                delivered_new_final = true;
-                            }
-                            Err(error) => {
-                                ack_allowed = false;
-                                self.warn(format!("taking final message before removal: {error:#}"));
-                            }
+                        self.received_with_reply_to_me(message, reply_is_mine)?;
+                        if let Some(parent) = &parent
+                            && let Some((pushed, _, _)) = self.out.get_mut(out_before)
+                            && pushed.get("via_group").is_none()
+                        {
+                            pushed["via_group"] = json!(b64(&parent.0));
                         }
+                        delivered_new_final = true;
                     } else if self.config.detached && event_id > 0 && self.logged_event_ids.contains(&event_id) {
                         let attachment: Option<Attachment> = message
                             .payload
@@ -936,8 +959,8 @@ impl Session {
                         {
                             msg_item["via_group"] = json!(b64(&parent.0));
                         }
-                        if wakes(&msg_item, |id| self.mine(id)) {
-                            detached_replay_finals.push((id_hex, msg_item));
+                        if wakes(&msg_item, |id| reply_is_mine || self.mine(id)) {
+                            detached_replay_finals.push((short_id, msg_item));
                         }
                     }
                 }
@@ -1016,12 +1039,17 @@ impl Session {
             && self.logged_event_ids.contains(&eid)
         {
             if self.config.detached {
-                for (id_hex, mut msg_item) in detached_replay_finals {
-                    if !self.held_has_message_id(&id_hex)? {
-                        msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                        short::compact(&mut msg_item);
-                        short::cut(&mut msg_item);
-                        self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
+                if !detached_replay_finals.is_empty() {
+                    let group_b64 = removed_group_b64.as_deref().unwrap_or("");
+                    let mut held_ids = self.held_message_ids(group_b64)?;
+                    for (short_id, mut msg_item) in detached_replay_finals {
+                        if !held_ids.contains(&short_id) {
+                            msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
+                            short::compact(&mut msg_item);
+                            short::cut(&mut msg_item);
+                            self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
+                            held_ids.insert(short_id);
+                        }
                     }
                 }
                 if wake && !self.held_has_event_id(eid)? {
@@ -1050,19 +1078,21 @@ impl Session {
         Ok(())
     }
 
-    fn held_has_message_id(&self, id_hex: &str) -> Result<bool> {
+    fn held_message_ids(&self, group_b64: &str) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
         let mut stmt = self.db.prepare("SELECT line FROM held")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let line: String = row.get(0)?;
-            if serde_json::from_str::<Value>(&line)
-                .ok()
-                .is_some_and(|v| v["type"] == "message" && v["id"].as_str() == Some(id_hex))
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["type"] == "message"
+                && v["group"].as_str() == Some(group_b64)
+                && let Some(id) = v["id"].as_str()
             {
-                return Ok(true);
+                ids.insert(id.to_owned());
             }
         }
-        Ok(false)
+        Ok(ids)
     }
 
     fn held_has_event_id(&self, event_id: u64) -> Result<bool> {
@@ -1173,6 +1203,10 @@ impl Session {
 
     /// Takes in a chat message, in delivery order: printed, with its attachment saved into a file only this user can read.
     fn received(&mut self, message: &Message) -> Result<()> {
+        self.received_with_reply_to_me(message, false)
+    }
+
+    fn received_with_reply_to_me(&mut self, message: &Message, reply_to_me: bool) -> Result<()> {
         // A payload is its sender's: an attachment that is not shaped as one shows as none.
         let attachment: Option<Attachment> = message.payload.get("attachment").and_then(|a| serde_json::from_value(a.clone()).ok());
         let item = self.message_item(message, attachment.as_ref().map(|attachment| attachment.name.as_str()));
@@ -1186,19 +1220,26 @@ impl Session {
             private_file(Path::new(path), &attachment.data.0)?;
         }
         self.db.execute("INSERT OR IGNORE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)", params![id, gid.0, lmk_proto::clock::now(), path])?;
-        let wakes = wakes(&item, |id| self.mine(id));
+        let wakes = wakes(&item, |id| reply_to_me || self.mine(id));
         self.out.push((item, wakes, None));
         Ok(())
     }
 
-    /// Forgets the messages taken in more than the group's H ago, with the copies of their attachments and their lines in
-    /// the log: no member can send them again by then. Also retries any previously incomplete group cleanups.
+    /// Forgets the messages taken in more than the group's H ago (or `KEEP` days for departed groups), with the copies
+    /// of their attachments and their lines in the log: no member can send them again by then. Also retries any
+    /// previously incomplete group cleanups and removes aged orphan attachment files in departed-group directories.
     fn forget_old(&self) -> Result<()> {
         self.retry_pending_forgets()?;
         self.prune(None)?;
         let node = &self.node;
-        for gid in node.groups() {
-            let before = lmk_proto::clock::now().saturating_sub(node.settings(&gid.0)?.carry as u64 * 24 * 3600 * 1000);
+        let now_ms = lmk_proto::clock::now();
+        let active_groups = node.groups();
+        let mut active_gids = HashSet::with_capacity(active_groups.len());
+        let mut active_hex_dirs = HashSet::with_capacity(active_groups.len());
+        for gid in &active_groups {
+            active_gids.insert(gid.0.clone());
+            active_hex_dirs.insert(hex::encode(&gid.0));
+            let before = now_ms.saturating_sub(node.settings(&gid.0)?.carry as u64 * 24 * 3600 * 1000);
             let old = "SELECT attachment FROM taken WHERE gid = ?1 AND at < ?2 AND attachment IS NOT NULL";
             let paths: Vec<String> = self.db.prepare(old)?.query_map(params![gid.0, before], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
             for path in paths {
@@ -1208,6 +1249,59 @@ impl Session {
                 }
             }
             self.db.execute("DELETE FROM taken WHERE gid = ?1 AND at < ?2", params![gid.0, before])?;
+        }
+        // Astra R8 M3 / Opus R8 L1: prune aged `taken` rows and final/orphan attachment files for departed groups.
+        let keep_ms = KEEP * 24 * 3600 * 1000;
+        let departed_before = now_ms.saturating_sub(keep_ms);
+        let departed_rows: Vec<(Vec<u8>, Vec<u8>, Option<String>)> = self
+            .db
+            .prepare("SELECT id, gid, attachment FROM taken WHERE at < ?1")?
+            .query_map(params![departed_before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, gid, attachment) in departed_rows {
+            if active_gids.contains(&gid) {
+                continue;
+            }
+            if let Some(path) = attachment {
+                match std::fs::remove_file(&path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                    _ => {}
+                }
+            }
+            self.db.execute("DELETE FROM taken WHERE id = ?1", params![id])?;
+        }
+        let attachments_root = self.config.dir.join("attachments");
+        if let Ok(dirs) = std::fs::read_dir(&attachments_root) {
+            let keep_dur = Duration::from_millis(keep_ms);
+            for entry in dirs.flatten() {
+                let name = entry.file_name();
+                if active_hex_dirs.contains(name.to_string_lossy().as_ref()) {
+                    continue;
+                }
+                let subdir = entry.path();
+                if !subdir.is_dir() {
+                    continue;
+                }
+                if let Ok(files) = std::fs::read_dir(&subdir) {
+                    for file in files.flatten() {
+                        let path = file.path();
+                        if path.is_file()
+                            && file
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age >= keep_dur)
+                        {
+                            match std::fs::remove_file(&path) {
+                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir(&subdir);
+            }
         }
         Ok(())
     }
@@ -1246,8 +1340,24 @@ impl Session {
         let to: Vec<String> = to.iter().map(|fp| hex::encode(&fp.0)).collect();
         item["content"] = json!(payload["content"].as_str());
         if !to.is_empty() {
+            let my_fp = fp(&me.0);
             let described: Vec<Value> = members.iter().map(|m| describe(&me, m)).collect();
-            item["to"] = to.iter().map(|fp| described.iter().find(|m| m["fp"] == fp.as_str()).cloned().unwrap_or_else(|| json!(fp))).collect();
+            item["to"] = to
+                .iter()
+                .map(|target_fp| {
+                    described
+                        .iter()
+                        .find(|m| m["fp"] == target_fp.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if target_fp == &my_fp {
+                                json!({ "fp": target_fp, "you": true })
+                            } else {
+                                json!(target_fp)
+                            }
+                        })
+                })
+                .collect();
         }
         if payload["urgent"] == true {
             item["urgent"] = json!(true);

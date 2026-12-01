@@ -535,7 +535,7 @@ fn a_session_out_of_a_group_by_itself_keeps_its_leave() {
         alice.stop().await;
         let (mut session, _events) = world.open_session(world.config("alice", "alice")).await;
         let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![1]), key: lmk_proto::Bytes(vec![2; 32]), joined: 3, sig: lmk_proto::Bytes(vec![4; 64]) };
-        session.event(lmk_node::Event::Removed { event_id: 0, group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None, final_messages: vec![] });
+        session.event(lmk_node::Event::Removed { event_id: 0, group: leave.group.clone(), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None, final_messages: vec![], final_reply_to_me: vec![] });
         let kept: Vec<lmk_node::Leave> =
             std::fs::read_dir(alice.home.join("leaves")).unwrap().map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()).collect();
         assert_eq!(kept, [leave]);
@@ -3988,6 +3988,7 @@ fn r4_astra_r4_7_failed_keep_leave_skips_ack_and_preserves_notify() {
             leave: Some(leave.clone()),
             parent: None,
             final_messages: vec![],
+            final_reply_to_me: vec![],
         };
 
         // 1. First delivery while `<home>/leaves` fails: `removed` logs, warning prints, `node/notify/*` MUST STAY!
@@ -4332,5 +4333,528 @@ fn r7_astra_m5_keep_leave_unconditionally_syncs_home_parent_when_leaves_exists()
     }
     crate::keep_leave(&leaves, &leave).unwrap();
     assert!(leaves.join(lmk_node::fp(&leave.sig.0)).is_file());
+}
+
+/// Round 8 Neon M1 / Astra M2: Final `--to <me>` messages and `--reply-to <own_msg>` messages carried inside
+/// `Event::Removed { final_messages, final_reply_to_me }` MUST wake BOTH attached stdout and detached `held`
+/// readers with `"to": ["you"]` (NOT dropped to log-only due to empty departed-group member/message tables)!
+#[test]
+fn r8_neon_m1_final_addressed_and_reply_messages_wake_attached_and_detached() {
+    local(async {
+        // Case A: attached `listen` stdout delivery after self-removal catch-up.
+        let world_a = world("r8-neon-m1-attached").await;
+        let (alice, mut bob, group) = pair(&world_a).await;
+        bob.cmd(&["invite"]).await.unwrap();
+        let bob_sent = bob.cmd(&["send", "--group", &group, "bob-origin-a"]).await.unwrap();
+        let bob_msg_id = bob_sent["id"].as_str().unwrap().to_owned();
+        until(|| async { json!(alice.log()) }, |v| v.to_string().contains("bob-origin-a")).await;
+        bob.stop().await;
+
+        let to_text = "final-direct-to-bob-m1";
+        let reply_text = "final-reply-to-bob-m1";
+        alice.cmd(&["send", "--group", &group, "--to", &bob.fp, to_text]).await.unwrap();
+        alice.cmd(&["send", "--group", &group, "--reply-to", &bob_msg_id, reply_text]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        let mut bob2 = world_a.launch(world_a.config("bob", "bob"), usize::MAX).await;
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                let removed_logged = bob2
+                    .log()
+                    .into_iter()
+                    .any(|l| l.contains("\"removed\"") && l.contains(&group));
+                json!(removed_logged && prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |done| done.as_bool() == Some(true),
+        )
+        .await;
+        let printed = bob2.printed().await;
+        let to_idx = printed
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == to_text)
+            .unwrap_or_else(|| panic!("Neon R8 M1: final --to <me> must wake attached stdout: {printed:?}"));
+        assert_eq!(
+            printed[to_idx]["to"],
+            json!(["you"]),
+            "Neon R8 M1: departed-group --to <me> must compact to [\"you\"]: {:?}",
+            printed[to_idx]
+        );
+        let reply_idx = printed
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == reply_text)
+            .unwrap_or_else(|| panic!("Neon R8 M1: final --reply-to <own_msg> must wake attached stdout: {printed:?}"));
+        let rem_idx = printed
+            .iter()
+            .position(|v| v["type"] == "removed" && v["group"] == group)
+            .unwrap_or_else(|| panic!("removed must wake stdout: {printed:?}"));
+        assert!(to_idx < reply_idx && reply_idx < rem_idx, "exact order [to, reply, removed]: {printed:?}");
+
+        // Case B: detached `held` delivery after post-forget crash replay.
+        let world_b = world("r8-neon-m1-detached").await;
+        let (alice_b, mut bob_b, group_b) = pair(&world_b).await;
+        bob_b.cmd(&["invite"]).await.unwrap();
+        let bob_sent_b = bob_b.cmd(&["send", "--group", &group_b, "bob-origin-b"]).await.unwrap();
+        let bob_msg_id_b = bob_sent_b["id"].as_str().unwrap().to_owned();
+        until(|| async { json!(alice_b.log()) }, |v| v.to_string().contains("bob-origin-b")).await;
+        bob_b.stop().await;
+
+        let to_text_b = "final-direct-detached-m1";
+        let reply_text_b = "final-reply-detached-m1";
+        alice_b.cmd(&["send", "--group", &group_b, "--to", &bob_b.fp, to_text_b]).await.unwrap();
+        alice_b.cmd(&["send", "--group", &group_b, "--reply-to", &bob_msg_id_b, reply_text_b]).await.unwrap();
+        alice_b.cmd(&["remove", "--group", &group_b, &bob_b.fp]).await.unwrap();
+
+        let (raw_session, mut raw_events) = world_b.open_session(world_b.config("bob", "bob")).await;
+        loop {
+            if let lmk_node::Event::Removed { final_reply_to_me, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                assert_eq!(final_reply_to_me.len(), 1, "final_reply_to_me must capture the reply message id");
+                break;
+            }
+        }
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_b_dir = session_dir(&bob_b.home, "bob").unwrap();
+        let db_b_path = bob_b_dir.join("session.db");
+        let detached_cfg = Config { detached: true, ..world_b.config("bob", "bob") };
+        let _bob_b2 = world_b.launch(detached_cfg, usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_b_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+        let conn = rusqlite::Connection::open(&db_b_path).unwrap();
+        let held_lines: Vec<Value> = conn
+            .prepare("SELECT line FROM held ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
+            .collect();
+        let h_to = held_lines
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == to_text_b)
+            .unwrap_or_else(|| panic!("Neon R8 M1: detached held must receive --to <me>: {held_lines:?}"));
+        assert_eq!(held_lines[h_to]["to"], json!(["you"]));
+        let h_reply = held_lines
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == reply_text_b)
+            .unwrap_or_else(|| panic!("Neon R8 M1: detached held must receive --reply-to <own_msg>: {held_lines:?}"));
+        let h_rem = held_lines
+            .iter()
+            .position(|v| v["type"] == "removed" && v["group"] == group_b)
+            .unwrap_or_else(|| panic!("detached held must receive removed: {held_lines:?}"));
+        assert!(h_to < h_reply && h_reply < h_rem, "detached held exact order [to, reply, removed]: {held_lines:?}");
+    });
+}
+
+/// Round 8 Astra M1: Crash AFTER `Session::emit` syncs a final urgent message (with 12-char compacted `short::id`)
+/// and `"removed"` to `log.jsonl` + `held`, BEFORE `acked_notify` / `ack_notification`, MUST NOT duplicate the
+/// final message in `log.jsonl` or detached `held` on restart!
+#[test]
+fn r8_astra_m1_crash_between_emit_and_ack_deduplicates_short_message_id() {
+    local(async {
+        let world = world("r8-astra-m1-dedup").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.cmd(&["invite"]).await.unwrap();
+        bob.stop().await;
+
+        let text = "urgent-final-dedup-r8-m1";
+        alice.cmd(&["send", "--group", &group, "--urgent", text]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let removed_eid = loop {
+            if let lmk_node::Event::Removed { event_id, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                break event_id;
+            }
+        };
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        // Snapshot the raw `node/notify/*` row before first detached run so we can simulate crashing right after
+        // `emit()` synced `log.jsonl` + `held` + `taken` and BEFORE `acked_notify` / `ack_notification`.
+        let saved_notify: Vec<(Vec<u8>, Vec<u8>)> = {
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            prov.list_prefix(b"node/notify/").unwrap()
+        };
+        assert_eq!(saved_notify.len(), 1);
+
+        let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
+        let mut bob2 = world.launch(detached_cfg, usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+        bob2.stop().await;
+
+        // Rewind ONLY `acked_notify` and restore `node/notify/*`, keeping `log.jsonl`, `held`, and `taken` as
+        // `emit()` wrote them (with 12-char compacted IDs!).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM acked_notify WHERE event_id = ?", [removed_eid as i64]).unwrap();
+            drop(conn);
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            for (k, v) in &saved_notify {
+                prov.put(k, v).unwrap();
+            }
+        }
+
+        // Restart detached: replay MUST match the 12-char ID in both `log.jsonl` and `held` -> ZERO duplicates!
+        let detached_cfg2 = Config { detached: true, ..world.config("bob", "bob") };
+        let bob3 = world.launch(detached_cfg2, usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+
+        let log_msgs: Vec<Value> = bob3
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+            .filter(|v| v["type"] == "message" && v["content"] == text)
+            .collect();
+        assert_eq!(log_msgs.len(), 1, "Astra R8 M1: log.jsonl must not duplicate 12-char final message: {log_msgs:?}");
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let held_msgs: Vec<Value> = conn
+            .prepare("SELECT line FROM held ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+            .filter(|v| v["type"] == "message" && v["content"] == text)
+            .collect();
+        assert_eq!(held_msgs.len(), 1, "Astra R8 M1: detached held must not duplicate 12-char final message: {held_msgs:?}");
+    });
+}
+
+/// Round 8 Astra M8: A transient write error on final message #1 (e.g. attachment save failure) MUST stop
+/// `Event::Removed` immediately without logging final message #2 or `"removed"` or ACKing `event_id`, so once
+/// writes recover and the session restarts, `[msg1, msg2, removed]` appear in exact causal order!
+#[test]
+fn r8_astra_m8_transient_attachment_error_preserves_final_message_order() {
+    local(async {
+        let world = world("r8-astra-m8-order").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.cmd(&["invite"]).await.unwrap();
+        bob.stop().await;
+
+        let attach_file = bob.home.join("payload.txt");
+        std::fs::write(&attach_file, b"attachment-bytes-m8").unwrap();
+        alice
+            .cmd(&["send", "--group", &group, "--urgent", "--attach", attach_file.to_str().unwrap(), "first-with-attach-m8"])
+            .await
+            .unwrap();
+        alice.cmd(&["send", "--group", &group, "--urgent", "second-plain-m8"]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let removed_gid = loop {
+            if let lmk_node::Event::Removed { group: g, final_messages, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                assert_eq!(final_messages.len(), 2, "must capture both final messages");
+                break g;
+            }
+        };
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let attachments_root = bob_dir.join("attachments");
+        let gid_attach_path = attachments_root.join(hex::encode(&removed_gid.0));
+
+        // First launch: place a regular file where `attachments/<gid_hex>` dir must be created AFTER `publish`
+        // completes (so `publish` removes nothing, wait: place a file at `attachments` root itself so `create_dir_all`
+        // fails while `remove_dir_all(attachments/<gid>)` returns NotFound or fails? Even cleaner: first complete
+        // `publish` by opening and calling `publish()`, then place a regular file at `attachments/<gid_hex>`!).
+        {
+            let (mut s, mut evs) = world.open_session(world.config("bob", "bob")).await;
+            s.publish();
+            std::fs::create_dir_all(&attachments_root).unwrap();
+            std::fs::write(&gid_attach_path, b"block-dir-creation").unwrap();
+            let ev = loop {
+                let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
+                if matches!(e, lmk_node::Event::Removed { .. }) {
+                    break e;
+                }
+            };
+            s.event(ev);
+            let mut printed = Vec::new();
+            assert!(s.emit(&mut |l| { printed.push(l); Ok(()) }).unwrap());
+            assert!(
+                printed.iter().any(|l| l.contains("\"warning\"")),
+                "transient attachment write failure must emit warning: {printed:?}"
+            );
+            s.shutdown().await;
+        }
+
+        // Neither msg #2 nor `"removed"` may have been logged, and `node/notify/*` MUST remain un-acked!
+        let log_after_fail: Vec<Value> = std::fs::read_to_string(bob_dir.join("log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        assert!(
+            !log_after_fail.iter().any(|v| v["content"] == "second-plain-m8" || v["type"] == "removed"),
+            "Astra R8 M8: failed msg #1 must NOT let msg #2 or removed log ahead of it: {log_after_fail:?}"
+        );
+        {
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                lmk_node::has_pending_notifications(&prov).unwrap(),
+                "Astra R8 M8: Event::Removed must remain un-acked after msg #1 write error"
+            );
+        }
+
+        // Remove the blocking file and restart: replay MUST deliver [msg1, msg2, removed] in exact order and ACK!
+        std::fs::remove_file(&gid_attach_path).unwrap();
+        let bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+        let log_entries: Vec<Value> = bob2
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        let i1 = log_entries
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == "first-with-attach-m8")
+            .unwrap_or_else(|| panic!("msg #1 must be logged: {log_entries:?}"));
+        let i2 = log_entries
+            .iter()
+            .position(|v| v["type"] == "message" && v["content"] == "second-plain-m8")
+            .unwrap_or_else(|| panic!("msg #2 must be logged: {log_entries:?}"));
+        let ir = log_entries
+            .iter()
+            .position(|v| v["type"] == "removed" && v["group"] == group)
+            .unwrap_or_else(|| panic!("removed must be logged: {log_entries:?}"));
+        assert!(i1 < i2 && i2 < ir, "Astra R8 M8: exact order [msg1, msg2, removed] required: {log_entries:?}");
+    });
+}
+
+/// Round 8 Astra H5 / Neon L1: When `complete_forget(&gid)` fails transiently (leaving `gid` in `pending_forget`),
+/// `Event::Removed` MUST NOT deliver `final_messages` or ACK `node/notify/*`; once the directory recovers and
+/// restarts, `pending_forget` completes FIRST and `Event::Removed` then delivers final chat cleanly without wiping it!
+#[cfg(unix)]
+#[test]
+fn r8_astra_h5_failed_pending_forget_does_not_ack_or_wipe_final_chat() {
+    use std::os::unix::fs::PermissionsExt;
+
+    local(async {
+        let world = world("r8-astra-h5-pending").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.cmd(&["invite"]).await.unwrap();
+
+        // Receive one earlier attachment in `group` so `attachments/<gid_hex>/...` exists before removal.
+        let old_attach = bob.home.join("old.txt");
+        std::fs::write(&old_attach, b"old-attachment").unwrap();
+        alice
+            .cmd(&["send", "--group", &group, "--attach", old_attach.to_str().unwrap(), "old-msg-h5"])
+            .await
+            .unwrap();
+        until(|| async { json!(bob.log()) }, |v| v.to_string().contains("old-msg-h5")).await;
+        bob.stop().await;
+
+        let final_text = "final-urgent-survives-pending-forget-h5";
+        alice.cmd(&["send", "--group", &group, "--urgent", final_text]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
+        let removed_gid = loop {
+            if let lmk_node::Event::Removed { group: g, .. } =
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
+            {
+                break g;
+            }
+        };
+        drop(raw_events);
+        raw_session.shutdown().await;
+        drop(raw_session);
+
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let old_attach_dir = bob_dir.join("attachments").join(hex::encode(&removed_gid.0));
+        assert!(old_attach_dir.is_dir(), "old attachment dir must exist before removal cleanup");
+
+        // Make `old_attach_dir` non-writable so `remove_dir_all` inside `complete_forget` fails for non-root!
+        std::fs::set_permissions(&old_attach_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let can_fail = std::fs::remove_dir_all(&old_attach_dir).is_err();
+        if !can_fail {
+            // Running as root: skip permission fault check safely.
+            return;
+        }
+
+        {
+            let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
+            let (mut s, mut evs) = world.open_session(detached_cfg).await;
+            // `publish()` records `pending_forget` and fails `complete_forget` on `old_attach_dir`.
+            s.publish();
+            let ev = loop {
+                let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
+                if matches!(e, lmk_node::Event::Removed { .. }) {
+                    break e;
+                }
+            };
+            s.event(ev);
+            assert!(s.emit(&mut |_| Ok(())).unwrap());
+            s.shutdown().await;
+        }
+
+        // `pending_forget` and `node/notify/*` MUST both still be present, and final chat MUST NOT be logged/held yet!
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let pf_count: i64 = conn
+                .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pf_count, 1, "pending_forget must remain armed after failed remove_dir_all");
+            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                lmk_node::has_pending_notifications(&prov).unwrap(),
+                "Astra R8 H5: Event::Removed MUST NOT be ACKed while pending_forget failed"
+            );
+        }
+
+        // Restore directory permissions and restart detached: `Session::open()` completes `pending_forget` FIRST,
+        // THEN replays `Event::Removed`, delivering `final_text` cleanly to BOTH `log.jsonl` and `held`!
+        std::fs::set_permissions(&old_attach_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let detached_cfg2 = Config { detached: true, ..world.config("bob", "bob") };
+        let bob2 = world.launch(detached_cfg2, usize::MAX).await;
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |empty| empty.as_bool() == Some(true),
+        )
+        .await;
+
+        let log_entries: Vec<Value> = bob2
+            .log()
+            .into_iter()
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        assert!(
+            log_entries.iter().any(|v| v["type"] == "message" && v["content"] == final_text),
+            "Astra R8 H5: final message must be preserved in log.jsonl after pending_forget clears: {log_entries:?}"
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let pf_after: i64 = conn
+            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pf_after, 0, "pending_forget must be cleared");
+        let held_has_final: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM held WHERE line LIKE ?",
+                [format!("%{final_text}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_has_final, 1, "Astra R8 H5: detached held must preserve final chat once pending_forget succeeds");
+    });
+}
+
+/// Round 8 Astra M3 / Opus L1: Final attachments and `taken` rows created on self-removal for a departed group
+/// MUST be cleaned up by `forget_old()` once older than `KEEP` (7 days), along with aged orphan files and empty
+/// departed-group attachment directories!
+#[test]
+fn r8_astra_m3_departed_group_final_attachment_and_taken_cleaned_after_retention() {
+    local(async {
+        let world = world("r8-astra-m3-cleanup").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.cmd(&["invite"]).await.unwrap();
+        bob.stop().await;
+
+        let attach_file = bob.home.join("final-attach.bin");
+        std::fs::write(&attach_file, b"final-attachment-payload-m3").unwrap();
+        alice
+            .cmd(&["send", "--group", &group, "--urgent", "--attach", attach_file.to_str().unwrap(), "final-attach-m3"])
+            .await
+            .unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        let mut bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                let removed_logged = bob2
+                    .log()
+                    .into_iter()
+                    .any(|l| l.contains("\"removed\"") && l.contains(&group));
+                json!(removed_logged && prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |done| done.as_bool() == Some(true),
+        )
+        .await;
+        bob2.stop().await;
+
+        // Verify the departed group's final attachment file and `taken` row exist right after removal.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (taken_gid, saved_path): (Vec<u8>, String) = conn
+            .query_row(
+                "SELECT gid, attachment FROM taken WHERE attachment IS NOT NULL LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("final attachment taken row must exist");
+        let saved_path = std::path::PathBuf::from(&saved_path);
+        let departed_dir = saved_path.parent().unwrap().to_path_buf();
+        assert!(saved_path.is_file(), "final attachment file must exist before retention expiry");
+
+        // Also place an aged untracked orphan file inside the departed group's attachment directory.
+        let orphan_path = departed_dir.join("orphan-old.bin");
+        std::fs::write(&orphan_path, b"orphan").unwrap();
+        let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        std::fs::File::options().write(true).open(&orphan_path).unwrap().set_modified(eight_days_ago).unwrap();
+
+        // Age the departed group's `taken` row past `KEEP` (7 days) -> reopening runs `forget_old()` and cleans all!
+        let old_ms = lmk_proto::clock::now().saturating_sub(8 * 24 * 3600 * 1000);
+        conn.execute("UPDATE taken SET at = ?1 WHERE gid = ?2", rusqlite::params![old_ms, &taken_gid]).unwrap();
+        drop(conn);
+
+        let bob3 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        assert!(!saved_path.exists(), "Astra R8 M3: aged departed-group final attachment must be deleted");
+        assert!(!orphan_path.exists(), "Astra R8 M3: aged orphan attachment in departed-group dir must be deleted");
+        assert!(!departed_dir.exists(), "Astra R8 M3: empty departed-group attachments dir must be removed");
+        let remaining_taken: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM taken WHERE gid = ?", [&taken_gid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_taken, 0, "Astra R8 M3: aged departed-group taken row must be pruned");
+        drop(bob3);
+    });
 }
 
