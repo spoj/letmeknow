@@ -132,6 +132,22 @@ impl SqliteProvider {
         Ok(out)
     }
 
+    /// Returns up to `limit` `(key, value)` rows in `lmk` whose key lies in the inclusive range `[start, end]`,
+    /// ordered by key ascending.
+    pub fn list_range(&self, start: &[u8], end: &[u8], limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if limit == 0 || start > end {
+            return Ok(Vec::new());
+        }
+        let sql_limit = limit.min(i64::MAX as usize) as i64;
+        let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 AND key <= ?2 ORDER BY key ASC LIMIT ?3")?;
+        let rows = stmt.query_map(rusqlite::params![start, end, sql_limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Starts a step: every write until `commit` is kept or lost together.
     pub fn begin(&self) -> Result<()> {
         // A deferred transaction that reads and then writes after the session's other connection wrote fails at
@@ -434,6 +450,51 @@ mod tests {
         assert_eq!(provider.list_prefix(b"").unwrap().len(), 2);
         assert_eq!(provider.delete_prefix(b"").unwrap(), 2);
         assert!(provider.list_prefix(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_range_enforces_inclusive_bounds_ordering_and_limit() {
+        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+        let key = |seq: u64| [b"node/seq/g/".as_slice(), &seq.to_be_bytes()].concat();
+        for seq in [1u64, 5, 10, 15, 20, 25, 30] {
+            provider.put(&key(seq), &seq.to_be_bytes()).unwrap();
+        }
+        // Unrelated surrounding prefixes must never bleed into the range.
+        provider.put(b"node/seq/f/zzzz", b"before").unwrap();
+        provider.put(b"node/seq/h/0000", b"after").unwrap();
+
+        // Inclusive start and end bounds, strictly ordered ascending.
+        let full = provider.list_range(&key(5), &key(25), 100).unwrap();
+        assert_eq!(
+            full,
+            vec![5u64, 10, 15, 20, 25]
+                .into_iter()
+                .map(|s| (key(s), s.to_be_bytes().to_vec()))
+                .collect::<Vec<_>>()
+        );
+
+        // `limit` truncates to the earliest matching rows in ascending key order.
+        let limited = provider.list_range(&key(5), &key(25), 2).unwrap();
+        assert_eq!(
+            limited,
+            vec![(key(5), 5u64.to_be_bytes().to_vec()), (key(10), 10u64.to_be_bytes().to_vec())]
+        );
+
+        // Bounds falling between keys include only inner keys.
+        let inner = provider.list_range(&key(6), &key(24), 10).unwrap();
+        assert_eq!(
+            inner.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            vec![key(10), key(15), key(20)]
+        );
+
+        // Exact single-key match, empty match, limit == 0, and inverted range.
+        assert_eq!(
+            provider.list_range(&key(15), &key(15), 10).unwrap(),
+            vec![(key(15), 15u64.to_be_bytes().to_vec())]
+        );
+        assert!(provider.list_range(&key(11), &key(14), 10).unwrap().is_empty());
+        assert!(provider.list_range(&key(1), &key(30), 0).unwrap().is_empty());
+        assert!(provider.list_range(&key(25), &key(5), 10).unwrap().is_empty());
     }
 
     #[test]

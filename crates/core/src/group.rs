@@ -373,6 +373,8 @@ pub enum Verdict {
         self_removed: bool,
         /// It changes `Settings.carrier` or the resolved single epoch carrier URL (`aad.carrier != self.state.carrier`).
         carrier_changed: bool,
+        /// Sorted unique session keys removed by this commit.
+        removed_keys: Vec<Bytes>,
         /// Optional per-removed-key final sequence numbers from the commit's AAD.
         final_seqs: Vec<(Bytes, u64)>,
     },
@@ -1198,10 +1200,18 @@ impl Group {
         let settings_carrier_changed = settings_of(staged.group_context().extensions())
             .ok()
             .is_some_and(|next| next.carrier != self.settings().carrier);
+        let mut removed_keys: Vec<Bytes> = staged
+            .remove_proposals()
+            .filter_map(|r| self.mls.member_at(r.remove_proposal().removed()))
+            .map(|m| Bytes(m.signature_key))
+            .collect();
+        removed_keys.sort();
+        removed_keys.dedup();
         Verdict::Commit {
-            has_removals: staged.remove_proposals().next().is_some(),
+            has_removals: !removed_keys.is_empty(),
             self_removed: staged.self_removed(),
             carrier_changed: settings_carrier_changed || aad.carrier != self.state.carrier,
+            removed_keys,
             final_seqs: aad.final_seqs.clone(),
         }
     }

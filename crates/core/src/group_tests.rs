@@ -754,6 +754,7 @@ fn removed_member_is_silenced_immediately_while_active_members_past_epoch_still_
             has_removals: true,
             self_removed: false,
             carrier_changed: false,
+            removed_keys: vec![Bytes(c_key.clone())],
             final_seqs: final_seqs.clone(),
         }
     );
@@ -763,6 +764,7 @@ fn removed_member_is_silenced_immediately_while_active_members_past_epoch_still_
             has_removals: true,
             self_removed: true,
             carrier_changed: false,
+            removed_keys: vec![Bytes(c_key.clone())],
             final_seqs: final_seqs.clone(),
         }
     );
@@ -1091,6 +1093,7 @@ fn aad_carrier_and_final_seqs_validation() {
                 has_removals: false,
                 self_removed: false,
                 carrier_changed: true,
+                removed_keys: vec![],
                 final_seqs: vec![],
             }
         );
@@ -1134,12 +1137,14 @@ fn aad_carrier_and_final_seqs_validation() {
     });
     w.post(commit.entry);
     let read = w.read(&[0, 1, 2]);
+    let expected_removed: Vec<Bytes> = pair.iter().map(|(k, _)| k.clone()).collect();
     assert_eq!(
         read[0][0].0,
         Verdict::Commit {
             has_removals: true,
             self_removed: false,
             carrier_changed: false,
+            removed_keys: expected_removed,
             final_seqs: pair.clone(),
         }
     );
@@ -1988,8 +1993,8 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     let commit = w.m[0].commit(Change { carrier: mb_url.clone(), settings: Some(next), ..Change::default() });
     w.post(commit.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, final_seqs: vec![] });
-    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
+    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
     assert_eq!(w.m[0].g().settings().carrier, Some(mailbox.clone()));
     assert_eq!(w.m[1].g().settings().carrier, Some(mailbox));
     assert_eq!(w.m[0].carrier(), mb_url);
@@ -2000,8 +2005,8 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     let update = w.m[0].commit(Change { carrier: mb_url, ..Change::default() });
     w.post(update.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, final_seqs: vec![] });
-    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, removed_keys: vec![], final_seqs: vec![] });
+    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, removed_keys: vec![], final_seqs: vec![] });
     w.agree(&[0, 1]);
 }
 
@@ -2322,7 +2327,7 @@ fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
     // Untrusted membership service appends the supposedly refused C1 anyway.
     w.post(c1.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, removed_keys: vec![], final_seqs: vec![] });
     assert!(matches!(applied(&read[0][0]), Applied { own: true, updated: true, .. }));
     assert!(matches!(applied(&read[1][0]), Applied { own: false, updated: true, .. }));
     assert_eq!(w.m[0].g().epoch(), epoch0 + 1);
@@ -2343,7 +2348,7 @@ fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
     w.m[0].cancel();
     let pos = w.post(add_c.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, removed_keys: vec![], final_seqs: vec![] });
     let app = applied(&read[0][0]);
     assert!(app.own);
     let admission = app.admission.clone().expect("cancelled Add retains Admission");
@@ -2466,7 +2471,7 @@ fn non_admin_cannot_move_carrier_on_directory_or_subgroup() {
     let keep = w.m[1].commit(Change { carrier: current.clone(), ..Change::default() });
     w.post(keep.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: false, removed_keys: vec![], final_seqs: vec![] });
     w.agree(&[0, 1]);
 
     // Admin A CAN move the Directory carrier.
@@ -2474,8 +2479,8 @@ fn non_admin_cannot_move_carrier_on_directory_or_subgroup() {
     let moved = w.m[0].commit(Change { carrier: next_url.clone(), ..Change::default() });
     w.post(moved.entry);
     let read = w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, final_seqs: vec![] });
-    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
+    assert_eq!(read[1][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
     assert_eq!(w.m[0].carrier(), next_url);
     assert_eq!(w.m[1].carrier(), next_url);
     w.agree(&[0, 1]);
@@ -2522,7 +2527,7 @@ fn non_admin_cannot_move_carrier_on_directory_or_subgroup() {
     let moved = sub_w.m[0].commit(Change { carrier: next_url.clone(), ..Change::default() });
     sub_w.post(moved.entry);
     let read = sub_w.read(&[0, 1]);
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, final_seqs: vec![] });
+    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
     assert_eq!(sub_w.m[0].carrier(), next_url);
     assert_eq!(sub_w.m[1].carrier(), next_url);
     sub_w.agree(&[0, 1]);
@@ -2589,21 +2594,94 @@ fn final_seqs_is_admin_only_and_complete_for_all_removed_keys() {
     );
     w.read(&[0]);
 
-    // 3. Non-admin B CAN commit leave-based removal of C with empty `final_seqs`.
+    // 3. Non-admin B CAN commit leave-based removal of C with empty `final_seqs`, and Verdict::Commit populates
+    //    exact `removed_keys = [c_key]` for every observer (committer, surviving peer, and removed peer).
     let non_admin_rm = w.m[1].commit(Change { carrier: carrier.clone(), remove: vec![c_idx], left: vec![c_leave], ..Change::default() });
     w.post(non_admin_rm.entry);
-    w.read(&[0, 1, 2, 3]);
+    let read = w.read(&[0, 1, 2, 3]);
+    for (pos, self_removed) in [(0, false), (1, false), (2, true), (3, false)] {
+        assert_eq!(
+            read[pos][0].0,
+            Verdict::Commit {
+                has_removals: true,
+                self_removed,
+                carrier_changed: false,
+                removed_keys: vec![c_key.clone()],
+                final_seqs: vec![],
+            }
+        );
+    }
     assert!(!w.m[2].g().active());
     w.agree(&[0, 1, 3]);
 
-    // 4. Admin A removing D with explicit `final_seqs = [(d_key, 0)]` succeeds.
+    // 4. Admin A removing D with explicit `final_seqs = [(d_key, 0)]` succeeds and populates exact `removed_keys`.
     let d_idx = w.m[0].index_of_key(w.m[3].session.key());
     let admin_rm = w.m[0].commit(Change { carrier, remove: vec![d_idx], final_seqs: vec![(d_key.clone(), 0)], ..Change::default() });
     w.post(admin_rm.entry);
     let read = w.read(&[0, 1, 3]);
+    for (pos, self_removed) in [(0, false), (1, false), (2, true)] {
+        assert_eq!(
+            read[pos][0].0,
+            Verdict::Commit {
+                has_removals: true,
+                self_removed,
+                carrier_changed: false,
+                removed_keys: vec![d_key.clone()],
+                final_seqs: vec![(d_key.clone(), 0)],
+            }
+        );
+    }
     assert_eq!(applied(&read[0][0]).final_seqs, vec![(d_key, 0)]);
     assert!(!w.m[3].g().active());
     w.agree(&[0, 1]);
+}
+
+/// Astra H7 / Opus L-N8 / Neon M3: Multi-member non-admin leave-based removal populates sorted unique `removed_keys`
+/// matching ONLY the commit's Remove proposals (never unrelated surviving members), with empty `final_seqs`.
+#[test]
+fn verdict_removed_keys_sorted_unique_for_non_admin_multi_leave_removal() {
+    let mut w = World::new(&["A", "B", "C", "D", "E"]);
+    for m in &mut w.m[1..] {
+        m.on(None);
+    }
+    w.found(0, &[1, 2, 3, 4]);
+    let carrier = w.m[0].carrier();
+    let c_idx = w.m[1].index_of_key(w.m[2].session.key());
+    let d_idx = w.m[1].index_of_key(w.m[3].session.key());
+    let c_key = Bytes(w.m[2].session.key().to_vec());
+    let d_key = Bytes(w.m[3].session.key().to_vec());
+    let c_leave = w.m[2].group.as_ref().unwrap().leave(&w.m[2].session).unwrap();
+    let d_leave = w.m[3].group.as_ref().unwrap().leave(&w.m[3].session).unwrap();
+    // E also signs a Leave, but B only removes C and D in this commit.
+    let _e_leave = w.m[4].group.as_ref().unwrap().leave(&w.m[4].session).unwrap();
+
+    // Pass indices in descending key order to prove `removed_keys` is sorted unique.
+    let remove = if c_key > d_key { vec![c_idx, d_idx] } else { vec![d_idx, c_idx] };
+    let mut expected = vec![c_key, d_key];
+    expected.sort();
+
+    let commit = w.m[1].commit(Change {
+        carrier,
+        remove,
+        left: vec![c_leave, d_leave],
+        ..Change::default()
+    });
+    w.post(commit.entry);
+    let read = w.read(&[0, 1, 2, 3, 4]);
+    for (pos, self_removed) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+        assert_eq!(
+            read[pos][0].0,
+            Verdict::Commit {
+                has_removals: true,
+                self_removed,
+                carrier_changed: false,
+                removed_keys: expected.clone(),
+                final_seqs: vec![],
+            }
+        );
+    }
+    assert!(w.m[4].g().active());
+    w.agree(&[0, 1, 4]);
 }
 
 /// Astra H12: Explicit `added` key identities bind every Add commit (`Aad`, `MEMBERS_PSK`, `WELCOME_SIGNED`,
