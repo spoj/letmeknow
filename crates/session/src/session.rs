@@ -110,8 +110,9 @@ pub struct Session {
     /// `leaves` in the home this session's directory is in.
     leaves: PathBuf,
     config: Config,
-    /// What waits to be logged, whether it also prints, and optional durable node `event_id` to ACK after durable write.
-    out: Vec<(Value, bool, Option<u64>)>,
+    /// What waits to be logged, whether it also prints, and optional `(event_id, ack_allowed)` for durable node
+    /// notifications (`ack_allowed == false` keeps `node/notify/*` durable when `keep_leave` failed, Astra R4-7).
+    out: Vec<(Value, bool, Option<(u64, bool)>)>,
     /// Durable node `event_id`s already recorded in SQLite `acked_notify` (preventing duplicate `log.jsonl`/`held` on replay).
     acked_event_ids: HashSet<u64>,
     /// Durable node `event_id`s already present in `log.jsonl` (deduplicating crash between `log.jsonl` write and `acked_notify`).
@@ -360,7 +361,7 @@ impl Session {
             .map(|(item, _, event_id)| {
                 let mut item = item.clone();
                 item["at"] = json!(at);
-                if let Some(eid) = event_id {
+                if let Some((eid, _)) = event_id {
                     item["event_id"] = json!(eid);
                 }
                 short::compact(&mut item);
@@ -369,7 +370,7 @@ impl Session {
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
         for (_, _, event_id) in &out {
-            if let Some(eid) = *event_id {
+            if let Some((eid, _)) = *event_id {
                 self.logged_event_ids.insert(eid);
             }
         }
@@ -394,7 +395,7 @@ impl Session {
                     self.warn(format!("marking a message shown: {error:#}"));
                 }
             }
-            if let Some(eid) = *event_id {
+            if let Some((eid, true)) = *event_id {
                 let mut acked = || -> Result<()> {
                     self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
                     self.acked_event_ids.insert(eid);
@@ -840,7 +841,7 @@ impl Session {
     fn on(&mut self, event: Event) -> Result<()> {
         let node = self.node.clone();
         let me = node.key();
-        let mut durable_event_id: Option<u64> = None;
+        let mut durable_event_id: Option<(u64, bool)> = None;
         let mut item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, &member), "by": describe(&me, &by) }),
@@ -851,13 +852,17 @@ impl Session {
                     }
                     return Ok(());
                 }
+                // Astra R4-7: successful signed-Leave persistence is a precondition of ACKing `node/notify/*` so an
+                // unwritable `<home>/leaves` directory never deletes the only durable copy of the signature.
+                let mut leave_persisted = true;
                 if let Some(leave) = leave
                     && let Err(error) = crate::keep_leave(&self.leaves, &leave)
                 {
+                    leave_persisted = false;
                     self.warn(format!("keeping this session's leave: {error:#}"));
                 }
                 if event_id > 0 {
-                    durable_event_id = Some(event_id);
+                    durable_event_id = Some((event_id, leave_persisted));
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
                 let mut item = json!({ "type": "removed", "group": group, "by": by.map(|by| describe(&me, &by)), "not_kept": not_kept });
@@ -897,7 +902,7 @@ impl Session {
                     return Ok(());
                 }
                 if event_id > 0 {
-                    durable_event_id = Some(event_id);
+                    durable_event_id = Some((event_id, true));
                 }
                 json!({
                     "type": "send_failed",
@@ -917,8 +922,9 @@ impl Session {
         }
         let wake = wakes(&item, |id| self.mine(id));
         // Crash recovery between `log.jsonl` append and `acked_notify`/`ack_notification`: do not duplicate the
-        // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node!
-        if let Some(eid) = durable_event_id
+        // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node
+        // (only when `can_ack == true`, preserving `node/notify/*` if `keep_leave` failed, Astra R4-7).
+        if let Some((eid, can_ack)) = durable_event_id
             && self.logged_event_ids.contains(&eid)
         {
             if self.config.detached && wake && !self.held_has_event_id(eid)? {
@@ -929,10 +935,12 @@ impl Session {
                 short::cut(&mut held_item);
                 self.hand(short::line(&held_item)).context("holding a line for a reader")?;
             }
-            self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
-            self.acked_event_ids.insert(eid);
-            if let Err(error) = self.node.ack_notification(eid) {
-                self.warn(format!("acknowledging notification: {error:#}"));
+            if can_ack {
+                self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
+                self.acked_event_ids.insert(eid);
+                if let Err(error) = self.node.ack_notification(eid) {
+                    self.warn(format!("acknowledging notification: {error:#}"));
+                }
             }
             return Ok(());
         }

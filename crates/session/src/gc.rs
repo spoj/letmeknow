@@ -97,6 +97,7 @@ struct CandidateEvidence {
     actual_groups: Vec<String>,
     has_pending_outbox: bool,
     has_pending_notifications: bool,
+    has_pending_joins: bool,
 }
 
 /// Restores a file's modification time on drop unless disarmed.
@@ -157,7 +158,12 @@ impl LockedCandidate {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
-        let (actual_groups, has_pending_outbox, has_pending_notifications): (Vec<String>, bool, bool) = if db_path.exists() {
+        let (actual_groups, has_pending_outbox, has_pending_notifications, has_pending_joins): (
+            Vec<String>,
+            bool,
+            bool,
+            bool,
+        ) = if db_path.exists() {
             let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()).unwrap_or(actual_ran);
             let mut db_guard = MtimeGuard::new(db_path.clone(), db_mtime);
             // Reading recovers a WAL that a killed session left into its database: it did not run for that.
@@ -165,16 +171,17 @@ impl LockedCandidate {
                 let provider = SqliteProvider::open(&db_path)?;
                 let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
                 let pending_notifications = lmk_node::has_pending_notifications(&provider)?;
+                let pending_joins = lmk_node::has_pending_joins(&provider)?;
                 let groups = lmk_node::groups(&provider)?
                     .into_iter()
                     .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
                     .collect();
-                (groups, pending_outbox, pending_notifications)
+                (groups, pending_outbox, pending_notifications, pending_joins)
             };
             db_guard.restore()?;
             res
         } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
-            (Vec::new(), false, false)
+            (Vec::new(), false, false, false)
         } else {
             return Ok(None);
         };
@@ -190,6 +197,7 @@ impl LockedCandidate {
                 actual_groups,
                 has_pending_outbox,
                 has_pending_notifications,
+                has_pending_joins,
             },
         }))
     }
@@ -214,6 +222,7 @@ impl LockedCandidate {
 fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, covering_others: &[OtherSession]) -> bool {
     if candidate.has_pending_outbox
         || candidate.has_pending_notifications
+        || candidate.has_pending_joins
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
         || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
@@ -376,6 +385,7 @@ mod tests {
             actual_groups: actual_groups.iter().map(|g| (*g).to_owned()).collect(),
             has_pending_outbox: false,
             has_pending_notifications: false,
+            has_pending_joins: false,
         }
     }
 
@@ -798,6 +808,94 @@ mod tests {
         assert!(
             removed_dir.exists(),
             "Neon M1 / Astra H6: remove_empty_session must NOT delete session with un-acked node/notify/*"
+        );
+    }
+
+    /// Round 4 Astra R4-8: An unexpired `node/joining/*` `PendingJoin` (e.g. a first join waiting for Welcome
+    /// delivery or local retry with zero locally registered groups) MUST protect the session from BOTH
+    /// `delete_stopped` GC AND `remove_empty_session` teardown, while an expired abandoned `PendingJoin` MUST still
+    /// GC cleanly.
+    #[tokio::test]
+    async fn r4_astra_r4_8_gc_and_teardown_preserve_unexpired_pending_joins() {
+        let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
+        c.has_pending_joins = true;
+        assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
+
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let now_ms = lmk_proto::clock::corrected();
+        let make_pending_join = |expires: u64| {
+            serde_json::json!({
+                "secret": vec![1u8; 16],
+                "domain": "relay.example.com",
+                "service_key": vec![2u8; 32],
+                "group": vec![3u8; 16],
+                "by": vec![4u8; 32],
+                "joined": 1u64,
+                "invite_pk": vec![5u8; 32],
+                "carrier_url": "https://relay.example.com",
+                "key_package": lmk_proto::Bytes(vec![6u8; 32]),
+                "key_package_ref": vec![7u8; 32],
+                "joiner_eph_sk": vec![8u8; 32],
+                "joiner_eph_pk": vec![9u8; 32],
+                "join_req_tag": vec![10u8; 32],
+                "join_resp_tag": vec![11u8; 32],
+                "expires": expires,
+            })
+        };
+
+        // 1. Empty-group session with an UNEXPIRED `PendingJoin` -> MUST be preserved!
+        let active_join_dir = sessions.join("joining-active");
+        std::fs::create_dir_all(&active_join_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&active_join_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/joining/".to_vec();
+            k.extend_from_slice(&[0x11u8; 32]);
+            provider
+                .put(&k, &serde_json::to_vec(&make_pending_join(now_ms.saturating_add(600_000))).unwrap())
+                .unwrap();
+            assert!(lmk_node::has_pending_joins(&provider).unwrap());
+        }
+        std::fs::write(active_join_dir.join("groups.json"), "[]").unwrap();
+
+        // 2. Empty-group session with an EXPIRED abandoned `PendingJoin` -> MUST be deleted by GC!
+        let expired_join_dir = sessions.join("joining-expired");
+        std::fs::create_dir_all(&expired_join_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&expired_join_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            let mut k = b"node/joining/".to_vec();
+            k.extend_from_slice(&[0x22u8; 32]);
+            provider
+                .put(&k, &serde_json::to_vec(&make_pending_join(now_ms.saturating_sub(60_000))).unwrap())
+                .unwrap();
+            assert!(!lmk_node::has_pending_joins(&provider).unwrap());
+        }
+        std::fs::write(expired_join_dir.join("groups.json"), "[]").unwrap();
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            active_join_dir.exists(),
+            "Astra R4-8: delete_stopped GC must preserve a session with an unexpired PendingJoin"
+        );
+        assert!(
+            !expired_join_dir.exists(),
+            "Astra R4-8: delete_stopped GC must still clean up sessions whose PendingJoin expired"
+        );
+
+        // 3. `remove_empty_session` teardown must ALSO preserve the session with an unexpired `PendingJoin`!
+        let lock = std::sync::Arc::new(SessionLock::try_acquire(&active_join_dir).unwrap());
+        crate::remove_empty_session(&active_join_dir, lock).unwrap();
+        assert!(
+            active_join_dir.exists(),
+            "Astra R4-8: remove_empty_session must NOT delete a session with an unexpired PendingJoin"
         );
     }
 }

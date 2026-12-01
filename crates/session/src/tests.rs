@@ -3901,3 +3901,138 @@ fn r4_shared_cache_sibling_adoption_and_split_host_bootstrap() {
     });
 }
 
+/// Round 4 Astra R4-7: When `<home>/leaves` is unwritable (here blocked by a regular file), `Session::on` +
+/// `Session::emit` MUST NOT ACK `node/notify/*` for `Event::Removed { leave: Some(_), .. }`, preserving the
+/// durable signature in `session.db` for replay / `finish_aside`. Once `<home>/leaves` becomes writable again,
+/// replaying the `Removed` event persists the signed Leave, ACKs `node/notify/*`, and does NOT duplicate the
+/// `removed` entry in `log.jsonl`.
+#[test]
+fn r4_astra_r4_7_failed_keep_leave_skips_ack_and_preserves_notify() {
+    local(async {
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::Bytes;
+
+        let home = tempfile::tempdir().unwrap();
+        let session_dir = home.path().join("sessions").join("s1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let device_dir = home.path().join("device");
+        let leaves_path = home.path().join("leaves");
+        // Block `<home>/leaves` with a regular file so `keep_leave()` fails deterministically (even under root).
+        std::fs::write(&leaves_path, b"not-a-directory").unwrap();
+
+        let db_path = session_dir.join("session.db");
+        let leave = lmk_node::Leave {
+            group: Bytes(vec![0x77; 16]),
+            key: Bytes(vec![0x88; 32]),
+            joined: 2,
+            sig: Bytes(vec![0x99; 64]),
+        };
+        let event_id = 42u64;
+        let removed_notify = serde_json::json!({
+            "kind": "removed",
+            "event_id": event_id,
+            "group": Bytes(vec![0x77; 16]),
+            "by": Value::Null,
+            "not_kept": [],
+            "leave": leave,
+            "parent": Value::Null,
+        });
+        {
+            let provider = SqliteProvider::open(&db_path).unwrap();
+            lmk_node::create(&provider).unwrap();
+            let mut k = b"node/notify/".to_vec();
+            k.extend_from_slice(&event_id.to_be_bytes());
+            provider.put(&k, &serde_json::to_vec(&removed_notify).unwrap()).unwrap();
+            assert!(lmk_node::has_pending_notifications(&provider).unwrap());
+        }
+
+        let net = crate::Network {
+            resolve: Arc::new(|_| Box::pin(async { Ok(ResolvedDirectory::live(Directory { key: [1; 32], carriers: vec![] })) })),
+            post: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("offline") })),
+            carriers: Arc::new(|_| anyhow::bail!("offline")),
+        };
+        let db = crate::store::open(&db_path).unwrap();
+        let provider = SqliteProvider::open(&db_path).unwrap();
+        let device = crate::device(&device_dir).unwrap();
+        let (node, _ev) = lmk_node::Node::start(
+            provider,
+            lmk_node::Config {
+                home: "relay.example.com".into(),
+                post: net.post,
+                resolve: net.resolve,
+                carriers: net.carriers,
+                device,
+            },
+        )
+        .await
+        .unwrap();
+        let held = Arc::new(crate::lock::SessionLock::try_acquire(&session_dir).unwrap());
+        let config = crate::session::Config {
+            dir: session_dir.clone(),
+            device: device_dir,
+            membership: "relay.example.com".into(),
+            detached: false,
+        };
+        let membership = lmk_proto::group::Service::Serve {
+            key: Bytes(vec![1; 32]),
+            domain: "relay.example.com".into(),
+            rest: Default::default(),
+        };
+        let mut session = crate::session::Session::open(config, db, node, held, membership).await.unwrap();
+
+        let make_removed_event = || lmk_node::Event::Removed {
+            event_id,
+            group: Bytes(vec![0x77; 16]),
+            by: None,
+            not_kept: vec![],
+            leave: Some(leave.clone()),
+            parent: None,
+        };
+
+        // 1. First delivery while `<home>/leaves` fails: `removed` logs, warning prints, `node/notify/*` MUST STAY!
+        session.event(make_removed_event());
+        let mut printed = Vec::new();
+        assert!(session.emit(&mut |line| { printed.push(line); Ok(()) }).unwrap());
+        assert!(
+            printed.iter().any(|l| l.contains("keeping this session's leave")),
+            "failed keep_leave must warn"
+        );
+        {
+            let check_prov = SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                lmk_node::has_pending_notifications(&check_prov).unwrap(),
+                "Astra R4-7: failed keep_leave MUST NOT ACK/delete node/notify/*"
+            );
+            assert_eq!(lmk_node::pending_notify_leaves(&check_prov).unwrap(), vec![leave.clone()]);
+        }
+
+        // 2. Fix `<home>/leaves` and replay `Event::Removed`: signed Leave is written, `node/notify/*` IS ACKed,
+        //    and `log.jsonl` does NOT duplicate the `removed` line!
+        std::fs::remove_file(&leaves_path).unwrap();
+        session.event(make_removed_event());
+        assert!(session.emit(&mut |_| Ok(())).unwrap());
+
+        let saved_leave = leaves_path.join(lmk_node::fp(&leave.sig.0));
+        assert!(saved_leave.exists(), "Astra R4-7: replay after leaves dir recovers must persist signed Leave");
+        let parsed_leave: lmk_node::Leave =
+            serde_json::from_slice(&std::fs::read(&saved_leave).unwrap()).unwrap();
+        assert_eq!(parsed_leave, leave);
+        {
+            let check_prov = SqliteProvider::open(&db_path).unwrap();
+            assert!(
+                !lmk_node::has_pending_notifications(&check_prov).unwrap(),
+                "Astra R4-7: successful keep_leave on replay must ACK and delete node/notify/*"
+            );
+        }
+        let log_lines: Vec<Value> = std::fs::read_to_string(session_dir.join("log.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let removed_count = log_lines.iter().filter(|v| v["type"] == "removed").count();
+        assert_eq!(removed_count, 1, "replay after successful keep_leave must NOT duplicate removed line in log.jsonl");
+
+        session.shutdown().await;
+    });
+}
+

@@ -110,6 +110,21 @@ pub fn has_pending_notifications(provider: &SqliteProvider) -> Result<bool> {
     Ok(false)
 }
 
+/// Returns `true` if `provider` still holds any unexpired `node/joining/*` pending join waiting for Welcome
+/// admission or local retry (Astra R4-8), so teardown and stopped-session GC preserve the joiner's private
+/// KeyPackage while expired abandoned joins still GC cleanly.
+pub fn has_pending_joins(provider: &SqliteProvider) -> Result<bool> {
+    let now_corrected = lmk_proto::clock::corrected();
+    for (_, value) in provider.list_prefix(crate::admission::joining_prefix())? {
+        if let Ok(pending) = serde_json::from_slice::<crate::admission::PendingJoin>(&value)
+            && now_corrected < pending.expires
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Extracts any `Leave` artifacts carried inside un-acked `node/notify/*` `Removed` rows so stopped-session GC
 /// (`finish_aside`) can rescue them into `<home>/leaves` even after `node/groups` becomes empty.
 pub fn pending_notify_leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
