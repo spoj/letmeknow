@@ -413,9 +413,9 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
 
     let before_items = fault.inner.item_count();
     fault.fail_puts.store(0, Ordering::SeqCst);
-    let (recovered, _) = alice.inner.carrier.record_success(&alice.inner, &url, None, None);
-    assert!(recovered || !alice.inner.carrier.is_open(&url));
-    alice.inner.carrier.on_url_recovered(&alice.inner, &url);
+    let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let completion = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, None, tok);
+    assert!(completion.recovered || !alice.inner.carrier.is_open(&url));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -604,7 +604,7 @@ async fn f15_backpressure_does_not_advance_durable_cursor() {
     let mut eph = WatchCursors::default();
     let epoch_gen = StoreEpochGen::default();
     let token = epoch_gen.token().unwrap();
-    let outcome = bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &page, 5, &mut eph, &epoch_gen, token);
+    let (outcome, _) = bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &page, 5, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure);
     let saved_cursor = get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, epoch, &url)).unwrap().unwrap_or(0);
     assert!(saved_cursor < 5, "durable_cursor must NOT advance to 5 past backpressured item (got {saved_cursor})");
@@ -920,9 +920,11 @@ async fn f34_shutdown_aborts_outbox_workers_and_guards_callbacks() {
     let before_items = fault.inner.item_count();
     alice.shutdown().await.unwrap();
 
-    assert_eq!(alice.inner.carrier.record_success(&alice.inner, &url, Some("abcdef0123456789".into()), None), (false, None));
+    let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let completion = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("abcdef0123456789".into()), tok);
+    assert!(!completion.recovered && !completion.wiped);
     alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Timeout);
-    assert!(!alice.inner.carrier.handle_post_call_transitions(&alice.inner, &url, true, Some("abcdef0123456789".into())));
+    assert!(!alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "abcdef0123456789"));
     assert_eq!(fault.inner.item_count(), before_items, "aborted outbox worker must not finish writing");
 }
 
@@ -1087,7 +1089,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let mut eph = WatchCursors::default();
     let epoch_gen = StoreEpochGen::default();
     let token = epoch_gen.token().unwrap();
-    let outcome = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &page, 10, &mut eph, &epoch_gen, token);
+    let (outcome, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &page, 10, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure, "semaphore saturation must report Backpressure");
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(2));
     assert_eq!(alice.inner.join_req_times.lock().unwrap().count(&(gid.0.clone(), invite_hash)), 2);
@@ -1106,7 +1108,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
         has_more: false,
         store_epoch: None,
     };
-    let outcome2 = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &retry_page, 10, &mut eph, &epoch_gen, token);
+    let (outcome2, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &retry_page, 10, &mut eph, &epoch_gen, token);
     assert_eq!(outcome2, IngestOutcome::Ok);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(10));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1124,7 +1126,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
         has_more: false,
         store_epoch: None,
     };
-    let outcome3 = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &rl_page, 12, &mut eph, &epoch_gen, token);
+    let (outcome3, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &rl_page, 12, &mut eph, &epoch_gen, token);
     assert_eq!(outcome3, IngestOutcome::Backpressure);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(10));
     assert_eq!(alice.inner.carrier.join_handler_sem.available_permits(), MAX_CONCURRENT_JOIN_HANDLERS);
@@ -2299,7 +2301,8 @@ async fn r1_astra_h6_put_fenced_against_store_epoch_wipe_and_atomic_reset_rollba
 
     let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg).await.unwrap().0;
     let gid = alice.create(net.settings()).unwrap();
-    let _ = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("ep-A".into()), None);
+    let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let _ = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("ep-A".into()), tok);
 
     let entered = pause_carrier.first_entered.notified();
     tokio::pin!(entered);

@@ -108,15 +108,28 @@ struct DecodedPage {
     join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
 }
 
+pub(super) type OverflowMap = HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64>;
+
+pub(super) struct PullResult {
+    pub(super) backpressure: bool,
+    pub(super) sweep_started: u64,
+    pub(super) token: Option<GenToken>,
+    /// Minimum overflow cursor recorded per `(gid, epoch, author_key, joined)` during this pull pass.
+    pub(super) overflows: OverflowMap,
+}
+
 struct CommittedPage {
     backpressure_cursors: HashMap<(Vec<u8>, u64), u64>,
+    overflows: OverflowMap,
     storage_error: bool,
     wakeup_candidates: Vec<WakeupCandidate>,
 }
 
 impl CarrierManager {
     /// Rebuilds the active subscription map from `State` and starts/notifies per-URL watcher tasks.
-    /// Suppresses group `tag_e` subscriptions while `!st.at_head(gid)`.
+    /// Suppresses ordinary group `tag_e` subscriptions while `!st.at_head(gid)` or `!g.initial_head_checked`
+    /// (Astra H8: prevents a fast carrier from delivering above a pending removal's `final_seq` before the first
+    /// startup `/heads` check completes).
     pub(crate) fn sync_subscriptions(self: &Arc<Self>, inner: &Arc<Inner>) {
         if self.is_shutdown() {
             return;
@@ -126,7 +139,7 @@ impl CarrierManager {
             let st = inner.read_state();
             let now_corrected = corrected();
             for (gid, g) in &st.groups {
-                if !g.mls.active() || !st.at_head(gid) {
+                if !g.mls.active() || !st.at_head(gid) || !g.initial_head_checked {
                     continue;
                 }
                 // Subscribe to every retained epoch in `g.epochs` (`{e - 1, e}`) on its consensus-bound single URL.
@@ -286,14 +299,15 @@ impl CarrierManager {
                 if cursors.was_pulled(&tag) {
                     continue;
                 }
-                let sweep_started = now();
                 match self.pull_tag_to_head(&inner, &url, &carrier, tag, roles, &mut cursors, None).await {
-                    Ok(backpressure) => {
-                        if backpressure {
+                    Ok(res) => {
+                        if res.backpressure {
                             any_backpressure = true;
                         } else {
                             cursors.mark_pulled(tag);
-                            self.note_group_pull_completed(&inner, &url, roles, sweep_started);
+                            if let Some(tok) = res.token {
+                                self.note_group_pull_completed(&inner, &url, roles, res.sweep_started, &epoch_gen, tok);
+                            }
                         }
                     }
                     Err(err) => {
@@ -355,7 +369,12 @@ impl CarrierManager {
                 if self.sub_version.load(Ordering::SeqCst) != ver {
                     break;
                 }
-                let watch_token = epoch_gen.token();
+                // Require a valid GenToken for EVERY watch (Astra H4): if a store-epoch reset is currently
+                // in flight, pause briefly and retry instead of running an unfenced watch.
+                let Some(watch_token) = epoch_gen.token() else {
+                    sleep(Duration::from_millis(25)).await;
+                    break;
+                };
                 let res = tokio::select! {
                     r = carrier.watch(chunk, chunk_timeout) => r,
                     _ = &mut notified => break,
@@ -363,6 +382,10 @@ impl CarrierManager {
                 match res {
                     Ok(watch_res) => {
                         let completion = self.complete_carrier_success(&inner, &url, watch_res.store_epoch, watch_token);
+                        if completion.hydration_failed {
+                            any_backpressure = true;
+                            break;
+                        }
                         let cur_gen = epoch_gen.completed();
                         if completion.wiped || cur_gen != last_gen {
                             last_gen = cur_gen;
@@ -379,16 +402,22 @@ impl CarrierManager {
                             if head_seq <= cur_seq {
                                 continue;
                             }
-                            let sweep_started = now();
                             match self
                                 .pull_tag_to_head(&inner, &url, &carrier, ready_tag, roles, &mut cursors, None)
                                 .await
                             {
-                                Ok(backpressure) => {
-                                    if backpressure {
+                                Ok(res) => {
+                                    if res.backpressure {
                                         any_backpressure = true;
-                                    } else {
-                                        self.note_group_pull_completed(&inner, &url, roles, sweep_started);
+                                    } else if let Some(tok) = res.token {
+                                        self.note_group_pull_completed(
+                                            &inner,
+                                            &url,
+                                            roles,
+                                            res.sweep_started,
+                                            &epoch_gen,
+                                            tok,
+                                        );
                                     }
                                 }
                                 Err(err) => {
@@ -442,7 +471,7 @@ impl CarrierManager {
         roles: &[TagRole],
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
-    ) -> Result<bool, CarrierError> {
+    ) -> Result<PullResult, CarrierError> {
         self.pull_tag_from(inner, url, carrier, tag, roles, cursors, per_page_timeout, None).await
     }
 
@@ -457,16 +486,35 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
         mut explicit_cursor: Option<u64>,
-    ) -> Result<bool, CarrierError> {
+    ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
+        let mut pass_token: Option<GenToken> = None;
+        let mut sweep_started = now();
+        let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         loop {
             if self.is_shutdown() {
-                return Ok(false);
+                return Ok(PullResult { backpressure: false, sweep_started, token: None, overflows });
             }
             let Some(token) = epoch_gen.token() else {
-                tokio::task::yield_now().await;
+                sleep(Duration::from_millis(10)).await;
                 continue;
             };
+            match pass_token {
+                None => {
+                    pass_token = Some(token);
+                    sweep_started = now();
+                }
+                Some(prev) if prev != token => {
+                    cursors.reset_tag(tag);
+                    if explicit_cursor.is_some() {
+                        explicit_cursor = Some(0);
+                    }
+                    overflows.clear();
+                    pass_token = Some(token);
+                    sweep_started = now();
+                }
+                Some(_) => {}
+            }
             let cur_seq = match explicit_cursor {
                 Some(c) => c,
                 None => {
@@ -487,14 +535,21 @@ impl CarrierManager {
                 if explicit_cursor.is_some() {
                     explicit_cursor = Some(0);
                 }
+                pass_token = None;
+                overflows.clear();
                 continue;
             }
-            let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone(), Some(token));
+            let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone(), token);
+            if completion.hydration_failed {
+                return Ok(PullResult { backpressure: true, sweep_started, token: None, overflows });
+            }
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
                 if explicit_cursor.is_some() {
                     explicit_cursor = Some(0);
                 }
+                pass_token = None;
+                overflows.clear();
                 continue;
             }
             if explicit_cursor.is_none()
@@ -506,21 +561,32 @@ impl CarrierManager {
                 continue;
             }
             let next_seq = page.next_cursor.as_u64().unwrap_or(cur_seq);
-            match self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, &epoch_gen, token) {
+            let (outcome, page_overflows) =
+                self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, &epoch_gen, token);
+            match outcome {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
                     if explicit_cursor.is_some() {
                         explicit_cursor = Some(0);
                     }
+                    pass_token = None;
+                    overflows.clear();
                     continue;
                 }
                 IngestOutcome::Backpressure => {
-                    return Ok(true);
+                    for (k, c) in page_overflows {
+                        overflows.entry(k).and_modify(|prev| *prev = (*prev).min(c)).or_insert(c);
+                    }
+                    return Ok(PullResult { backpressure: true, sweep_started, token: None, overflows });
                 }
-                IngestOutcome::Ok => {}
+                IngestOutcome::Ok => {
+                    for (k, c) in page_overflows {
+                        overflows.entry(k).and_modify(|prev| *prev = (*prev).min(c)).or_insert(c);
+                    }
+                }
             }
             if !page.has_more || next_seq <= cur_seq {
-                return Ok(false);
+                return Ok(PullResult { backpressure: false, sweep_started, token: Some(token), overflows });
             }
             if explicit_cursor.is_some() {
                 explicit_cursor = Some(next_seq);
@@ -629,6 +695,7 @@ impl CarrierManager {
         group_items: Vec<DecodedGroupItem>,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
+        let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         let mut storage_error = false;
         let mut wakeup_candidates: Vec<WakeupCandidate> = Vec::new();
         let mut ingested_any = false;
@@ -643,13 +710,19 @@ impl CarrierManager {
             match decoded.payload {
                 DecodedGroupPayload::HeldInline(ciphertext) => {
                     match inner.take_from_carrier(st, &decoded.gid, ciphertext, Some(decoded.item_cursor)) {
-                        Ok(true) => {
+                        Ok((true, _)) => {
                             // Backpressure: cap durable_cursor strictly before this item so it retries.
                             backpressure_cursors
                                 .entry((decoded.gid, decoded.epoch))
                                 .or_insert(decoded.item_cursor.saturating_sub(1));
                         }
-                        Ok(false) => {
+                        Ok((false, ovf)) => {
+                            if let Some((author_key, joined, from_cursor)) = ovf {
+                                overflows
+                                    .entry((decoded.gid.clone(), decoded.epoch, author_key, joined))
+                                    .and_modify(|prev| *prev = (*prev).min(from_cursor))
+                                    .or_insert(from_cursor);
+                            }
                             ingested_any = true;
                         }
                         Err(err) => {
@@ -724,7 +797,7 @@ impl CarrierManager {
         if !ingested_any {
             st.quiet = true;
         }
-        CommittedPage { backpressure_cursors, storage_error, wakeup_candidates }
+        CommittedPage { backpressure_cursors, overflows, storage_error, wakeup_candidates }
     }
 
     /// Phase 3 (outside `Step`): verify `EpochMoved` wakeups, dispatch bounded join requests, update ephemeral
@@ -829,25 +902,26 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         epoch_gen: &StoreEpochGen,
         token: GenToken,
-    ) -> IngestOutcome {
+    ) -> (IngestOutcome, OverflowMap) {
         if self.is_shutdown() {
-            return IngestOutcome::Ok;
+            return (IngestOutcome::Ok, HashMap::new());
         }
         let decoded = self.decode_page(tag, roles, page);
 
-        let committed = {
+        let mut committed = {
             if self.is_shutdown() {
-                return IngestOutcome::Ok;
+                return (IngestOutcome::Ok, HashMap::new());
             }
             let mut st = inner.lock();
             if !epoch_gen.still(&token) {
                 st.quiet = true;
-                return IngestOutcome::Wiped;
+                return (IngestOutcome::Wiped, HashMap::new());
             }
             self.commit_items(inner, &mut st, url, roles, page, next_seq, decoded.group_items)
         };
+        let overflows = std::mem::take(&mut committed.overflows);
 
-        self.post_commit(
+        let outcome = self.post_commit(
             inner,
             tag,
             roles,
@@ -857,7 +931,8 @@ impl CarrierManager {
             committed,
             decoded.join_reqs,
             decoded.join_resps,
-        )
+        );
+        (outcome, overflows)
     }
 
     /// Single-flight `WakeupGate` with dirty-flag re-run for hints arriving mid-flight and per-`(gid, epoch)` no-op

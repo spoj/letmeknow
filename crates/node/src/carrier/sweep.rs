@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lmk_carrier::CarrierError;
+use lmk_proto::Bytes;
 use zeroize::Zeroize;
 
-use super::downlink::TagRole;
-use super::store_epoch::WatchCursors;
-use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, epoch_seed, jitter_pct};
+use super::downlink::{PullResult, TagRole};
+use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
+use super::uplink::advance_backoff;
+use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
 use crate::reading::EvictOutcome;
 use crate::{Inner, hex, now};
 
@@ -22,6 +24,8 @@ pub(crate) struct EvictTarget {
     pub carrier_url: String,
     /// Optional explicit start cursor to re-pull an author's overflow-dropped suffix before evicting `epoch`.
     pub from_cursor: Option<u64>,
+    /// Specific `(author_key, joined, started_cursor)` entries owning `from_cursor` for `epoch`.
+    pub overflow_authors: Vec<(Bytes, u64, u64)>,
 }
 
 impl Drop for EvictTarget {
@@ -37,20 +41,95 @@ pub(super) struct PullCurrentState {
     pub(super) cooldowns: HashMap<Vec<u8>, (u32, u64)>,
 }
 
+pub(super) struct PendingTargetedPull {
+    pub(super) tag: [u8; 32],
+    pub(super) outer_aead_key: [u8; 32],
+    pub(super) carrier_url: String,
+    pub(super) from_cursor: u64,
+    pub(super) authors: Vec<(Bytes, u64, u64)>,
+}
+
+impl Drop for PendingTargetedPull {
+    fn drop(&mut self) {
+        self.outer_aead_key.zeroize();
+    }
+}
+
+impl PendingTargetedPull {
+    pub(super) fn merge(&mut self, from_cursor: u64, authors: Vec<(Bytes, u64, u64)>) {
+        self.from_cursor = self.from_cursor.min(from_cursor);
+        for (k, j, c) in authors {
+            if let Some(existing) = self.authors.iter_mut().find(|(ek, ej, _)| *ek == k && *ej == j) {
+                existing.2 = existing.2.min(c);
+            } else {
+                self.authors.push((k, j, c));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TargetedPullState {
+    /// Currently running `(gid, epoch)` -> optional merged pending follow-up pull request.
+    pub(super) in_flight: HashMap<(Vec<u8>, u64), Option<PendingTargetedPull>>,
+    /// Per-`(gid, epoch)` retry cooldown after failure: `(consecutive_fails, next_allowed_at_ms)`.
+    pub(super) cooldowns: HashMap<(Vec<u8>, u64), (u32, u64)>,
+}
+
+/// Reconciles durable `author.overflow_retry_cursor[epoch]` for `owning_authors` after a generation-valid pull
+/// completed cleanly from `<= started_cursor`: clears an author's cursor ONLY if it did NOT re-hit `CapFull` during
+/// this pull and no strictly earlier cursor arrived concurrently (Astra H6 + Opus L-N3). Returns `true` iff any
+/// author's persisted cursor changed.
+fn reconcile_overflow_cursors(
+    g: &mut crate::G,
+    gid: &[u8],
+    epoch: u64,
+    owning_authors: &[(Bytes, u64, u64)],
+    overflows: &HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
+) -> bool {
+    let mut changed = false;
+    for (author_key, joined, started_cursor) in owning_authors {
+        let Some(author) = g.author_mut(&author_key.0, *joined) else { continue };
+        let ovf_key = (gid.to_vec(), epoch, author_key.clone(), *joined);
+        if let Some(&new_ovf_cursor) = overflows.get(&ovf_key) {
+            let cur = author.overflow_retry_cursor.get(&epoch).copied();
+            let keep = match cur {
+                Some(c) if c < *started_cursor => c.min(new_ovf_cursor),
+                _ => new_ovf_cursor,
+            };
+            if cur != Some(keep) {
+                author.overflow_retry_cursor.insert(epoch, keep);
+                changed = true;
+            }
+        } else if author.overflow_retry_cursor.get(&epoch).is_some_and(|&c| c >= *started_cursor) {
+            author.overflow_retry_cursor.remove(&epoch);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl CarrierManager {
-    /// Updates per-epoch `last_pull_started_at` and single-URL `carrier_healthy` after a watcher pull completes.
+    /// Updates per-epoch `last_pull_started_at` and single-URL `carrier_healthy` after a watcher pull completes,
+    /// fenced on `epoch_gen.still(&token)` INSIDE `inner.lock()` (Astra H5).
     pub(super) fn note_group_pull_completed(
         &self,
         inner: &Arc<Inner>,
         url: &str,
         roles: &[TagRole],
         sweep_started: u64,
+        epoch_gen: &StoreEpochGen,
+        token: GenToken,
     ) {
         if self.is_shutdown() {
             return;
         }
         let healthy = self.registry.is_healthy(url);
         let mut st = inner.lock();
+        if !epoch_gen.still(&token) {
+            st.quiet = true;
+            return;
+        }
         let mut updated = false;
         for role in roles {
             let TagRole::GroupEpoch { gid, epoch, .. } = role else { continue };
@@ -91,7 +170,7 @@ impl CarrierManager {
     }
 
     /// Pulls a single `(url, tag)` to head under circuit-breaker admission with timeout `limit`.
-    /// Returns `true` iff the pull completed cleanly without error or backpressure.
+    /// Returns `Some(PullResult)` iff the pull completed cleanly without error or backpressure.
     #[allow(clippy::too_many_arguments)]
     async fn pull_single_tag(
         self: &Arc<Self>,
@@ -104,96 +183,127 @@ impl CarrierManager {
         now_ms: u64,
         from_cursor: Option<u64>,
         context: &str,
-    ) -> bool {
-        let Some(_attempt) = self.try_acquire_attempt(url, now_ms) else {
-            return false;
-        };
+    ) -> Option<PullResult> {
+        let _attempt = self.try_acquire_attempt(url, now_ms)?;
         let carrier = match self.get_carrier(url) {
             Ok(c) => c,
             Err(err) => {
                 tracing::debug!("{context} handle for {url} failed: {err:#}");
                 self.record_error(inner, url, &CarrierError::Transport(format!("{err:#}")));
-                return false;
+                return None;
             }
         };
         match self
             .pull_tag_from(inner, url, &carrier, tag, roles, cursors, Some(limit), from_cursor)
             .await
         {
-            Ok(backpressure) => !backpressure,
+            Ok(res) if !res.backpressure && res.token.is_some() => Some(res),
+            Ok(_) => None,
             Err(err) => {
                 tracing::debug!("{context} on {url} failed: {err}");
                 self.record_error(inner, url, &err);
-                false
+                None
             }
         }
     }
 
-    /// Runs a targeted pull from `from_cursor` to recover an author's overflow-dropped `SavedUnopened` suffix.
-    /// Restores `overflow_retry_cursor` on transient failure so recovery retries once the carrier is reachable.
-    #[allow(clippy::too_many_arguments)]
+    /// Runs a targeted pull from `from_cursor` to recover owning authors' overflow-dropped `SavedUnopened` suffix.
+    /// Keeps durable `overflow_retry_cursor` intact across dispatch/failure, clears it ONLY after a generation-valid
+    /// pull completes without re-hitting `CapFull` (Astra H6 + Opus L-N3), and drains any concurrently merged requests.
     pub(super) async fn run_targeted_pull(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         gid: Vec<u8>,
         epoch: u64,
-        tag: [u8; 32],
-        outer_aead_key: [u8; 32],
-        carrier_url: String,
-        from_cursor: u64,
+        initial: PendingTargetedPull,
     ) {
-        if self.is_shutdown() {
-            return;
-        }
-        let sweep_started = now();
-        let roles = vec![TagRole::GroupEpoch { gid: gid.clone(), epoch, outer_aead_key }];
-        let mut cursors = WatchCursors::default();
-        let ok = self
-            .pull_single_tag(
-                inner,
-                &carrier_url,
-                tag,
-                &roles,
-                &mut cursors,
-                EVICT_PULL_TIMEOUT,
-                sweep_started,
-                Some(from_cursor),
-                "TargetedPull",
-            )
-            .await;
-        if self.is_shutdown() {
-            return;
-        }
-        let mut st = inner.lock();
-        if let Some(g) = st.groups.get_mut(&gid) {
-            if ok {
-                if g.epochs.contains_key(&epoch) {
-                    let entry = g.last_pull_started_at.entry(epoch).or_insert(0);
-                    *entry = (*entry).max(sweep_started);
-                }
-                g.evict.clear_catchup_for_url(&carrier_url);
-            } else {
-                // Re-arm overflow recovery cursor on any active author that had no newer cursor recorded.
-                for a in &mut g.rec.authors {
-                    if !a.ended && a.overflow_retry_cursor.is_none() {
-                        a.overflow_retry_cursor = Some((epoch, from_cursor));
+        let mut current = initial;
+        loop {
+            if self.is_shutdown() {
+                return;
+            }
+            let tag = current.tag;
+            let outer_aead_key = current.outer_aead_key;
+            let carrier_url = current.carrier_url.clone();
+            let from_cursor = current.from_cursor;
+            let authors = current.authors.clone();
+            drop(current);
+            let epoch_gen = self.store_epoch_gen(&carrier_url);
+            let roles = vec![TagRole::GroupEpoch { gid: gid.clone(), epoch, outer_aead_key }];
+            let mut cursors = WatchCursors::default();
+            let pull_res = self
+                .pull_single_tag(
+                    inner,
+                    &carrier_url,
+                    tag,
+                    &roles,
+                    &mut cursors,
+                    EVICT_PULL_TIMEOUT,
+                    now(),
+                    Some(from_cursor),
+                    "TargetedPull",
+                )
+                .await;
+            if self.is_shutdown() {
+                return;
+            }
+            let succeeded = {
+                let mut st = inner.lock();
+                if let Some(res) = pull_res
+                    && let Some(token) = res.token
+                    && epoch_gen.still(&token)
+                {
+                    if let Some(g) = st.groups.get_mut(&gid) {
+                        if g.epochs.contains_key(&epoch) {
+                            let entry = g.last_pull_started_at.entry(epoch).or_insert(0);
+                            *entry = (*entry).max(res.sweep_started);
+                        }
+                        g.evict.clear_catchup_for_url(&carrier_url);
+                        if reconcile_overflow_cursors(g, &gid, epoch, &authors, &res.overflows) {
+                            let _ = st.save(&gid);
+                        }
                     }
+                    true
+                } else {
+                    // Durable `overflow_retry_cursor` was never cleared before dispatch, so failure or wipe
+                    // automatically preserves the exact owning authors' obligation without touching unrelated authors.
+                    st.quiet = true;
+                    false
                 }
-                let _ = st.save(&gid);
+            };
+
+            let next_pending = {
+                let mut tp = self.targeted_pulls.lock().unwrap();
+                let key = (gid.clone(), epoch);
+                if succeeded {
+                    tp.cooldowns.remove(&key);
+                } else {
+                    let entry = tp.cooldowns.entry(key.clone()).or_insert((0, 0));
+                    *entry = advance_backoff(entry.0, now(), &PULL_CURRENT_COOLDOWN_MS);
+                }
+                if succeeded {
+                    tp.in_flight.get_mut(&key).and_then(Option::take)
+                } else {
+                    None
+                }
+            };
+            match next_pending {
+                Some(next) => current = next,
+                None => return,
             }
         }
     }
 
-    /// Runs a bounded pull sweep across ALL retained epochs `{e - 1, e}` of `gid` and updates per-epoch
-    /// `g.last_pull_started_at[ep]` for every epoch that completed cleanly. Returns `true` iff every retained epoch
-    /// swept cleanly.
+    /// Runs a bounded pull sweep across ALL retained epochs `{e - 1, e}` of `gid` (gated on `initial_head_checked`)
+    /// and updates per-epoch `g.last_pull_started_at[ep]` inside `inner.lock()` ONLY while `epoch_gen.still(&token)`
+    /// holds (Astra H5 + H8). Returns `true` iff every retained epoch swept cleanly.
     pub(crate) async fn pull_current(self: &Arc<Self>, inner: &Arc<Inner>, gid: &[u8], limit: Duration) -> bool {
         if self.is_shutdown() {
             return false;
         }
         let retained: Vec<(u64, super::EpochCarrier)> = {
             let st = inner.read_state();
-            let Some(g) = st.groups.get(gid).filter(|g| g.mls.active()) else {
+            let Some(g) = st.groups.get(gid).filter(|g| g.mls.active() && g.initial_head_checked) else {
                 return false;
             };
             g.epochs.iter().map(|(&ep, ec)| (ep, ec.clone())).collect()
@@ -203,16 +313,16 @@ impl CarrierManager {
         }
 
         let mut cursors = WatchCursors::default();
-        let mut pulled: Vec<(u64, u64, String)> = Vec::with_capacity(retained.len());
+        let mut pulled: Vec<(u64, u64, String, StoreEpochGen, GenToken)> = Vec::with_capacity(retained.len());
         let mut all_ok = true;
         for (ep, ec) in &retained {
-            let sweep_started = now();
+            let epoch_gen = self.store_epoch_gen(&ec.carrier_url);
             let roles = vec![TagRole::GroupEpoch {
                 gid: gid.to_vec(),
                 epoch: *ep,
                 outer_aead_key: ec.keys.outer_aead_key,
             }];
-            let ok = self
+            if let Some(res) = self
                 .pull_single_tag(
                     inner,
                     &ec.carrier_url,
@@ -220,13 +330,14 @@ impl CarrierManager {
                     &roles,
                     &mut cursors,
                     limit,
-                    sweep_started,
+                    now(),
                     None,
                     "pull_current",
                 )
-                .await;
-            if ok {
-                pulled.push((*ep, sweep_started, ec.carrier_url.clone()));
+                .await
+                && let Some(token) = res.token
+            {
+                pulled.push((*ep, res.sweep_started, ec.carrier_url.clone(), epoch_gen, token));
             } else {
                 all_ok = false;
             }
@@ -235,29 +346,40 @@ impl CarrierManager {
             return false;
         }
 
-        let mut st = inner.lock();
-        if let Some(g) = st.groups.get_mut(gid) {
-            let cur_ep = g.mls.epoch();
-            if let Some(cur_ec) = g.epochs.get(&cur_ep) {
-                g.carrier_healthy = self.registry.is_healthy(&cur_ec.carrier_url);
-            }
-            for (ep, ts, url) in &pulled {
-                if g.epochs.contains_key(ep) {
-                    let entry = g.last_pull_started_at.entry(*ep).or_insert(0);
-                    *entry = (*entry).max(*ts);
+        let mut applied_any = false;
+        let mut all_valid = all_ok;
+        {
+            let mut st = inner.lock();
+            if let Some(g) = st.groups.get_mut(gid) {
+                let cur_ep = g.mls.epoch();
+                if let Some(cur_ec) = g.epochs.get(&cur_ep) {
+                    g.carrier_healthy = self.registry.is_healthy(&cur_ec.carrier_url);
                 }
-                g.evict.clear_catchup_for_url(url);
+                for (ep, ts, url, epoch_gen, token) in &pulled {
+                    if !epoch_gen.still(token) {
+                        all_valid = false;
+                        continue;
+                    }
+                    if g.epochs.contains_key(ep) {
+                        let entry = g.last_pull_started_at.entry(*ep).or_insert(0);
+                        *entry = (*entry).max(*ts);
+                    }
+                    g.evict.clear_catchup_for_url(url);
+                    applied_any = true;
+                }
+                st.quiet = !applied_any;
+            } else {
+                st.quiet = true;
             }
-            st.quiet = pulled.is_empty();
-        } else {
-            st.quiet = true;
         }
-        all_ok && !pulled.is_empty()
+        all_valid && applied_any
     }
 
     /// Executes async `EvictPull` outside `Step`: pulls each target `(epoch, tag, carrier_url)` with `10 s` timeout,
-    /// ingests atomically in `Step`s, marks drained epochs, arms backoff via `next_open_wait(url)` on failure (no
-    /// 1 Hz polling), advances the log on drain or timeout, and continues `read_group` if the epoch moved forward.
+    /// ingests atomically in `Step`s, marks drained epochs, reconciles durable `overflow_retry_cursor` only on
+    /// generation-valid completion without re-hitting `CapFull` (breaking Neon H2's 0 ms spin loop), arms backoff via
+    /// `next_open_wait(url)` on failure (no 1 Hz polling), advances the log on drain or timeout, and continues
+    /// `read_group` if the epoch moved forward.
     pub(super) async fn run_evict_pull(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
@@ -285,22 +407,29 @@ impl CarrierManager {
         }
         let mut guard = EvictGuard { inner: inner.clone(), gid: gid.clone(), position, armed: true };
 
-        let mut raw_outcomes: Vec<(EvictOutcome, super::store_epoch::StoreEpochGen, Option<super::store_epoch::GenToken>)> =
-            Vec::with_capacity(targets.len());
+        struct RawEvictOutcome {
+            outcome: EvictOutcome,
+            epoch_gen: StoreEpochGen,
+            token: Option<GenToken>,
+            from_cursor: Option<u64>,
+            overflow_authors: Vec<(Bytes, u64, u64)>,
+            overflows: HashMap<(Vec<u8>, u64, Bytes, u64), u64>,
+        }
+
+        let mut raw_outcomes: Vec<RawEvictOutcome> = Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
         let mut cursors = WatchCursors::default();
         let now_ms = now();
 
         for target in &targets {
             let epoch_gen = self.store_epoch_gen(&target.carrier_url);
-            let token = epoch_gen.token();
             let roles = vec![TagRole::GroupEpoch {
                 gid: gid.clone(),
                 epoch: target.epoch,
                 outer_aead_key: target.outer_aead_key,
             }];
-            let ok = if token.is_some() {
-                self.pull_single_tag(
+            let pull_res = self
+                .pull_single_tag(
                     inner,
                     &target.carrier_url,
                     target.tag,
@@ -311,19 +440,24 @@ impl CarrierManager {
                     target.from_cursor,
                     "EvictPull",
                 )
-                .await
-            } else {
-                false
+                .await;
+            let (ok, token, overflows) = match pull_res {
+                Some(res) if res.token.as_ref().is_some_and(|t| epoch_gen.still(t)) => {
+                    (true, res.token, res.overflows)
+                }
+                _ => (false, None, HashMap::new()),
             };
-            let ok = ok && token.as_ref().is_some_and(|t| epoch_gen.still(t));
             if !ok && !failed_urls.contains(&target.carrier_url) {
                 failed_urls.push(target.carrier_url.clone());
             }
-            raw_outcomes.push((
-                EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
+            raw_outcomes.push(RawEvictOutcome {
+                outcome: EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
                 epoch_gen,
                 token,
-            ));
+                from_cursor: target.from_cursor,
+                overflow_authors: target.overflow_authors.clone(),
+                overflows,
+            });
         }
 
         if self.is_shutdown() {
@@ -335,18 +469,32 @@ impl CarrierManager {
             let mut st = inner.lock();
             guard.armed = false;
             let now_ms = st.tick();
-            // Re-verify store-epoch generation under `inner.lock()` so a concurrent wipe never marks an epoch drained.
+            // Re-verify store-epoch generation under `inner.lock()` so a concurrent wipe never marks an epoch drained
+            // or clears a durable `overflow_retry_cursor`.
             let mut outcomes = Vec::with_capacity(raw_outcomes.len());
-            for (mut outcome, epoch_gen, token) in raw_outcomes {
-                if outcome.ok && !token.as_ref().is_some_and(|t| epoch_gen.still(t)) {
-                    outcome.ok = false;
-                    if !failed_urls.contains(&outcome.carrier_url) {
-                        failed_urls.push(outcome.carrier_url.clone());
+            let mut completed_overflows = Vec::new();
+            for mut raw in raw_outcomes {
+                if raw.outcome.ok && !raw.token.as_ref().is_some_and(|t| raw.epoch_gen.still(t)) {
+                    raw.outcome.ok = false;
+                    if !failed_urls.contains(&raw.outcome.carrier_url) {
+                        failed_urls.push(raw.outcome.carrier_url.clone());
                     }
                 }
-                outcomes.push(outcome);
+                if raw.outcome.ok
+                    && let Some(from_cursor) = raw.from_cursor
+                {
+                    completed_overflows.push((
+                        raw.outcome.epoch,
+                        raw.outcome.carrier_url.clone(),
+                        from_cursor,
+                        raw.overflow_authors,
+                        raw.overflows,
+                    ));
+                }
+                outcomes.push(raw.outcome);
             }
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
+            let mut rec_dirty = false;
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
                 let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
@@ -355,6 +503,14 @@ impl CarrierManager {
                 } else {
                     false
                 };
+                if is_active {
+                    for (ep, url, pulled_cursor, owning_authors, overflows) in completed_overflows {
+                        g.evict.record_overflow_pulled(position, ep, pulled_cursor, url);
+                        if reconcile_overflow_cursors(g, &gid, ep, &owning_authors, &overflows) {
+                            rec_dirty = true;
+                        }
+                    }
+                }
                 let timed_out = is_active && g.evict.timed_out(now_ms);
                 // Arm retry backoff ONLY for the active commit when ANY target failed (including partial multi-target
                 // success) so a late completion from an older timed-out commit never delays a newer commit (Astra M2).
@@ -370,6 +526,9 @@ impl CarrierManager {
                 st.quiet = true;
                 return;
             };
+            if rec_dirty {
+                let _ = st.save(&gid);
+            }
             if any_epoch_drained || timed_out {
                 if let Err(err) = inner.advance(&mut st, &gid) {
                     tracing::debug!("advance after EvictPull for {}: {err:#}", hex(&gid));

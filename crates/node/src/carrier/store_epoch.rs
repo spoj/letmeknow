@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::breaker::{HydrationResult, StoreEpochAction};
+use super::breaker::{ClaimedReset, HydrationResult, StoreEpochAction};
 use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
@@ -180,6 +180,9 @@ impl WatchCursors {
 pub(super) struct CallCompletion {
     pub(super) recovered: bool,
     pub(super) wiped: bool,
+    /// True iff first-contact store-epoch hydration failed (SQLite error) or was superseded by a concurrent reset;
+    /// callers must treat the RPC completion as indeterminate and retry (Astra H4).
+    pub(super) hydration_failed: bool,
 }
 
 /// Why a carrier URL is being re-armed across active groups.
@@ -283,118 +286,149 @@ impl State {
 }
 
 impl CarrierManager {
-    /// Single post-success completion entry point for PUT, WATCH, and PULL: records success in the breaker registry
-    /// (hydrating persisted store-epoch if needed, fenced against `token` so stale pre-wipe ACKs cannot revert
-    /// `last_store_epoch` backwards) and unconditionally runs store-epoch wipe & breaker-recovery transitions in order
-    /// (wipe before recovery).
+    /// Single post-success completion entry point for PUT, WATCH, and PULL: atomically validates `token` and claims
+    /// any store-epoch reset under ONE `servers.lock()` acquisition (zero gap between `Changed(B)` and
+    /// `ResetInFlight`), fences first-contact `PersistFirst` hydration under `inner.lock()` + `token`, and runs
+    /// store-epoch wipe & breaker-recovery transitions in order (wipe before recovery).
     pub(super) fn complete_carrier_success(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         url: &str,
         store_epoch: Option<String>,
-        token: Option<GenToken>,
+        token: GenToken,
     ) -> CallCompletion {
-        let (recovered, epoch_changed) = self.record_success(inner, url, store_epoch, token);
-        let wiped = self.handle_post_call_transitions(inner, url, recovered, epoch_changed);
-        CallCompletion { recovered, wiped }
-    }
-
-    /// Records a successful response from `url`. Returns `(recovered_from_open, store_epoch_changed)`.
-    pub(super) fn record_success(
-        &self,
-        inner: &Arc<Inner>,
-        url: &str,
-        store_epoch: Option<String>,
-        token: Option<GenToken>,
-    ) -> (bool, Option<String>) {
         if self.is_shutdown() {
-            return (false, None);
+            return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
         }
-        let outcome = self.registry.record_success(url, store_epoch, token);
-        let epoch_changed = match outcome.epoch_action {
+        let outcome = self.registry.record_success(url, store_epoch, token, now());
+        let mut hydration_failed = false;
+        let claimed = match outcome.epoch_action {
             StoreEpochAction::Unchanged => None,
-            StoreEpochAction::Changed(new_ep) => Some(new_ep),
+            StoreEpochAction::ResetClaimed(c) => Some(c),
             StoreEpochAction::NeedsHydration(new_ep) => {
                 if self.is_shutdown() {
-                    return (false, None);
+                    return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
                 }
                 let persisted = {
                     let st = inner.read_state();
                     match get::<String>(&st.provider, &store_epoch_key(url)) {
-                        Ok(val) => val,
+                        Ok(val) => Some(val),
                         Err(err) => {
                             // Never treat a local SQLite read error as `None` (which would skip wipe detection).
                             tracing::warn!("reading persisted store_epoch for {url} failed: {err:#}");
-                            return (outcome.recovered, None);
+                            None
                         }
                     }
                 };
-                match self.registry.finish_hydration(url, persisted, new_ep) {
-                    HydrationResult::Unchanged => None,
-                    HydrationResult::Changed(ep) => Some(ep),
-                    HydrationResult::PersistFirst(ep) => {
-                        if self.is_shutdown() {
-                            return (false, None);
+                match persisted {
+                    None => {
+                        hydration_failed = true;
+                        None
+                    }
+                    Some(persisted) => match self.registry.finish_hydration(url, persisted, new_ep, token, now()) {
+                        HydrationResult::Unchanged => None,
+                        HydrationResult::Superseded => {
+                            hydration_failed = true;
+                            None
                         }
-                        let persisted_ok = {
-                            let mut st = inner.lock();
-                            st.quiet = true;
-                            match put(&st.provider, &store_epoch_key(url), &ep) {
-                                Ok(()) => true,
-                                Err(err) => {
-                                    tracing::warn!("persisting initial store_epoch for {url} failed: {err:#}");
-                                    false
+                        HydrationResult::ResetClaimed(c) => Some(c),
+                        HydrationResult::PersistFirst(ep) => {
+                            if self.is_shutdown() {
+                                return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
+                            }
+                            let epoch_gen = self.store_epoch_gen(url);
+                            enum FirstWrite {
+                                Persisted,
+                                Superseded,
+                                Failed,
+                            }
+                            let write_res = {
+                                let mut st = inner.lock();
+                                st.quiet = true;
+                                if !epoch_gen.still(&token) {
+                                    // A concurrent wipe intervened before we persisted initial store_epoch: do NOT
+                                    // overwrite the newer wipe's store_epoch_key! (Astra H4 + Neon L4)
+                                    FirstWrite::Superseded
+                                } else {
+                                    match get::<String>(&st.provider, &store_epoch_key(url)) {
+                                        Ok(Some(_)) => FirstWrite::Persisted,
+                                        Ok(None) => match put(&st.provider, &store_epoch_key(url), &ep) {
+                                            Ok(()) => FirstWrite::Persisted,
+                                            Err(err) => {
+                                                tracing::warn!("persisting initial store_epoch for {url} failed: {err:#}");
+                                                FirstWrite::Failed
+                                            }
+                                        },
+                                        Err(err) => {
+                                            tracing::warn!("checking store_epoch_key before initial persist for {url} failed: {err:#}");
+                                            FirstWrite::Failed
+                                        }
+                                    }
+                                }
+                            };
+                            match write_res {
+                                FirstWrite::Persisted => {}
+                                FirstWrite::Superseded => {
+                                    hydration_failed = true;
+                                }
+                                FirstWrite::Failed => {
+                                    self.registry.rollback_first_hydration(url, &ep);
+                                    hydration_failed = true;
                                 }
                             }
-                        };
-                        if !persisted_ok {
-                            self.registry.rollback_first_hydration(url, &ep);
+                            None
                         }
-                        return (outcome.recovered, None);
-                    }
+                    },
                 }
             }
         };
-        (outcome.recovered, epoch_changed)
-    }
 
-    /// Runs post-success store-epoch and circuit-recovery transitions; returns `true` iff a store-epoch cursor reset
-    /// actually executed.
-    pub(super) fn handle_post_call_transitions(
-        self: &Arc<Self>,
-        inner: &Arc<Inner>,
-        url: &str,
-        recovered: bool,
-        epoch_changed: Option<String>,
-    ) -> bool {
-        if self.is_shutdown() {
-            return false;
-        }
-        let wiped = match epoch_changed {
-            Some(new_ep) => self.on_store_epoch_changed(inner, url, &new_ep),
+        let wiped = match claimed {
+            Some(c) => self.execute_store_epoch_reset(inner, url, c),
             None => false,
         };
-        if recovered {
+        if outcome.recovered {
             self.on_url_recovered(inner, url);
         }
-        wiped
+        CallCompletion { recovered: outcome.recovered, wiped, hydration_failed }
     }
 
-    /// Handles `X-Lmk-Store-Epoch` change (server wipe): NEVER rate-limits cursor reset itself; rate-limits ONLY
-    /// expensive re-enqueue (`Intro`, `pending_epoch_moved`, `PendingAdmission`, `PendingJoin`, `Control::Leave`,
-    /// <= 1 per 10 min per URL). Persists `store_epoch_key(url)` and resets ALL affected durable cursors (plus own
-    /// `Control::Leave` recovery records) inside ONE checked SQLite savepoint; rolls back `last_store_epoch` on error
-    /// so the next RPC retries cleanly.
+    /// Test-only direct trigger for a store-epoch wipe reset (production RPC paths claim the reset atomically inside
+    /// `ServerRegistry::record_success` / `finish_hydration` and invoke `execute_store_epoch_reset`).
+    #[cfg(test)]
     pub(super) fn on_store_epoch_changed(self: &Arc<Self>, inner: &Arc<Inner>, url: &str, new_epoch: &str) -> bool {
         if self.is_shutdown() {
             return false;
         }
-        let now_check = now();
-        let Some((reset_guard, allow_expensive_reenqueue, prev_epoch, prev_reenqueue_at)) =
-            self.registry.try_begin_store_epoch_reset(url, new_epoch, now_check)
-        else {
+        let Some(claimed) = self.registry.try_begin_store_epoch_reset(url, new_epoch, now()) else {
             return false;
         };
+        self.execute_store_epoch_reset(inner, url, claimed)
+    }
+
+    /// Executes an already-claimed store-epoch wipe reset (`reset_guard` is already active in `StoreEpochGen`):
+    /// persists `store_epoch_key(url)` and resets ALL affected durable cursors (plus own `Control::Leave` recovery
+    /// records) inside ONE checked SQLite savepoint; rolls back `last_store_epoch` on SQLite error so the next RPC
+    /// retries cleanly.
+    fn execute_store_epoch_reset(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        claimed: ClaimedReset,
+    ) -> bool {
+        let ClaimedReset {
+            reset_guard,
+            new_epoch,
+            allow_expensive_reenqueue,
+            prev_epoch,
+            prev_reenqueue_at,
+        } = claimed;
+        if self.is_shutdown() {
+            self.registry
+                .rollback_store_epoch_reset(url, &new_epoch, prev_epoch, prev_reenqueue_at);
+            drop(reset_guard);
+            return false;
+        }
         tracing::info!(
             "carrier {url} rotated store epoch to {new_epoch}; resetting cursors (reenqueue={allow_expensive_reenqueue})"
         );
@@ -438,7 +472,7 @@ impl CarrierManager {
                 match sp {
                     Ok(sp) => {
                         let body = (|| -> anyhow::Result<Vec<Vec<u8>>> {
-                            put(provider, &store_epoch_key(url), &new_epoch.to_owned())?;
+                            put(provider, &store_epoch_key(url), &new_epoch)?;
                             let mut wake_duties = Vec::new();
                             for (gid, epochs, leave_joined) in &affected {
                                 for &ep in epochs {
@@ -491,7 +525,7 @@ impl CarrierManager {
         };
         if let Some(guard) = failed_guard {
             self.registry
-                .rollback_store_epoch_reset(url, new_epoch, prev_epoch, prev_reenqueue_at);
+                .rollback_store_epoch_reset(url, &new_epoch, prev_epoch, prev_reenqueue_at);
             drop(guard);
             return false;
         }
@@ -517,9 +551,11 @@ impl CarrierManager {
                     RearmOutcome::NotAffected => {}
                     RearmOutcome::Rearmed => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);
+                        self.targeted_pulls.lock().unwrap().cooldowns.retain(|(g, _), _| g != &gid);
                     }
                     RearmOutcome::AdvanceWaiting => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);
+                        self.targeted_pulls.lock().unwrap().cooldowns.retain(|(g, _), _| g != &gid);
                         let _ = inner.advance(&mut st, &gid);
                     }
                 }

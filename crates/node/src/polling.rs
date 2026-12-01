@@ -43,7 +43,8 @@ impl State {
                 bump(at);
             }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
-            let has_overflow = g.rec.authors.iter().any(|a| !a.ended && a.overflow_retry_cursor.is_some());
+            let has_overflow = g.initial_head_checked
+                && g.rec.authors.iter().any(|a| !a.ended && !a.overflow_retry_cursor.is_empty());
             if pending || !g.unopened_meta.is_empty() || has_overflow {
                 bump(now + 1_000);
             }
@@ -161,7 +162,8 @@ impl Inner {
         if st.groups.contains_key(gid) && st.at_head(gid) {
             let needs_sweep = {
                 let g = st.group(gid)?;
-                g.carrier_healthy
+                g.initial_head_checked
+                    && g.carrier_healthy
                     && g.rec.authors.iter().any(|a| {
                         a.held.difference(&a.delivered).first().is_some_and(|seq| {
                             st.record_at(gid, &a.key.0, a.joined, seq).ok().flatten().is_some_and(|r| {

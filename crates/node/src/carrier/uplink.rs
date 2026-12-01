@@ -17,8 +17,8 @@ use super::keys::{
     outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
     terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
-use super::store_epoch::GenToken;
-use super::sweep::EvictTarget;
+use super::store_epoch::{GenToken, StoreEpochGen};
+use super::sweep::{EvictTarget, PendingTargetedPull};
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
 use crate::reading::EVICT_WAIT_FAST_MS;
 use crate::sending::{OutboxMeta, TERMINAL_LEAVE_RESERVE_MS, TerminalOutboxMeta};
@@ -251,26 +251,30 @@ impl UploadCompletion {
         }
     }
 
-    fn apply(self, inner: &Arc<Inner>, ok: bool) {
+    fn apply(self, inner: &Arc<Inner>, epoch_gen: &StoreEpochGen, token: Option<GenToken>) {
         match self {
             UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
             UploadCompletion::Intro { gid } => {
                 let mut st = inner.lock();
+                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
                 let now_ms = st.tick();
                 st.finish_intro_upload(&gid, ok, now_ms);
             }
             UploadCompletion::EpochMoved { gid, ending_epoch } => {
                 let mut st = inner.lock();
+                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
                 let now_ms = st.tick();
                 st.finish_epoch_moved_upload(&gid, ending_epoch, ok, now_ms);
             }
             UploadCompletion::JoinRequest { secret_hash } => {
                 let mut st = inner.lock();
+                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
                 let now_ms = st.tick();
                 st.finish_join_request_upload(secret_hash, ok, now_ms);
             }
             UploadCompletion::JoinResponse { gid, admitting_epoch: Some(epoch) } => {
                 let mut st = inner.lock();
+                let ok = token.is_some_and(|tok| epoch_gen.still(&tok));
                 let now_ms = st.tick();
                 st.finish_join_response_upload(&gid, epoch, ok, now_ms);
             }
@@ -303,7 +307,7 @@ pub(crate) enum CarrierOp {
     PullCurrent {
         gid: Vec<u8>,
     },
-    /// Targeted pull from `from_cursor` to recover an author's overflow-dropped `SavedUnopened` suffix without
+    /// Targeted pull from `from_cursor` to recover owning authors' overflow-dropped `SavedUnopened` suffix without
     /// regressing the shared `durable_cursor`.
     TargetedPull {
         gid: Vec<u8>,
@@ -312,6 +316,7 @@ pub(crate) enum CarrierOp {
         outer_aead_key: [u8; 32],
         carrier_url: String,
         from_cursor: u64,
+        authors: Vec<(lmk_proto::Bytes, u64, u64)>,
     },
     SyncSubscriptions,
     ForgetGroup(Vec<u8>),
@@ -345,21 +350,25 @@ impl Default for TerminalOutboxState {
 }
 
 impl CarrierManager {
-    /// Spawns one single-URL upload task under `then.scope()`.
+    /// Spawns one single-URL upload task under `then.scope()`, fencing completion inside `inner.lock()` (Astra H5 + Neon M1).
     fn spawn_upload(self: &Arc<Self>, inner: &Arc<Inner>, upload: Upload, then: UploadCompletion) {
         let scope = then.scope();
         let mgr = self.clone();
         let inner = inner.clone();
         let fut = async move {
+            let epoch_gen = mgr.store_epoch_gen(&upload.carrier_url);
             let (write_pk, put_sig) = sf::put_signature_bytes(&upload.write_sk, &upload.tag, &upload.wire);
             let res = mgr
                 .put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire)
                 .await;
-            let ok = matches!(res, PutOutcome::Ok(tok) if mgr.store_epoch_gen(&upload.carrier_url).still(&tok));
+            let token = match res {
+                PutOutcome::Ok(tok) => Some(tok),
+                _ => None,
+            };
             if mgr.is_shutdown() {
                 return;
             }
-            then.apply(&inner, ok);
+            then.apply(&inner, &epoch_gen, token);
         };
         match scope {
             UploadScope::Group(gid) => self.spawn_group_task(gid, fut),
@@ -439,10 +448,35 @@ impl CarrierManager {
                     drop(guard);
                 });
             }
-            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor } => {
-                if !self.targeted_pulls.lock().unwrap().insert((gid.clone(), epoch)) {
-                    return;
+            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor, authors } => {
+                let key = (gid.clone(), epoch);
+                let now_ms = now();
+                {
+                    let mut tp = self.targeted_pulls.lock().unwrap();
+                    if let Some(pending_slot) = tp.in_flight.get_mut(&key) {
+                        // Already running for `(gid, epoch)`: merge earlier cursor & authors instead of dropping!
+                        match pending_slot {
+                            Some(pending) => pending.merge(from_cursor, authors),
+                            None => {
+                                *pending_slot = Some(PendingTargetedPull {
+                                    tag,
+                                    outer_aead_key,
+                                    carrier_url,
+                                    from_cursor,
+                                    authors,
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(&(_, next_at)) = tp.cooldowns.get(&key)
+                        && now_ms < next_at
+                    {
+                        return;
+                    }
+                    tp.in_flight.insert(key.clone(), None);
                 }
+                let initial = PendingTargetedPull { tag, outer_aead_key, carrier_url, from_cursor, authors };
                 let mgr = self.clone();
                 let inner = inner.clone();
                 let gid_task = gid.clone();
@@ -453,14 +487,13 @@ impl CarrierManager {
                     }
                     impl Drop for TargetedGuard {
                         fn drop(&mut self) {
-                            if let Ok(mut set) = self.mgr.targeted_pulls.lock() {
-                                set.remove(&self.key);
+                            if let Ok(mut tp) = self.mgr.targeted_pulls.lock() {
+                                tp.in_flight.remove(&self.key);
                             }
                         }
                     }
-                    let _guard = TargetedGuard { mgr: mgr.clone(), key: (gid_task.clone(), epoch) };
-                    mgr.run_targeted_pull(&inner, gid_task, epoch, tag, outer_aead_key, carrier_url, from_cursor)
-                        .await;
+                    let _guard = TargetedGuard { mgr: mgr.clone(), key };
+                    mgr.run_targeted_pull(&inner, gid_task, epoch, initial).await;
                 });
             }
             CarrierOp::SyncSubscriptions => {
@@ -484,7 +517,11 @@ impl CarrierManager {
                     pc.in_flight.remove(&gid);
                     pc.cooldowns.remove(&gid);
                 }
-                self.targeted_pulls.lock().unwrap().retain(|(g, _)| g != &gid);
+                {
+                    let mut tp = self.targeted_pulls.lock().unwrap();
+                    tp.in_flight.retain(|(g, _), _| g != &gid);
+                    tp.cooldowns.retain(|(g, _), _| g != &gid);
+                }
                 self.epoch_moved_verify_times.lock().unwrap().remove(&gid);
                 self.sync_subscriptions(inner);
             }
@@ -1316,8 +1353,12 @@ impl CarrierManager {
         };
         match carrier.put_signed(tag, write_pk, put_sig, wire).await {
             Ok(store_epoch) => {
-                let _ = self.complete_carrier_success(inner, url, store_epoch, Some(token));
-                PutOutcome::Ok(token)
+                let completion = self.complete_carrier_success(inner, url, store_epoch, token);
+                if completion.hydration_failed {
+                    PutOutcome::Retry
+                } else {
+                    PutOutcome::Ok(token)
+                }
             }
             Err(err) => {
                 tracing::debug!("carrier put to {url} failed: {err}");

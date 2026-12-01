@@ -226,9 +226,10 @@ impl State {
         self.save_log(id)
     }
 
-    /// Marks `gid`'s initial startup `/heads` check complete once at head on the current verified log and wakes any
-    /// waiting durable outbox workers for `gid`.
-    pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) {
+    /// Marks `gid`'s initial startup `/heads` check complete once at head on the current verified log, wakes any
+    /// waiting durable outbox workers, and triggers `SyncSubscriptions`. Returns `true` iff `initial_head_checked`
+    /// transitioned `false -> true`.
+    pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) -> bool {
         if self.at_head(gid)
             && let Some(g) = self.groups.get_mut(gid)
             && !g.initial_head_checked
@@ -238,13 +239,17 @@ impl State {
             self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
             self.reset_heads_timer(gid);
             self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
+            self.carrier_out.push(CarrierOp::SyncSubscriptions);
+            return true;
         }
+        false
     }
 
     /// Records an in-memory monotonic timestamp of a direct service observation confirming `id`, unless `id` is lapsed,
     /// contradicted, or behind a newer signed head. Also resets the group's unbatched `/heads` safety timer and clears
-    /// the startup outbox `/heads` hold when `id` is the group's current log at head.
-    pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) {
+    /// the startup outbox `/heads` hold when `id` is the group's current log at head. Returns `Some(gid)` iff
+    /// `initial_head_checked` transitioned `false -> true`.
+    pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) -> Option<Vec<u8>> {
         let group = if let Some(log) = self.logs.get_mut(id)
             && !log.contradicted
             && !log.behind_seen()
@@ -259,8 +264,11 @@ impl State {
             && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
         {
             self.reset_heads_timer(&gid);
-            self.mark_initial_head_checked(&gid);
+            if self.mark_initial_head_checked(&gid) {
+                return Some(gid);
+            }
         }
+        None
     }
 
     fn save_logs(&self) -> Result<()> {
@@ -447,7 +455,9 @@ impl Inner {
                 Ok(HeadVerdict::LapsedOrExpired)
             } else {
                 st.read_as_of(log_id, head.time)?;
-                st.mark_verified(log_id, asked);
+                if let Some(checked_gid) = st.mark_verified(log_id, asked) {
+                    self.work.send(Work::Duties(checked_gid)).ok();
+                }
                 if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone()) {
                     self.maybe_clear_verified_catchup(st, &gid);
                 }
@@ -648,10 +658,13 @@ impl Inner {
                     })
                 }).flatten();
                 if let Some(gid) = current_gid {
-                    if verify {
-                        st.mark_verified(id, asked);
+                    let newly_checked = if verify {
+                        st.mark_verified(id, asked).is_some()
                     } else {
-                        st.mark_initial_head_checked(&gid);
+                        st.mark_initial_head_checked(&gid)
+                    };
+                    if newly_checked {
+                        self.work.send(Work::Duties(gid.clone())).ok();
                     }
                     self.maybe_clear_verified_catchup(&mut st, &gid);
                 }

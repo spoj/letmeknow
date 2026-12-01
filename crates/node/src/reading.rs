@@ -79,6 +79,10 @@ pub(crate) struct Evict {
     drained: HashMap<u64, String>,
     /// Active commit `position` that `drained` belongs to (late completions for older positions are discarded).
     drained_position: Option<u64>,
+    /// Minimum overflow cursor already cleanly pulled during `EvictPull` for `(drained_position, epoch)`:
+    /// `epoch -> (min_cursor, carrier_url)`. Prevents 0 ms `EvictPull` spin loops when `CapFull` recurs at the
+    /// same cursor (Neon H2). Cleared on `on_epoch_applied()`, position change, URL wipe, or `open_all > 0`.
+    overflow_pulled: HashMap<u64, (u64, String)>,
     /// Per-removed-member `final_seq` bounds enforced during pre-removal drain for the currently waiting commit.
     active_final_seqs: BTreeMap<Bytes, u64>,
 }
@@ -113,10 +117,32 @@ impl Evict {
 
     pub(crate) fn invalidate_url(&mut self, url: &str) {
         self.drained.retain(|_, u| u != url);
+        self.overflow_pulled.retain(|_, (_, u)| u != url);
     }
 
     pub(crate) fn unmark_drained(&mut self, epoch: u64) {
         self.drained.remove(&epoch);
+    }
+
+    pub(crate) fn needs_overflow_pull(&self, position: u64, epoch: u64, cursor: u64) -> bool {
+        self.drained_position != Some(position)
+            || self.overflow_pulled.get(&epoch).is_none_or(|&(prev, _)| cursor < prev)
+    }
+
+    pub(crate) fn record_overflow_pulled(&mut self, position: u64, epoch: u64, cursor: u64, url: String) {
+        if self.drained_position == Some(position) {
+            self.overflow_pulled
+                .entry(epoch)
+                .and_modify(|(prev, u)| {
+                    *prev = (*prev).min(cursor);
+                    *u = url.clone();
+                })
+                .or_insert((cursor, url));
+        }
+    }
+
+    pub(crate) fn clear_overflow_pulled(&mut self, epoch: u64) {
+        self.overflow_pulled.remove(&epoch);
     }
 
     pub(crate) fn clear_retry_backoff(&mut self) {
@@ -170,6 +196,7 @@ impl Evict {
         }
         if self.drained_position != Some(position) {
             self.drained.clear();
+            self.overflow_pulled.clear();
             self.drained_position = Some(position);
         }
 
@@ -323,6 +350,7 @@ impl Evict {
         self.gate = EvictGate::Idle;
         self.active_final_seqs.clear();
         self.drained.clear();
+        self.overflow_pulled.clear();
         self.drained_position = None;
         self.catchup_since.retain(|_, &mut (_, had_failure)| had_failure);
     }
@@ -442,7 +470,9 @@ impl Inner {
                     st.present(gid)?;
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
-                self.work.send(Work::Duties(gid.to_vec())).ok();
+                if st.group(gid)?.initial_head_checked {
+                    self.work.send(Work::Duties(gid.to_vec())).ok();
+                }
             }
         }
         self.advanced.notify_waiters();
@@ -511,9 +541,11 @@ impl Inner {
         }
         let prior = epoch.saturating_sub(1);
         // Open any already-buffered unopened ciphertexts within window before checking drain/evict status.
-        self.open_all(st, gid, prior)?;
-        if has_removals {
-            self.open_all(st, gid, epoch)?;
+        if self.open_all(st, gid, prior)? > 0 {
+            st.group_mut(gid)?.evict.clear_overflow_pulled(prior);
+        }
+        if has_removals && self.open_all(st, gid, epoch)? > 0 {
+            st.group_mut(gid)?.evict.clear_overflow_pulled(epoch);
         }
         self.deliver_ready(st, gid)?;
 
@@ -528,22 +560,22 @@ impl Inner {
         let mut targets = Vec::new();
         let mut own_outbox_urls: Vec<String> = Vec::new();
         for &ep in &candidate_epochs {
-            let overflow_cursor = st
+            let overflow_authors: Vec<(Bytes, u64, u64)> = st
                 .group(gid)?
                 .rec
                 .authors
                 .iter()
                 .filter(|a| !a.ended)
-                .filter_map(|a| a.overflow_retry_cursor.filter(|&(oep, _)| oep == ep).map(|(_, c)| c))
-                .min();
-            if overflow_cursor.is_some() {
-                // Ensure `ep` is re-pulled from the overflow cursor even if an earlier pass marked it drained.
+                .filter_map(|a| a.overflow_retry_cursor.get(&ep).map(|&c| (a.key.clone(), a.joined, c)))
+                .collect();
+            let overflow_cursor = overflow_authors.iter().map(|&(_, _, c)| c).min();
+            // Only unmark `ep` drained if we have NOT already completed a clean overflow EvictPull at `<= c`
+            // for `(position, ep)`, breaking the 0 ms CapFull spin loop (Neon H2), and NEVER clearing durable
+            // `overflow_retry_cursor` until a generation-valid pull completes cleanly (Astra H6)!
+            if let Some(c) = overflow_cursor
+                && st.group(gid)?.evict.needs_overflow_pull(position, ep, c)
+            {
                 st.group_mut(gid)?.evict.unmark_drained(ep);
-                for a in &mut st.group_mut(gid)?.rec.authors {
-                    if a.overflow_retry_cursor.is_some_and(|(oep, _)| oep == ep) {
-                        a.overflow_retry_cursor = None;
-                    }
-                }
             }
             if !st.group(gid)?.evict.is_drained(position, ep)
                 && let Some(ec) = st.group(gid)?.epochs.get(&ep)
@@ -554,6 +586,7 @@ impl Inner {
                     outer_aead_key: ec.keys.outer_aead_key,
                     carrier_url: ec.carrier_url.clone(),
                     from_cursor: overflow_cursor,
+                    overflow_authors,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -995,7 +1028,7 @@ fn sync_memberships_and_evict_lost_in(
     {
         author.ended = true;
         author.ended_at = now;
-        author.overflow_retry_cursor = None;
+        author.overflow_retry_cursor.clear();
     }
     g.rec.leaves.retain(|(key, joined, _, _)| {
         active_memberships.iter().any(|m| m.key == *key && m.joined == *joined)
@@ -1086,9 +1119,7 @@ fn sync_memberships_and_evict_lost_in(
         author.epoch_bases.retain(|&ep, _| ep > e_evicted);
         author.epoch_opened.retain(|&ep, _| ep > e_evicted);
         author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
-        if author.overflow_retry_cursor.is_some_and(|(ep, _)| ep <= e_evicted) {
-            author.overflow_retry_cursor = None;
-        }
+        author.overflow_retry_cursor.retain(|&ep, _| ep > e_evicted);
 
         if !newly_lost.is_empty() {
             author.lost = author.lost.union(&newly_lost);

@@ -1473,13 +1473,15 @@ async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
                 .unwrap(),
             PutUnopened::Stored
         );
-        let paused = carol.inner.take_from_carrier(&mut st, &gid.0, ct_ovf, Some(42)).unwrap();
+        let (paused, ovf) = carol.inner.take_from_carrier(&mut st, &gid.0, ct_ovf, Some(42)).unwrap();
         assert!(!paused, "byte-cap overflow must not stall the shared tag cursor for other authors");
+        assert_eq!(ovf, Some((alice.key(), 1, 41)));
         let a = st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap();
-        assert_eq!(a.overflow_retry_cursor, Some((ep, 41)), "byte-cap overflow must record item_cursor - 1 for targeted recovery");
+        assert_eq!(a.overflow_retry_cursor.get(&ep), Some(&41), "byte-cap overflow must record item_cursor - 1 for targeted recovery");
 
         // Free space by clearing the 32 MiB blocker (simulating window advance / open_unopened freeing buffer) ->
-        // `maybe_trigger_overflow_recovery` emits `CarrierOp::TargetedPull` starting at cursor `41` (`42 - 1`)!
+        // `maybe_trigger_overflow_recovery` emits `CarrierOp::TargetedPull` starting at cursor `41` (`42 - 1`),
+        // while RETAINING durable `overflow_retry_cursor[ep]` until the pull actually completes cleanly (Astra H6)!
         st.drop_unopened(&gid.0, &(alice.key(), 1, WINDOW + 1)).unwrap();
         st.carrier_out.clear();
         carol.inner.maybe_trigger_overflow_recovery(&mut st, &gid.0).unwrap();
@@ -1491,9 +1493,9 @@ async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
             "must emit TargetedPull from cursor 41 to recover overflow-dropped suffix"
         );
         assert_eq!(
-            st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().overflow_retry_cursor,
-            None,
-            "overflow_retry_cursor cleared once TargetedPull is scheduled"
+            st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().overflow_retry_cursor.get(&ep),
+            Some(&41),
+            "Astra H6: overflow_retry_cursor must NOT be cleared before TargetedPull succeeds"
         );
     }
 
