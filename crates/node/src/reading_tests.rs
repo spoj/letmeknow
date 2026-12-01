@@ -6496,7 +6496,7 @@ async fn r11_astra_h1_in_flight_evict_records_url_health_before_deadline() {
             let release = self.release_stall.clone();
             Box::pin(async move {
                 if should_stall {
-                    entered.notify_waiters();
+                    entered.notify_one();
                     release.notified().await;
                 }
                 inner.pull(tag, cursor, limit).await
@@ -6641,6 +6641,268 @@ async fn r11_astra_h1_in_flight_evict_records_url_health_before_deadline() {
     })
     .await
     .expect("Astra R11 H1: Commit 2 MUST still pull Dave's healthy tag_1 and deliver Dave's message!");
+
+    release_stall.notify_waiters();
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+    dave.shutdown().await.unwrap();
+}
+
+/// Round 12 Opus M1 / Astra H1: After a carrier switch `A -> B`, if Commit 1 (`Remove(Bob)`) stalls inside slow
+/// Carrier A until the 30 s eviction deadline expires BEFORE Carrier B has been attempted (or while B only just
+/// started), Commit 1's timeout MUST NOT charge healthy Carrier B's `catchup_since[B]`, so Commit 2 (`Remove(Dave)`
+/// on B) still pulls Dave's healthy tag on B and delivers Dave's allowed message with zero loss!
+#[tokio::test(flavor = "multi_thread")]
+async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b() {
+    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
+    use lmk_proto::group::{Carrier, Settings};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::{sleep, timeout};
+
+    // 1. Unit state-machine check: slow/dead A attempted at `t0`, unattempted B (and late-started C) MUST NOT be
+    //    charged at Commit 1 deadline, while dead A IS charged.
+    {
+        let mut evict = Evict::default();
+        let url_a = "https://carrier-a.r12.example".to_owned();
+        let url_b = "https://carrier-b.r12.example".to_owned();
+        let url_c = "https://carrier-c.r12.example".to_owned();
+        let t0 = 100_000u64;
+        assert_eq!(
+            evict.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone(), url_c.clone()], &[]),
+            ArmOutcome::Emit
+        );
+        evict.record_attempted_url(1, &url_a, t0 + 10);
+        // `url_b` never started; `url_c` started 27s into the 30s window.
+        evict.record_attempted_url(1, &url_c, t0 + 27_000);
+        assert_eq!(
+            evict.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone(), url_c.clone()], &[]),
+            ArmOutcome::TimedOut
+        );
+        evict.on_epoch_applied();
+        assert!(
+            evict.url_budget_exceeded(&url_a, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+            "dead attempted Carrier A must still share its expired budget"
+        );
+        assert!(
+            !evict.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+            "Opus R12 M1 / Astra R12 H1: unattempted Carrier B must NOT be charged"
+        );
+        assert!(
+            !evict.url_budget_exceeded(&url_c, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+            "late-started Carrier C with only 3s elapsed must NOT be charged"
+        );
+    }
+
+    // 2. Full 4-member two-carrier E2E test: group starts on Carrier A (`ep_prev`), switches to Carrier B (`ep_cur`),
+    //    Carol shuts down at `ep_cur`, Alice removes Bob (`ep_cur -> ep_1`), Dave sends allowed message on B in `ep_1`,
+    //    Alice removes Dave (`ep_1 -> ep_2`). On Carol's restart, Carrier A stalls mid-pull until Commit 1 expires
+    //    before Carrier B is ever pulled -> Commit 2 MUST still pull Dave's healthy `tag_1` on B and deliver it!
+    struct StallCarrierA {
+        inner: Arc<MemoryCarrier>,
+        stall_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        stall_active: Arc<AtomicBool>,
+        stalled_entered: Arc<Notify>,
+        release_stall: Arc<Notify>,
+    }
+
+    impl EnvelopeCarrier for StallCarrierA {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let inner = self.inner.clone();
+            let should_stall = self.stall_active.load(Ordering::SeqCst)
+                && self.stall_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let entered = self.stalled_entered.clone();
+            let release = self.release_stall.clone();
+            Box::pin(async move {
+                if should_stall {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                inner.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.watch(tags, timeout).await })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let url_a = "https://carrier-a.r12-two-carrier.example".to_owned();
+    let url_b = "https://carrier-b.r12-two-carrier.example".to_owned();
+    let mem_a = Arc::new(MemoryCarrier::new());
+    let mem_b = Arc::new(MemoryCarrier::new());
+    let stall_tag = Arc::new(Mutex::new(None));
+    let stall_active = Arc::new(AtomicBool::new(false));
+    let stalled_entered = Arc::new(Notify::new());
+    let release_stall = Arc::new(Notify::new());
+    let carol_carrier_a: Arc<dyn EnvelopeCarrier> = Arc::new(StallCarrierA {
+        inner: mem_a.clone(),
+        stall_tag: stall_tag.clone(),
+        stall_active: stall_active.clone(),
+        stalled_entered: stalled_entered.clone(),
+        release_stall: release_stall.clone(),
+    });
+
+    let make_peer_cfg = |seed: u8| {
+        let mut cfg = net.config(seed);
+        let ua = url_a.clone();
+        let ub = url_b.clone();
+        let ca: Arc<dyn EnvelopeCarrier> = mem_a.clone();
+        let cb: Arc<dyn EnvelopeCarrier> = mem_b.clone();
+        let base = cfg.carriers.clone();
+        cfg.carriers = Arc::new(move |u: &str| {
+            if u == ua {
+                Ok(ca.clone())
+            } else if u == ub {
+                Ok(cb.clone())
+            } else {
+                (base)(u)
+            }
+        });
+        cfg
+    };
+    let make_carol_cfg = || {
+        let mut cfg = net.config(3);
+        let ua = url_a.clone();
+        let ub = url_b.clone();
+        let ca = carol_carrier_a.clone();
+        let cb: Arc<dyn EnvelopeCarrier> = mem_b.clone();
+        let base = cfg.carriers.clone();
+        cfg.carriers = Arc::new(move |u: &str| {
+            if u == ua {
+                Ok(ca.clone())
+            } else if u == ub {
+                Ok(cb.clone())
+            } else {
+                (base)(u)
+            }
+        });
+        cfg
+    };
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
+    let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(4)).await.unwrap().0;
+
+    let settings = Settings {
+        carrier: Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() }),
+        ..net.settings()
+    };
+    let gid = alice.create(settings).unwrap();
+    for peer in [&bob, &carol, &dave] {
+        peer.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    }
+    for n in [&alice, &bob, &carol, &dave] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+
+    // Switch group from Carrier A (`ep_prev`) to Carrier B (`ep_cur`) so Carol retains `ep_prev` on A and `ep_cur` on B.
+    let ep_prev = carol.epoch(&gid.0).unwrap();
+    let tag_prev_a = carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag;
+    *stall_tag.lock().unwrap() = Some(tag_prev_a);
+    assert!(
+        alice
+            .set_carrier(&gid.0, Carrier::Mailbox { url: url_b.clone(), rest: Default::default() })
+            .await
+            .unwrap()
+    );
+    for n in [&alice, &bob, &carol, &dave] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    let ep_cur = carol.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    assert_eq!(carol.carrier(&gid.0).unwrap(), url_b);
+
+    let bob_key = bob.key();
+    let dave_key = dave.key();
+    carol.shutdown().await.unwrap();
+
+    // Commit 1 removes Bob (`ep_cur -> ep_1`, still on B); Dave sends confirmed message on B in `ep_1`;
+    // Commit 2 removes Dave (`ep_1 -> ep_2`).
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    dave.caught_up(&gid.0).await.unwrap();
+    let id_dave_allowed = dave
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r12-m1-dave-on-carrier-b" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Alice must deliver Dave's ep_1 message on Carrier B before removing Dave");
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&dave_key)).await.unwrap());
+    let ep_2 = alice.epoch(&gid.0).unwrap();
+
+    // Restart Carol while Carrier A's `tag_prev_a` stalls mid-pull BEFORE Carrier B is ever attempted!
+    stall_active.store(true, Ordering::SeqCst);
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
+    timeout(Duration::from_secs(10), stalled_entered.notified())
+        .await
+        .expect("EvictPull must enter stalled Carrier A target first");
+
+    {
+        let st = carol.inner.read_state();
+        let evict = &st.group(&gid.0).unwrap().evict;
+        assert!(evict.attempted_urls.contains_key(&url_a), "Carrier A must be marked attempted");
+        assert!(!evict.attempted_urls.contains_key(&url_b), "Carrier B must NOT yet be marked attempted");
+    }
+
+    // Expire Commit 1's 30 s deadline while Carrier A is still stalled and Carrier B was never attempted!
+    {
+        let mut st = carol.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
+        if let EvictGate::Waiting { since, .. } = &mut g.evict.gate {
+            *since = back;
+        }
+        for u in [&url_a, &url_b] {
+            if let Some(entry) = g.evict.catchup_since.get_mut(u) {
+                entry.0 = back;
+            }
+        }
+    }
+    stall_active.store(false, Ordering::SeqCst);
+    carol.inner.poke.notify_one();
+
+    // Commit 1 expires & applies WITHOUT poisoning Carrier B; Commit 2 MUST pull Dave's healthy tag on B and deliver!
+    timeout(Duration::from_secs(15), async {
+        while carol.epoch(&gid.0).unwrap() < ep_2
+            || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed)
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Opus R12 M1 / Astra R12 H1: Commit 2 MUST still pull Dave's healthy Carrier B tag and deliver his message!");
 
     release_stall.notify_waiters();
     alice.shutdown().await.unwrap();

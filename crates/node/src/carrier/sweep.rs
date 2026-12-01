@@ -493,6 +493,13 @@ impl CarrierManager {
         let mut cursors = WatchCursors::default();
 
         for target in &targets {
+            {
+                let mut st = inner.lock();
+                if let Some(g) = st.groups.get_mut(&gid) {
+                    g.evict.record_attempted_url(position, &target.carrier_url, now());
+                }
+                st.quiet = true;
+            }
             let epoch_gen = self.store_epoch_gen(&target.carrier_url);
             let roles = vec![TagRole::GroupEpoch {
                 gid: gid.clone(),

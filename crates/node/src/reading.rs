@@ -90,6 +90,10 @@ pub(crate) struct Evict {
     /// mixed-pass prior-tag-only failures from poisoning `catchup_since[url]` across `on_epoch_applied()` into the
     /// next commit (Neon R10 M3 / Astra R10 H2).
     healthy_urls: HashSet<String>,
+    /// Carrier URLs that actually began an eviction pull (or own-outbox wait) during the active commit
+    /// `drained_position`, mapped to their first attempt timestamp. Prevents a slow carrier A from causing Commit 1's
+    /// deadline to poison an unattempted or late-started healthy carrier B (Opus R12 M1 / Astra R12 H1).
+    attempted_urls: HashMap<String, u64>,
     /// Active commit `position` that `drained` and `failed_epochs` belong to (late completions for older positions
     /// are discarded).
     drained_position: Option<u64>,
@@ -231,6 +235,7 @@ impl Evict {
             self.drained.clear();
             self.failed_epochs.clear();
             self.healthy_urls.clear();
+            self.attempted_urls.clear();
             self.overflow_pulled.clear();
             self.drained_position = Some(position);
         }
@@ -254,6 +259,9 @@ impl Evict {
         for u in &all_urls {
             self.catchup_since.entry(u.clone()).or_insert((now, false));
         }
+        for u in outbox_urls {
+            self.attempted_urls.entry(u.clone()).or_insert(since);
+        }
 
         if same_position {
             let start = all_urls
@@ -264,10 +272,17 @@ impl Evict {
             if now.saturating_sub(start) >= limit {
                 for u in &all_urls {
                     if !self.healthy_urls.contains(u)
+                        && let Some(&attempted_at) = self.attempted_urls.get(u)
                         && let Some(entry) = self.catchup_since.get_mut(u)
-                        && now.saturating_sub(entry.0.min(since)) >= limit
                     {
-                        entry.1 = true;
+                        let effective_wait = if attempted_at <= since.saturating_add(1_000) {
+                            now.saturating_sub(entry.0.min(since))
+                        } else {
+                            now.saturating_sub(attempted_at)
+                        };
+                        if effective_wait >= limit {
+                            entry.1 = true;
+                        }
                     }
                 }
                 self.gate = EvictGate::Idle;
@@ -350,6 +365,14 @@ impl Evict {
         }
     }
 
+    /// Records that `url` actually began an eviction pull for the active eviction at `position`, so deadline expiry
+    /// only charges carriers that were genuinely attempted (Opus R12 M1 / Astra R12 H1).
+    pub(crate) fn record_attempted_url(&mut self, position: u64, url: &str, now_ms: u64) {
+        if self.is_waiting_at(position) && self.drained_position == Some(position) {
+            self.attempted_urls.entry(url.to_owned()).or_insert(now_ms);
+        }
+    }
+
     /// Records that `url` answered a settled carrier pull for the active eviction at `position`, so a later
     /// deadline expiry while another target or page is still in flight does not poison `catchup_since[url]`
     /// for the next removal commit (Astra R11 H1).
@@ -414,6 +437,7 @@ impl Evict {
         self.active_final_seqs.clear();
         self.drained.clear();
         self.failed_epochs.clear();
+        self.attempted_urls.clear();
         self.overflow_pulled.clear();
         self.drained_position = None;
         let healthy = std::mem::take(&mut self.healthy_urls);
