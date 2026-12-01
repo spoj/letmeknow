@@ -835,8 +835,11 @@ async fn v028_13_terminal_outbox_crash_recovery_and_ordinary_leave_stale_recover
         bob.caught_up(&gid.0).await.unwrap();
         carol.caught_up(&gid.0).await.unwrap();
 
-        // Block PUTs so Alice's initial `Control::Leave` sits un-ACKed in epoch `e`.
-        world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("block leave put".into())))));
+        // Block PUTs with a short 429 retry-after (rather than tripping the 30s->60s circuit breaker) so Alice's
+        // initial `Control::Leave` sits un-ACKed in epoch `e` until `e+1 -> e+2` evicts `e`, then uploads promptly.
+        world.carrier.set_put_hook(Some(Arc::new(|_, _| {
+            Some(CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) })
+        })));
         assert!(alice.leave(&gid.0).unwrap().is_some());
 
         // Bob advances 2 epochs (`e -> e+1`, then `e+1 -> e+2` via removal using 30 s fast wait bound) ->
