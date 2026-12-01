@@ -107,28 +107,44 @@ impl SqliteProvider {
         Ok(deleted)
     }
 
-    /// Returns every `(key, value)` row in `lmk` whose key starts with `prefix`, ordered by key.
-    pub fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
+    /// Streams every `(key, value)` row in `lmk` whose key starts with `prefix` in key order without buffering all
+    /// raw serialized rows in memory at once.
+    pub fn for_each_prefix<F>(&self, prefix: &[u8], mut f: F) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
+    {
         if prefix.is_empty() {
             let mut stmt = self.db.prepare("SELECT key, value FROM lmk ORDER BY key")?;
             let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
-                out.push(row?);
+                let (k, v) = row?;
+                f(k, v)?;
             }
         } else if let Some(upper) = next_prefix(prefix) {
             let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
             let rows = stmt.query_map((prefix, upper.as_slice()), |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
-                out.push(row?);
+                let (k, v) = row?;
+                f(k, v)?;
             }
         } else {
             let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 ORDER BY key")?;
             let rows = stmt.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
-                out.push(row?);
+                let (k, v) = row?;
+                f(k, v)?;
             }
         }
+        Ok(())
+    }
+
+    /// Returns every `(key, value)` row in `lmk` whose key starts with `prefix`, ordered by key.
+    pub fn list_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        self.for_each_prefix(prefix, |k, v| {
+            out.push((k, v));
+            Ok(())
+        })?;
         Ok(out)
     }
 

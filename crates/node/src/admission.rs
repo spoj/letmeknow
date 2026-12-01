@@ -433,22 +433,22 @@ impl Node {
     }
 }
 
-/// Whether an invite `Rule` has expired, honoring the inviter's local `SavedInviteSk.expires_local_ms` deadline
-/// (minus refusal grace) or an atomic `correct_if_synced` + `MAX_OFFSET` guard so an unsynced cold-start inviter on
-/// a foreign-service group never issues a false authenticated expiry refusal (Astra R9 M4).
+/// Whether an invite `Rule` has expired: when the home service clock is synced (`now_corrected.is_some()`),
+/// honors the authoritative service clock (`corrected >= rule_expires`, preventing NTP wall-clock rollback from
+/// extending an expired invite — Astra R10 M4); when unsynced on cold start, falls back to the inviter's local
+/// `SavedInviteSk.expires_local_ms` deadline (minus refusal grace) or `MAX_OFFSET` for legacy rows (Astra R9 M4).
 fn rule_expired(
     rule_expires: u64,
     saved_sk_expires_local_ms: u64,
     now_local: u64,
     now_corrected: Option<u64>,
 ) -> bool {
-    if saved_sk_expires_local_ms > 0 {
+    if let Some(corrected) = now_corrected {
+        corrected >= rule_expires
+    } else if saved_sk_expires_local_ms > 0 {
         now_local >= saved_sk_expires_local_ms.saturating_sub(INVITE_SK_REFUSAL_GRACE_MS)
     } else {
-        match now_corrected {
-            Some(corrected) => corrected >= rule_expires,
-            None => now_local >= rule_expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
-        }
+        now_local >= rule_expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
     }
 }
 
@@ -2597,6 +2597,78 @@ mod tests {
             let persisted: PendingAdmission =
                 get(&st.provider, &admitting_key(&gid.0, ending)).unwrap().expect("row persisted");
             assert_eq!(persisted.expires_local_ms, updated.expires_local_ms);
+        }
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 10 Astra M4: Issuing a 10-minute invite while the machine wall clock is 5 minutes fast (with home service
+    /// compensating offset), then correcting the wall clock back 5 minutes and resyncing the home service clock, MUST
+    /// expire the invite at 11 real minutes (`now_corr >= rule.expires`) even though `saved_sk_expires_local_ms` still
+    /// has 4 local minutes left!
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r10_astra_m4_synced_service_clock_expires_invite_after_wall_clock_correction() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let t_now = now();
+        // Invite issued 11 real minutes ago for 10 minutes: `rule.expires` is 1 minute in the past in real/service time,
+        // while `saved_sk_expires_local_ms` (computed when machine clock was 5 min fast) still has 4 min + grace left!
+        let rule_expires = t_now.saturating_sub(60_000);
+        let stale_local_sk_exp = t_now
+            .saturating_add(4 * 60_000)
+            .saturating_add(INVITE_SK_REFUSAL_GRACE_MS);
+
+        // Unit truth table: synced service clock takes precedence over `saved_sk_expires_local_ms`.
+        assert!(
+            rule_expired(rule_expires, stale_local_sk_exp, t_now, Some(t_now)),
+            "Astra R10 M4: synced service clock past rule.expires MUST expire invite despite stale local deadline"
+        );
+        assert!(
+            !rule_expired(t_now.saturating_add(60_000), stale_local_sk_exp, t_now, Some(t_now)),
+            "synced service clock before rule.expires must keep invite valid"
+        );
+        // Unsynced cold start still falls back to `saved_sk_expires_local_ms` (preserving Astra R9 M4).
+        assert!(
+            !rule_expired(rule_expires, stale_local_sk_exp, t_now, None),
+            "unsynced cold start must still honor saved_sk_expires_local_ms"
+        );
+
+        // End-to-end `admits()` check with a fresh synced service clock reading (`offset == 0`):
+        lmk_proto::clock::heard(t_now, t_now, t_now);
+        assert!(lmk_proto::clock::correct_if_synced(now()).is_some());
+
+        let net = TestNet::new();
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        let (bob_key, bob_leaf) = {
+            let st = bob.inner.read_state();
+            (st.me().to_vec(), st.session.leaf.clone())
+        };
+        let rule = {
+            let st = alice.inner.read_state();
+            let me = st.me().to_vec();
+            let joined = st.group(&gid.0).unwrap().mls.joined(&me).unwrap();
+            Rule {
+                hash: Bytes(vec![0x78; 32]),
+                expires: rule_expires,
+                by: Bytes(me),
+                joined,
+                to: None,
+            }
+        };
+        {
+            let st = alice.inner.read_state();
+            let g = st.group(&gid.0).unwrap();
+            assert!(
+                matches!(
+                    admits(g, st.me(), &(bob_key, bob_leaf), &rule, stale_local_sk_exp),
+                    Err(AdmitRefusal::Unknown)
+                ),
+                "Astra R10 M4: admits() with synced clock MUST refuse expired invite even with 4m left on saved_sk_expires_local_ms"
+            );
         }
 
         alice.shutdown().await.unwrap();

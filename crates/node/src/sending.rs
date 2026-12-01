@@ -115,11 +115,7 @@ impl PersistedNotification {
                 mut final_messages,
                 final_reply_to_me,
             } => {
-                for (_, val) in provider.list_prefix(&notify_msg_prefix(event_id))? {
-                    final_messages.push(
-                        serde_json::from_slice(&val).context("decoding persisted final notification message")?,
-                    );
-                }
+                load_notify_messages(provider, event_id, &mut final_messages)?;
                 Ok(Event::Removed {
                     event_id,
                     group,
@@ -133,6 +129,19 @@ impl PersistedNotification {
             }
         }
     }
+}
+
+/// Streams per-row persisted final messages (`node/notify_msg/<event_id_be>/*`) in delivery order without first
+/// collecting all serialized SQLite rows into a separate buffer (Astra R10 M1).
+pub(crate) fn load_notify_messages(
+    provider: &SqliteProvider,
+    event_id: u64,
+    out: &mut Vec<crate::Message>,
+) -> Result<()> {
+    provider.for_each_prefix(&notify_msg_prefix(event_id), |_, val| {
+        out.push(serde_json::from_slice(&val).context("decoding persisted final notification message")?);
+        Ok(())
+    })
 }
 
 /// Allocates and persists the next monotonic notification `event_id` (`>= 1`) inside the caller's active SQLite
