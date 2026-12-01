@@ -625,7 +625,7 @@ impl Inner {
             } else {
                 None
             };
-            let mut extra_retiring: Vec<(u64, Option<BTreeMap<Bytes, Option<u64>>>)> = Vec::new();
+            let mut extra_retiring = Vec::new();
             if self_removed {
                 if ep == epoch {
                     if let Some(prev) = epoch.checked_sub(1) {

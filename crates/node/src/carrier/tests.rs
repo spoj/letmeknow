@@ -3237,9 +3237,9 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     let epoch_gen = mgr.registry.store_epoch_gen(&url);
     let role = TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: [0; 32] };
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
-        .apply(&alice.inner, &mgr, &url, Some(tok_url_a));
+        .apply(&alice.inner, mgr, &url, Some(tok_url_a));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &mgr, &url, Some(tok_url_a));
+        .apply(&alice.inner, mgr, &url, Some(tok_url_a));
     mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_a);
 
     {
@@ -3260,9 +3260,9 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
 
     // Now apply with fresh `tok_url_b` -> retires both cleanly and publishes `last_pull_started_at`!
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
-        .apply(&alice.inner, &mgr, &url, Some(tok_url_b));
+        .apply(&alice.inner, mgr, &url, Some(tok_url_b));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
-        .apply(&alice.inner, &mgr, &url, Some(tok_url_b));
+        .apply(&alice.inner, mgr, &url, Some(tok_url_b));
     mgr.note_group_pull_completed(&alice.inner, &url, std::slice::from_ref(&role), now(), &epoch_gen, tok_url_b);
     {
         let st = alice.inner.read_state();

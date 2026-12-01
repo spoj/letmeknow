@@ -21,6 +21,9 @@ use crate::{Inner, hex, now};
 /// after freeing `SavedUnopened` space (Astra H3 + Opus L5).
 const MAX_EVICT_OVERFLOW_ROUNDS: usize = 16;
 
+/// Per-author removal bounds (`author_key -> optional max allowed global seq`).
+pub(crate) type AuthorBounds = BTreeMap<Bytes, Option<u64>>;
+
 #[derive(Clone)]
 pub(crate) struct EvictTarget {
     pub epoch: u64,
@@ -35,13 +38,13 @@ pub(crate) struct EvictTarget {
     pub overflow_authors: Vec<OverflowTarget>,
     /// Optional author filter (`Some(removed_bounds)` when draining the live `ending` epoch during a removal commit,
     /// `None` when draining an evicting `e - 1` epoch for all authors).
-    pub only_authors: Option<BTreeMap<Bytes, Option<u64>>>,
+    pub only_authors: Option<AuthorBounds>,
     /// Other epochs permanently retiring on this same commit whose already-pulled unopened rows may be quiesced
     /// when `epoch` hits `CapFull` overflow for an affected retiring author (Astra R6 H2 / Neon R7 M1 / Astra R7 H2):
     /// `(other_epoch, author_scope)` where `None` means all authors (on self-removal) and `Some(bounds)` strictly
     /// restricts cross-epoch quiescence to removed authors so surviving peers' live `e` (or non-overflowing `e - 1`)
     /// unopened rows are never prematurely drained.
-    pub extra_retiring: Vec<(u64, Option<BTreeMap<Bytes, Option<u64>>>)>,
+    pub extra_retiring: Vec<(u64, Option<AuthorBounds>)>,
 }
 
 impl Drop for EvictTarget {
