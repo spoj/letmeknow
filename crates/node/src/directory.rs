@@ -566,7 +566,7 @@ mod tests {
 
         // 2. FreshCache from a sibling fetch (`verified_at = now`) updates `dir_carriers` with
         //    `verified_in_process = true, from_cache = true` -> existing group `gid_existing` adopts `url_b`!
-        let t_b = lmk_proto::clock::corrected().max(1);
+        let t_b = crate::now().max(1);
         *reply.lock().unwrap() = ResolvedDirectory::fresh_cache(
             Directory { key: svc_key, carriers: vec![url_b.clone()] },
             t_b,
@@ -619,6 +619,159 @@ mod tests {
             alice.inner.read_state().dir_carriers.get(&(net.domain.clone(), svc_key)).unwrap().url,
             prev_url,
             "OfflineFallback must never overwrite an existing dir_carriers entry"
+        );
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// Round 5 Neon M2 + Astra Med #5 + Opus L1:
+    /// `dir_carriers.verified_at`, `prev_epoch_ended_at`, and `retired_carriers` all live in the machine-local
+    /// wall-clock domain (`clock::now()`), so a fast-clock host (`+30 s` ahead of membership service) whose
+    /// `clock::heard` offset flips `0 -> -30_000 ms` after startup `note_directory()` NEVER reverts `B -> A`
+    /// via either startup `FreshCache(A)` or startup `Live(A)`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r5_fast_clock_startup_never_reverts_carrier_via_fresh_cache_or_live() {
+        struct ResetClockOffset;
+        impl Drop for ResetClockOffset {
+            fn drop(&mut self) {
+                let t = crate::now();
+                lmk_proto::clock::heard(t, t, t);
+            }
+        }
+        let _reset = ResetClockOffset;
+        let t0 = crate::now();
+        lmk_proto::clock::heard(t0, t0, t0);
+
+        let net = TestNet::with_domain("skew.test.example");
+        let url_a = "https://skew.test.example".to_owned();
+        let url_b = "https://carrier-b.skew.test.example".to_owned();
+        net.add_carrier(&url_b);
+        let svc_key = {
+            let Service::Serve { key, .. } = &net.service else { panic!() };
+            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
+        };
+
+        let alice_db = tempfile::NamedTempFile::new().unwrap();
+        let alice = Node::start(SqliteProvider::open(alice_db.path()).unwrap(), net.config(1)).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_a);
+
+        // 1. Subcase `Live(A)` captured at startup (`offset == 0`) BEFORE `clock::heard(-30 s)` arrives and
+        //    BEFORE `A -> B` is applied under `-30 s` offset:
+        let startup_live_a = ResolvedDirectory::live(Directory { key: svc_key, carriers: vec![url_a.clone()] });
+        let t_cache_a = crate::now().saturating_sub(5_000);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        // Membership service answers with clock 30 s behind local host (`offset = -30_000 ms`).
+        let t_heard = crate::now();
+        lmk_proto::clock::heard(t_heard, t_heard, t_heard.saturating_sub(30_000));
+
+        // Migrate `A -> B` while `clock::READING` has `-30_000 ms` offset: `apply()` MUST stamp local `now()`.
+        net.directories
+            .lock()
+            .unwrap()
+            .insert(net.domain.clone(), Directory { key: svc_key, carriers: vec![url_b.clone()] });
+        assert!(alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap());
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
+
+        // Now pass startup `Live(A)` (captured BEFORE `A -> B` and BEFORE `-30 s` offset) into `note_directory()`:
+        // because both `verified_at` and `prev_epoch_ended_at`/`retired_carriers[A]` use machine-local `now()`,
+        // `startup_live_a.verified_at < retired_carriers[A]` holds and `B -> A` rollback is strictly blocked!
+        alice.note_directory(&net.domain, &startup_live_a);
+        assert_eq!(
+            alice.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "Neon M2: startup Live(A) captured before A->B on fast-clock host must NEVER revert B -> A"
+        );
+        alice.shutdown().await.unwrap();
+
+        // 2. Subcase `FreshCache(A)` after restart (`offset == 0` during startup `own_directory()` -> `note_directory()`):
+        let t_restart = crate::now();
+        lmk_proto::clock::heard(t_restart, t_restart, t_restart);
+        let alice2 = Node::start(SqliteProvider::open(alice_db.path()).unwrap(), net.config(1)).await.unwrap().0;
+        let fresh_cache_a = ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+            t_cache_a,
+        );
+        alice2.note_directory(&net.domain, &fresh_cache_a);
+        // Server clock `-30_000 ms` arrives after startup `note_directory()`.
+        let t_after = crate::now();
+        lmk_proto::clock::heard(t_after, t_after, t_after.saturating_sub(30_000));
+        assert_eq!(
+            alice2.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "Neon M2 / Astra Med #5: startup FreshCache(A) on fast-clock host must NEVER revert B -> A"
+        );
+        alice2.shutdown().await.unwrap();
+    }
+
+    /// Round 5 Astra Med #4 + Opus L2:
+    /// Ordinary commits that do NOT change the carrier (`new_carrier == prev_carrier`) must NOT advance
+    /// `prev_epoch_ended_at`, so a busy group committing on `A` between sibling S1's fetch of `B` and S2's
+    /// refresh still adopts `B` from `FreshCache`, while an actual switch `A -> B` still blocks `B -> A` rollback.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r5_busy_group_ordinary_commits_do_not_block_fresh_cache_adoption() {
+        let net = TestNet::with_domain("busy.test.example");
+        let url_a = "https://busy.test.example".to_owned();
+        let url_b = "https://carrier-b.busy.test.example".to_owned();
+        net.add_carrier(&url_b);
+        let svc_key = {
+            let Service::Serve { key, .. } = &net.service else { panic!() };
+            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
+        };
+
+        let reply: Arc<std::sync::Mutex<ResolvedDirectory>> = Arc::new(std::sync::Mutex::new(
+            ResolvedDirectory::offline_fallback(Directory { key: svc_key, carriers: vec![url_a.clone()] }),
+        ));
+        let reply_cl = reply.clone();
+        let mut cfg = net.config(1);
+        cfg.resolve = Arc::new(move |_domain: String| {
+            let r = reply_cl.lock().unwrap().clone();
+            Box::pin(async move { Ok(r) })
+        });
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+        let gid = alice.create(net.settings()).unwrap();
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_a);
+
+        // Sibling S1 fetches `B` at `t_b` BEFORE Alice applies ordinary commits on `A`.
+        let t_b = crate::now().max(1);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Alice applies ordinary non-carrier-changing commits on `A` AFTER `t_b`.
+        let dev = lmk_proto::Bytes(ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
+        assert!(alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap());
+        assert_eq!(alice.carrier(&gid.0).unwrap(), url_a);
+
+        // Now Alice refreshes directories and hits sibling's `< FRESH` cache of `B` stamped at `t_b` (< commit time).
+        *reply.lock().unwrap() = ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_b.clone()] },
+            t_b,
+        );
+        alice.inner.refresh_directories().await;
+        assert_eq!(
+            alice.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "Astra Med #4: ordinary commits on A must NOT disqualify sibling FreshCache(B) stamped before the commit"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while alice.carrier(&gid.0).unwrap() != url_b {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("busy group must adopt B from sibling FreshCache");
+
+        // After actually switching `A -> B`, `prev_epoch_ended_at` and `retired_carriers[A]` ARE recorded,
+        // so a stale `FreshCache(A)` stamped at `t_b` MUST NOT revert `B -> A`.
+        *reply.lock().unwrap() = ResolvedDirectory::fresh_cache(
+            Directory { key: svc_key, carriers: vec![url_a.clone()] },
+            t_b.saturating_add(1),
+        );
+        alice.inner.refresh_directories().await;
+        assert_eq!(
+            alice.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(),
+            url_b,
+            "actual switch A -> B must still block B -> A rollback from stale FreshCache(A)"
         );
 
         alice.shutdown().await.unwrap();

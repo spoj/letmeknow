@@ -207,9 +207,9 @@ fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Reso
     })
 }
 
-/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`FreshCache`, file mtime
-/// shifted into corrected clock time). Otherwise fetches it with `fetch`, stores it and answers it (`Live`, network
-/// observation time); where the fetch fails, answers the stale copy (`OfflineFallback`, `verified_at = 0`), else
+/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`FreshCache`, raw local
+/// file mtime matching machine-local wall clock). Otherwise fetches it with `fetch`, stores it and answers it (`Live`,
+/// local observation time); where the fetch fails, answers the stale copy (`OfflineFallback`, `verified_at = 0`), else
 /// letmeknow.dev's built-in directory (`OfflineFallback`, `verified_at = 0`), else the failure. A fetch is not
 /// repeated for `RETRY` after one that failed or started, so lookups during a fetch do not start another.
 fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
@@ -222,7 +222,7 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
             if age(&file).is_some_and(|age| age < FRESH) && let Some(directory) = stored(&file) {
                 let mtime = modified_ms(&file);
                 return Ok(if mtime > 0 {
-                    ResolvedDirectory::fresh_cache(directory, lmk_proto::clock::correct(mtime))
+                    ResolvedDirectory::fresh_cache(directory, mtime)
                 } else {
                     ResolvedDirectory::offline_fallback(directory)
                 });

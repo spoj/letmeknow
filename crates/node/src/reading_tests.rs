@@ -222,7 +222,7 @@ async fn evict_pull_bounds_offline_wait_and_skips_only_prior_stale_epochs() {
     // configured up to 30d TTL and late `e - 1` uploads!
     st.group_mut(&gid.0).unwrap().evict.clear_catchup();
     st.group_mut(&gid.0).unwrap().rec.prev_epoch_ended_at =
-        corrected().saturating_sub((lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000 + 10_000);
+        crate::now().saturating_sub((lmk_proto::sf::SF_TTL_SECS + 86_400) * 1000 + 10_000);
     assert!(
         !alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
         "Astra H9: >8d local transition age must still attempt bounded EvictPull for prior epoch"

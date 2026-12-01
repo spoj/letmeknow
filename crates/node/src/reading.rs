@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
 use lmk_proto::Bytes;
-use lmk_proto::clock::corrected;
 use lmk_proto::peer::{Admitted, Seqs};
 use lmk_proto::ranges::Ranges;
 
@@ -860,10 +859,14 @@ impl Inner {
                 g.self_rotate = false;
                 g.leave_reject_streak = 0;
                 g.leave_retry_after = 0;
-                let ended_at = corrected();
-                g.rec.prev_epoch_ended_at = ended_at;
                 let new_carrier = g.mls.carrier().to_owned();
                 if new_carrier != prev_carrier {
+                    // Record carrier transitions strictly in the machine-local wall-clock domain (`crate::now()`),
+                    // matching `ResolvedDirectory` timestamps (`Live` and raw disk cache `mtime`) regardless of
+                    // `clock::READING` initialization, and only when the carrier actually changed so ordinary
+                    // commits on `A` never disqualify a sibling's `< FRESH` cache of `B` (Neon M2 / Astra Med #4-5).
+                    let ended_at = crate::now();
+                    g.rec.prev_epoch_ended_at = ended_at;
                     g.rec.retired_carriers.remove(&new_carrier);
                     g.rec.retired_carriers.insert(prev_carrier, ended_at);
                     while g.rec.retired_carriers.len() > 32 {

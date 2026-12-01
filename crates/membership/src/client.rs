@@ -34,7 +34,8 @@ pub enum DirectorySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedDirectory {
     pub dir: Directory,
-    /// When `dir` was observed from the network (ms since Unix epoch), or `0` for offline/built-in fallback.
+    /// When `dir` was observed on this machine (local wall-clock ms since Unix epoch, matching filesystem mtime),
+    /// or `0` for offline/built-in fallback.
     pub verified_at: u64,
     /// Provenance of this directory observation.
     pub source: DirectorySource,
@@ -43,7 +44,7 @@ pub struct ResolvedDirectory {
 impl ResolvedDirectory {
     /// Marks a directory freshly fetched from the live network.
     pub fn live(dir: Directory) -> Self {
-        Self { dir, verified_at: clock::corrected().max(1), source: DirectorySource::Live }
+        Self { dir, verified_at: clock::now().max(1), source: DirectorySource::Live }
     }
 
     /// Marks a directory served from a sibling's `< FRESH` disk cache file at its modification time.

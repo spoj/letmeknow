@@ -281,7 +281,8 @@ struct Rec {
     /// When this session created or joined the group, in milliseconds.
     #[serde(default)]
     created: u64,
-    /// Timestamp (ms) when the previous epoch ended (recorded from corrected clock), for TTL skip on `EvictPull`.
+    /// Machine-local wall-clock timestamp (ms) of the last carrier transition (`prev_carrier != new_carrier`),
+    /// compared against machine-local `DirCarrier::verified_at` in `desired_carrier_for_adoption`.
     #[serde(default)]
     prev_epoch_ended_at: u64,
     /// Pending `EpochMoved` hint persisted in `reading.rs::apply()` when `applied.own`, cleared once uploaded.
