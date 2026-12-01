@@ -22,9 +22,9 @@ use serde_json::Value;
 
 use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{
-    CarrierOp, notify_key, notify_seq_key, outbox_meta_epoch_prefix, outbox_meta_key,
-    outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, send_failed_key, send_failed_prefix,
-    sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
+    CarrierOp, notify_key, notify_msg_prefix, notify_seq_key, outbox_meta_epoch_prefix,
+    outbox_meta_key, outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, send_failed_key,
+    send_failed_prefix, sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
 };
 use crate::held::{
     CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
@@ -83,6 +83,8 @@ pub(crate) enum PersistedNotification {
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
         parent: Option<Bytes>,
+        /// Legacy inline final messages from older databases; new writes leave this empty and store
+        /// each message individually at `node/notify_msg/<event_id_be>/<idx_be>`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         final_messages: Vec<crate::Message>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -98,10 +100,10 @@ impl PersistedNotification {
         }
     }
 
-    pub(crate) fn into_event(self) -> Event {
+    pub(crate) fn into_event(self, provider: &SqliteProvider) -> Result<Event> {
         match self {
             PersistedNotification::SendFailed { event_id, group, id, reason } => {
-                Event::SendFailed { event_id, group, id, reason }
+                Ok(Event::SendFailed { event_id, group, id, reason })
             }
             PersistedNotification::Removed {
                 event_id,
@@ -110,11 +112,35 @@ impl PersistedNotification {
                 not_kept,
                 leave,
                 parent,
-                final_messages,
+                mut final_messages,
                 final_reply_to_me,
-            } => Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me },
+            } => {
+                for (_, val) in provider.list_prefix(&notify_msg_prefix(event_id))? {
+                    final_messages.push(
+                        serde_json::from_slice(&val).context("decoding persisted final notification message")?,
+                    );
+                }
+                Ok(Event::Removed {
+                    event_id,
+                    group,
+                    by,
+                    not_kept,
+                    leave,
+                    parent,
+                    final_messages,
+                    final_reply_to_me,
+                })
+            }
         }
     }
+}
+
+/// Allocates and persists the next monotonic notification `event_id` (`>= 1`) inside the caller's active SQLite
+/// savepoint so both per-message `node/notify_msg/<event_id_be>/*` rows and `node/notify/<event_id_be>` share it.
+pub(crate) fn alloc_notify_id_in(provider: &SqliteProvider) -> Result<u64> {
+    let next = get::<u64>(provider, notify_seq_key())?.unwrap_or(0).saturating_add(1).max(1);
+    put(provider, notify_seq_key(), &next)?;
+    Ok(next)
 }
 
 /// Allocates the next monotonic `event_id` (`>= 1`) and writes `node/notify/<event_id_be>` inside the caller's
@@ -123,8 +149,7 @@ pub(crate) fn persist_notification_in(
     provider: &SqliteProvider,
     make: impl FnOnce(u64) -> PersistedNotification,
 ) -> Result<u64> {
-    let next = get::<u64>(provider, notify_seq_key())?.unwrap_or(0).saturating_add(1).max(1);
-    put(provider, notify_seq_key(), &next)?;
+    let next = alloc_notify_id_in(provider)?;
     let notification = make(next);
     put(provider, &notify_key(next), &notification)?;
     Ok(next)

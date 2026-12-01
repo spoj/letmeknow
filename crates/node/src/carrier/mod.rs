@@ -34,11 +34,11 @@ use crate::Inner;
 
 pub(crate) use keys::{
     cursor_prefix, dir_carrier_key, dir_carrier_prefix, epoch_prefix, invite_sk_key,
-    invite_sk_prefix, notify_key, notify_prefix, notify_seq_key, outbox_meta_all_prefix,
-    outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix, outbox_wire_key,
-    outbox_wire_prefix, parse_dir_carrier_key, parse_outbox_meta_key, parse_quota_key,
-    quota_key, quota_prefix, send_failed_key, send_failed_prefix, sig64, terminal_outbox_id,
-    terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
+    invite_sk_prefix, notify_key, notify_msg_key, notify_msg_prefix, notify_prefix, notify_seq_key,
+    outbox_meta_all_prefix, outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix,
+    outbox_wire_key, outbox_wire_prefix, parse_dir_carrier_key, parse_outbox_meta_key,
+    parse_quota_key, quota_key, quota_prefix, send_failed_key, send_failed_prefix, sig64,
+    terminal_outbox_id, terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use sweep::EvictTarget;

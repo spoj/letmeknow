@@ -13,13 +13,13 @@ use lmk_proto::group::{Carrier, Control, Service, Settings};
 
 use crate::admission::admitting_prefix;
 use crate::carrier::{
-    CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, outbox_meta_prefix, outbox_wire_prefix,
-    quota_prefix, send_failed_prefix,
+    CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, notify_key, notify_msg_key,
+    outbox_meta_prefix, outbox_wire_prefix, quota_prefix, send_failed_prefix,
 };
 use crate::held::unopened_prefix;
 use crate::logs::Log;
 use crate::sending::{
-    PersistedNotification, persist_notification_in, send_terminal_in, transfer_to_terminal_outbox_in,
+    PersistedNotification, alloc_notify_id_in, send_terminal_in, transfer_to_terminal_outbox_in,
 };
 use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
@@ -370,19 +370,21 @@ fn forget_db_in(
     Ok(())
 }
 
-/// Reads any unshown incoming non-control payloads for `gid` in exact delivery order inside an active forget savepoint
-/// BEFORE `forget_db_in` deletes `node/message/<gid>/*` and `node/delivered/<gid>/*`, so `PersistedNotification::Removed`
-/// carries them (and which ones reply to this session's own messages) atomically across crashes before the consumer
-/// logs `Event::Message` (Astra R7 H3 / R8 H4 / Neon R8 M1 / Astra R8 M2).
-fn unshown_final_messages_in(
+/// Persists any unshown incoming non-control payloads for `gid` individually at `node/notify_msg/<event_id_be>/<idx_be>`
+/// in exact delivery order inside an active forget savepoint BEFORE `forget_db_in` deletes `node/message/<gid>/*` and
+/// `node/delivered/<gid>/*`, so `node/notify/<event_id_be>` stays compact (immune to `SQLITE_MAX_LENGTH` and peak
+/// copy amplification) while final delivery survives crashes (Astra R7 H3 / R8 H4 / R8 M7 / Neon R9 M1).
+fn persist_unshown_final_messages_in(
     provider: &SqliteProvider,
     g: &G,
     gid: &[u8],
     me: &[u8],
+    event_id: u64,
 ) -> Result<(Vec<crate::Message>, Vec<Bytes>)> {
     let rec = &g.rec;
     let mut final_messages = Vec::new();
     let mut final_reply_to_me = Vec::new();
+    let mut msg_idx: u64 = 0;
     for index in rec.first.max(1)..=rec.index {
         let Some(id) = crate::get::<Bytes>(provider, &crate::held::delivered_key(gid, index))? else {
             continue;
@@ -406,6 +408,8 @@ fn unshown_final_messages_in(
             {
                 final_reply_to_me.push(message.id.clone());
             }
+            crate::put(provider, &notify_msg_key(event_id, msg_idx), &message)?;
+            msg_idx = msg_idx.saturating_add(1);
             final_messages.push(message);
         }
     }
@@ -465,11 +469,16 @@ impl Inner {
         let me = st.me().to_vec();
         let plan = prepare_forget(st, gid);
         let sp = st.provider.begin_savepoint()?;
-        let final_messages_res = if removed.is_some() {
+        let pre_res = if removed.is_some() {
             let g = st.groups.get(gid).context("this session is not in that group")?;
-            unshown_final_messages_in(&st.provider, g, gid, &me)
+            (|| -> Result<(u64, Vec<crate::Message>, Vec<Bytes>)> {
+                let event_id = alloc_notify_id_in(&st.provider)?;
+                let (final_messages, final_reply_to_me) =
+                    persist_unshown_final_messages_in(&st.provider, g, gid, &me, event_id)?;
+                Ok((event_id, final_messages, final_reply_to_me))
+            })()
         } else {
-            Ok((Vec::new(), Vec::new()))
+            Ok((0, Vec::new(), Vec::new()))
         };
         let (mls, reattach) = st
             .groups
@@ -477,19 +486,23 @@ impl Inner {
             .context("this session is not in that group")?
             .take_mls();
         let db_res = (|| -> Result<Option<PersistedRemoved>> {
-            let (final_messages, final_reply_to_me) = final_messages_res?;
+            let (event_id, final_messages, final_reply_to_me) = pre_res?;
             forget_db_in(&st.provider, &st.logs, gid, mls, &plan)?;
             if let Some(rm) = removed {
-                let event_id = persist_notification_in(&st.provider, |event_id| PersistedNotification::Removed {
-                    event_id,
-                    group: Bytes(gid.to_vec()),
-                    by: rm.by.clone(),
-                    not_kept: rm.not_kept.clone(),
-                    leave: rm.leave.clone(),
-                    parent: rm.parent.clone(),
-                    final_messages: final_messages.clone(),
-                    final_reply_to_me: final_reply_to_me.clone(),
-                })?;
+                crate::put(
+                    &st.provider,
+                    &notify_key(event_id),
+                    &PersistedNotification::Removed {
+                        event_id,
+                        group: Bytes(gid.to_vec()),
+                        by: rm.by.clone(),
+                        not_kept: rm.not_kept.clone(),
+                        leave: rm.leave.clone(),
+                        parent: rm.parent.clone(),
+                        final_messages: Vec::new(),
+                        final_reply_to_me: final_reply_to_me.clone(),
+                    },
+                )?;
                 return Ok(Some(PersistedRemoved { event_id, final_messages, final_reply_to_me }));
             }
             Ok(None)
@@ -629,9 +642,10 @@ impl Inner {
                     };
                     wrote_terminal = transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
                 }
+                let event_id = alloc_notify_id_in(provider)?;
                 let (final_messages, final_reply_to_me) = {
                     let g = groups.get(gid).context("this session is not in that group")?;
-                    unshown_final_messages_in(provider, g, gid, &me)?
+                    persist_unshown_final_messages_in(provider, g, gid, &me, event_id)?
                 };
                 let (mls, reattach) = groups
                     .remove(gid)
@@ -639,16 +653,20 @@ impl Inner {
                     .take_mls();
                 reattach_slot = Some(Box::new(reattach));
                 forget_db_in(provider, logs, gid, mls, &plan)?;
-                let event_id = persist_notification_in(provider, |event_id| PersistedNotification::Removed {
-                    event_id,
-                    group: Bytes(gid.to_vec()),
-                    by: None,
-                    not_kept: not_kept.clone(),
-                    leave: leave_artifact.clone(),
-                    parent: parent.clone(),
-                    final_messages: final_messages.clone(),
-                    final_reply_to_me: final_reply_to_me.clone(),
-                })?;
+                crate::put(
+                    provider,
+                    &notify_key(event_id),
+                    &PersistedNotification::Removed {
+                        event_id,
+                        group: Bytes(gid.to_vec()),
+                        by: None,
+                        not_kept: not_kept.clone(),
+                        leave: leave_artifact.clone(),
+                        parent: parent.clone(),
+                        final_messages: Vec::new(),
+                        final_reply_to_me: final_reply_to_me.clone(),
+                    },
+                )?;
                 Ok((wrote_terminal, event_id, final_messages, final_reply_to_me))
             })();
             match resolve_savepoint(sp, "terminal subgroup exit", body_res) {

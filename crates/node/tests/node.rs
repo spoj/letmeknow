@@ -605,3 +605,158 @@ async fn r8_astra_h4_non_chat_application_payload_preserved_in_final_messages() 
     alice.node.shutdown().await.unwrap();
     bob3.node.shutdown().await.unwrap();
 }
+
+/// Round 9 Neon M1 / Astra R8 M7: Unshown `final_messages` on `Event::Removed` MUST be stored individually under
+/// `node/notify_msg/<event_id_be>/<idx_be>` inside the forget savepoint (leaving `node/notify/<event_id_be>` compact),
+/// replay in exact delivery order across restart, remain backward-compatible with legacy inline `final_messages`, and
+/// be completely removed by `ack_notification(event_id)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r9_neon_m1_final_messages_stored_per_row_and_cleaned_on_ack() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let bob_db = dir.path().join("bob.db");
+
+    let alice = world.session().await;
+    let bob = world.stored(&bob_db, 2).await;
+    let bob_key = bob.node.key();
+
+    let gid = alice.node.create(world.settings()).unwrap();
+    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.node.caught_up(&gid.0).await.unwrap();
+    bob.node.caught_up(&gid.0).await.unwrap();
+    bob.node.shutdown().await.unwrap();
+    drop(bob);
+
+    // Send 3 messages of ~6 KiB each while Bob is offline: each individually < 10 KiB, combined > 18 KiB.
+    let p1 = json!({ "type": "chat", "text": format!("m1:{}", "A".repeat(6000)) });
+    let p2 = json!({ "type": "chat", "text": format!("m2:{}", "B".repeat(6000)) });
+    let p3 = json!({ "type": "chat", "text": format!("m3:{}", "C".repeat(6000)) });
+    let id1 = alice.node.send(&gid.0, &p1, None).await.unwrap();
+    let id2 = alice.node.send(&gid.0, &p2, None).await.unwrap();
+    let id3 = alice.node.send(&gid.0, &p3, None).await.unwrap();
+    eventually("Alice's 3 messages confirm", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
+    assert!(alice.node.remove(&gid.0, from_ref(&bob_key)).await.unwrap());
+
+    // Simulate a strict single-row BLOB ceiling (10 KiB) on `node/notify/*` and `node/notify_msg/*`:
+    // the old single-blob `PersistedNotification::Removed` (~19 KiB) would fail with SQLITE_TOOBIG and wedge forget.
+    {
+        let conn = rusqlite::Connection::open(&bob_db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER cap_notify_blob
+             BEFORE INSERT ON lmk
+             WHEN length(NEW.value) > 10000
+               AND (substr(NEW.key, 1, 12) = CAST('node/notify/' AS BLOB)
+                 OR substr(NEW.key, 1, 16) = CAST('node/notify_msg/' AS BLOB))
+             BEGIN
+                 SELECT RAISE(ABORT, 'SQLITE_TOOBIG simulated');
+             END;",
+        )
+        .unwrap();
+    }
+
+    // Bob restarts, delivers the 3 unshown messages, and commits forget() cleanly under the 10 KiB row cap.
+    let mut bob2 = world.stored(&bob_db, 2).await;
+    let (ev_id, first_msgs) = bob2
+        .until(|e| match e {
+            Event::Removed { event_id, group, final_messages, .. } if group == gid => {
+                Some((event_id, final_messages))
+            }
+            _ => None,
+        })
+        .await;
+    assert!(ev_id >= 1);
+    let expected_ids = vec![id1.clone(), id2.clone(), id3.clone()];
+    assert_eq!(
+        first_msgs.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        expected_ids,
+        "initial Event::Removed must deliver all 3 final messages in exact order"
+    );
+    bob2.node.shutdown().await.unwrap();
+    drop(bob2);
+
+    // Inspect SQLite directly: `node/notify/<id>` is compact (no inline payloads) and 3 per-message rows exist.
+    {
+        let provider = SqliteProvider::open(&bob_db).unwrap();
+        assert!(lmk_node::has_pending_notifications(&provider).unwrap());
+        let notify_key = [b"node/notify/".as_slice(), &ev_id.to_be_bytes()].concat();
+        let notify_raw = provider.get(&notify_key).unwrap().expect("node/notify row must exist");
+        assert!(
+            notify_raw.len() < 1024,
+            "node/notify/<id> must stay compact metadata, got {} bytes",
+            notify_raw.len()
+        );
+        let notify_json: serde_json::Value = serde_json::from_slice(&notify_raw).unwrap();
+        assert!(
+            notify_json.get("final_messages").is_none(),
+            "new node/notify/<id> writes must omit inline final_messages: {notify_json}"
+        );
+        let msg_prefix = [b"node/notify_msg/".as_slice(), &ev_id.to_be_bytes(), b"/"].concat();
+        let msg_rows = provider.list_prefix(&msg_prefix).unwrap();
+        assert_eq!(msg_rows.len(), 3, "expected 3 individual node/notify_msg rows");
+    }
+
+    // Reopen Bob without ACKing: replay MUST reconstruct all 3 messages in exact order.
+    let mut bob3 = world.stored(&bob_db, 2).await;
+    let replayed_msgs = bob3
+        .until(|e| match e {
+            Event::Removed { event_id, group, final_messages, .. } if group == gid && event_id == ev_id => {
+                Some(final_messages)
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        replayed_msgs.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        expected_ids,
+        "replayed Event::Removed must restore all 3 per-row final messages in exact order"
+    );
+    assert_eq!(replayed_msgs[0].payload, p1);
+    assert_eq!(replayed_msgs[1].payload, p2);
+    assert_eq!(replayed_msgs[2].payload, p3);
+
+    // ACK deletes BOTH `node/notify/<id>` and all `node/notify_msg/<id>/*` rows atomically.
+    bob3.node.ack_notification(ev_id).unwrap();
+    bob3.node.shutdown().await.unwrap();
+    drop(bob3);
+
+    {
+        let provider = SqliteProvider::open(&bob_db).unwrap();
+        assert!(!lmk_node::has_pending_notifications(&provider).unwrap());
+        assert!(provider.list_prefix(b"node/notify/").unwrap().is_empty());
+        assert!(provider.list_prefix(b"node/notify_msg/").unwrap().is_empty());
+
+        // Backward-compat check: a legacy inline `PersistedNotification::Removed` row replays cleanly too.
+        let legacy_eid = ev_id + 1;
+        let legacy_msg = &replayed_msgs[0];
+        let legacy_row = json!({
+            "kind": "removed",
+            "event_id": legacy_eid,
+            "group": gid,
+            "by": null,
+            "not_kept": [],
+            "leave": null,
+            "parent": null,
+            "final_messages": [legacy_msg],
+            "final_reply_to_me": []
+        });
+        let legacy_key = [b"node/notify/".as_slice(), &legacy_eid.to_be_bytes()].concat();
+        provider.put(&legacy_key, &serde_json::to_vec(&legacy_row).unwrap()).unwrap();
+    }
+
+    let mut bob4 = world.stored(&bob_db, 2).await;
+    let legacy_eid = ev_id + 1;
+    let legacy_replayed = bob4
+        .until(|e| match e {
+            Event::Removed { event_id, group, final_messages, .. } if group == gid && event_id == legacy_eid => {
+                Some(final_messages)
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(legacy_replayed.len(), 1);
+    assert_eq!(legacy_replayed[0].id, id1);
+    bob4.node.ack_notification(legacy_eid).unwrap();
+
+    alice.node.shutdown().await.unwrap();
+    bob4.node.shutdown().await.unwrap();
+}

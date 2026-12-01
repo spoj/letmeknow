@@ -199,6 +199,14 @@ pub(crate) fn notify_key(event_id: u64) -> Vec<u8> {
     [notify_prefix(), &event_id.to_be_bytes()].concat()
 }
 
+pub(crate) fn notify_msg_prefix(event_id: u64) -> Vec<u8> {
+    [b"node/notify_msg/".as_slice(), &event_id.to_be_bytes(), b"/"].concat()
+}
+
+pub(crate) fn notify_msg_key(event_id: u64, idx: u64) -> Vec<u8> {
+    [notify_msg_prefix(event_id).as_slice(), &idx.to_be_bytes()].concat()
+}
+
 pub(crate) fn terminal_outbox_id(batch: u64, index: u32) -> [u8; 12] {
     let mut id = [0u8; 12];
     id[..8].copy_from_slice(&batch.to_be_bytes());
@@ -246,5 +254,15 @@ mod tests {
         // Legacy domain-only keys without a 64-hex service key must be rejected.
         assert_eq!(parse_dir_carrier_key(b"node/dir_carrier/relay.example.com"), None);
         assert_eq!(parse_dir_carrier_key(b"node/dir_carrier/relay.example.com/short"), None);
+
+        // Per-message notify keys stay disjoint from `notify_prefix()` and sort in index order.
+        let nk = notify_key(7);
+        let m0 = notify_msg_key(7, 0);
+        let m1 = notify_msg_key(7, 1);
+        let m256 = notify_msg_key(7, 256);
+        assert!(nk.starts_with(notify_prefix()));
+        assert!(!m0.starts_with(notify_prefix()));
+        assert!(m0.starts_with(&notify_msg_prefix(7)));
+        assert!(m0 < m1 && m1 < m256);
     }
 }

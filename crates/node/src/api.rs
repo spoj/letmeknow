@@ -390,8 +390,9 @@ impl Node {
         Ok(())
     }
 
-    /// Deletes a durable group-independent notification (`Event::SendFailed` or `Event::Removed`) once the consumer
-    /// has durably persisted it (e.g. synced to `log.jsonl` and `held`), so it is not replayed on restart.
+    /// Deletes a durable group-independent notification (`Event::SendFailed` or `Event::Removed`, together with
+    /// any per-message `node/notify_msg/<event_id_be>/*` rows) once the consumer has durably persisted it (e.g.
+    /// synced to `log.jsonl` and `held`), so it is not replayed on restart.
     pub fn ack_notification(&self, event_id: u64) -> Result<()> {
         if event_id == 0 {
             return Ok(());
@@ -399,8 +400,17 @@ impl Node {
         let mut st = self.inner.lock();
         st.quiet = true;
         let key = crate::carrier::notify_key(event_id);
-        if st.provider.get(&key)?.is_some() {
-            st.provider.delete(&key)?;
+        let msg_prefix = crate::carrier::notify_msg_prefix(event_id);
+        let sp = st.provider.begin_savepoint()?;
+        let deleted = (|| -> Result<bool> {
+            let had_notify = st.provider.get(&key)?.is_some();
+            if had_notify {
+                st.provider.delete(&key)?;
+            }
+            let deleted_msgs = st.provider.delete_prefix(&msg_prefix)?;
+            Ok(had_notify || deleted_msgs > 0)
+        })();
+        if crate::resolve_savepoint(sp, "acknowledging a notification", deleted)? {
             st.scrub = true;
         }
         st.emitted_notify_ids.remove(&event_id);

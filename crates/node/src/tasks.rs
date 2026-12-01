@@ -264,7 +264,7 @@ impl State {
                     _ => false,
                 });
             if !already_queued {
-                self.events.push(entry.into_event());
+                self.events.push(entry.into_event(&self.provider)?);
             }
         }
         self.notifications_replayed = true;
