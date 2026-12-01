@@ -252,7 +252,11 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
             match fetched {
                 Ok(resolved) => {
                     cli::private_dir(&dir)?;
-                    let bytes = serde_json::to_vec(&resolved.dir)?;
+                    let entry = CachedDirectory {
+                        directory: resolved.dir.clone(),
+                        fetched_at_ms: resolved.verified_at,
+                    };
+                    let bytes = serde_json::to_vec(&entry)?;
                     cli::private_file(&file, &bytes)?;
                     Ok(resolved)
                 }
@@ -266,21 +270,46 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
     })
 }
 
+/// On-disk directory cache payload: embeds the exact live observation timestamp (`fetched_at_ms`, machine-local ms
+/// captured before any writer pause) alongside `Directory` so a delayed cache writer cannot forge a post-retirement
+/// `mtime` (Astra R7 M4). Backward-compatible with legacy plain `Directory` files (`fetched_at_ms == 0` falls back
+/// to the same-FD `fstat` `mtime`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedDirectory {
+    #[serde(flatten)]
+    directory: Directory,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    fetched_at_ms: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn stored(file: &Path) -> Option<Directory> {
     stored_with_modified(file).map(|(dir, _)| dir)
 }
 
-/// Reads a cached directory JSON and its `mtime` from the SAME open `std::fs::File` descriptor (`fstat` + `read`)
-/// so a concurrent atomic sibling rename cannot pair old directory contents with a newer replacement file's `mtime`
-/// (Astra R6 M5).
+/// Reads a cached directory JSON and its observation time from the SAME open `std::fs::File` descriptor (`fstat` +
+/// `read`) so a concurrent atomic sibling rename cannot pair old directory contents with a newer replacement file's
+/// `mtime` (Astra R6 M5). Prefers embedded `fetched_at_ms` when `> 0` so a delayed cache writer never forges a newer
+/// observation timestamp (Astra R7 M4), falling back to single-FD `fstat` `mtime` only for legacy files.
 pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<SystemTime>)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
-    let modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
+    let file_modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    let directory = Directory::parse(&bytes).ok()?;
-    Some((directory, modified))
+    if bytes.len() > lmk_proto::directory::MAX_BYTES + 64 {
+        return None;
+    }
+    let cached: CachedDirectory = serde_json::from_slice(&bytes).ok()?;
+    let observed = if cached.fetched_at_ms > 0 {
+        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(cached.fetched_at_ms))
+    } else {
+        file_modified
+    };
+    Some((cached.directory, observed))
 }
 
 /// The directory of the own membership service at `domain`. Its key is pinned in `home` at the first directory that names
@@ -440,7 +469,12 @@ pub fn new_session(home: &Path) -> Result<PathBuf> {
 /// Keeps a leave in the machine's leaves `dir`, in a file named by its signature.
 pub(crate) fn keep_leave(dir: &Path, leave: &lmk_node::Leave) -> Result<()> {
     cli::private_dir(dir)?;
-    cli::private_file(&dir.join(lmk_node::fp(&leave.sig.0)), &serde_json::to_vec(leave)?)
+    cli::private_file(&dir.join(lmk_node::fp(&leave.sig.0)), &serde_json::to_vec(leave)?)?;
+    // Astra R7 M5: unconditionally fsync `<home>` (`dir.parent()`) even when `dir` already existed so a concurrent
+    // session observing `leaves` right after another session's `mkdir` never ACKs `Event::Removed` before `<home>`
+    // itself durably references `leaves`.
+    cli::sync_parent_dir(dir)?;
+    Ok(())
 }
 
 /// This machine's sessions: each one's fingerprint, whether its session lock is held, when it last ran, and its groups

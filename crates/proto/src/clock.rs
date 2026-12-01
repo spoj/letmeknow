@@ -47,6 +47,11 @@ pub fn heard(sent: u64, received: u64, service: u64) {
     }
 }
 
+/// Whether this process has taken at least one clock reading from its membership service.
+pub fn is_synced() -> bool {
+    READING.lock().unwrap().is_some()
+}
+
 /// Shifts a local-clock Unix-epoch millisecond timestamp into the session's own membership service's clock, as far as heard.
 pub fn correct(local_ms: u64) -> u64 {
     let offset = READING.lock().unwrap().map_or(0, |(_, offset, _)| offset);

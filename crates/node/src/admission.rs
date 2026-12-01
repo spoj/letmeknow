@@ -221,10 +221,18 @@ pub(crate) struct PendingJoin {
 impl PendingJoin {
     /// Returns `true` iff this pending join has reached its 24 h TTL, using machine-local `created_local_ms`
     /// whenever present (`> 0`) so restart with zero offset cannot cancel a join created under a negative clock
-    /// offset (Astra R6 M3); falls back to `expires` only for legacy rows (`created_local_ms == 0`).
+    /// offset (Astra R6 M3); for legacy rows (`created_local_ms == 0`), refuses to expire before the process has
+    /// heard a membership clock reading (`clock::is_synced()`) unless `now_local` is already past `expires + MAX_OFFSET`
+    /// (Astra R7 M3).
     pub(crate) fn is_expired(&self, now_local: u64, now_corrected: u64) -> bool {
+        self.is_expired_with_synced(now_local, now_corrected, lmk_proto::clock::is_synced())
+    }
+
+    pub(crate) fn is_expired_with_synced(&self, now_local: u64, now_corrected: u64, synced: bool) -> bool {
         if self.created_local_ms > 0 {
             now_local >= self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
+        } else if !synced {
+            now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         } else {
             now_corrected >= self.expires
         }
@@ -234,6 +242,8 @@ impl PendingJoin {
     pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: u64) -> u64 {
         if self.created_local_ms > 0 {
             self.created_local_ms.saturating_add(JOIN_PENDING_TTL_MS)
+        } else if !lmk_proto::clock::is_synced() {
+            self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         } else {
             now_local.saturating_add(self.expires.saturating_sub(now_corrected))
         }
@@ -2155,6 +2165,94 @@ mod tests {
                 "genuinely expired PendingJoin (> 24h local) must be swept cleanly"
             );
             assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
+        }
+
+        bob.shutdown().await.unwrap();
+    }
+
+    /// Round 7 Astra M3: A legacy protocol-17 `PendingJoin` (`created_local_ms == 0`) created under a negative
+    /// membership clock offset MUST NOT be cancelled or have its private KeyPackage destroyed on cold owner startup
+    /// before the first membership response syncs the clock (`!clock::is_synced()`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r7_astra_m3_legacy_pending_join_preserved_when_clock_unsynced() {
+        use lmk_core::provider::SqliteProvider;
+        use crate::test_support::TestNet;
+
+        let net = TestNet::new();
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let t_local = now();
+        let secret_hash = [0x92u8; 32];
+        let kp_bytes = {
+            let st = bob.inner.read_state();
+            st.session.key_package(&st.provider).unwrap()
+        };
+        let kp_ref = key_package_reference(&bob.inner.read_state().provider, &kp_bytes).unwrap();
+        let legacy_pj = PendingJoin {
+            secret: [0x12; 16],
+            domain: net.domain.clone(),
+            service_key: [0x23; 32],
+            group: [0x34; 16],
+            by: [0x45; 32],
+            joined: 0,
+            invite_pk: [0x56; 32],
+            carrier_url: format!("https://{}", net.domain),
+            key_package: Bytes(kp_bytes),
+            key_package_ref: kp_ref,
+            joiner_eph_sk: [0x67; 32],
+            joiner_eph_pk: [0x78; 32],
+            join_req_tag: [0x89; 32],
+            join_resp_tag: [0x9a; 32],
+            leave: None,
+            // Created under `-5 min` corrected offset with 3 min left: `expires = t_local - 2 min` (past zero-offset!).
+            expires: t_local.saturating_sub(120_000),
+            created_local_ms: 0,
+        };
+
+        // 1. Direct unit checks (deterministic even in single-process `cargo test`).
+        assert!(
+            !legacy_pj.is_expired_with_synced(t_local, t_local, false),
+            "Astra R7 M3: unsynced clock must NOT expire a legacy PendingJoin within MAX_OFFSET"
+        );
+        assert!(
+            !legacy_pj.is_expired_with_synced(t_local, t_local.saturating_sub(300_000), true),
+            "synced clock with true -5 min offset must keep live legacy join"
+        );
+        assert!(
+            legacy_pj.is_expired_with_synced(t_local, t_local, true),
+            "synced clock genuinely past expires must expire legacy join"
+        );
+        assert!(
+            legacy_pj.is_expired_with_synced(
+                legacy_pj.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+                legacy_pj.expires.saturating_add(lmk_proto::clock::MAX_OFFSET),
+                false
+            ),
+            "legacy join past expires + MAX_OFFSET expires even if clock never syncs"
+        );
+
+        // 2. End-to-end owner cold-restart check (in fresh nextest process where `!clock::is_synced()`).
+        if !lmk_proto::clock::is_synced() {
+            let mut st = bob.inner.lock();
+            put(&st.provider, &joining_key(&secret_hash), &legacy_pj).unwrap();
+            st.pending_joins.insert(secret_hash, legacy_pj.clone());
+            st.sweep_expired_joins().unwrap();
+            assert!(
+                st.pending_joins.contains_key(&secret_hash),
+                "Astra R7 M3: cold-start sweep_expired_joins before clock sync must preserve legacy PendingJoin"
+            );
+            st.resume_pending_joins().unwrap();
+            assert!(
+                st.pending_joins.contains_key(&secret_hash),
+                "Astra R7 M3: cold-start resume_pending_joins before clock sync must preserve legacy PendingJoin"
+            );
+            assert!(
+                st.provider.get(&joining_key(&secret_hash)).unwrap().is_some(),
+                "Astra R7 M3: legacy PendingJoin row and KeyPackage must survive unsynced cold start"
+            );
+            assert!(
+                legacy_pj.next_expiry_local(t_local, t_local) > t_local + 60_000,
+                "unsynced legacy PendingJoin must not hot-spin next_poll at t_local"
+            );
         }
 
         bob.shutdown().await.unwrap();

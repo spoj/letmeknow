@@ -4225,3 +4225,112 @@ fn r7_astra_h3_crash_after_forget_preserves_final_message_delivery() {
     });
 }
 
+/// Round 7 Astra M4: A sibling that fetched directory `A` live at `t_fetch` and paused BEFORE writing `<domain>.json`
+/// MUST persist its original `fetched_at_ms = t_fetch` inside the cache JSON so a later reader observes
+/// `verified_at == t_fetch` (NOT the later filesystem write `mtime`), preventing a post-retirement `B -> A` rollback!
+#[test]
+fn r7_astra_m4_delayed_directory_cache_write_preserves_original_fetched_at() {
+    local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = "delayed-cache.example".to_owned();
+        let dir_a = Directory { key: [0x22; 32], carriers: vec!["https://a.example".into()] };
+        let t_now = lmk_proto::clock::now();
+        // Sibling fetched directory A live 25 s ago, paused while group migrated A -> B and retired A 15 s ago,
+        // and only writes the cache file NOW (so filesystem `mtime` is `t_now`, > 10 s after retirement!).
+        let t_fetch = t_now - 25_000;
+        let t_retired = t_now - 15_000;
+
+        let dir_a_cl = dir_a.clone();
+        let delayed_writer = crate::cached(
+            dir.path().to_path_buf(),
+            Arc::new(move |_| {
+                let d = dir_a_cl.clone();
+                Box::pin(async move {
+                    Ok(lmk_membership::client::ResolvedDirectory {
+                        dir: d,
+                        verified_at: t_fetch,
+                        source: lmk_membership::client::DirectorySource::Live,
+                    })
+                })
+            }),
+        );
+        let written = delayed_writer(domain.clone()).await.unwrap();
+        assert_eq!(written.verified_at, t_fetch);
+
+        // Verify the cache file's filesystem `mtime` is recent (`> t_retired + 10_000`), simulating the delayed write.
+        let cache_file = dir.path().join(format!("{domain}.json"));
+        let raw_mtime = std::fs::metadata(&cache_file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(
+            raw_mtime > t_retired + 10_000,
+            "test setup: raw file mtime ({raw_mtime}) must postdate retirement ({t_retired}) by > 10 s"
+        );
+
+        // Another sibling/admin reads the newly written cache: MUST receive `FreshCache` with the original
+        // pre-retirement `verified_at == t_fetch` (strictly `<= t_retired`), NEVER the newer write-time `raw_mtime`!
+        let reader = crate::cached(
+            dir.path().to_path_buf(),
+            Arc::new(|_| Box::pin(async { anyhow::bail!("should serve FreshCache without live fetch") })),
+        );
+        let read_back = reader(domain.clone()).await.unwrap();
+        assert_eq!(read_back.source, lmk_membership::client::DirectorySource::FreshCache);
+        assert_eq!(read_back.dir, dir_a);
+        assert_eq!(
+            read_back.verified_at, t_fetch,
+            "Astra R7 M4: cached directory must preserve original pre-pause fetched_at_ms instead of write-time mtime"
+        );
+        assert!(
+            read_back.verified_at <= t_retired,
+            "Astra R7 M4: pre-retirement fetched_at_ms ({}) must NOT postdate retirement ({t_retired})",
+            read_back.verified_at
+        );
+
+        // Also confirm a legacy plain `Directory` JSON (no `fetched_at_ms`) still parses and falls back to `mtime`.
+        let legacy_file = dir.path().join("legacy.example.json");
+        crate::cli::private_file(&legacy_file, &serde_json::to_vec(&dir_a).unwrap()).unwrap();
+        let (legacy_dir, legacy_obs) = crate::stored_with_modified(&legacy_file).expect("legacy cache must still parse");
+        assert_eq!(legacy_dir, dir_a);
+        assert!(legacy_obs.is_some());
+    });
+}
+
+/// Round 7 Astra M5: Even when `<home>/leaves` ALREADY exists (e.g. just created by a concurrent sibling session
+/// before that sibling synced `<home>`), `keep_leave` MUST unconditionally fsync `<home>` on Unix and propagate
+/// sync errors before `Event::Removed` can be ACKed!
+#[cfg(unix)]
+#[test]
+fn r7_astra_m5_keep_leave_unconditionally_syncs_home_parent_when_leaves_exists() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("wx_home_m5");
+    let leaves = home.join("leaves");
+    std::fs::create_dir_all(&leaves).unwrap();
+    let leave = lmk_node::Leave {
+        group: lmk_proto::Bytes(vec![0x42; 16]),
+        key: lmk_proto::Bytes(vec![0x24; 32]),
+        joined: 1,
+        sig: lmk_proto::Bytes(vec![0x99; 64]),
+    };
+
+    // Make `<home>` traversable (`0o300`) so writing inside existing `leaves/` succeeds while opening `<home>`
+    // for `sync_parent_dir(&leaves)` fails for non-root users.
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let parent_open_fails = std::fs::File::open(&home).is_err();
+    let res = crate::keep_leave(&leaves, &leave);
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if parent_open_fails {
+        assert!(
+            res.is_err(),
+            "Astra R7 M5: keep_leave MUST fsync <home> even when <home>/leaves already existed"
+        );
+    }
+    crate::keep_leave(&leaves, &leave).unwrap();
+    assert!(leaves.join(lmk_node::fp(&leave.sig.0)).is_file());
+}
+
