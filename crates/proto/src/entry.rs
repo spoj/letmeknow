@@ -19,12 +19,19 @@ pub fn signed(commit: &[u8]) -> Vec<u8> {
     [COMMIT_SIGNED, commit].concat()
 }
 
-/// What a Welcome's signature covers: the entry of the commit it came with, the cut the joiner starts at (as JSON), and
-/// the Welcome.
-const WELCOME_SIGNED: &[u8] = b"letmeknow welcome v2\0";
+/// What a Welcome's signature covers: the entry of the commit it came with, the memberships of the epoch it ended
+/// (as JSON), the resolved single carrier URL for the new epoch, and the Welcome.
+const WELCOME_SIGNED: &[u8] = b"letmeknow welcome v3\0";
 
-pub fn welcome_signed(entry: &[u8], cut: &[u8], welcome: &[u8]) -> Vec<u8> {
-    [WELCOME_SIGNED, Sha256::digest(entry).as_slice(), Sha256::digest(cut).as_slice(), welcome].concat()
+pub fn welcome_signed(entry: &[u8], memberships: &[u8], carrier: &str, welcome: &[u8]) -> Vec<u8> {
+    [
+        WELCOME_SIGNED,
+        Sha256::digest(entry).as_slice(),
+        Sha256::digest(memberships).as_slice(),
+        Sha256::digest(carrier.as_bytes()).as_slice(),
+        welcome,
+    ]
+    .concat()
 }
 
 impl Entry {
@@ -62,5 +69,14 @@ mod tests {
         assert!(Entry::parse(&[2; 65]).is_err(), "0.16's message entries are no entry");
         assert!(Entry::parse(&entry.encode()[..20]).is_err());
         assert!(Entry::parse(&[entry.encode(), vec![0]].concat()).is_err());
+    }
+
+    #[test]
+    fn welcome_signed_binds_all_fields() {
+        let base = welcome_signed(b"entry", b"[]", "https://sf.example", b"welcome");
+        assert_ne!(base, welcome_signed(b"entry2", b"[]", "https://sf.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[1]", "https://sf.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[]", "https://sf2.example", b"welcome"));
+        assert_ne!(base, welcome_signed(b"entry", b"[]", "https://sf.example", b"welcome2"));
     }
 }

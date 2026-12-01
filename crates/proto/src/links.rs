@@ -1,7 +1,5 @@
 //! Invite links.
 
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::VerifyingKey;
@@ -17,11 +15,12 @@ pub const DOMAIN: &str = "relay.letmeknow.dev";
 /// letmeknow.dev's membership service key, hex. Its routes are at `DOMAIN`.
 pub const MEMBERSHIP_KEY: &str = "4b0be3befd0c240033aa446df4d24b69ff758fa93593123e525c98f7c46ae046";
 
-/// `https://letmeknow.dev/i#16.<secret>.<domain>.<key>.<group>.<by>.<joined>.<invite_pk>[.<carrier_url>...]`, every
+/// `https://letmeknow.dev/i#17.<secret>.<domain>.<key>.<group>.<by>.<joined>.<invite_pk>[.<carrier_url>]`, every
 /// field after the version in unpadded base64url: the domain and key are the group's membership service's; the group is
 /// the one it admits to; `by` is the session key of the member that made it and `joined` the epoch that member's
 /// membership began in (8 bytes big-endian); `invite_pk` is the 32-byte ephemeral X25519 public key for encrypting
-/// `SfJoinRequest`; and 0 trailing carrier fields indicate `Carrier::Directory`, while 1..=4 indicate `Carrier::Mailbox`.
+/// `SfJoinRequest`; and 0 trailing carrier fields default to `https://<domain>`, while 1 trailing field carries the
+/// explicit single canonical carrier URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     pub secret: [u8; 16],
@@ -32,11 +31,16 @@ pub struct Invite {
     pub joined: u64,
     /// Ephemeral X25519 public key for encrypting `SfJoinRequest` on `join_req_tag`.
     pub invite_pk: [u8; 32],
-    /// Explicit carrier base URLs (`1..=4`) for `Carrier::Mailbox`, or empty for `Carrier::Directory`.
-    pub carriers: Vec<String>,
+    /// Explicit single carrier base URL, or `None` for the default `https://<domain>`.
+    pub carrier: Option<String>,
 }
 
 impl Invite {
+    /// Returns the rendezvous carrier URL for this invite (`carrier` if present, else `https://<domain>`).
+    pub fn carrier_url(&self) -> String {
+        self.carrier.clone().unwrap_or_else(|| directory::carrier_url(&self.domain))
+    }
+
     pub fn link(&self) -> String {
         let joined = self.joined.to_be_bytes();
         let fields = [
@@ -48,8 +52,8 @@ impl Invite {
             &joined,
             &self.invite_pk,
         ];
-        let mut link = format!("{INVITE_PREFIX}16.{}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
-        for url in &self.carriers {
+        let mut link = format!("{INVITE_PREFIX}17.{}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
+        if let Some(url) = &self.carrier {
             link.push('.');
             link.push_str(&URL_SAFE_NO_PAD.encode(url.as_bytes()));
         }
@@ -81,7 +85,7 @@ impl Invite {
         };
         let fragment = link.split_once('#').context("an invite link has a part after #")?.1;
         let mut fields = fragment.split('.');
-        ensure!(fields.next() == Some("16"), "this invite link is from another version of letmeknow");
+        ensure!(fields.next() == Some("17"), "this invite link is from another version of letmeknow");
         let secret = URL_SAFE_NO_PAD.decode(fields.next().context("no secret")?)?.try_into().ok().context("a secret is 16 bytes")?;
         let domain = String::from_utf8(URL_SAFE_NO_PAD.decode(fields.next().context("no domain")?)?)?;
         directory::check_domain(&domain)?;
@@ -96,16 +100,16 @@ impl Invite {
         let invite_pk: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no invite public key")?)?.try_into().ok().context("an invite public key is 32 bytes")?;
         ensure!(sf::is_valid_x25519_public(&invite_pk), "low-order X25519 invite public key");
 
-        let mut carriers = Vec::new();
-        let mut seen = BTreeSet::new();
-        for field in fields {
-            ensure!(carriers.len() < carrier::MAX_CARRIER_URLS, "an invite link names more than {} carriers", carrier::MAX_CARRIER_URLS);
-            let url = String::from_utf8(URL_SAFE_NO_PAD.decode(field)?)?;
-            carrier::check_carrier_url_syntax(&url)?;
-            ensure!(seen.insert(url.clone()), "an invite link names duplicate carrier {url}");
-            carriers.push(url);
-        }
-        Ok(Invite { secret, domain, key, group, by, joined: u64::from_be_bytes(joined), invite_pk, carriers })
+        let carrier = match fields.next() {
+            None => None,
+            Some(field) => {
+                ensure!(fields.next().is_none(), "an invite link names more than one carrier");
+                let url = String::from_utf8(URL_SAFE_NO_PAD.decode(field)?)?;
+                carrier::check_carrier_url(&url)?;
+                Some(url)
+            }
+        };
+        Ok(Invite { secret, domain, key, group, by, joined: u64::from_be_bytes(joined), invite_pk, carrier })
     }
 }
 
@@ -138,51 +142,50 @@ mod tests {
             by,
             joined: 6,
             invite_pk,
-            carriers: vec![],
+            carrier: None,
         }
     }
 
     #[test]
     fn invite_round_trip() {
-        let directory_invite = sample_invite("relay.example:8443");
-        let link = directory_invite.link();
-        assert_eq!(link.split('#').nth(1).unwrap().split('.').count(), 8, "directory invite has 0 trailing carrier fields");
-        assert_eq!(Invite::parse(&link).unwrap(), directory_invite);
+        let default_invite = sample_invite("relay.example:8443");
+        let link = default_invite.link();
+        assert_eq!(link.split('#').nth(1).unwrap().split('.').count(), 8, "default invite has 0 trailing carrier fields");
+        assert_eq!(default_invite.carrier_url(), "https://relay.example:8443");
+        assert_eq!(Invite::parse(&link).unwrap(), default_invite);
 
-        let mailbox_invite = Invite {
-            carriers: vec!["https://sf1.example:8443".into(), "https://sf2.example".into()],
-            ..directory_invite.clone()
+        let explicit_invite = Invite {
+            carrier: Some("https://sf1.example:8443".into()),
+            ..default_invite.clone()
         };
-        assert_eq!(Invite::parse(&mailbox_invite.link()).unwrap(), mailbox_invite);
+        let explicit_link = explicit_invite.link();
+        assert_eq!(explicit_link.split('#').nth(1).unwrap().split('.').count(), 9, "explicit carrier invite has 1 trailing field");
+        assert_eq!(explicit_invite.carrier_url(), "https://sf1.example:8443");
+        assert_eq!(Invite::parse(&explicit_link).unwrap(), explicit_invite);
 
-        // Invalid carrier URLs, duplicates, and >4 carriers are rejected.
-        let bad_carrier = Invite { carriers: vec!["https://127.0.0.1".into()], ..directory_invite.clone() }.link();
+        // Invalid carrier URL and >1 trailing carrier fields are rejected.
+        let bad_carrier = Invite { carrier: Some("https://127.0.0.1".into()), ..default_invite.clone() }.link();
         assert!(Invite::parse(&bad_carrier).is_err());
-        let dup_carrier = Invite { carriers: vec!["https://sf.example".into(), "https://sf.example".into()], ..directory_invite.clone() }.link();
-        assert!(Invite::parse(&dup_carrier).unwrap_err().to_string().contains("duplicate"));
-        let five_carriers = Invite {
-            carriers: (1..=5).map(|i| format!("https://sf{i}.example")).collect(),
-            ..directory_invite.clone()
-        }.link();
-        assert!(Invite::parse(&five_carriers).is_err());
+        let two_carriers = format!("{explicit_link}.{}", URL_SAFE_NO_PAD.encode(b"https://sf2.example"));
+        assert!(Invite::parse(&two_carriers).unwrap_err().to_string().contains("more than one carrier"));
 
         // Missing invite_pk or wrong version is rejected.
-        assert!(Invite::parse("https://letmeknow.dev/i#16.AA.AA").is_err());
+        assert!(Invite::parse("https://letmeknow.dev/i#17.AA.AA").is_err());
         let truncated = link.rsplit_once('.').unwrap().0;
         assert!(Invite::parse(truncated).unwrap_err().to_string().contains("no invite public key"));
-        assert!(Invite::parse(&link.replacen("#16.", "#15.", 1)).unwrap_err().to_string().contains("another version"));
-        assert!(Invite::parse(&link.replacen("#16.", "#17.", 1)).unwrap_err().to_string().contains("another version"));
+        assert!(Invite::parse(&link.replacen("#17.", "#16.", 1)).unwrap_err().to_string().contains("another version"));
+        assert!(Invite::parse(&link.replacen("#17.", "#18.", 1)).unwrap_err().to_string().contains("another version"));
     }
 
     /// A link that a mail gateway's URL Defense v3 rewrote parses as the invite it wraps.
     #[test]
     fn invite_unwraps_url_defense_v3() {
         let invite = Invite {
-            carriers: vec!["https://sf.example".into()],
+            carrier: Some("https://sf.example".into()),
             ..sample_invite("relay.example")
         };
         let link = invite.link();
-        for (rewritten, replaced) in [(link.replace('#', "*"), "#"), (link.replace("#16", "**B"), "#16"), (link.replace("i#", "**A"), "i#")] {
+        for (rewritten, replaced) in [(link.replace('#', "*"), "#"), (link.replace("#17", "**B"), "#17"), (link.replace("i#", "**A"), "i#")] {
             let wrapped = format!("https://urldefense.com/v3/__{rewritten}__;{}!!recipient!signature$", URL_SAFE_NO_PAD.encode(replaced));
             assert_eq!(Invite::parse(&wrapped).unwrap(), invite, "{wrapped}");
         }

@@ -89,8 +89,7 @@ pub const SF_BUCKETS: [usize; 7] = [
 
 /// Inner kind 1: raw MLS `sealing` (`PrivateMessage || ed25519_sig(64B)`), group `tag_e`.
 pub const SF_KIND_HELD_INLINE: u8 = 1;
-/// Inner kind 2: JSON `peer::Signed` over `peer::Summary` (`peer::SUMMARY`), group `tag_e`.
-pub const SF_KIND_SUMMARY: u8 = 2;
+// Inner kind 2 (`SF_KIND_SUMMARY`) was removed in 0.28; tag byte 2 remains unallocated so unknown kinds are ignored.
 /// Inner kind 3: JSON `peer::Signed` over `peer::Intro` (`peer::INTRO`), group `tag_e`.
 pub const SF_KIND_INTRO: u8 = 3;
 /// Inner kind 4: JSON `EpochMoved`, group `tag_e`.
@@ -138,6 +137,12 @@ pub fn sign_put(write_sk: &SigningKey, tag: &[u8; 32], wire: &[u8]) -> [u8; 64] 
     let digest: [u8; 32] = Sha256::digest(wire).into();
     let msg = put_sign_message(tag, &digest);
     write_sk.sign(&msg).to_bytes()
+}
+
+/// Precomputes `(write_pk, put_sig)` for `POST /sf/1/put` so callers (such as durable outboxes)
+/// can retry uploads without retaining `write_sk`.
+pub fn put_signature_bytes(write_sk: &SigningKey, tag: &[u8; 32], wire: &[u8]) -> ([u8; 32], [u8; 64]) {
+    (write_sk.verifying_key().to_bytes(), sign_put(write_sk, tag, wire))
 }
 
 /// Verifies a `POST /sf/1/put` signature and `tag == tag_from_pk(pk)` strictly.
@@ -637,7 +642,6 @@ mod tests {
             crate::group::DEVICE,
             crate::group::LEAVE,
             crate::held::SEALING,
-            crate::peer::SUMMARY,
             crate::peer::INTRO,
         ];
         let unique: BTreeSet<&[u8]> = domains.iter().copied().collect();
@@ -672,6 +676,9 @@ mod tests {
         let sha: [u8; 32] = Sha256::digest(&wire).into();
         let sig = sign_put(&keys.write_sk, &keys.tag, &wire);
         assert!(verify_put(&keys.write_pk, &keys.tag, &sha, &sig));
+        let (pre_pk, pre_sig) = put_signature_bytes(&keys.write_sk, &keys.tag, &wire);
+        assert_eq!((pre_pk, pre_sig), (keys.write_pk, sig));
+        assert!(verify_put(&pre_pk, &keys.tag, &sha, &pre_sig));
 
         // Tampering tag, sha, pk, or sig fails verification.
         let mut bad_tag = keys.tag;
@@ -688,16 +695,16 @@ mod tests {
     #[test]
     fn envelope_v1_is_deterministic_and_fail_closed() {
         let keys = CarrierKeys::from_ikm(&[0x11; 32]);
-        let wire1 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_SUMMARY, b"payload").unwrap();
-        let wire2 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_SUMMARY, b"payload").unwrap();
+        let wire1 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_INTRO, b"payload").unwrap();
+        let wire2 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_INTRO, b"payload").unwrap();
         assert_eq!(wire1, wire2, "deterministic SIV-like nonce gives byte-identical ciphertext for dedup");
         assert_eq!(wire1.len(), 4 << 10);
 
         let (kind, inner) = open_v1(&keys.tag, &keys.outer_aead_key, &wire1).unwrap();
-        assert_eq!((kind, inner.as_slice()), (SF_KIND_SUMMARY, b"payload".as_slice()));
+        assert_eq!((kind, inner.as_slice()), (SF_KIND_INTRO, b"payload".as_slice()));
 
         // Different payload -> different nonce.
-        let wire3 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_SUMMARY, b"payload2").unwrap();
+        let wire3 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_INTRO, b"payload2").unwrap();
         assert_ne!(&wire1[1..25], &wire3[1..25]);
 
         // Cross-tag replay rejected.
@@ -711,7 +718,7 @@ mod tests {
         // Non-canonical bucket (small payload placed into 16 KiB bucket) rejected.
         let big_bucket = 16 << 10;
         let mut pt = vec![0u8; big_bucket - 41];
-        pt[0] = SF_KIND_SUMMARY;
+        pt[0] = SF_KIND_INTRO;
         pt[1..5].copy_from_slice(&4u32.to_be_bytes());
         pt[5..9].copy_from_slice(b"tiny");
         let aad = aad_v1(&keys.tag, big_bucket);
@@ -723,7 +730,7 @@ mod tests {
         // Non-zero padding rejected.
         let bucket = 4 << 10;
         let mut pt = vec![0u8; bucket - 41];
-        pt[0] = SF_KIND_SUMMARY;
+        pt[0] = SF_KIND_INTRO;
         pt[1..5].copy_from_slice(&4u32.to_be_bytes());
         pt[5..9].copy_from_slice(b"tiny");
         pt[20] = 1;

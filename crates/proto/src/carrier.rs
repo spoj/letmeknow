@@ -70,7 +70,16 @@ pub fn check_carrier_url_syntax(raw: &str) -> Result<String> {
     Ok(raw.to_owned())
 }
 
+/// Layer 1 deterministic syntax validator for a single carrier base URL (`https://<domain>`).
+///
+/// Alias for [`check_carrier_url_syntax`].
+pub fn check_carrier_url(raw: &str) -> Result<String> {
+    check_carrier_url_syntax(raw)
+}
+
 /// Validates a non-empty list of 1..=`MAX_CARRIER_URLS` unique canonical carrier URLs.
+///
+/// Retained solely for backward-compatible deserialization of `Directory.carriers` from `0.27` servers.
 pub fn check_carrier_urls(urls: &[String]) -> Result<()> {
     ensure!(
         (1..=MAX_CARRIER_URLS).contains(&urls.len()),

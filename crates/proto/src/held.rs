@@ -1,7 +1,7 @@
 //! A held message: an MLS application message whose plaintext is its header's JSON, and whose authenticated data, clear
-//! on the wire, is its reference. Its author signs each sealing of it (`SEALING`), so that whose it is shows before it
-//! is opened, and MLS authenticates its author as it opens. Its id is the hash of the plaintext, the same in every epoch
-//! its author seals it in.
+//! on the wire, is its [`Claim`]. Its author signs its sealing (`SEALING`), so that whose it is shows before it is
+//! opened, and MLS authenticates its author as it opens. Every held message is publish-once in its send epoch; its id
+//! is SHA-256 of its plaintext.
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,13 @@ pub struct Header {
     /// The author's leaf signature key, and the epoch its membership began in: a key admitted again starts anew.
     pub author: Bytes,
     pub joined: u64,
-    /// The membership's count of held messages in the group: 1, 2, 3, … across epochs.
+    /// The membership's count of held messages in the group: 1, 2, 3, … across epochs (bounded by `i64::MAX`).
     pub seq: u64,
-    /// The epoch its author sent it in: members never pass it to a member that joined later.
+    /// 1-based counter of messages sent by `(author, joined)` in `epoch`.
+    pub epoch_seq: u64,
+    /// Send epoch of `seq - epoch_seq` (author's last message strictly before `epoch`), or `0` if `seq == epoch_seq`.
+    pub prior_epoch: u64,
+    /// The epoch its author sent it in (publish-once: must match the MLS epoch it opens in).
     pub epoch: u64,
     /// The id of the membership's message at `seq - 1`, and the epoch that one was sent in; none at seq 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,44 +63,71 @@ impl From<Ref> for (Bytes, u64, u64, Bytes, u64) {
     }
 }
 
-/// A cut entry: a membership's seq up to which the group keeps its held messages, the id and epoch of its message
-/// there, and its author's proof of a sealing of that message: the epoch it was sealed in, SHA-256 of its MLS
-/// ciphertext, and the author's signature (`SEALING`). At seq 0 the id, digest and signature are empty and the epochs
-/// 0. Carried as `[key, joined, seq, id, epoch, sealed, digest, sig]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "Vec<Value>", into = "(Bytes, u64, u64, Bytes, u64, u64, Bytes, Bytes)")]
-pub struct Cut {
+/// Clear MLS authenticated data of a held message sealing: `[key, joined, seq, epoch_seq, id, epoch]`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Value>", into = "(Bytes, u64, u64, u64, Bytes, u64)")]
+pub struct Claim {
     pub key: Bytes,
     pub joined: u64,
     pub seq: u64,
+    pub epoch_seq: u64,
     pub id: Bytes,
     pub epoch: u64,
-    pub sealed: u64,
-    pub digest: Bytes,
-    pub sig: Bytes,
 }
 
-impl TryFrom<Vec<Value>> for Cut {
+impl TryFrom<Vec<Value>> for Claim {
     type Error = serde_json::Error;
     fn try_from(values: Vec<Value>) -> serde_json::Result<Self> {
-        let (key, joined, seq, id, epoch, sealed, digest, sig) = leading(values, 8)?;
-        Ok(Cut { key, joined, seq, id, epoch, sealed, digest, sig })
+        let (key, joined, seq, epoch_seq, id, epoch) = leading(values, 6)?;
+        Ok(Claim { key, joined, seq, epoch_seq, id, epoch })
     }
 }
 
-impl From<Cut> for (Bytes, u64, u64, Bytes, u64, u64, Bytes, Bytes) {
-    fn from(c: Cut) -> Self {
-        (c.key, c.joined, c.seq, c.id, c.epoch, c.sealed, c.digest, c.sig)
+impl From<Claim> for (Bytes, u64, u64, u64, Bytes, u64) {
+    fn from(c: Claim) -> Self {
+        (c.key, c.joined, c.seq, c.epoch_seq, c.id, c.epoch)
+    }
+}
+
+/// A group member's active membership: its leaf signature key and the epoch its membership began in.
+/// Carried as `[key, joined]`, ordered by `(key, joined)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Value>", into = "(Bytes, u64)")]
+pub struct Membership {
+    pub key: Bytes,
+    pub joined: u64,
+}
+
+impl TryFrom<Vec<Value>> for Membership {
+    type Error = serde_json::Error;
+    fn try_from(values: Vec<Value>) -> serde_json::Result<Self> {
+        let (key, joined) = leading(values, 2)?;
+        Ok(Membership { key, joined })
+    }
+}
+
+impl From<Membership> for (Bytes, u64) {
+    fn from(m: Membership) -> Self {
+        (m.key, m.joined)
     }
 }
 
 /// What a sealing's signature covers, before `sealing`.
-pub const SEALING: &[u8] = b"letmeknow sealing v1\0";
+pub const SEALING: &[u8] = b"letmeknow sealing v2\0";
 
-/// What its author signs of a sealing of the message `r` of the group `group`, after `SEALING`: the group, `r`'s
-/// membership's first epoch, seq, epoch and id, the epoch it was sealed in, and `digest`, SHA-256 of its MLS ciphertext.
-pub fn sealing(group: &[u8], r: &Ref, sealed: u64, digest: &[u8]) -> Vec<u8> {
-    [group, &r.joined.to_be_bytes(), &r.seq.to_be_bytes(), &r.epoch.to_be_bytes(), &r.id.0, &sealed.to_be_bytes(), digest].concat()
+/// What its author signs of a sealing of `claim` in `group`, after `SEALING`:
+/// `group || joined || seq || epoch_seq || epoch || id || digest` (where `digest` is SHA-256 of the MLS ciphertext).
+pub fn sealing(group: &[u8], claim: &Claim, digest: &[u8]) -> Vec<u8> {
+    [
+        group,
+        &claim.joined.to_be_bytes(),
+        &claim.seq.to_be_bytes(),
+        &claim.epoch_seq.to_be_bytes(),
+        &claim.epoch.to_be_bytes(),
+        &claim.id.0,
+        digest,
+    ]
+    .concat()
 }
 
 impl Header {
@@ -107,7 +138,52 @@ impl Header {
     /// The header of a plaintext, shaped as one must be.
     pub fn open(plaintext: &[u8]) -> Result<Self> {
         let header: Header = serde_json::from_slice(plaintext).context("a held message's header")?;
-        ensure!(header.seq >= 1 && header.prev.is_some() == (header.seq > 1), "a held message out of its author's sequence");
+        ensure!(
+            (1..=i64::MAX as u64).contains(&header.seq),
+            "a held message seq out of range"
+        );
+        ensure!(
+            header.epoch_seq >= 1 && header.epoch_seq <= header.seq,
+            "a held message epoch_seq out of range"
+        );
+        ensure!(
+            header.epoch >= header.joined,
+            "a held message epoch precedes its membership"
+        );
+        ensure!(
+            header.prev.is_some() == (header.seq > 1),
+            "a held message out of its author's sequence"
+        );
+        if header.epoch_seq == 1 {
+            let expected_prior = header.prev.as_ref().map_or(0, |(_, e)| *e);
+            ensure!(
+                header.prior_epoch == expected_prior,
+                "a held message prior_epoch does not match prev"
+            );
+            if header.seq > 1 {
+                ensure!(
+                    header.joined <= header.prior_epoch && header.prior_epoch < header.epoch,
+                    "a held message prior_epoch out of bounds"
+                );
+            }
+        } else {
+            let (_, prev_epoch) = header.prev.as_ref().expect("seq >= epoch_seq > 1 implies prev");
+            ensure!(
+                *prev_epoch == header.epoch,
+                "an intra-epoch held message prev does not match epoch"
+            );
+            if header.seq == header.epoch_seq {
+                ensure!(
+                    header.prior_epoch == 0,
+                    "a first-sending-epoch held message has nonzero prior_epoch"
+                );
+            } else {
+                ensure!(
+                    header.joined <= header.prior_epoch && header.prior_epoch < header.epoch,
+                    "a held message prior_epoch out of bounds"
+                );
+            }
+        }
         ensure!(header.payload["type"].is_string(), "a payload without a type");
         let mut memberships: Vec<(&Bytes, u64)> = header.deps.iter().map(|dep| (&dep.key, dep.joined)).collect();
         memberships.sort();
@@ -143,6 +219,8 @@ mod tests {
             author: Bytes(vec![9; 32]),
             joined: 3,
             seq: 2,
+            epoch_seq: 1,
+            prior_epoch: 3,
             epoch: 4,
             prev: Some((Bytes(vec![4; 32]), 3)),
             deps: vec![Ref { key: Bytes(vec![5; 32]), joined: 0, seq: 7, id: Bytes(vec![6; 32]), epoch: 2 }],
@@ -164,14 +242,46 @@ mod tests {
         let dep: Ref = serde_json::from_str(r#"["BQ",0,7,"Bg",2,{"later":1}]"#).unwrap();
         assert_eq!(dep, Ref { key: Bytes(vec![5]), joined: 0, seq: 7, id: Bytes(vec![6]), epoch: 2 });
         assert!(serde_json::from_str::<Ref>(r#"["BQ",0,7,"Bg"]"#).is_err(), "too few");
+
+        let claim: Claim = serde_json::from_str(r#"["BQ",0,7,2,"Bg",4,{"later":1}]"#).unwrap();
+        assert_eq!(claim, Claim { key: Bytes(vec![5]), joined: 0, seq: 7, epoch_seq: 2, id: Bytes(vec![6]), epoch: 4 });
+        assert_eq!(serde_json::to_string(&claim).unwrap(), r#"["BQ",0,7,2,"Bg",4]"#);
+        assert!(serde_json::from_str::<Claim>(r#"["BQ",0,7,2,"Bg"]"#).is_err(), "too few");
+
+        let m: Membership = serde_json::from_str(r#"["BQ",3,{"later":1}]"#).unwrap();
+        assert_eq!(m, Membership { key: Bytes(vec![5]), joined: 3 });
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"["BQ",3]"#);
+        assert!(serde_json::from_str::<Membership>(r#"["BQ"]"#).is_err(), "too few");
     }
 
     #[test]
     fn malformed_headers_are_refused() {
         let me = Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 1, id: Bytes(vec![1; 32]), epoch: 3 };
         let cases = [
+            // prev/seq mismatches and seq bounds
+            Header { seq: 0, epoch_seq: 1, prior_epoch: 0, prev: None, ..header() },
+            Header { seq: (i64::MAX as u64) + 1, ..header() },
             Header { prev: None, ..header() },
             Header { seq: 1, ..header() },
+            // epoch_seq bounds
+            Header { epoch_seq: 0, ..header() },
+            Header { epoch_seq: 3, ..header() },
+            // epoch < joined
+            Header { epoch: 2, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 2)), ..header() },
+            // epoch_seq == 1: prior_epoch must equal prev.1 and joined <= prior_epoch < epoch
+            Header { epoch_seq: 1, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 3)), ..header() },
+            Header { epoch_seq: 1, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 2)), ..header() }, // prior_epoch < joined
+            Header { epoch_seq: 1, prior_epoch: 4, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }, // prior_epoch == epoch
+            Header { seq: 1, epoch_seq: 1, prior_epoch: 3, prev: None, ..header() }, // seq == 1 requires prior_epoch == 0
+            // epoch_seq > 1: prev.1 must equal epoch
+            Header { seq: 2, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 3)), ..header() },
+            // epoch_seq > 1 && seq == epoch_seq: prior_epoch must be 0
+            Header { seq: 2, epoch_seq: 2, prior_epoch: 3, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            // epoch_seq > 1 && seq > epoch_seq: joined <= prior_epoch < epoch
+            Header { seq: 3, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            Header { seq: 3, epoch_seq: 2, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            Header { seq: 3, epoch_seq: 2, prior_epoch: 4, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            // payload and deps
             Header { payload: json!({ "content": "untyped" }), ..header() },
             Header { deps: vec![me.clone()], ..header() },
             Header { deps: vec![header().deps[0].clone(), header().deps[0].clone()], ..header() },
@@ -179,7 +289,11 @@ mod tests {
         for case in cases {
             assert!(Header::open(&case.encode()).is_err(), "{case:?}");
         }
-        assert!(Header::open(&Header { seq: 1, prev: None, ..header() }.encode()).is_ok());
+        // Valid cases: seq=1 (epoch_seq=1, prior=0), first-sending-epoch intra-epoch (seq=2, epoch_seq=2, prior=0),
+        // and later-epoch intra-epoch (seq=3, epoch_seq=2, prior=3).
+        assert!(Header::open(&Header { seq: 1, epoch_seq: 1, prior_epoch: 0, prev: None, ..header() }.encode()).is_ok());
+        assert!(Header::open(&Header { seq: 2, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }.encode()).is_ok());
+        assert!(Header::open(&Header { seq: 3, epoch_seq: 2, prior_epoch: 3, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }.encode()).is_ok());
         let earlier = Ref { joined: 1, ..me };
         assert!(Header::open(&Header { deps: vec![earlier], ..header() }.encode()).is_ok(), "the author's earlier membership");
     }

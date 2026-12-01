@@ -4,10 +4,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub use crate::carrier::MAX_CARRIER_URLS;
 use crate::{Bytes, directory};
 
-pub const PROTOCOL: u32 = 16;
+pub const PROTOCOL: u32 = 17;
 /// Minimum and maximum values for `Settings.carry` (days, bounded by the 7-day carrier TTL).
 pub const MIN_CARRY: u32 = 1;
 pub const MAX_CARRY: u32 = 7;
@@ -44,9 +43,9 @@ pub enum Service {
 pub enum Carrier {
     /// Follow Plane 1 `/.well-known/letmeknow.json` `carriers` (defaulting to `https://<membership.domain>`).
     Directory,
-    /// Explicitly pinned carrier base URLs (1..=4 unique canonical `https://` URLs).
+    /// Explicitly pinned single carrier base URL (canonical `https://<domain>`, validated with `check_carrier_url`).
     Mailbox {
-        urls: Vec<String>,
+        url: String,
         #[serde(flatten)]
         rest: Map<String, Value>,
     },
@@ -147,12 +146,10 @@ pub enum Control {
     Invite { hash: Bytes, expires: u64 },
     /// The sender gave up on these seqs: each author is told of its own.
     Lost { lost: Vec<crate::peer::Seqs> },
-    /// The sender is in the epoch it sealed this in, as no commit or message of its own showed lately.
-    Present,
 }
 
 impl Control {
-    pub const TYPES: [&str; 4] = ["leave", "invite", "lost", "present"];
+    pub const TYPES: [&str; 3] = ["leave", "invite", "lost"];
 }
 
 /// A payload's `type`.
@@ -201,10 +198,10 @@ mod tests {
         let service = Service::Serve { key: Bytes(vec![1]), domain: "localhost:8443".into(), rest: Default::default() };
         assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"serve":{"key":"AQ","domain":"localhost:8443"}}"#);
         assert_eq!(serde_json::to_string(&Carrier::Directory).unwrap(), r#""directory""#);
-        let mailbox = Carrier::Mailbox { urls: vec!["https://sf.example".into()], rest: Default::default() };
-        assert_eq!(serde_json::to_string(&mailbox).unwrap(), r#"{"mailbox":{"urls":["https://sf.example"]}}"#);
+        let mailbox = Carrier::Mailbox { url: "https://sf.example".into(), rest: Default::default() };
+        assert_eq!(serde_json::to_string(&mailbox).unwrap(), r#"{"mailbox":{"url":"https://sf.example"}}"#);
         assert_eq!(serde_json::from_str::<Carrier>(r#""directory""#).unwrap(), Carrier::Directory);
-        assert_eq!(serde_json::from_str::<Carrier>(r#"{"mailbox":{"urls":["https://sf.example"]}}"#).unwrap(), mailbox);
+        assert_eq!(serde_json::from_str::<Carrier>(r#"{"mailbox":{"url":"https://sf.example"}}"#).unwrap(), mailbox);
     }
 
     #[test]
@@ -224,12 +221,12 @@ mod tests {
 
     #[test]
     fn records_take_fields_this_version_does_not_know() {
-        let text = r#"{"protocol":16,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"urls":["https://sf.example"],"future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
+        let text = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"url":"https://sf.example","future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
         let settings: Settings = serde_json::from_str(text).unwrap();
         let Service::Serve { rest, .. } = &settings.membership else { panic!("a service this version knows") };
         assert_eq!((&rest["future"], &settings.admins[..]), (&serde_json::json!("t"), &[Bytes(vec![1])][..]));
-        let Some(Carrier::Mailbox { urls, rest: c_rest }) = &settings.carrier else { panic!("a mailbox carrier") };
-        assert_eq!(urls, &["https://sf.example"]);
+        let Some(Carrier::Mailbox { url, rest: c_rest }) = &settings.carrier else { panic!("a mailbox carrier") };
+        assert_eq!(url, "https://sf.example");
         assert_eq!(&c_rest["future"], &serde_json::json!(1));
         let leaf: Leaf = serde_json::from_str(r#"{"device":null,"later":1}"#).unwrap();
         assert_eq!(leaf, Leaf { device: None });

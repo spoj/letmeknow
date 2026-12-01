@@ -38,6 +38,12 @@ impl Directory {
         format!("https://{domain}/.well-known/letmeknow.json")
     }
 
+    /// Resolves the single active carrier URL for `domain`: the first entry in `carriers`,
+    /// or `https://<domain>` when `carriers` is empty.
+    pub fn carrier(&self, domain: &str) -> String {
+        self.carriers.first().cloned().unwrap_or_else(|| carrier_url(domain))
+    }
+
     /// letmeknow.dev's directory, used while no fetch has succeeded.
     pub fn builtin() -> Self {
         Directory {
@@ -129,6 +135,14 @@ mod tests {
         assert!(empty_carriers.carriers.is_empty());
         let with_carriers = Directory::parse(format!(r#"{{"key":"{key}","carriers":["https://sf.example"]}}"#).as_bytes()).unwrap();
         assert_eq!(with_carriers.carriers, vec!["https://sf.example"]);
+        assert_eq!(dir.carrier("relay.example"), "https://relay.example");
+        assert_eq!(empty_carriers.carrier("relay.example:8443"), "https://relay.example:8443");
+        assert_eq!(with_carriers.carrier("relay.example"), "https://sf.example");
+        let v027_multi = Directory::parse(
+            format!(r#"{{"key":"{key}","carriers":["https://sf1.example","https://sf2.example"]}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(v027_multi.carrier("relay.example"), "https://sf1.example");
         let refused = |text: String| Directory::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "ab".repeat(31))).contains("32 bytes of hex"));
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "zz".repeat(32))).contains("32 bytes of hex"));
