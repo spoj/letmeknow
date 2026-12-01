@@ -1,21 +1,22 @@
-//! Sessions and groups on OpenMLS: epoch-sealed commit entries judged strictly in order, each carrying the cut of the
-//! epoch it ends; held messages as application messages whose plaintext is their header, naming in the clear which
-//! message they are, each sealing signed by its author.
+//! Sessions and groups on OpenMLS: epoch-sealed commit entries judged strictly in order, each binding the resolved
+//! single carrier URL for the new epoch; publish-once held messages as application messages whose plaintext is their
+//! header, naming in the clear which message they are (`Claim`), each sealing signed by its author (`SEALING` v2).
 
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail, ensure};
 use chacha20poly1305::{XChaCha20Poly1305, aead::{Aead, KeyInit, Payload}};
 use lmk_proto::Bytes;
-use lmk_proto::carrier::check_carrier_urls;
+use lmk_proto::carrier::check_carrier_url;
 use lmk_proto::clock::now;
 use lmk_proto::entry::{Entry, signed, welcome_signed};
 use lmk_proto::group::{Carrier, LEAF_EXTENSION, LEAVE, Leaf, MAX_CARRY, MIN_CARRY, PROTOCOL, SETTINGS_EXTENSION, Service, Settings, Subgroup, is_key};
-use lmk_proto::held::{self, Cut, Header, Ref, SEALING};
+use lmk_proto::held::{self, Claim, Header, Membership, SEALING};
 pub use lmk_proto::sf::CarrierKeys;
 use lmk_proto::sf::CARRIER_LABEL;
 use openmls::prelude::*;
 use openmls::schedule::{ExternalPsk, PreSharedKeyId, Psk};
+use openmls::treesync::LeafNodeSource;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_sqlite_storage::Codec as _;
 use openmls_traits::signatures::Signer;
@@ -31,18 +32,15 @@ pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128G
 pub const MAX_MESSAGE: usize = 16 << 20;
 /// More than a held message's sealing adds to its plaintext.
 pub const FRAMING: usize = 1024;
-/// How far one cut may move a membership's.
-pub const MAX_CUT_STEP: u64 = 100_000;
 const ADDRESS_LABEL: &str = "letmeknow epoch log address v1";
 const SEALING_LABEL: &str = "letmeknow epoch log sealing v1";
 const ENVELOPE_DOMAIN: &[u8] = b"letmeknow epoch envelope v1\0";
 const INVITE_DOMAIN: &[u8] = b"letmeknow invite v1\0";
 const INVITE_USE_DOMAIN: &[u8] = b"letmeknow invite use v1\0";
-/// The id of the external PSK by which an Add binds the cut it ends (`bind`).
-const CUT_PSK: &[u8] = b"letmeknow cut v1";
+/// The id of the external PSK by which an Add binds `(ending_memberships, aad.carrier)` (`bind`).
+const MEMBERS_PSK: &[u8] = b"letmeknow members v1";
 const MAX_INNER: usize = (1 << 20) - 45;
 /// Number of prior epochs for which OpenMLS retains application-message keys.
-/// Both MLS configs use this constant; `State.ended` and `Group::open`'s cut-vs-ended selection rely on it being `1`.
 const PAST_EPOCHS: usize = 1;
 
 fn service_key(settings: &Settings) -> Result<[u8; 32]> {
@@ -88,27 +86,55 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-/// Parses the clear framing and AAD `Ref` of a sealing WITHOUT checking its Ed25519 signature, returning `(ref, sealed_epoch)`.
+fn validate_claim(claimed: &Claim, message_epoch: u64) -> Result<()> {
+    ensure!(
+        claimed.epoch == message_epoch,
+        "a sealing whose claimed epoch does not match its MLS epoch"
+    );
+    ensure!(claimed.id.0.len() == 32, "a sealing claim id is not 32 bytes");
+    ensure!(claimed.key.0.len() == 32, "a sealing claim key is not 32 bytes");
+    ensure!(
+        (1..=i64::MAX as u64).contains(&claimed.seq),
+        "a sealing claim seq is out of range"
+    );
+    ensure!(
+        claimed.epoch_seq >= 1 && claimed.epoch_seq <= claimed.seq,
+        "a sealing claim epoch_seq is out of range"
+    );
+    ensure!(
+        claimed.epoch >= claimed.joined,
+        "a sealing claim epoch precedes its membership"
+    );
+    Ok(())
+}
+
+/// Parses the clear framing and AAD [`Claim`] of a sealing WITHOUT checking its Ed25519 signature.
+/// Enforces `claim.epoch == message.epoch()`, 32-byte `id`/`key`, `1 <= seq <= i64::MAX`, and `1 <= epoch_seq <= seq`.
 /// Used for O(1) pre-crypto filtering and bad-signature quota attribution before calling [`claim`].
-pub fn claim_unverified(sealing: &[u8]) -> Result<(Ref, u64)> {
+pub fn claim_unverified(sealing: &[u8]) -> Result<Claim> {
     let (bytes, _) = sealing.split_at(sealing.len().checked_sub(64).context("a sealing without its signature")?);
     let MlsMessageBodyIn::PrivateMessage(message) = parse::<MlsMessageIn>(bytes)?.extract() else { bail!("not a private message") };
     ensure!(message.content_type() == ContentType::Application, "not an application message");
-    let claim_ref: Ref = serde_json::from_slice(message.aad()).context("a held message's claim")?;
-    Ok((claim_ref, message.epoch().as_u64()))
+    let claimed: Claim = serde_json::from_slice(message.aad()).context("a held message's claim")?;
+    validate_claim(&claimed, message.epoch().as_u64())?;
+    Ok(claimed)
 }
 
-/// Which message a sealing of the group `group` claims to be, as the clear framing of its MLS ciphertext shows it, with
-/// the epoch it was sealed in and the signature that follows the ciphertext, once that verifies by the key the claim
-/// names (`SEALING`): the cut entry the sealing proves. `open` checks the claim.
-pub fn claim(group: &[u8], sealing: &[u8]) -> Result<Cut> {
+/// Which message a sealing of the group `group` claims to be, as the clear framing of its MLS ciphertext shows it,
+/// once its trailing Ed25519 signature verifies strictly by `claim.key` over `SEALING` v2. `open` checks the claim
+/// against the decrypted plaintext and MLS sender.
+pub fn claim(group: &[u8], sealing: &[u8]) -> Result<Claim> {
     let (bytes, sig) = sealing.split_at(sealing.len().checked_sub(64).context("a sealing without its signature")?);
     let MlsMessageBodyIn::PrivateMessage(message) = parse::<MlsMessageIn>(bytes)?.extract() else { bail!("not a private message") };
     ensure!(message.content_type() == ContentType::Application, "not an application message");
-    let Ref { key, joined, seq, id, epoch } = serde_json::from_slice(message.aad()).context("a held message's claim")?;
-    let sealed = message.epoch().as_u64();
-    let claimed = Cut { key, joined, seq, id, epoch, sealed, digest: Bytes(Sha256::digest(bytes).to_vec()), sig: Bytes(sig.to_vec()) };
-    ensure!(well_formed(group, &claimed), "a sealing its claimed author did not sign");
+    ensure!(message.group_id().as_slice() == group, "a sealing of another group");
+    let claimed: Claim = serde_json::from_slice(message.aad()).context("a held message's claim")?;
+    validate_claim(&claimed, message.epoch().as_u64())?;
+    let digest = Sha256::digest(bytes);
+    ensure!(
+        verify(&claimed.key.0, SEALING, &held::sealing(group, &claimed, &digest), sig),
+        "a sealing its claimed author did not sign"
+    );
     Ok(claimed)
 }
 
@@ -155,7 +181,7 @@ impl Session {
         self.signer.public()
     }
 
-    /// Its signature over `bytes`, which begin with what they are for, as `peer::SUMMARY` does.
+    /// Its signature over `bytes`, which begin with what they are for, as `peer::INTRO` does.
     pub fn sign(&self, bytes: &[u8]) -> Vec<u8> {
         self.signer.sign(bytes).expect("an Ed25519 key signs")
     }
@@ -209,8 +235,8 @@ fn key_package_in(provider: &SqliteProvider, bytes: &[u8]) -> Result<KeyPackage>
     Ok(key_package)
 }
 
-/// Everything one commit changes, all inline. The default is an empty key update. Only a commit that adds and changes
-/// nothing else goes without an update path.
+/// Everything one commit changes, all inline. The default is an empty key update (callers must still set `carrier`).
+/// Only a commit that adds and changes nothing else goes without an update path.
 #[derive(Clone, Debug, Default)]
 pub struct Change {
     pub add: Vec<Vec<u8>>,
@@ -224,10 +250,10 @@ pub struct Change {
     pub leaf: Option<Leaf>,
     /// New settings, which only an admin commits: its admins, admitted devices, and (on top-level groups) carrier changed.
     pub settings: Option<Settings>,
-    /// The cut of the epoch the commit ends: for each member, by key, the seq up to which the committer holds every
-    /// held message, sealed in this epoch, and the id there with its author's proof of that sealing (`claim`; see
-    /// `Group::cut`). The commit carries the entries that moved.
-    pub cut: Vec<Cut>,
+    /// Resolved consensus-bound single carrier base URL for the new epoch.
+    pub carrier: String,
+    /// Optional upper-bound `seq` per removed member key (sorted, unique, subset of removed keys).
+    pub final_seqs: Vec<(Bytes, u64)>,
 }
 
 /// The invite an Add's member came in by: the session key of the member that made it, the epoch that member's membership
@@ -255,7 +281,8 @@ impl Invited {
 }
 
 /// A commit's authenticated data, inside its sealed entry: the invite the member it adds came in by, the leaves of
-/// members it removes, and the entries of the cut state it moves.
+/// members it removes, the resolved single carrier URL for the new epoch, and optional per-removed-key final sequence
+/// bounds.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Aad {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,7 +290,9 @@ struct Aad {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     left: Vec<Bytes>,
     #[serde(default)]
-    moved: Vec<Cut>,
+    carrier: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    final_seqs: Vec<(Bytes, u64)>,
 }
 
 /// A commit's sealed wire entry, and for an Add the Welcome that admits its joiner.
@@ -272,12 +301,14 @@ pub struct Commit {
     pub admission: Option<Admission>,
 }
 
-/// An Add's Welcome, the whole cut of the epoch its commit ended, where the joiner starts, and the committer's signature
-/// over the commit entry, the cut and the Welcome (`welcome_signed`). Only the committer keeps it, to answer the joiner.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// An Add's Welcome, the memberships of the epoch its commit ended, the resolved single carrier URL for the new epoch,
+/// and the committer's signature over `(commit_entry, memberships, carrier, welcome)` (`welcome_signed`). Only the
+/// committer keeps it, to answer the joiner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Admission {
     pub welcome: Vec<u8>,
-    pub cut: Vec<Cut>,
+    pub memberships: Vec<Membership>,
+    pub carrier: String,
     pub sig: Vec<u8>,
 }
 
@@ -322,9 +353,9 @@ fn admits(settings: &Settings, leaf: &Leaf) -> bool {
     leaf.device.as_ref().is_some_and(|device| settings.admitted.contains(&device.key) || settings.admins.contains(&device.key))
 }
 
-/// Whether `sig` is the leave of the member with key `key` of the group `group`, whose cut state `cut` names it.
-fn left(group: &[u8], cut: &[Cut], key: &[u8], sig: &[u8]) -> bool {
-    cut.iter().find(|r| r.key.0 == key).is_some_and(|r| verify(key, LEAVE, &[group, &r.joined.to_be_bytes()].concat(), sig))
+/// Whether `sig` is the leave of the member with key `key` of the group `group`, whose memberships `memberships` name it.
+fn left(group: &[u8], memberships: &[Membership], key: &[u8], sig: &[u8]) -> bool {
+    memberships.iter().find(|r| r.key.0 == key).is_some_and(|r| verify(key, LEAVE, &[group, &r.joined.to_be_bytes()].concat(), sig))
 }
 
 /// A log entry as judged in the current epoch, before anything of it is applied.
@@ -332,10 +363,14 @@ fn left(group: &[u8], cut: &[Cut], key: &[u8], sig: &[u8]) -> bool {
 pub enum Verdict {
     /// The first valid commit for this epoch: apply it next.
     Commit {
+        /// It removes at least one member.
+        has_removals: bool,
         /// It removes this session.
-        removes: bool,
-        /// It changes `Settings.carrier`.
+        self_removed: bool,
+        /// It changes `Settings.carrier` or the resolved single epoch carrier URL (`aad.carrier != self.state.carrier`).
         carrier_changed: bool,
+        /// Optional per-removed-key final sequence numbers from the commit's AAD.
+        final_seqs: Vec<(Bytes, u64)>,
     },
     /// A commit from this session's own leaf, signed with its key, that this session did not make: its state was copied.
     Copied,
@@ -356,8 +391,12 @@ pub struct Applied {
     pub gone: bool,
     /// It carried an update path: its committer's leaf is new.
     pub updated: bool,
-    /// The cut of the epoch it ended, by the members of that epoch: the removed ones' last.
-    pub cut: Vec<Cut>,
+    /// The consensus-bound single carrier URL for the new epoch.
+    pub carrier: String,
+    /// Active memberships of the new epoch, sorted by `(key, joined)`.
+    pub memberships: Vec<Membership>,
+    /// Optional per-removed-key final sequence numbers from the commit's AAD.
+    pub final_seqs: Vec<(Bytes, u64)>,
     /// For a commit this session made that adds a member: its Welcome.
     pub admission: Option<Admission>,
 }
@@ -367,7 +406,7 @@ pub struct Applied {
 pub struct Opened {
     /// `held::id` of the plaintext.
     pub id: [u8; 32],
-    /// The epoch it was sealed in.
+    /// The epoch it was sealed in (equal to `header.epoch`).
     pub epoch: u64,
     pub header: Header,
     pub plaintext: Vec<u8>,
@@ -453,11 +492,10 @@ impl EpochScratch {
 struct State {
     scratch: EpochScratch,
     added: Vec<Added>,
-    /// The cut state: per current member, by key, how far its held messages are kept, as the commits applied say.
-    cut: Vec<Cut>,
-    /// The cut of the commit that ended the previous epoch: its members, the removed ones at their final cuts.
-    /// OpenMLS retains at most `PAST_EPOCHS` (1) prior epoch, so `open` only ever needs this single prior cut.
-    ended: Vec<Cut>,
+    /// Active memberships of the current epoch, sorted by `(key, joined)`.
+    memberships: Vec<Membership>,
+    /// Consensus-bound single carrier base URL for the current epoch.
+    carrier: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -467,8 +505,7 @@ struct CancelledRecord {
     staged: Bytes,
 }
 
-/// Persisted JSON representation of [`State`], preserving the exact v0.27.x schema
-/// (including the required top-level `aad` field) for forward and backward compatibility.
+/// Persisted JSON representation of [`State`] (protocol v17).
 #[derive(Serialize, Deserialize)]
 struct StateRecord {
     posted: Option<Posted>,
@@ -476,8 +513,8 @@ struct StateRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cancelled: Vec<CancelledRecord>,
     added: Vec<Added>,
-    cut: Vec<Cut>,
-    ended: Vec<Cut>,
+    memberships: Vec<Membership>,
+    carrier: String,
 }
 
 impl From<&State> for StateRecord {
@@ -501,8 +538,8 @@ impl From<&State> for StateRecord {
             aad,
             cancelled,
             added: state.added.clone(),
-            cut: state.cut.clone(),
-            ended: state.ended.clone(),
+            memberships: state.memberships.clone(),
+            carrier: state.carrier.clone(),
         }
     }
 }
@@ -518,8 +555,8 @@ impl From<StateRecord> for State {
         State {
             scratch: EpochScratch { pending, cancelled },
             added: record.added,
-            cut: record.cut,
-            ended: record.ended,
+            memberships: record.memberships,
+            carrier: record.carrier,
         }
     }
 }
@@ -550,7 +587,7 @@ fn check_group_carrier(settings: &Settings) -> Result<()> {
     }
     match &settings.carrier {
         Some(Carrier::Directory) => Ok(()),
-        Some(Carrier::Mailbox { urls, .. }) => check_carrier_urls(urls),
+        Some(Carrier::Mailbox { url, .. }) => check_carrier_url(url).map(|_| ()),
         Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
         None => bail!("a top-level group must set a carrier"),
     }
@@ -566,12 +603,24 @@ fn check_subgroup(sub: &Subgroup) -> Result<()> {
 
 impl Group {
     /// A new group, of this session alone, whose admins are this session and the device that certified it, whatever
-    /// `settings` name.
-    pub fn create(provider: &SqliteProvider, session: &Session, settings: &Settings) -> Result<Self> {
+    /// `settings` name, starting on the validated `initial_carrier` URL.
+    pub fn create(
+        provider: &SqliteProvider,
+        session: &Session,
+        settings: &Settings,
+        initial_carrier: &str,
+    ) -> Result<Self> {
         ensure!(settings.protocol == PROTOCOL, "settings name protocol {}", settings.protocol);
         check_carry(settings.carry)?;
         service_key(settings)?;
         check_group_carrier(settings)?;
+        check_carrier_url(initial_carrier)?;
+        if let Some(Carrier::Mailbox { url, .. }) = &settings.carrier {
+            ensure!(
+                initial_carrier == url,
+                "initial carrier URL does not match Mailbox settings"
+            );
+        }
         ensure!(
             settings.admitted.iter().all(|key| is_key(&key.0)),
             "settings hold an admitted key that is neither Ed25519 nor compressed P-256"
@@ -602,39 +651,54 @@ impl Group {
             .build();
         let id = GroupId::from_slice(&crate::random::<16>());
         let mls = MlsGroup::new_with_group_id(provider, &session.signer, &config, id, session.with_key())?;
-        let cut = vec![Cut { key: Bytes(session.key().to_vec()), ..Cut::default() }];
-        let group = Group { state: State { cut, ..State::default() }, mls };
+        let memberships = vec![Membership { key: Bytes(session.key().to_vec()), joined: 0 }];
+        let group = Group {
+            state: State {
+                memberships,
+                carrier: initial_carrier.to_owned(),
+                ..State::default()
+            },
+            mls,
+        };
         group.save(provider)?;
         Ok(group)
     }
 
-    /// Joins the group `gid` of the service at `domain` whose key is `key`, as an invite link names them, by the admission
-    /// that admitted this session to the commit entry it came with, whose signatures it checks against the Welcome's
-    /// sender, its committer, and whose cut is where it starts: the whole cut of the epoch the Add ended, which the Add
-    /// binds into the epoch it begins (`bind`), so that a Welcome into the members' epoch opens only with theirs, and
-    /// every member that cut does not name, as the Add added it, at seq 0 of the new epoch. Every leaf of the group is
-    /// proven (`proven`), every member has a unique session signature key, and its settings hold valid carrier, carry
-    /// bounds, and keys each in its one form (`is_key`).
+    /// Joins the group `gid` of the service at `domain` whose key is `key`, as an invite link names them, by the
+    /// admission that admitted this session to the commit entry it came with, whose signatures it checks against the
+    /// Welcome's sender (its committer), binding `(admission.memberships, admission.carrier)` via `MEMBERS_PSK` and
+    /// `WELCOME_SIGNED` v3. Every leaf of the group is proven (`proven`), every member has a unique session signature
+    /// key, and its settings hold valid carrier, carry bounds, and keys each in its one form (`is_key`).
     /// OpenMLS consumes a package during `build_from_welcome`, before `into_group`, so an error here rolls back this
     /// call's writes, the package's consumption included.
-    pub fn join(provider: &SqliteProvider, entry: &[u8], admission: &Admission, expected_package: &[u8; 32], gid: &[u8; 16], domain: &str, key: &[u8; 32]) -> Result<Self> {
+    pub fn join(
+        provider: &SqliteProvider,
+        entry: &[u8],
+        admission: &Admission,
+        expected_package: &[u8; 32],
+        gid: &[u8; 16],
+        domain: &str,
+        key: &[u8; 32],
+    ) -> Result<Self> {
         let Entry { commit, sig } = Entry::parse(entry)?;
-        let Admission { welcome: welcome_bytes, cut: ended, sig: welcome_sig } = admission;
+        let Admission { welcome: welcome_bytes, memberships: ended, carrier, sig: welcome_sig } = admission;
+        check_carrier_url(carrier)?;
         let MlsMessageBodyIn::Welcome(welcome) = parse::<MlsMessageIn>(welcome_bytes)?.extract() else {
             bail!("not a Welcome")
         };
+        let welcome_secrets_len = welcome.secrets().len();
         let MlsMessageBodyIn::PrivateMessage(message) = parse::<MlsMessageIn>(&commit)?.extract() else { bail!("not a commit") };
         ensure!(message.content_type() == ContentType::Commit, "not a commit");
         let sp = provider.begin_savepoint()?;
         let result = (|| {
-            bind(provider, ended)?;
+            bind(provider, ended, carrier)?;
             let builder = StagedWelcome::build_from_welcome(provider, &join_config(), welcome)?;
             let package = builder.processed_welcome().own_key_package().context("Welcome did not use a saved KeyPackage")?;
             ensure!(package.hash_ref(provider.crypto())?.as_slice() == expected_package, "Welcome used another KeyPackage");
             let psks = builder.processed_welcome().psks();
             ensure!(
-                psks.len() == 1 && matches!(psks[0].psk(), Psk::External(ext) if ext.psk_id() == CUT_PSK),
-                "Welcome does not bind the cut PSK"
+                psks.len() == 1 && matches!(psks[0].psk(), Psk::External(ext) if ext.psk_id() == MEMBERS_PSK),
+                "Welcome does not bind the members PSK"
             );
             let staged = builder.skip_lifetime_validation().build()?;
             let committer = staged.welcome_sender()?.signature_key().as_slice().to_vec();
@@ -647,8 +711,14 @@ impl Group {
             check_carry(settings.carry)?;
             service_key(&settings)?;
             check_group_carrier(&settings)?;
+            if let Some(Carrier::Mailbox { url, .. }) = &settings.carrier {
+                ensure!(carrier == url, "admitted carrier URL does not match Mailbox settings");
+            }
             ensure!(!settings.admins.is_empty(), "a group whose settings name no admin");
-            ensure!(settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)), "a group whose settings hold a key that is neither Ed25519 nor compressed P-256");
+            ensure!(
+                settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)),
+                "a group whose settings hold a key that is neither Ed25519 nor compressed P-256"
+            );
             if let Some(sub) = &settings.subgroup {
                 check_subgroup(sub)?;
             }
@@ -669,13 +739,42 @@ impl Group {
                 proven(mls.public_group().leaf(m.index).context("a member without a leaf")?)?;
             }
             let epoch = mls.epoch().as_u64();
+            let own_key = mls
+                .member_at(mls.own_leaf_index())
+                .context("own leaf missing after join")?
+                .signature_key;
             ensure!(
                 ended.windows(2).all(|pair| pair[0].key < pair[1].key),
-                "a cut that does not name each member once, in order"
+                "memberships do not name each member once, in order"
             );
-            for c in ended {
-                ensure!(c.joined <= epoch, "a cut entry whose join epoch is past the group's");
-                ensure!(well_formed(gid, c), "a cut entry that is not well-formed");
+            for m in ended {
+                ensure!(m.key.0.len() == 32, "a membership key is not 32 bytes");
+                ensure!(m.joined < epoch, "a membership join epoch is not before the group's");
+            }
+            ensure!(
+                ended.iter().any(|m| m.key.0 == committer),
+                "committer is not in admitted memberships"
+            );
+            ensure!(
+                !ended.iter().any(|m| m.key.0 == own_key),
+                "joiner's own key appears in pre-Add memberships"
+            );
+            // Every surviving pre-Add member in the tree must appear in `ended`; the only tree members
+            // absent from `ended` are the newly added KeyPackage leaves of this commit.
+            let not_in_ended: Vec<_> = members
+                .iter()
+                .filter(|m| !ended.iter().any(|e| e.key.0 == m.signature_key))
+                .collect();
+            ensure!(
+                not_in_ended.len() == welcome_secrets_len,
+                "a surviving member is missing from admitted memberships"
+            );
+            for m in &not_in_ended {
+                let leaf = mls.public_group().leaf(m.index).context("a member without a leaf")?;
+                ensure!(
+                    matches!(leaf.leaf_node_source(), LeafNodeSource::KeyPackage(_)),
+                    "a surviving pre-Add member is missing from admitted memberships"
+                );
             }
             ensure!(
                 message.group_id() == mls.group_id() && message.epoch().as_u64().checked_add(1) == Some(epoch),
@@ -686,16 +785,41 @@ impl Group {
                 "a commit entry its Welcome's sender did not sign"
             );
             ensure!(
-                provider.crypto().verify_signature(SignatureScheme::ED25519, &welcome_signed(entry, &serde_json::to_vec(ended)?, welcome_bytes), &committer, welcome_sig).is_ok(),
+                provider
+                    .crypto()
+                    .verify_signature(
+                        SignatureScheme::ED25519,
+                        &welcome_signed(entry, &serde_json::to_vec(ended)?, carrier, welcome_bytes),
+                        &committer,
+                        welcome_sig,
+                    )
+                    .is_ok(),
                 "a Welcome its sender did not sign"
             );
-            let cut = mls.members().map(|m| {
-                let found = ended.iter().find(|r| r.key.0 == m.signature_key).cloned();
-                found.unwrap_or(Cut { key: Bytes(m.signature_key), joined: epoch, ..Cut::default() })
-            });
-            let mut cut: Vec<Cut> = cut.collect();
-            cut.sort();
-            let group = Group { state: State { cut, ended: ended.clone(), ..State::default() }, mls };
+            let commit_aad: Aad = serde_json::from_slice(message.aad()).context("a commit's authenticated data")?;
+            ensure!(
+                commit_aad.carrier == *carrier,
+                "commit AAD carrier does not match admitted carrier"
+            );
+            let mut memberships: Vec<Membership> = members
+                .into_iter()
+                .map(|m| {
+                    ended
+                        .iter()
+                        .find(|r| r.key.0 == m.signature_key)
+                        .cloned()
+                        .unwrap_or(Membership { key: Bytes(m.signature_key), joined: epoch })
+                })
+                .collect();
+            memberships.sort();
+            let group = Group {
+                state: State {
+                    memberships,
+                    carrier: carrier.clone(),
+                    ..State::default()
+                },
+                mls,
+            };
             group.save(provider)?;
             Ok(group)
         })();
@@ -720,8 +844,16 @@ impl Group {
 
     pub fn load(provider: &SqliteProvider, id: &[u8]) -> Result<Self> {
         let mls = MlsGroup::load(provider.storage(), &GroupId::from_slice(id))?.context("no such group")?;
+        let settings = settings_of(mls.extensions())?;
+        ensure!(
+            settings.protocol == PROTOCOL,
+            "this group runs protocol {}; this client runs {PROTOCOL}",
+            settings.protocol
+        );
         let record: StateRecord = serde_json::from_slice(&provider.get(&state_key(id))?.context("no state for the group")?)?;
-        Ok(Group { mls, state: record.into() })
+        let state: State = record.into();
+        check_carrier_url(&state.carrier)?;
+        Ok(Group { mls, state })
     }
 
     fn save(&self, provider: &SqliteProvider) -> Result<()> {
@@ -770,7 +902,7 @@ impl Group {
 
     /// Whether `sig` is the leave of the current membership of the member with key `key`.
     pub fn left(&self, key: &[u8], sig: &[u8]) -> bool {
-        left(self.id(), &self.state.cut, key, sig)
+        left(self.id(), &self.state.memberships, key, sig)
     }
 
     pub fn active(&self) -> bool {
@@ -818,15 +950,19 @@ impl Group {
         self.state.added.iter().any(|added| added.invite.0 == hash)
     }
 
-    /// The cut state: per current member, by key, the seq up to which the group keeps its held messages, and the id
-    /// there with its author's proof of a sealing of it. A commit carries the next cut, of the epoch it ends.
-    pub fn cut(&self) -> &[Cut] {
-        &self.state.cut
+    /// Active memberships of the current epoch, sorted by `(key, joined)`.
+    pub fn memberships(&self) -> &[Membership] {
+        &self.state.memberships
+    }
+
+    /// The consensus-bound single carrier base URL for the current epoch.
+    pub fn carrier(&self) -> &str {
+        &self.state.carrier
     }
 
     /// The epoch the current membership of the member with key `key` began in.
     pub fn joined(&self, key: &[u8]) -> Option<u64> {
-        self.state.cut.iter().find(|r| r.key.0 == key).map(|r| r.joined)
+        self.state.memberships.iter().find(|r| r.key.0 == key).map(|r| r.joined)
     }
 
     fn epoch_context(&self) -> Result<([u8; 32], Vec<u8>)> {
@@ -937,9 +1073,13 @@ impl Group {
             // One staged but never saved, so never posted.
             g.mls.clear_pending_commit(provider.storage())?;
             let adds = change.add.iter().map(|bytes| key_package_in(provider, bytes)).collect::<Result<Vec<_>>>()?;
-            let moved: Vec<Cut> = change.cut.iter().filter(|r| !g.state.cut.contains(r)).cloned().collect();
-            let ended = ending(&g.state.cut, &moved);
-            let aad = Aad { invite: change.invite, left: change.left, moved };
+            let ended = g.state.memberships.clone();
+            let aad = Aad {
+                invite: change.invite,
+                left: change.left,
+                carrier: change.carrier,
+                final_seqs: change.final_seqs,
+            };
             g.mls.set_aad(serde_json::to_vec(&aad)?);
             let mut parameters = LeafNodeParameters::builder();
             if let Some(leaf) = &change.leaf {
@@ -953,7 +1093,9 @@ impl Group {
                 .propose_adds(adds)
                 .propose_removals(change.remove.into_iter().map(LeafNodeIndex::new));
             if !change.add.is_empty() {
-                builder = builder.add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(bind(provider, &ended)?))));
+                builder = builder.add_proposal(Proposal::PreSharedKey(Box::new(PreSharedKeyProposal::new(
+                    bind(provider, &ended, &aad.carrier)?,
+                ))));
             }
             if let Some(settings) = &change.settings {
                 builder = builder.propose_group_context_extensions(context_extensions(settings)?)?;
@@ -963,7 +1105,7 @@ impl Group {
                 .load_psks(provider.storage())?
                 .build(provider.rand(), provider.crypto(), &session.signer, |_| true)?
                 .stage_commit(provider)?;
-            rules(&g.mls, g.mls.pending_commit().unwrap(), g.mls.own_leaf_index(), &aad, &g.state.cut)?;
+            rules(&g.mls, g.mls.pending_commit().unwrap(), g.mls.own_leaf_index(), &aad, &g.state.memberships)?;
             let (commit, welcome, _) = bundle.into_messages();
             let commit = commit.to_bytes()?;
             let sig = session.sign(&signed(&commit));
@@ -971,8 +1113,13 @@ impl Group {
             let admission = welcome
                 .map(|welcome| -> Result<Admission> {
                     let welcome = welcome.to_bytes()?;
-                    let sig = session.sign(&welcome_signed(&entry, &serde_json::to_vec(&ended)?, &welcome));
-                    Ok(Admission { welcome, cut: ended.clone(), sig })
+                    let sig = session.sign(&welcome_signed(&entry, &serde_json::to_vec(&ended)?, &aad.carrier, &welcome));
+                    Ok(Admission {
+                        welcome,
+                        memberships: ended.clone(),
+                        carrier: aad.carrier.clone(),
+                        sig,
+                    })
                 })
                 .transpose()?;
             let wire = g.seal_entry(provider, &entry)?;
@@ -1002,6 +1149,18 @@ impl Group {
         })
     }
 
+    fn verdict_for(&self, staged: &StagedCommit, aad: &Aad) -> Verdict {
+        let settings_carrier_changed = settings_of(staged.group_context().extensions())
+            .ok()
+            .is_some_and(|next| next.carrier != self.settings().carrier);
+        Verdict::Commit {
+            has_removals: staged.remove_proposals().next().is_some(),
+            self_removed: staged.self_removed(),
+            carrier_changed: settings_carrier_changed || aad.carrier != self.state.carrier,
+            final_seqs: aad.final_seqs.clone(),
+        }
+    }
+
     /// Judges the next log entry in the current epoch: the first valid commit for it, whose signature verifies under its
     /// committer's leaf key, is to be applied (`apply`). What openmls does as it stages a commit leaves no trace.
     pub fn judge(&mut self, provider: &SqliteProvider, entry: &[u8]) -> Result<Verdict> {
@@ -1017,7 +1176,7 @@ impl Group {
             Some(Own::Posted) => {
                 let staged = self.mls.pending_commit().expect("a posted commit is pending");
                 let aad = &self.state.scratch.pending.as_ref().expect("a posted commit is pending").aad;
-                if let Err(error) = rules(&self.mls, staged, self.mls.own_leaf_index(), aad, &self.state.cut) {
+                if let Err(error) = rules(&self.mls, staged, self.mls.own_leaf_index(), aad, &self.state.memberships) {
                     self.guarded(provider, Result::is_ok, |g| {
                         g.state.scratch.pending = None;
                         g.mls.clear_pending_commit(provider.storage())?;
@@ -1025,25 +1184,19 @@ impl Group {
                     })?;
                     return Ok(Verdict::Skipped { reason: error.to_string() });
                 }
-                let carrier_changed = settings_of(staged.group_context().extensions())
-                    .ok()
-                    .is_some_and(|next| next.carrier != self.settings().carrier);
-                return Ok(Verdict::Commit { removes: false, carrier_changed });
+                return Ok(self.verdict_for(staged, aad));
             }
             Some(Own::Cancelled(index)) => {
                 let staged: StagedCommit = Cbor::from_slice(&self.state.scratch.cancelled[index].staged.0)?;
                 let aad = &self.state.scratch.cancelled[index].own.aad;
-                if let Err(error) = rules(&self.mls, &staged, self.mls.own_leaf_index(), aad, &self.state.cut) {
+                if let Err(error) = rules(&self.mls, &staged, self.mls.own_leaf_index(), aad, &self.state.memberships) {
                     self.guarded(provider, Result::is_ok, |g| {
                         g.state.scratch.cancelled.remove(index);
                         g.save(provider)
                     })?;
                     return Ok(Verdict::Skipped { reason: error.to_string() });
                 }
-                let carrier_changed = settings_of(staged.group_context().extensions())
-                    .ok()
-                    .is_some_and(|next| next.carrier != self.settings().carrier);
-                return Ok(Verdict::Commit { removes: false, carrier_changed });
+                return Ok(self.verdict_for(&staged, aad));
             }
             None => {}
         }
@@ -1053,12 +1206,7 @@ impl Group {
                 let staged = self.guarded(provider, |_| false, |g| g.stage(provider, &commit, &sig))?;
                 Ok(match staged {
                     Ok(Staged::Copied) => Verdict::Copied,
-                    Ok(Staged::Commit(staged, _, _)) => {
-                        let carrier_changed = settings_of(staged.group_context().extensions())
-                            .ok()
-                            .is_some_and(|next| next.carrier != self.settings().carrier);
-                        Verdict::Commit { removes: staged.self_removed(), carrier_changed }
-                    }
+                    Ok(Staged::Commit(staged, _, aad)) => self.verdict_for(&staged, &aad),
                     Err(error) => skipped(error),
                 })
             }
@@ -1115,7 +1263,7 @@ impl Group {
             Ok(parsed) => parsed,
             Err(error) => return Ok(Err(error)),
         };
-        bind(provider, &ending(&self.state.cut, &aad.moved))?;
+        bind(provider, &self.state.memberships, &aad.carrier)?;
         let processed = match self.mls.process_message(provider, message) {
             Err(ProcessMessageError::StorageError(error)) => return Err(error.into()),
             Err(error) => return Ok(Err(error.into())),
@@ -1132,45 +1280,64 @@ impl Group {
                 _ => bail!("not a commit"),
             };
             ensure!(signed, "a commit entry its committer did not sign");
-            rules(&self.mls, &staged, by, &aad, &self.state.cut)?;
+            rules(&self.mls, &staged, by, &aad, &self.state.memberships)?;
             Ok(Staged::Commit(staged, by, aad))
         })())
     }
 
-    /// Records what a merged commit did: the added members' leaves, and the cut state of the new epoch: the cut, less
-    /// the members it removed, with those it added at seq 0.
+    /// Records what a merged commit did: the added members' leaves, the new epoch's active memberships (surviving
+    /// members plus added members at `joined = epoch`), and the new epoch's consensus-bound carrier URL.
     fn merged(&mut self, provider: &SqliteProvider, mut applied: Applied) -> Result<Applied> {
         let members = self.members();
         for member in &mut applied.added {
             member.index = members.iter().find(|m| m.key == member.key).expect("an added member is in the tree").index;
         }
         let epoch = self.epoch();
-        let mut cut: Vec<Cut> = applied.cut.iter().filter(|r| members.iter().any(|m| m.key == r.key.0)).cloned().collect();
-        cut.extend(applied.added.iter().map(|m| Cut { key: Bytes(m.key.clone()), joined: epoch, ..Cut::default() }));
-        cut.sort();
-        self.state.cut = cut;
-        self.state.ended = applied.cut.clone();
+        let mut memberships: Vec<Membership> = self
+            .state
+            .memberships
+            .iter()
+            .filter(|r| members.iter().any(|m| m.key == r.key.0))
+            .cloned()
+            .collect();
+        memberships.extend(applied.added.iter().map(|m| Membership { key: Bytes(m.key.clone()), joined: epoch }));
+        memberships.sort();
+        self.state.memberships = memberships.clone();
+        self.state.carrier = applied.carrier.clone();
+        applied.memberships = memberships;
         self.save(provider)?;
         Ok(applied)
     }
 
     /// Seals a held message's plaintext, its header's JSON, as an application message of the current epoch, claiming
-    /// in the clear which message it is, and signs the sealing: its MLS ciphertext, then that signature (`claim`). One
-    /// whose sealing could be over `MAX_MESSAGE` fails before it uses any of the sender's keys.
+    /// in the clear which message it is (`Claim`), and signs the sealing: its MLS ciphertext, then that signature
+    /// (`SEALING` v2). Enforces publish-once (`h.epoch == self.epoch()`) and fails before consuming sender keys if
+    /// over `MAX_MESSAGE` or invalid.
     pub fn seal(&mut self, provider: &SqliteProvider, session: &Session, plaintext: &[u8]) -> Result<Vec<u8>> {
         let size = plaintext.len() + FRAMING;
         ensure!(size <= MAX_MESSAGE, "the message is {size} bytes, over the 16 MiB members take");
         let h = Header::open(plaintext)?;
-        let claim = Ref { key: h.author, joined: h.joined, seq: h.seq, id: Bytes(held::id(plaintext).to_vec()), epoch: h.epoch };
-        self.mls.set_aad(serde_json::to_vec(&claim)?);
+        ensure!(h.group.0 == self.id(), "a held message of another group");
+        ensure!(h.author.0 == session.key(), "a held message authored by another session");
+        ensure!(self.joined(session.key()) == Some(h.joined), "a held message of another membership");
+        ensure!(h.epoch == self.epoch(), "a held message of another epoch than the current one");
+        let claimed = Claim {
+            key: h.author,
+            joined: h.joined,
+            seq: h.seq,
+            epoch_seq: h.epoch_seq,
+            id: Bytes(held::id(plaintext).to_vec()),
+            epoch: h.epoch,
+        };
+        self.mls.set_aad(serde_json::to_vec(&claimed)?);
         let bytes = self.mls.create_message(provider, &session.signer, plaintext)?.to_bytes()?;
-        let sig = session.sign(&[SEALING, &held::sealing(self.id(), &claim, self.epoch(), &Sha256::digest(&bytes))].concat());
+        let sig = session.sign(&[SEALING, &held::sealing(self.id(), &claimed, &Sha256::digest(&bytes))].concat());
         Ok([bytes, sig].concat())
     }
 
-    /// Decrypts a member's sealing of a held message, once its signature verifies (`claim`), and checks its header: of
-    /// this group, its author the sender, the message its sealing claimed, of the membership its author had in the epoch
-    /// it was sealed in, and within its final cut if that membership ended.
+    /// Decrypts a member's sealing of a held message once its signature verifies (`claim`), enforcing publish-once
+    /// (`header.epoch == opened_epoch`), MLS sender authenticity, AAD `Claim` equality, and active membership
+    /// (`(header.author, header.joined) ∈ self.state.memberships`, immediately silencing removed members).
     pub fn open(&mut self, provider: &SqliteProvider, sealing: &[u8]) -> Result<Opened> {
         let claimed = claim(self.id(), sealing)?;
         let message = parse::<MlsMessageIn>(&sealing[..sealing.len() - 64])?.try_into_protocol_message()?;
@@ -1184,14 +1351,23 @@ impl Group {
         let header = Header::open(&plaintext)?;
         let id = held::id(&plaintext);
         ensure!(header.group.0 == self.id(), "a held message of another group");
-        let opened = Cut { key: header.author.clone(), joined: header.joined, seq: header.seq, id: Bytes(id.to_vec()), epoch: header.epoch, ..claimed.clone() };
-        ensure!(header.author.0 == sender && opened == claimed, "a held message its sender did not author, or claimed otherwise");
-        // Both MLS configs set `max_past_epochs(PAST_EPOCHS)` with `PAST_EPOCHS == 1`, so any non-current epoch is the prior one.
-        let cuts = if epoch == self.epoch() { &self.state.cut } else { &self.state.ended };
-        let membership = cuts.iter().find(|r| r.key == header.author).context("a held message of no membership")?;
-        ensure!(membership.joined == header.joined, "a held message of another membership of its author");
-        let ended = self.joined(&header.author.0) != Some(header.joined);
-        ensure!(!ended || header.seq <= membership.seq, "a held message past its membership's final cut");
+        ensure!(header.epoch == epoch, "a held message sealed in another epoch than it declares");
+        let opened = Claim {
+            key: header.author.clone(),
+            joined: header.joined,
+            seq: header.seq,
+            epoch_seq: header.epoch_seq,
+            id: Bytes(id.to_vec()),
+            epoch: header.epoch,
+        };
+        ensure!(
+            header.author.0 == sender && opened == claimed,
+            "a held message its sender did not author, or claimed otherwise"
+        );
+        ensure!(
+            self.state.memberships.iter().any(|m| m.key == header.author && m.joined == header.joined),
+            "a held message of no current membership"
+        );
         Ok(Opened { id, epoch, header, plaintext })
     }
 }
@@ -1237,7 +1413,6 @@ fn observe(
         }).collect::<Result<Vec<_>>>()?;
         state.added.extend(records);
     }
-    let cut = ending(&state.cut, &aad.moved);
     Ok(Applied {
         by: by.u32(),
         own,
@@ -1245,7 +1420,9 @@ fn observe(
         removed,
         gone: staged.self_removed(),
         updated: staged.update_path_leaf_node().is_some(),
-        cut,
+        carrier: aad.carrier,
+        memberships: Vec::new(), // populated in `merged`
+        final_seqs: aad.final_seqs,
         admission: None,
     })
 }
@@ -1254,46 +1431,41 @@ fn state_key(id: &[u8]) -> Vec<u8> {
     [b"group/".as_slice(), id].concat()
 }
 
-/// Whether a cut entry of the group `group` fits its seq: at seq 0 with nothing else, else with a 32-byte id and its
-/// author's signature of the sealing it names (`SEALING`).
-fn well_formed(group: &[u8], c: &Cut) -> bool {
-    if c.seq == 0 {
-        return *c == Cut { key: c.key.clone(), joined: c.joined, ..Cut::default() };
-    }
-    let named = Ref { key: c.key.clone(), joined: c.joined, seq: c.seq, id: c.id.clone(), epoch: c.epoch };
-    c.id.0.len() == 32 && verify(&c.key.0, SEALING, &held::sealing(group, &named, c.sealed, &c.digest.0), &c.sig.0)
-}
-
-/// The whole cut of the epoch a commit ends: the cut state `cut`, with the entries the commit moves.
-fn ending(cut: &[Cut], moved: &[Cut]) -> Vec<Cut> {
-    cut.iter().map(|r| moved.iter().find(|m| m.key == r.key).unwrap_or(r).clone()).collect()
-}
-
-/// Makes SHA-256 of the JSON of `cut`, the whole cut of the epoch an Add ends, the secret of the PSK `CUT_PSK`, and
-/// returns that PSK for the Add to propose. A member binds its cut state, moved as a commit says, before it stages the
-/// commit, and a joiner its admission's cut before it opens its Welcome: a commit bound to another cut then fails its
-/// confirmation tag, and a Welcome bound to another does not decrypt.
-fn bind(provider: &SqliteProvider, cut: &[Cut]) -> Result<PreSharedKeyId> {
-    let psk = PreSharedKeyId::new(CIPHERSUITE, provider.rand(), Psk::External(ExternalPsk::new(CUT_PSK.to_vec())))?;
-    psk.store(provider, &Sha256::digest(serde_json::to_vec(cut)?))?;
+/// Makes SHA-256 of the JSON of `(memberships, carrier)`, the ending memberships and resolved carrier URL of an Add
+/// commit, the secret of the PSK `MEMBERS_PSK`, and returns that PSK for the Add to propose. A member binds
+/// `(self.state.memberships, aad.carrier)` before it stages the commit, and a joiner binds
+/// `(admission.memberships, admission.carrier)` before it opens its Welcome: a commit bound to different memberships
+/// or carrier fails its confirmation tag, and a Welcome bound to different ones does not decrypt.
+fn bind(provider: &SqliteProvider, memberships: &[Membership], carrier: &str) -> Result<PreSharedKeyId> {
+    let psk = PreSharedKeyId::new(CIPHERSUITE, provider.rand(), Psk::External(ExternalPsk::new(MEMBERS_PSK.to_vec())))?;
+    psk.store(provider, &Sha256::digest(serde_json::to_vec(&(memberships, carrier))?))?;
     Ok(psk)
 }
 
 /// The app's rules on a commit, from MLS state alone and the commit, binding the committer too: changes inline only, of
 /// the kinds we make: Adds, of KeyPackages that never expire, which name the invite they came in by, and none of a key
-/// it removes, of sessions whose device is admitted or an admin unless the committer is an admin, with one PSK, by
-/// which the commit binds the cut it ends (`bind`); Removes, of members that signed their leave unless the committer is
-/// an admin; and settings, by an admin, that change only the admins, admitted devices, and (on top-level groups)
-/// carrier, to valid keys each in its one form (`is_key`) and valid carrier, and leave an admin; the committer's key
-/// unchanged; every leaf it brings, by an Add or its update path, proven (`proven`), and every active member having a
-/// unique session signature key once it applies; and cut entries that each name a member of the cut state `cut` once,
-/// by key, in order, at its membership, past its entry there by at most `MAX_CUT_STEP`, each its member's proof of a
-/// sealing in the epoch the commit ends.
-fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, cut: &[Cut]) -> Result<()> {
+/// it removes, of sessions whose device is admitted or an admin unless the committer is an admin, with one PSK
+/// (`MEMBERS_PSK`) binding `(ending_memberships, aad.carrier)`; Removes, of members that signed their leave unless the
+/// committer is an admin; settings, by an admin, that change only the admins, admitted devices, and (on top-level
+/// groups) carrier, to valid keys each in its one form (`is_key`) and valid carrier, and leave an admin; the
+/// committer's key unchanged; every leaf it brings proven (`proven`), and every active member having a unique session
+/// signature key once it applies; a valid canonical `aad.carrier` (matching `Mailbox.url` if `Mailbox`); and
+/// `aad.final_seqs` sorted by unique removed keys, empty unless the commit removes members.
+fn rules(
+    group: &MlsGroup,
+    staged: &StagedCommit,
+    by: LeafNodeIndex,
+    aad: &Aad,
+    memberships: &[Membership],
+) -> Result<()> {
     let settings = settings_of(group.extensions())?;
     let committer = Member::of(group, by).context("not a member")?;
     let admin = admin(&settings, &committer.key, Some(&committer.leaf));
-    let removed: Vec<Vec<u8>> = staged.remove_proposals().filter_map(|r| group.member_at(r.remove_proposal().removed())).map(|m| m.signature_key).collect();
+    let removed: Vec<Vec<u8>> = staged
+        .remove_proposals()
+        .filter_map(|r| group.member_at(r.remove_proposal().removed()))
+        .map(|m| m.signature_key)
+        .collect();
     // The session signature keys once it applies: kept members, the committer, and Adds.
     let mut session_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for m in group.members().filter(|m| m.index != by && !removed.contains(&m.signature_key)) {
@@ -1318,7 +1490,7 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
             }
             Proposal::Remove(remove) => {
                 let key = group.member_at(remove.removed()).context("a Remove of no member")?.signature_key;
-                let signed = aad.left.iter().any(|sig| left(group.group_id().as_slice(), cut, &key, &sig.0));
+                let signed = aad.left.iter().any(|sig| left(group.group_id().as_slice(), memberships, &key, &sig.0));
                 ensure!(admin || signed, "a Remove by a member that is no admin, of a member that did not sign its leave");
             }
             Proposal::GroupContextExtensions(_) => {
@@ -1334,7 +1506,7 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
             Proposal::PreSharedKey(psk) => {
                 let psk_id: PreSharedKeyId = parse(&tls_codec::Serialize::tls_serialize_detached(psk.as_ref())?)?;
                 ensure!(
-                    matches!(psk_id.psk(), Psk::External(ext) if ext.psk_id() == CUT_PSK),
+                    matches!(psk_id.psk(), Psk::External(ext) if ext.psk_id() == MEMBERS_PSK),
                     "unexpected PSK proposal"
                 );
             }
@@ -1342,13 +1514,24 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
         }
     }
     ensure!(aad.invite.is_some() == staged.add_proposals().next().is_some(), "an Add that names no invite, or an invite with no Add");
-    ensure!(aad.moved.windows(2).all(|pair| pair[0].key < pair[1].key), "a cut that does not name each member once, in order");
-    for new in &aad.moved {
-        let old = cut.iter().find(|old| old.key == new.key && old.joined == new.joined).context("a cut that names no member at its membership")?;
-        ensure!(new.seq > old.seq, "a cut below the last");
-        ensure!(new.seq - old.seq <= MAX_CUT_STEP, "a cut too far past the last");
-        ensure!(new.sealed == group.epoch().as_u64(), "a cut of a sealing of another epoch than the one the commit ends");
-        ensure!(well_formed(group.group_id().as_slice(), new), "a cut its member did not sign");
+    check_carrier_url(&aad.carrier)?;
+    let next_settings = settings_of(staged.group_context().extensions())?;
+    if let Some(Carrier::Mailbox { url, .. }) = &next_settings.carrier {
+        ensure!(aad.carrier == *url, "commit carrier URL does not match Mailbox settings");
+    }
+    ensure!(
+        aad.final_seqs.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "final_seqs does not name each removed member once, in order"
+    );
+    for (key, seq) in &aad.final_seqs {
+        ensure!(
+            removed.iter().any(|r| r == &key.0),
+            "final_seqs names a key that this commit does not remove"
+        );
+        ensure!(
+            *seq <= i64::MAX as u64,
+            "final_seqs contains an out-of-range sequence number"
+        );
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
         let member = group.member_at(by).context("not a member")?;
@@ -1356,8 +1539,11 @@ fn rules(group: &MlsGroup, staged: &StagedCommit, by: LeafNodeIndex, aad: &Aad, 
         ensure!(names_its_key(leaf.credential(), &member.signature_key), "a credential that names another key");
         proven(leaf)?;
     }
-    // Every PSK proposal above was checked to be `External(CUT_PSK)`; an Add carries exactly one and other commits none.
-    ensure!(staged.psk_proposals().count() == usize::from(staged.add_proposals().next().is_some()), "an Add that does not bind the cut it ends, or a PSK with no Add");
+    // Every PSK proposal above was checked to be `External(MEMBERS_PSK)`; an Add carries exactly one and other commits none.
+    ensure!(
+        staged.psk_proposals().count() == usize::from(staged.add_proposals().next().is_some()),
+        "an Add that does not bind its memberships, or a PSK with no Add"
+    );
     Ok(())
 }
 
