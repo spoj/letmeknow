@@ -1,7 +1,7 @@
 use super::breaker::Breaker;
 use super::downlink::{IngestOutcome, TagRole};
 use super::keys::cursor_key;
-use super::store_epoch::{StoreEpochGen, WatchCursors};
+use super::store_epoch::WatchCursors;
 use super::uplink::PutOutcome;
 use super::*;
 use std::sync::atomic::AtomicUsize;
@@ -604,7 +604,7 @@ async fn f15_backpressure_does_not_advance_durable_cursor() {
     };
     let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch, outer_aead_key: ec.keys.outer_aead_key }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = StoreEpochGen::default();
+    let epoch_gen = bob.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
     let (outcome, _) = bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &page, 5, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure);
@@ -762,7 +762,7 @@ async fn f31_cursor_monotonic_and_never_resurrects_evicted_epoch() {
     };
     let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = StoreEpochGen::default();
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
     alice.inner.carrier.ingest_pull_page(&alice.inner, &url, ec.keys.tag, &roles, &empty_page, 3, &mut eph, &epoch_gen, token);
 
@@ -1089,7 +1089,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     };
     let roles = vec![TagRole::InviteReq { gid: gid.0.clone(), invite_hash, invite_sk }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = StoreEpochGen::default();
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
     let (outcome, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &page, 10, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure, "semaphore saturation must report Backpressure");
@@ -1183,7 +1183,7 @@ async fn l1_empty_page_never_persists_durable_cursor_and_expired_tag_does_not_sp
     };
     let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = StoreEpochGen::default();
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
 
     let poison_page = PullPage {
