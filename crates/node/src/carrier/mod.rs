@@ -296,6 +296,10 @@ impl CarrierManager {
         self.registry.is_open(url)
     }
 
+    pub(crate) fn open_since(&self, url: &str) -> Option<u64> {
+        self.registry.open_since(url)
+    }
+
     pub(crate) fn next_open_wait(&self, url: &str, now_ms: u64) -> Option<u64> {
         self.registry.next_open_wait(url, now_ms)
     }

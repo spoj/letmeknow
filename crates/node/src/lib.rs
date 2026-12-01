@@ -338,8 +338,8 @@ pub(crate) struct G {
     /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created /
     /// joined groups; `false` on reload until `/heads` or terminal catch-up verifies the current log).
     pub(crate) initial_head_checked: bool,
-    /// Highest epoch known from applied commits or verified `EpochMoved` hints (combined with unread log entries).
-    pub(crate) known_head_epoch: u64,
+    /// Retry step for startup `/heads` verification when `!initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
+    pub(crate) initial_heads_retry_step: u32,
     /// Coalesced own `Intro` outbox lane.
     pub(crate) intro: carrier::IntroLane,
     /// Pending `EpochMoved` hint outbox lane.
@@ -348,11 +348,12 @@ pub(crate) struct G {
     pub(crate) next_heads_check_at: u64,
     /// Last epoch in which this node proposed an automatic carrier-adoption commit (at most once per epoch).
     pub(crate) last_carrier_proposal_epoch: Option<u64>,
+    /// Set when repeated `507 StorageFull` responses hit the current epoch's tag, requesting an epoch rotation commit.
+    pub(crate) self_rotate: bool,
 }
 
 impl G {
     fn new(mls: Group, rec: Rec) -> Self {
-        let ep = mls.epoch();
         G {
             mls,
             rec,
@@ -367,11 +368,12 @@ impl G {
             carrier_healthy: true,
             last_pull_started_at: BTreeMap::new(),
             initial_head_checked: false,
-            known_head_epoch: ep,
+            initial_heads_retry_step: 0,
             intro: carrier::IntroLane::default(),
             epoch_moved: carrier::OutboxLane::default(),
             next_heads_check_at: 0,
             last_carrier_proposal_epoch: None,
+            self_rotate: false,
         }
     }
 
@@ -409,11 +411,12 @@ impl G {
             carrier_healthy,
             last_pull_started_at,
             initial_head_checked,
-            known_head_epoch,
+            initial_heads_retry_step,
             intro,
             epoch_moved,
             next_heads_check_at,
             last_carrier_proposal_epoch,
+            self_rotate,
         } = self;
         (mls, move |mls| G {
             mls,
@@ -429,11 +432,12 @@ impl G {
             carrier_healthy,
             last_pull_started_at,
             initial_head_checked,
-            known_head_epoch,
+            initial_heads_retry_step,
             intro,
             epoch_moved,
             next_heads_check_at,
             last_carrier_proposal_epoch,
+            self_rotate,
         })
     }
 }
@@ -462,6 +466,8 @@ pub(crate) struct State {
     pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxLane>,
     /// `(gid, carrier_url)` pairs with persisted outbox rows discovered synchronously in `State::open()`.
     pub(crate) startup_outbox_workers: Vec<(Vec<u8>, String)>,
+    /// Pre-startup `(gid, epoch, seq)` outbox rows discovered in `State::open()` (held until `initial_head_checked`).
+    pub(crate) pre_startup_outbox: HashSet<(Vec<u8>, u64, u64)>,
     /// Whether `State::open()` discovered any persisted `node/terminal_outbox/*` rows.
     pub(crate) has_startup_terminal_outbox: bool,
     /// The current step is the poll's own: its end wakes no poll.
@@ -544,6 +550,8 @@ pub(crate) type AdmittingInflightKey = (Vec<u8>, [u8; 32], [u8; 32]);
 pub(crate) type InviteRateLimiter = SlidingWindowLimiter<(Vec<u8>, [u8; 32])>;
 
 pub(crate) struct Inner {
+    /// Local timestamp (ms) when `Node::start()` created this node instance.
+    pub(crate) started_at: u64,
     pub(crate) state: Mutex<State>,
     pub(crate) carrier: Arc<CarrierManager>,
     pub(crate) clients: logs::Clients,
@@ -648,19 +656,6 @@ impl State {
 
     pub(crate) fn members(&self, gid: &[u8]) -> Result<Vec<Member>> {
         Ok(self.group(gid)?.mls.members().iter().map(Member::from).collect())
-    }
-
-    /// Effective highest known epoch for `gid` from applied commits, verified `EpochMoved` hints, and unread log
-    /// entries / newer signed `/heads`.
-    pub(crate) fn known_head_epoch(&self, gid: &[u8]) -> u64 {
-        let Some(g) = self.groups.get(gid) else {
-            return 0;
-        };
-        let applied = g.mls.epoch();
-        let has_unread = !self.at_head(gid)
-            || self.logs.get(&g.rec.log.0).is_some_and(|l| l.behind_seen());
-        let from_log = applied.saturating_add(u64::from(has_unread));
-        g.known_head_epoch.max(from_log)
     }
 
     /// A new group's records, its MLS state, its persisted epoch carrier keys, and the log of its epoch.

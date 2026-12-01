@@ -279,7 +279,7 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
     .unwrap();
 
     fault.watch_timeouts.lock().unwrap().clear();
-    alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Open { trips: 1, probe_at: now() });
+    alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Open { trips: 1, opened_at: now(), probe_at: now() });
     alice.inner.carrier.sub_notify.notify_waiters();
 
     let started = Instant::now();

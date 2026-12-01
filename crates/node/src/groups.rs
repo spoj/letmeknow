@@ -344,6 +344,7 @@ impl Inner {
         }
         st.invite_sks.retain(|(g, _), _| g != gid);
         st.admitting_retry.retain(|(g, _), _| g != gid);
+        st.pre_startup_outbox.retain(|(g, _, _)| g != gid);
         for (hash, _) in &matching_joins {
             st.pending_joins.remove(hash);
             st.joining_retry.remove(hash);

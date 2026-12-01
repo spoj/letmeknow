@@ -185,28 +185,28 @@ impl State {
         Ok(Some(meta.id))
     }
 
-    /// Evicts every durable outbox row for `gid` whose `row.epoch + 1 < known_head_epoch` (past `PAST_EPOCHS = 1`),
-    /// returning the IDs of any non-control messages failed in this call.
-    pub(crate) fn evict_stale_outbox(&mut self, gid: &[u8]) -> Result<Vec<Bytes>> {
-        let known_head = self.known_head_epoch(gid);
-        if known_head < 2 {
-            return Ok(Vec::new());
+    /// Evicts every durable outbox row for `gid` whose `row.epoch + 1 < applied_epoch` (strictly against the
+    /// applied MLS epoch, never unjudged log entries).
+    pub(crate) fn evict_stale_outbox(&mut self, gid: &[u8]) -> Result<()> {
+        let applied_epoch = match self.groups.get(gid) {
+            Some(g) => g.mls.epoch(),
+            None => return Ok(()),
+        };
+        if applied_epoch < 2 {
+            return Ok(());
         }
         let stale: Vec<(u64, u64)> = self
             .provider
             .list_prefix(&outbox_meta_prefix(gid))?
             .into_iter()
             .filter_map(|(_, val)| serde_json::from_slice::<OutboxMeta>(&val).ok())
-            .filter(|meta| meta.epoch.saturating_add(1) < known_head)
+            .filter(|meta| meta.epoch.saturating_add(1) < applied_epoch)
             .map(|meta| (meta.epoch, meta.seq))
             .collect();
-        let mut failed_ids = Vec::new();
         for (epoch, seq) in stale {
-            if let Some(id) = self.fail_outbox_row(gid, epoch, seq, "upload unconfirmed before epoch closed")? {
-                failed_ids.push(id);
-            }
+            let _ = self.fail_outbox_row(gid, epoch, seq, "upload unconfirmed before epoch closed")?;
         }
-        Ok(failed_ids)
+        Ok(())
     }
 
     /// Atomically transfers all pending `node/outbox_meta/<gid>/*` + `node/outbox_wire/<gid>/*` rows (in ascending

@@ -12,6 +12,9 @@ use crate::carrier::{CarrierOp, HEADS_OFFLINE_MS, HEADS_WATCHING_MS, epoch_seed,
 use crate::held::HOLD_OFF;
 use crate::{Inner, State, now};
 
+/// Fast startup `/heads` retry ladder while `!g.initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
+const INITIAL_HEADS_BACKOFF_MS: [u64; 4] = [5_000, 10_000, 30_000, 60_000];
+
 impl State {
     /// Schedules the next unbatched `/heads` safety check for `gid` (`15m ± 20%` healthy vs `60s ± 20%` offline).
     pub(crate) fn reset_heads_timer(&mut self, gid: &[u8]) {
@@ -190,6 +193,21 @@ impl Inner {
                 for gid in gids {
                     let Some(g) = st.groups.get_mut(&gid) else { continue };
                     if !g.mls.active() {
+                        continue;
+                    }
+                    if !g.initial_head_checked {
+                        let due = g.next_heads_check_at == 0 || now_ms >= g.next_heads_check_at;
+                        if due {
+                            let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);
+                            g.initial_heads_retry_step = g.initial_heads_retry_step.saturating_add(1);
+                            g.next_heads_check_at =
+                                now_ms + jitter_pct(INITIAL_HEADS_BACKOFF_MS[idx], 20, now_ms ^ epoch_seed(&gid));
+                            let log_id = g.rec.log.0.clone();
+                            let service = g.mls.settings().membership;
+                            if let Ok(cap) = st.capability(&log_id) {
+                                out.push(DueHeadCheck { gid, service, cap, log_id });
+                            }
+                        }
                         continue;
                     }
                     if g.next_heads_check_at == 0 {

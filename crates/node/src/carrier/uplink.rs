@@ -19,8 +19,9 @@ use super::keys::{
 };
 use super::sweep::EvictTarget;
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
+use crate::reading::EVICT_WAIT_FAST_MS;
 use crate::sending::{OutboxMeta, TerminalOutboxMeta};
-use crate::{Inner, now};
+use crate::{Inner, Work, now};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
@@ -37,6 +38,8 @@ pub(super) enum PutOutcome {
     AdmissionWait,
     /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
+    /// Carrier returned `507 Insufficient Storage` (retryable; repeated on current epoch triggers rotation).
+    StorageFull,
     /// Semantic client rejection (`400`, `413`, `415`, `422`): fail permanently.
     SemanticRejected(String),
 }
@@ -541,6 +544,8 @@ impl CarrierManager {
         }
         let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
         let mut attempt: u32 = 0;
+        let mut last_row_id: Option<(u64, u64)> = None;
+        let mut consecutive_507: u32 = 0;
 
         loop {
             if self.is_shutdown() {
@@ -556,7 +561,11 @@ impl CarrierManager {
                     return;
                 }
                 let initial_head_checked = g.initial_head_checked;
-                let known_head = st.known_head_epoch(&gid);
+                let applied_epoch = g.mls.epoch();
+                let current_carrier_url = g.mls.carrier().to_owned();
+                let evict_waiting = g.evict.is_waiting();
+                let at_head = st.at_head(&gid)
+                    && !st.logs.get(&g.rec.log.0).is_some_and(|l| l.behind_seen());
                 let mut found: Option<OutboxMeta> = None;
                 if let Ok(rows) = st.provider.list_prefix(&outbox_meta_prefix(&gid)) {
                     for (_, val) in rows {
@@ -568,10 +577,16 @@ impl CarrierManager {
                         }
                     }
                 }
-                (found, initial_head_checked, known_head)
+                let is_pre_startup = found.as_ref().is_some_and(|m| {
+                    m.created_at < inner.started_at
+                        || st.pre_startup_outbox.contains(&(gid.clone(), m.epoch, m.seq))
+                });
+                (found, initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup)
             };
 
-            let (Some(meta), initial_head_checked, known_head) = next_step else {
+            let (Some(meta), initial_head_checked, applied_epoch, current_carrier_url, at_head, evict_waiting, is_pre_startup) =
+                next_step
+            else {
                 // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
                 let mut workers = self.outbox_workers.lock().unwrap();
                 if let Some(w) = workers.get_mut(&key)
@@ -586,8 +601,13 @@ impl CarrierManager {
                 return;
             };
 
-            // 1. Stale-epoch fail-closed eviction: never upload to an evicted tag (`row.epoch + 1 < known_head`).
-            if meta.epoch.saturating_add(1) < known_head {
+            if last_row_id != Some((meta.epoch, meta.seq)) {
+                last_row_id = Some((meta.epoch, meta.seq));
+                consecutive_507 = 0;
+            }
+
+            // 1. Stale-epoch fail-closed eviction strictly against applied MLS epoch (`row.epoch + 1 < applied_epoch`).
+            if meta.epoch.saturating_add(1) < applied_epoch {
                 let mut st = inner.lock();
                 let _ = st.fail_outbox_row(
                     &gid,
@@ -595,13 +615,17 @@ impl CarrierManager {
                     meta.seq,
                     "upload unconfirmed before epoch closed",
                 );
+                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                    let _ = inner.advance(&mut st, &gid);
+                }
                 attempt = 0;
+                consecutive_507 = 0;
                 continue;
             }
 
-            // 2. Startup `/heads` gate: hold startup-resumed outbox rows until initial `/heads` verification completes
-            // so a node waking up 2+ epochs behind fails closed instead of uploading to an evicted tag.
-            if !initial_head_checked {
+            // 2. Startup `/heads` gate: hold ONLY pre-startup outbox rows until initial `/heads` verification completes
+            // so brand-new sends upload immediately even during a Plane 1 outage (fail-open).
+            if !initial_head_checked && is_pre_startup {
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -614,7 +638,42 @@ impl CarrierManager {
                 continue;
             }
 
-            // 3. Load raw wire bytes from split `outbox_wire` keyspace.
+            // 3. Hold old-epoch (`e - 1`) uploads while `!at_head && !evict_waiting` (unresolved log entries /
+            // catch-up in progress; never irreversibly fail before `judge()` validates an epoch advance!).
+            if !at_head && !evict_waiting && meta.epoch < applied_epoch {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::select! {
+                    _ = notified => {}
+                    _ = sleep(Duration::from_millis(500)) => {}
+                }
+                continue;
+            }
+
+            // 4. Dead-carrier failover fast failure (Opus L5): once the group moved away from `carrier_url` and this
+            // old carrier's breaker has been Open past `EVICT_WAIT_FAST_MS` (`30 s`), fail closed with `SendFailed`.
+            if meta.carrier_url != current_carrier_url
+                && self
+                    .open_since(&carrier_url)
+                    .is_some_and(|opened| now().saturating_sub(opened) >= EVICT_WAIT_FAST_MS)
+            {
+                let mut st = inner.lock();
+                let _ = st.fail_outbox_row(
+                    &gid,
+                    meta.epoch,
+                    meta.seq,
+                    "old carrier unreachable after failover",
+                );
+                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                    let _ = inner.advance(&mut st, &gid);
+                }
+                attempt = 0;
+                consecutive_507 = 0;
+                continue;
+            }
+
+            // 5. Load raw wire bytes from split `outbox_wire` keyspace.
             let wire_opt = {
                 let st = inner.read_state();
                 st.provider.get(&outbox_wire_key(&gid, meta.epoch, meta.seq)).ok().flatten()
@@ -623,11 +682,15 @@ impl CarrierManager {
                 // Missing wire blob: clean up dangling meta row.
                 let mut st = inner.lock();
                 let _ = st.fail_outbox_row(&gid, meta.epoch, meta.seq, "outbox wire payload missing");
+                if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                    let _ = inner.advance(&mut st, &gid);
+                }
                 attempt = 0;
+                consecutive_507 = 0;
                 continue;
             };
 
-            // 4. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
+            // 6. Upload via `put_signed` (uses precomputed `write_pk` + `put_sig`, never stores `write_sk`).
             match self
                 .put_signed_once(&inner, &carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
                 .await
@@ -638,12 +701,14 @@ impl CarrierManager {
                     if st.provider.get(&meta_k).ok().flatten().is_some() {
                         let _ = st.provider.delete(&meta_k);
                         let _ = st.provider.delete(&outbox_wire_key(&gid, meta.epoch, meta.seq));
+                        st.pre_startup_outbox.remove(&(gid.clone(), meta.epoch, meta.seq));
                         st.scrub = true;
                     }
                     if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
                         let _ = inner.advance(&mut st, &gid);
                     }
                     attempt = 0;
+                    consecutive_507 = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
                     let mut st = inner.lock();
@@ -653,7 +718,11 @@ impl CarrierManager {
                         meta.seq,
                         &format!("carrier rejected upload: {reason}"),
                     );
+                    if st.groups.get(&gid).is_some_and(|g| g.evict.is_waiting()) {
+                        let _ = inner.advance(&mut st, &gid);
+                    }
                     attempt = 0;
+                    consecutive_507 = 0;
                 }
                 PutOutcome::AdmissionWait => {
                     if self.is_shutdown() {
@@ -666,10 +735,36 @@ impl CarrierManager {
                         _ = notified => {}
                     }
                 }
+                PutOutcome::StorageFull => {
+                    if self.is_shutdown() {
+                        return;
+                    }
+                    if meta.epoch == applied_epoch {
+                        consecutive_507 = consecutive_507.saturating_add(1);
+                        if consecutive_507 >= 2 {
+                            let mut st = inner.lock();
+                            if let Some(g) = st.groups.get_mut(&gid)
+                                && g.mls.epoch() == meta.epoch
+                                && !g.self_rotate
+                            {
+                                g.self_rotate = true;
+                                inner.work.send(Work::Duties(gid.clone())).ok();
+                            }
+                        }
+                    }
+                    let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
+                    attempt = attempt.saturating_add(1);
+                    let notified = notify.notified();
+                    tokio::select! {
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                        _ = notified => {}
+                    }
+                }
                 PutOutcome::Retry => {
                     if self.is_shutdown() {
                         return;
                     }
+                    consecutive_507 = 0;
                     let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
                     attempt = attempt.saturating_add(1);
                     let notified = notify.notified();
@@ -812,7 +907,7 @@ impl CarrierManager {
                             _ = notified => {}
                         }
                     }
-                    PutOutcome::Retry => {
+                    PutOutcome::Retry | PutOutcome::StorageFull => {
                         attempt = attempt.saturating_add(1);
                         if attempt >= TERMINAL_UPLOAD_ATTEMPTS || now() >= meta.expires_at {
                             // Exhausted retries on this row: drop it and SKIP to the next row so `Control::Leave`
@@ -889,6 +984,8 @@ impl CarrierManager {
                 self.record_error(inner, url, &err);
                 if is_semantic_put_rejection(&err) {
                     PutOutcome::SemanticRejected(err.to_string())
+                } else if matches!(err, CarrierError::StorageFull) {
+                    PutOutcome::StorageFull
                 } else {
                     PutOutcome::Retry
                 }

@@ -97,6 +97,7 @@ impl Inner {
         }
         let mut st = self.lock();
         let now_corr = corrected().max(1);
+        let mut changed = false;
         let mut updated_domains: HashSet<String> = HashSet::new();
         for (domain, url) in resolved {
             let max_ended = st
@@ -110,10 +111,17 @@ impl Inner {
                 .map(|g| g.rec.prev_epoch_ended_at)
                 .max()
                 .unwrap_or(0);
-            let prev_verified = st.dir_carriers.get(&domain).map_or(0, |d| d.verified_at);
+            let prev = st.dir_carriers.get(&domain);
+            let prev_verified = prev.map_or(0, |d| d.verified_at);
+            let url_changed = prev.is_none_or(|d| d.url != url || !d.verified_in_process);
             let verified_at = now_corr.max(max_ended.saturating_add(1)).max(prev_verified);
             let entry = DirCarrier { url, verified_at, verified_in_process: true };
-            let _ = put(&st.provider, &dir_carrier_key(&domain), &entry);
+            if url_changed || verified_at != prev_verified {
+                let _ = put(&st.provider, &dir_carrier_key(&domain), &entry);
+            }
+            if url_changed {
+                changed = true;
+            }
             st.dir_carriers.insert(domain.clone(), entry);
             updated_domains.insert(domain);
         }
@@ -135,7 +143,11 @@ impl Inner {
             }
             if st.desired_carrier_for_adoption(&gid).is_ok_and(|u| u != g.mls.carrier()) {
                 self.work.send(Work::Duties(gid)).ok();
+                changed = true;
             }
+        }
+        if !changed {
+            st.quiet = true;
         }
     }
 

@@ -26,13 +26,15 @@ impl Node {
     /// Opens the session in `provider`, creating it on first use, synchronously seeds persisted directory carriers and
     /// durable outbox workers, and starts its S&F carrier tasks.
     pub async fn start(provider: SqliteProvider, config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let started_at = now();
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let state = State::open(provider, &config.device)?;
+        let state = State::open(provider, &config.device, started_at)?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
         let carrier = Arc::new(CarrierManager::new(config.carriers));
         let inner = Arc::new(Inner {
+            started_at,
             state: Mutex::new(state),
             carrier,
             clients,
@@ -101,7 +103,7 @@ impl State {
     /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
     /// persisted `dir_carrier` URLs, epoch carrier keys, unopened queue metadata, durable outbox workers, invite
     /// secrets, and pending joins.
-    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey) -> Result<Self> {
+    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey, started_at: u64) -> Result<Self> {
         if provider.get(b"session")?.is_none() {
             create(&provider)?;
         }
@@ -131,9 +133,10 @@ impl State {
             admitting_retry: HashMap::new(),
             joining_retry: HashMap::new(),
             startup_outbox_workers: Vec::new(),
+            pre_startup_outbox: HashSet::new(),
             has_startup_terminal_outbox: false,
             quiet: false,
-            time: now(),
+            time: started_at,
         };
         state.load_dir_carriers()?;
         let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
@@ -147,10 +150,11 @@ impl State {
         // Synchronously discover persisted `(gid, carrier_url)` outbox queues before `Node::start()` returns.
         let mut seen_workers: HashSet<(Vec<u8>, String)> = HashSet::new();
         for (raw_key, value) in state.provider.list_prefix(outbox_meta_all_prefix())? {
-            let Some((gid, _, _)) = parse_outbox_meta_key(&raw_key) else { continue };
+            let Some((gid, epoch, seq)) = parse_outbox_meta_key(&raw_key) else { continue };
             if !state.groups.contains_key(&gid) {
                 continue;
             }
+            state.pre_startup_outbox.insert((gid.clone(), epoch, seq));
             if let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&value)
                 && seen_workers.insert((gid.clone(), meta.carrier_url.clone()))
             {

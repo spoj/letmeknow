@@ -662,8 +662,8 @@ impl Inner {
                 }
 
                 g.evict.on_epoch_applied();
+                g.self_rotate = false;
                 g.rec.prev_epoch_ended_at = corrected();
-                g.known_head_epoch = g.known_head_epoch.max(current);
                 let new_carrier = g.mls.carrier().to_owned();
                 if new_carrier != prev_carrier {
                     g.rec.retired_carriers.retain(|u| u != &new_carrier);
@@ -801,7 +801,7 @@ impl Inner {
         }
 
         self.deliver_ready(st, gid)?;
-        let _ = st.evict_stale_outbox(gid)?;
+        st.evict_stale_outbox(gid)?;
         st.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
 
         let group = Bytes(gid.to_vec());

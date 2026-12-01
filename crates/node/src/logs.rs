@@ -228,6 +228,9 @@ impl State {
             && !g.initial_head_checked
         {
             g.initial_head_checked = true;
+            g.initial_heads_retry_step = 0;
+            self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
+            self.reset_heads_timer(gid);
             self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
         }
     }
@@ -423,15 +426,9 @@ impl Inner {
         let has_longer = self.check_seen_heads(st, log_id, asked, &head)?;
         if head.length > held {
             let observed = Instant::now();
-            let gid = if let Some(log) = st.logs.get_mut(log_id) {
+            if let Some(log) = st.logs.get_mut(log_id) {
                 log.seen_heads.entry(head.length).or_insert((head, observed));
                 log.verified = None;
-                Some(log.group.0.clone())
-            } else {
-                None
-            };
-            if let Some(gid) = gid {
-                let _ = st.evict_stale_outbox(&gid);
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
@@ -713,7 +710,6 @@ impl Inner {
         st.save_log(id)?;
         let group = st.log(id)?.group.0.clone();
         if fresh && st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id) {
-            st.evict_stale_outbox(&group)?;
             self.advance(st, &group)?;
         }
         Ok(())

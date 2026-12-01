@@ -392,13 +392,16 @@ async fn v028_03_stale_outbox_past_past_epochs_fails_closed_live_and_on_startup(
 
     let (alice, mut alice_events) = world.open(&alice_db, 1).await;
     let (bob, _) = world.open(&bob_db, 2).await;
+    let (carol, _) = world.open(&dir.path().join("carol.db"), 3).await;
     let gid = alice.create(world.settings(Carrier::Directory)).unwrap();
     bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    // Make Bob an admin so Bob can advance epochs while Alice is offline!
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     let bob_key = bob.key();
+    let carol_key = carol.key();
     alice.change_settings(&gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
     alice.caught_up(&gid.0).await.unwrap();
     bob.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
     while alice_events.try_recv().is_ok() {}
 
     // Part A (live): Block PUTs on Alice's current epoch tag `tag_e` while advancing 2 epochs (`e -> e+1 -> e+2`).
@@ -409,17 +412,19 @@ async fn v028_03_stale_outbox_past_past_epochs_fails_closed_live_and_on_startup(
         .unwrap();
     assert_eq!(alice.only_here(&gid.0).unwrap().len(), 1);
 
-    // Bob advances 2 epochs while carrier is offline (`EvictPull` skips/waits or we keep carrier online for pulls?
-    // Better: reject ONLY PUTs on the carrier so Bob's commits apply immediately with healthy pulls!).
+    // Reject ONLY PUTs so pulls stay healthy. Advance `e -> e+1` (Alice's `e` row remains valid!),
+    // then `e+1 -> e+2` via removal (30 s fast `EvictPull` own-outbox wait bound) to evict `e`.
     world.carrier.set_offline(false);
     world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("block puts".into())))));
     let d1 = Bytes(SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes().to_vec());
-    let d2 = Bytes(SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes().to_vec());
     bob.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
-    bob.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    // At `e + 1`, Alice's epoch `e` row is still within `PAST_EPOCHS = 1` and MUST NOT have been destroyed prematurely.
+    assert_eq!(alice.only_here(&gid.0).unwrap().len(), 1);
+    bob.remove(&gid.0, std::slice::from_ref(&carol_key)).await.unwrap();
     alice.caught_up(&gid.0).await.unwrap();
 
-    // Alice MUST emit `Event::SendFailed` for `live_stale_id` and clear `only_here`!
+    // Alice MUST emit `Event::SendFailed` for `live_stale_id` and clear `only_here`.
     tokio::time::timeout(WAIT, async {
         loop {
             if let Some(Event::SendFailed { group, id, reason }) = alice_events.recv().await
@@ -434,6 +439,7 @@ async fn v028_03_stale_outbox_past_past_epochs_fails_closed_live_and_on_startup(
     .await
     .expect("live stale outbox past PAST_EPOCHS = 1 must emit Event::SendFailed");
     assert!(alice.only_here(&gid.0).unwrap().is_empty());
+    carol.shutdown().await.unwrap();
 
     // Part B (startup 2 epochs behind `/heads`):
     // Alice sends while PUTs are blocked, then shuts down. Capture `evicted_tag` from SQLite on disk.
@@ -799,27 +805,31 @@ async fn v028_13_terminal_outbox_crash_recovery_and_ordinary_leave_stale_recover
         let dir = tempfile::tempdir().unwrap();
         let (alice, _) = world.open(&dir.path().join("alice2.db"), 1).await;
         let (bob, _) = world.open(&dir.path().join("bob2.db"), 2).await;
+        let (carol, _) = world.open(&dir.path().join("carol2.db"), 3).await;
         let alice_key = alice.key();
+        let carol_key = carol.key();
         let gid = alice.create(world.settings(Carrier::Directory)).unwrap();
         bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         let bob_key = bob.key();
         alice.change_settings(&gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
+        carol.caught_up(&gid.0).await.unwrap();
 
         // Block PUTs so Alice's initial `Control::Leave` sits un-ACKed in epoch `e`.
         world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("block leave put".into())))));
         assert!(alice.leave(&gid.0).unwrap().is_some());
 
-        // Bob advances 2 epochs (`e -> e+1 -> e+2`) -> Alice's stale Leave from epoch `e` fails closed!
+        // Bob advances 2 epochs (`e -> e+1`, then `e+1 -> e+2` via removal using 30 s fast wait bound) ->
+        // Alice's stale Leave from epoch `e` fails closed once `e+1 -> e+2` applies.
         let d1 = Bytes(SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes().to_vec());
-        let d2 = Bytes(SigningKey::from_bytes(&[52; 32]).verifying_key().to_bytes().to_vec());
         bob.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
-        bob.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+        bob.remove(&gid.0, std::slice::from_ref(&carol_key)).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
 
         // Unblock PUTs -> Alice's `duties::pass()` automatically re-sent a fresh `Control::Leave` in `e+2`,
-        // which uploads cleanly so Bob receives it and removes Alice!
+        // which uploads cleanly so Bob receives it and removes Alice.
         world.carrier.set_put_hook(None);
         eventually("Bob removes Alice after fresh Control::Leave recovery", || {
             !bob.members(&gid.0).unwrap().iter().any(|m| m.key == alice_key)
@@ -829,5 +839,6 @@ async fn v028_13_terminal_outbox_crash_recovery_and_ordinary_leave_stale_recover
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
+        carol.shutdown().await.unwrap();
     }
 }

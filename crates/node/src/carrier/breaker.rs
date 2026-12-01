@@ -17,8 +17,8 @@ use crate::now;
 #[derive(Clone, Debug)]
 pub(super) enum Breaker {
     Closed { failures: u32 },
-    Open { trips: u32, probe_at: u64 },
-    HalfOpen { trips: u32, probe_id: u64 },
+    Open { trips: u32, opened_at: u64, probe_at: u64 },
+    HalfOpen { trips: u32, opened_at: u64, probe_id: u64 },
 }
 
 impl Default for Breaker {
@@ -54,11 +54,12 @@ impl Drop for AttemptGuard {
         };
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && let Breaker::HalfOpen { trips, probe_id } = st.breaker
+            && let Breaker::HalfOpen { trips, opened_at, probe_id } = st.breaker
             && probe_id == my_id
         {
             st.breaker = Breaker::Open {
                 trips,
+                opened_at,
                 probe_at: st.rate_limited_until.max(now()),
             };
         }
@@ -101,10 +102,10 @@ impl ServerRegistry {
         let probe_id = match st.breaker {
             Breaker::Closed { .. } => None,
             Breaker::HalfOpen { .. } => return None,
-            Breaker::Open { trips, probe_at } => {
+            Breaker::Open { trips, opened_at, probe_at } => {
                 if now_ms >= probe_at {
                     let id = self.next_probe_id.fetch_add(1, Ordering::Relaxed) + 1;
-                    st.breaker = Breaker::HalfOpen { trips, probe_id: id };
+                    st.breaker = Breaker::HalfOpen { trips, opened_at, probe_id: id };
                     Some(id)
                 } else {
                     return None;
@@ -136,6 +137,15 @@ impl ServerRegistry {
     pub(super) fn is_open(&self, url: &str) -> bool {
         let servers = self.servers.lock().unwrap();
         matches!(servers.get(url).map(|s| &s.breaker), Some(Breaker::Open { .. }))
+    }
+
+    /// Timestamp (ms) when `url`'s circuit breaker entered `Open` (preserved through `HalfOpen` probes).
+    pub(super) fn open_since(&self, url: &str) -> Option<u64> {
+        let servers = self.servers.lock().unwrap();
+        match servers.get(url).map(|s| &s.breaker) {
+            Some(Breaker::Open { opened_at, .. } | Breaker::HalfOpen { opened_at, .. }) => Some(*opened_at),
+            _ => None,
+        }
     }
 
     /// Single-URL health check (`true` unless breaker is `Open`).
@@ -224,20 +234,20 @@ impl ServerRegistry {
                 .map(|d| d.as_millis().min(600_000) as u64)
                 .unwrap_or(30_000);
             st.rate_limited_until = st.rate_limited_until.max(now_ms.saturating_add(ms.max(1_000)));
-            if let Breaker::HalfOpen { trips, .. } = st.breaker {
-                st.breaker = Breaker::Open { trips, probe_at: st.rate_limited_until };
+            if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until };
                 transitioned_open = true;
             }
         } else if let Some(retry_after) = err.retry_after() {
             let ms = retry_after.as_millis().min(600_000) as u64;
             st.rate_limited_until = st.rate_limited_until.max(now_ms.saturating_add(ms.max(1_000)));
-            if let Breaker::HalfOpen { trips, .. } = st.breaker {
-                st.breaker = Breaker::Open { trips, probe_at: st.rate_limited_until };
+            if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until };
                 transitioned_open = true;
             }
         } else if !trips_breaker {
-            if let Breaker::HalfOpen { trips, .. } = st.breaker {
-                st.breaker = Breaker::Open { trips, probe_at: now_ms.saturating_add(5_000) };
+            if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: now_ms.saturating_add(5_000) };
                 transitioned_open = true;
             }
         } else {
@@ -246,7 +256,7 @@ impl ServerRegistry {
                     let next_f = failures + 1;
                     if next_f >= CB_FAILURE_THRESHOLD {
                         let backoff = jitter_ms(CB_BACKOFF_MS[0], now_ms ^ url_seed(url));
-                        st.breaker = Breaker::Open { trips: 1, probe_at: now_ms.saturating_add(backoff) };
+                        st.breaker = Breaker::Open { trips: 1, opened_at: now_ms, probe_at: now_ms.saturating_add(backoff) };
                         transitioned_open = true;
                     } else {
                         st.breaker = Breaker::Closed { failures: next_f };
@@ -255,11 +265,11 @@ impl ServerRegistry {
                 Breaker::Open { probe_at, .. } if now_ms < probe_at => {
                     // Already Open and before probe_at: do not compound trips on concurrent in-flight errors.
                 }
-                Breaker::HalfOpen { trips, .. } | Breaker::Open { trips, .. } => {
+                Breaker::HalfOpen { trips, opened_at, .. } | Breaker::Open { trips, opened_at, .. } => {
                     let next_trips = trips.saturating_add(1);
                     let idx = (next_trips.saturating_sub(1) as usize).min(CB_BACKOFF_MS.len() - 1);
                     let backoff = jitter_ms(CB_BACKOFF_MS[idx], now_ms ^ url_seed(url));
-                    st.breaker = Breaker::Open { trips: next_trips, probe_at: now_ms.saturating_add(backoff) };
+                    st.breaker = Breaker::Open { trips: next_trips, opened_at, probe_at: now_ms.saturating_add(backoff) };
                     transitioned_open = true;
                 }
             }

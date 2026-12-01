@@ -203,9 +203,10 @@ fn due(st: &State, g: &G) -> Result<Option<Change>> {
     if carrier_update {
         change.carrier = desired;
     }
-    let self_rotate = g.rec.own_epoch_state.0 == epoch
-        && (g.rec.own_epoch_state.1 >= SELF_ROTATE_EPOCH_SEQS
-            || g.rec.own_epoch_state.3 >= SELF_ROTATE_EPOCH_BYTES);
+    let self_rotate = g.self_rotate
+        || (g.rec.own_epoch_state.0 == epoch
+            && (g.rec.own_epoch_state.1 >= SELF_ROTATE_EPOCH_SEQS
+                || g.rec.own_epoch_state.3 >= SELF_ROTATE_EPOCH_BYTES));
     let update = own.leaf != leaf
         || (g.rec.stirred && now() >= next(g, me))
         || carrier_update
