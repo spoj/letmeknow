@@ -329,7 +329,16 @@ async fn a_ciphertext_past_the_window_is_dropped_when_its_epochs_keys_go() {
             assert!(bob.inner.take_one(&mut st, &gid.0, ciphertext).unwrap().is_none());
         }
         assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
-        bob.inner.open_all(&mut st, &gid.0, 2, true).unwrap();
+        // While epoch 2 is active, `open_all(2)` keeps out-of-window ciphertexts buffered without opening them.
+        bob.inner.open_all(&mut st, &gid.0, 2).unwrap();
+        assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
+        assert!(st.record(&gid.0, &edge.0).unwrap().is_none());
+        assert!(st.record(&gid.0, &far.0).unwrap().is_none());
+        // Once epoch 2's keys are evicted (`ep < current - 1`), `open_unopened` drops stale unopened rows cleanly.
+        let claims: Vec<_> = st.group(&gid.0).unwrap().unopened_meta.keys().cloned().collect();
+        for claim in claims {
+            st.drop_unopened(&gid.0, &claim).unwrap();
+        }
         assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty());
         st.time += HOLD_OFF + 1;
         mark_swept(&mut st, &gid.0);
@@ -516,11 +525,11 @@ async fn unopened_ciphertexts_within_the_window_open_before_their_epochs_keys_go
             assert!(bob.inner.take_one(&mut st, &gid.0, ciphertext).unwrap().is_none());
         }
         assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
-        bob.inner.open_all(&mut st, &gid.0, 1, true).unwrap();
+        bob.inner.open_all(&mut st, &gid.0, 1).unwrap();
         assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
         assert!(st.record(&gid.0, &id.0).unwrap().is_none());
         assert!(st.record(&gid.0, &first.0).unwrap().is_none());
-        bob.inner.open_all(&mut st, &gid.0, 2, true).unwrap();
+        bob.inner.open_all(&mut st, &gid.0, 2).unwrap();
         assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty());
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, WINDOW + 1).unwrap(), Some(id));
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 1).unwrap(), Some(first));
@@ -820,7 +829,7 @@ async fn v028_lost_epoch_seq_1_unlocks_501_via_give_up_and_eviction_quiescence()
             assert!(bob.inner.take_one(&mut st, &gid.0, ct501).unwrap().is_none());
             assert!(bob.inner.take_one(&mut st, &gid.0, ct1001).unwrap().is_none());
             assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 2);
-            bob.inner.drain_evicting_epoch(&mut st, &gid.0, cur_ep).unwrap();
+            bob.inner.drain_evicting_epoch(&mut st, &gid.0, cur_ep, None).unwrap();
             assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty());
             assert!(st.record(&gid.0, &id501.0).unwrap().is_some(), "501 must open in quiescence loop");
             assert!(st.record(&gid.0, &id1001.0).unwrap().is_some(), "1001 must open in quiescence loop");

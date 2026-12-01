@@ -287,7 +287,7 @@ impl CarrierManager {
         self.registry.breaker_recovery_gen(url)
     }
 
-    fn is_backed_off(&self, url: &str, now_ms: u64) -> bool {
+    pub(crate) fn is_backed_off(&self, url: &str, now_ms: u64) -> bool {
         self.registry.is_backed_off(url, now_ms)
     }
 

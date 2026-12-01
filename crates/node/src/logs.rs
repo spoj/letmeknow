@@ -175,6 +175,29 @@ pub(crate) fn entry_key(id: &[u8], position: u64) -> Vec<u8> {
     [b"node/entry/".as_slice(), id, b"/", &position.to_be_bytes()].concat()
 }
 
+/// Starts the log of a group's current epoch inside a disjoint-borrow savepoint closure.
+/// Returns `(new_log_id, previous_log_if_replaced)` so the caller can restore `logs` cleanly on rollback.
+pub(crate) fn next_log_in(
+    provider: &SqliteProvider,
+    groups: &mut BTreeMap<Vec<u8>, crate::G>,
+    logs: &mut BTreeMap<Vec<u8>, Log>,
+    gid: &[u8],
+    base: u64,
+) -> Result<(Vec<u8>, Option<Log>)> {
+    let g = groups.get(gid).context("this session is not in that group")?;
+    let service = g.mls.settings().membership;
+    let id = head::reference(&authority(&service)?, &g.mls.capability(provider)?).to_vec();
+    let new_log = Log::new(Bytes(gid.to_vec()), service);
+    put(provider, &log_key(&id), &new_log)?;
+    let prev = logs.insert(id.clone(), new_log);
+    let ids: Vec<Bytes> = logs.keys().map(|lid| Bytes(lid.clone())).collect();
+    put(provider, b"node/logs", &ids)?;
+    let rec = &mut groups.get_mut(gid).context("this session is not in that group")?.rec;
+    (rec.log, rec.base) = (Bytes(id.clone()), base);
+    put(provider, &crate::rec_key(gid), rec)?;
+    Ok((id, prev))
+}
+
 impl State {
     /// Loads the logs this session follows.
     pub(crate) fn load_logs(provider: &SqliteProvider) -> Result<BTreeMap<Vec<u8>, Log>> {
@@ -236,12 +259,6 @@ impl State {
         put(&self.provider, b"node/logs", &ids)
     }
 
-    pub(crate) fn add_log(&mut self, id: &[u8], log: Log) -> Result<()> {
-        self.logs.insert(id.to_vec(), log);
-        self.save_log(id)?;
-        self.save_logs()
-    }
-
     pub(crate) fn drop_log(&mut self, id: &[u8]) -> Result<()> {
         let Some(log) = self.logs.remove(id) else { return Ok(()) };
         for position in 1..=log.length() {
@@ -274,13 +291,8 @@ impl State {
 
     /// Starts the log of a group's current epoch, after position `base`, as the group's current log.
     pub(crate) fn next_log(&mut self, gid: &[u8], base: u64) -> Result<Vec<u8>> {
-        let g = self.group(gid)?;
-        let service = g.mls.settings().membership;
-        let id = head::reference(&authority(&service)?, &g.mls.capability(&self.provider)?).to_vec();
-        self.add_log(&id, Log::new(Bytes(gid.to_vec()), service))?;
-        let rec = &mut self.group_mut(gid)?.rec;
-        (rec.log, rec.base) = (Bytes(id.clone()), base);
-        self.save(gid)?;
+        let State { provider, groups, logs, .. } = self;
+        let (id, _) = next_log_in(provider, groups, logs, gid, base)?;
         Ok(id)
     }
 
@@ -332,6 +344,23 @@ enum HeadVerdict {
 }
 
 impl Inner {
+    /// Clears `Evict.catchup_since` for `gid`'s current carrier ONLY once its remote head is verified at head,
+    /// no eviction wait is active, and the carrier is neither `Open` nor rate-limited (`429`).
+    pub(crate) fn maybe_clear_verified_catchup(&self, st: &mut State, gid: &[u8]) {
+        let now_ms = crate::now();
+        if st.at_head(gid)
+            && let Some(g) = st.groups.get_mut(gid)
+            && !g.evict.is_waiting()
+            && g.carrier_healthy
+            && st.logs.get(&g.rec.log.0).is_some_and(|l| !l.behind_seen() && l.lapsed.is_none())
+        {
+            let url = g.mls.carrier().to_owned();
+            if !self.carrier.is_backed_off(&url, now_ms) {
+                g.evict.clear_catchup_for_url(&url);
+            }
+        }
+    }
+
     /// Checks `head` against `log.seen_heads` for equal-length hash forks and strictly-longer monotonicity
     /// violations (`asked >= obs`). Reports any contradiction and returns `Err(Contradiction)`, or `Ok(has_longer)`.
     fn check_seen_heads(&self, st: &mut State, log_id: &[u8], asked: Instant, head: &Head) -> Result<bool> {
@@ -416,6 +445,9 @@ impl Inner {
             } else {
                 st.read_as_of(log_id, head.time)?;
                 st.mark_verified(log_id, asked);
+                if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone()) {
+                    self.maybe_clear_verified_catchup(st, &gid);
+                }
                 Ok(HeadVerdict::VerifiedCurrent)
             }
         } else if !stale && !lapsed {
@@ -618,6 +650,7 @@ impl Inner {
                     } else {
                         st.mark_initial_head_checked(&gid);
                     }
+                    self.maybe_clear_verified_catchup(&mut st, &gid);
                 }
                 return Ok(());
             }

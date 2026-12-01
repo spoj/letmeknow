@@ -482,15 +482,18 @@ impl State {
         }
     }
 
-    /// Prunes a removed member's intro, intro rate-limit bucket, and passive `last_seen`.
-    pub(crate) fn unhear(&mut self, gid: &[u8], key: &[u8]) -> Result<()> {
-        let g = self.group_mut(gid)?;
-        let others: Vec<Signed> = g.intros().filter(|(intro, _)| intro.member.0 != key).map(|(_, signed)| signed.clone()).collect();
-        g.rec.intros = others;
-        g.rec.last_seen.remove(&Bytes(key.to_vec()));
-        g.intro_verify_times.retain(|(k, _), _| k.0 != key);
-        Ok(())
-    }
+}
+
+/// Disjoint-borrow helper pruning a removed member's intro, rate-limit bucket, and passive `last_seen`.
+pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
+    let others: Vec<Signed> = g
+        .intros()
+        .filter(|(intro, _)| intro.member.0 != key)
+        .map(|(_, signed)| signed.clone())
+        .collect();
+    g.rec.intros = others;
+    g.rec.last_seen.remove(&Bytes(key.to_vec()));
+    g.intro_verify_times.retain(|(k, _), _| k.0 != key);
 }
 
 // ── Node public helpers ─────────────────────────────────────────────────────────────────────────────────────

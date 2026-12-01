@@ -59,6 +59,7 @@ impl CarrierManager {
             }
             let entry = g.last_pull_started_at.entry(*epoch).or_insert(0);
             *entry = (*entry).max(sweep_started);
+            g.evict.clear_catchup_for_url(url);
             if g.mls.epoch() == *epoch {
                 g.carrier_healthy = healthy;
             }
@@ -144,7 +145,7 @@ impl CarrierManager {
         }
 
         let mut cursors = WatchCursors::default();
-        let mut pulled: Vec<(u64, u64)> = Vec::with_capacity(retained.len());
+        let mut pulled: Vec<(u64, u64, String)> = Vec::with_capacity(retained.len());
         let mut all_ok = true;
         for (ep, ec) in &retained {
             let sweep_started = now();
@@ -166,7 +167,7 @@ impl CarrierManager {
                 )
                 .await;
             if ok {
-                pulled.push((*ep, sweep_started));
+                pulled.push((*ep, sweep_started, ec.carrier_url.clone()));
             } else {
                 all_ok = false;
             }
@@ -181,11 +182,12 @@ impl CarrierManager {
             if let Some(cur_ec) = g.epochs.get(&cur_ep) {
                 g.carrier_healthy = self.registry.is_healthy(&cur_ec.carrier_url);
             }
-            for (ep, ts) in &pulled {
+            for (ep, ts, url) in &pulled {
                 if g.epochs.contains_key(ep) {
                     let entry = g.last_pull_started_at.entry(*ep).or_insert(0);
                     *entry = (*entry).max(*ts);
                 }
+                g.evict.clear_catchup_for_url(url);
             }
             st.quiet = pulled.is_empty();
         } else {
@@ -224,20 +226,22 @@ impl CarrierManager {
         }
         let mut guard = EvictGuard { inner: inner.clone(), gid: gid.clone(), position, armed: true };
 
-        let mut outcomes: Vec<EvictOutcome> = Vec::with_capacity(targets.len());
-        let mut any_server_ok = false;
+        let mut raw_outcomes: Vec<(EvictOutcome, super::store_epoch::StoreEpochGen, Option<super::store_epoch::GenToken>)> =
+            Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
         let mut cursors = WatchCursors::default();
         let now_ms = now();
 
         for target in &targets {
+            let epoch_gen = self.store_epoch_gen(&target.carrier_url);
+            let token = epoch_gen.token();
             let roles = vec![TagRole::GroupEpoch {
                 gid: gid.clone(),
                 epoch: target.epoch,
                 outer_aead_key: target.outer_aead_key,
             }];
-            let ok = self
-                .pull_single_tag(
+            let ok = if token.is_some() {
+                self.pull_single_tag(
                     inner,
                     &target.carrier_url,
                     target.tag,
@@ -247,13 +251,19 @@ impl CarrierManager {
                     now_ms,
                     "EvictPull",
                 )
-                .await;
-            if ok {
-                any_server_ok = true;
+                .await
             } else {
+                false
+            };
+            let ok = ok && token.as_ref().is_some_and(|t| epoch_gen.still(t));
+            if !ok && !failed_urls.contains(&target.carrier_url) {
                 failed_urls.push(target.carrier_url.clone());
             }
-            outcomes.push(EvictOutcome { epoch: target.epoch, ok });
+            raw_outcomes.push((
+                EvictOutcome { epoch: target.epoch, carrier_url: target.carrier_url.clone(), ok },
+                epoch_gen,
+                token,
+            ));
         }
 
         if self.is_shutdown() {
@@ -265,12 +275,25 @@ impl CarrierManager {
             let mut st = inner.lock();
             guard.armed = false;
             let now_ms = st.tick();
+            // Re-verify store-epoch generation under `inner.lock()` so a concurrent wipe never marks an epoch drained.
+            let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+            for (mut outcome, epoch_gen, token) in raw_outcomes {
+                if outcome.ok && !token.as_ref().is_some_and(|t| epoch_gen.still(t)) {
+                    outcome.ok = false;
+                    if !failed_urls.contains(&outcome.carrier_url) {
+                        failed_urls.push(outcome.carrier_url.clone());
+                    }
+                }
+                outcomes.push(outcome);
+            }
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
                 g.evict.pull_done(position);
-                let any_epoch_drained = g.evict.merge_outcomes(outcomes, any_server_ok);
+                let any_epoch_drained = g.evict.merge_outcomes(position, outcomes, now_ms);
                 let timed_out = g.evict.timed_out(now_ms);
-                if !any_epoch_drained && !timed_out {
+                // Arm retry backoff whenever ANY target failed (including partial multi-target success)
+                // so `cleared()` respects backoff instead of hammering the failing URL in a tight loop.
+                if !failed_urls.is_empty() && !timed_out {
                     let breaker_wait = failed_urls
                         .iter()
                         .filter_map(|u| self.next_open_wait(u, now_ms))
@@ -289,7 +312,7 @@ impl CarrierManager {
                 let after_epoch = st.groups.get(&gid).filter(|g| g.mls.active()).map(|g| g.mls.epoch());
                 after_epoch.is_some() && after_epoch != before_epoch
             } else {
-                st.quiet = true;
+                // Leave `st.quiet = false` so `Step::drop` pokes `polling()` to wake at `retry_at`.
                 false
             }
         };

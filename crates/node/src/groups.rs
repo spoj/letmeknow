@@ -431,7 +431,7 @@ mod tests {
             // `forget()` rollback preserves the full `G` rather than rebuilding a blank `G::new(...)`.
             {
                 let g = st.group_mut(&gid.0).unwrap();
-                g.evict.mark_drained(0);
+                g.evict.mark_drained(1, 0, "https://test.example");
                 g.intro.mark_dirty();
                 g.last_pull_started_at.insert(0, 77_777);
                 g.next_heads_check_at = 99_999;
@@ -443,7 +443,7 @@ mod tests {
                 "expected injected SQLite failure, got: {err:#}"
             );
             let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
-            assert!(g.evict.is_drained(0), "evict state must survive forget() rollback");
+            assert!(g.evict.is_drained(1, 0), "evict state must survive forget() rollback");
             assert!(g.intro.is_dirty(), "intro retry lane must survive forget() rollback");
             assert_eq!(g.last_pull_started_at.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
             assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");

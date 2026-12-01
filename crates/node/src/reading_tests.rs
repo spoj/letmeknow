@@ -80,11 +80,12 @@ async fn a_commits_membership_events_come_in_the_step_that_applies_it() {
     let commit = first(log);
     {
         let mut st = bob.inner.lock();
-        // Removal commit drains BOTH `{cur - 1, cur}`; mark both drained so judge applies synchronously.
+        // Removal commit drains BOTH `{cur - 1, cur}`; mark both drained for `position + 1` so judge applies synchronously.
         let cur = st.group(&gid.0).unwrap().mls.epoch();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur.saturating_sub(1));
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur);
         let position = st.group(&gid.0).unwrap().rec.position;
+        let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(position + 1, cur.saturating_sub(1), &url);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(position + 1, cur, &url);
         assert!(bob.inner.judge(&mut st, &gid.0, position + 1, &commit).unwrap());
         assert!(matches!(
             &st.events[..],
@@ -98,9 +99,10 @@ async fn a_commits_membership_events_come_in_the_step_that_applies_it() {
     {
         let mut st = bob.inner.lock();
         let cur = st.group(&gid.0).unwrap().mls.epoch();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur.saturating_sub(1));
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(cur);
         let position = st.group(&gid.0).unwrap().rec.position;
+        let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(position + 1, cur.saturating_sub(1), &url);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(position + 1, cur, &url);
         assert!(!bob.inner.judge(&mut st, &gid.0, position + 1, &removal).unwrap());
         assert!(!st.groups.contains_key(&gid.0));
         assert!(matches!(&st.events[..], [Event::Removed { by: Some(by), .. }] if by.key == alice.key()), "{:?}", st.events);
@@ -276,41 +278,63 @@ async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_regardless_of_
 }
 
 #[test]
-fn evict_state_machine_preserves_since_catchup_backoff_and_late_outcomes() {
+fn evict_state_machine_preserves_since_catchup_backoff_and_clears_drained_per_commit() {
     let mut evict = Evict::default();
+    let url_a = vec!["https://a.example".to_owned()];
+    let url_b = vec!["https://b.example".to_owned()];
     assert!(!evict.is_waiting());
     assert_eq!(evict.deadline(), None);
     assert_eq!(evict.next_wakeup(), None);
 
-    // First arm sets `since` + `catchup_since` and emits.
-    assert_eq!(evict.arm(1_000, EVICT_WAIT_NORMAL_MS, 5, true), ArmOutcome::Emit);
+    // First arm sets `since` + per-URL `catchup_since[A]` and emits.
+    assert_eq!(evict.arm(1_000, EVICT_WAIT_NORMAL_MS, 5, &url_a, &[]), ArmOutcome::Emit);
     assert!(evict.is_waiting());
     assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_NORMAL_MS));
     assert_eq!(evict.next_wakeup(), Some(1_000 + EVICT_WAIT_NORMAL_MS));
 
     // Re-arming for the same position preserves `since` and does not re-emit, while updating limit.
-    assert_eq!(evict.arm(10_000, EVICT_WAIT_FAST_MS, 5, true), ArmOutcome::AlreadyInFlight);
+    assert_eq!(evict.arm(10_000, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::AlreadyInFlight);
     assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_FAST_MS));
 
-    // Completing failed pull arms retry backoff (no 1 Hz polling storm).
+    // Completing failed pull marks `url_a` as having failed and arms retry backoff.
     evict.pull_done(5);
+    assert!(!evict.merge_outcomes(
+        5,
+        vec![EvictOutcome { epoch: 1, carrier_url: url_a[0].clone(), ok: false }],
+        15_000
+    ));
     evict.arm_retry_backoff(15_000, Some(5_000));
     let wake = evict.next_wakeup().unwrap();
     assert!((20_000..=1_000 + EVICT_WAIT_FAST_MS).contains(&wake));
-    assert_eq!(evict.arm(16_000, EVICT_WAIT_FAST_MS, 5, true), ArmOutcome::WaitingBackoff);
+    assert_eq!(evict.arm(16_000, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::WaitingBackoff);
     assert!(!evict.should_poll_advance(16_000));
     assert!(evict.should_poll_advance(wake));
-    assert_eq!(evict.arm(wake, EVICT_WAIT_FAST_MS, 5, true), ArmOutcome::Emit);
+    assert_eq!(evict.arm(wake, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::Emit);
 
-    // Late outcome for epoch 2 marks epoch 2 drained (without clearing catchup unless ok).
-    assert!(evict.merge_outcomes(vec![EvictOutcome { epoch: 2, ok: true }], false));
-    assert!(evict.is_drained(2));
+    // Outcome for active position 5 marks epoch 2 drained on url_b (leaving url_a's failure budget intact).
+    assert!(evict.merge_outcomes(
+        5,
+        vec![EvictOutcome { epoch: 2, carrier_url: url_b[0].clone(), ok: true }],
+        wake
+    ));
+    assert!(evict.is_drained(5, 2));
+    // Late outcome for stale position 4 is discarded.
+    assert!(!evict.merge_outcomes(
+        4,
+        vec![EvictOutcome { epoch: 3, carrier_url: url_b[0].clone(), ok: true }],
+        wake
+    ));
+    assert!(!evict.is_drained(5, 3));
 
-    // Shared `catchup_since` persists across `on_epoch_applied` until `clear_catchup` or a healthy pull.
-    evict.on_epoch_applied(2);
+    // `on_epoch_applied()` clears drained markers (Astra H2 / Opus M1) while preserving failed `catchup_since[A]`.
+    evict.on_epoch_applied();
     assert!(!evict.is_waiting());
-    assert!(evict.is_drained(2));
-    assert_eq!(evict.arm(1_000 + EVICT_WAIT_NORMAL_MS, EVICT_WAIT_NORMAL_MS, 6, true), ArmOutcome::TimedOut);
+    assert!(!evict.is_drained(5, 2));
+    assert!(!evict.is_drained(6, 2));
+    // Next commit targeting already-exhausted url_a times out immediately...
+    assert_eq!(evict.arm(1_000 + EVICT_WAIT_NORMAL_MS, EVICT_WAIT_NORMAL_MS, 6, &url_a, &[]), ArmOutcome::TimedOut);
+    // ...while a fast commit targeting healthy url_b still emits a fresh pull attempt (Opus M2)!
+    assert_eq!(evict.arm(1_000 + EVICT_WAIT_NORMAL_MS, EVICT_WAIT_FAST_MS, 7, &url_b, &[]), ArmOutcome::Emit);
 }
 
 /// 0.28 Mandatory #8 (all 5 fast-bound triggers + own outbox wait):
@@ -361,15 +385,21 @@ async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
 
         // Trigger 5: `evicting_url != current_url` clears at 30 s!
         st.group_mut(&gid.0).unwrap().epochs.get_mut(&prior).unwrap().carrier_url = "https://old-evict.example".into();
+        // Arm and advance 30 s against the distinct evicting URL (per-URL catchup budget starts on first attempt).
+        st.group_mut(&gid.0).unwrap().evict.clear_gate();
+        assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
+        st.time += EVICT_WAIT_FAST_MS;
         assert!(
             alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
             "evicting_url != current_url must apply fast 30s bound"
         );
 
         // Own pending outbox row for `prior` holds eviction even when `prior` pull is marked drained!
+        let carrier_url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+        st.group_mut(&gid.0).unwrap().epochs.get_mut(&prior).unwrap().carrier_url = carrier_url.clone();
         st.group_mut(&gid.0).unwrap().evict.clear_gate();
         st.group_mut(&gid.0).unwrap().evict.clear_catchup();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(prior);
+        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos, prior, &carrier_url);
         st.group_mut(&gid.0).unwrap().initial_head_checked = true;
         let meta = crate::sending::OutboxMeta {
             id: Bytes(vec![0xAA; 32]),

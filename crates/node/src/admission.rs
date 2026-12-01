@@ -570,28 +570,54 @@ impl State {
         }
     }
 
-    /// Called ONLY inside `reading.rs::apply()` when `applied.own && applied.admission.is_some()`.
-    /// Marks `PendingAdmission.committed = true`, extends its retry TTL so committed responses survive past
-    /// `rule.expires`, seals `SfJoinResponse::Admitted` using `pending.invite_sk`, and enqueues `Upload`.
-    pub(crate) fn on_admission_applied(&mut self, gid: &[u8], ending: u64, admitted: &Admitted) -> Result<()> {
+    /// Updates or drops `node/admitting/<gid>/<ending>` inside `reading.rs::apply()`'s savepoint.
+    /// Returns `Ok(Some((pending, admitted)))` when a committed admission must be sealed & enqueued AFTER the
+    /// savepoint releases.
+    pub(crate) fn commit_admission_db(
+        provider: &lmk_core::provider::SqliteProvider,
+        g: &crate::G,
+        gid: &[u8],
+        ending: u64,
+        admitted: Option<&Admitted>,
+    ) -> Result<Option<(PendingAdmission, Admitted)>> {
         let key = admitting_key(gid, ending);
-        let Some(mut pending) = get::<PendingAdmission>(&self.provider, &key)? else {
-            return Ok(());
+        let Some(mut pending) = get::<PendingAdmission>(provider, &key)? else {
+            return Ok(None);
         };
-        let g = self.group(gid)?;
+        let Some(admitted) = admitted else {
+            provider.delete(&key)?;
+            return Ok(None);
+        };
         let matches_add = g
             .mls
             .added()
             .iter()
             .any(|a| a.epoch == ending + 1 && a.key_package_ref == pending.key_package_ref);
         if !matches_add {
-            self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch: ending })?;
-            return Ok(());
+            provider.delete(&key)?;
+            return Ok(None);
         }
         pending.committed = true;
         pending.expires = pending.expires.max(corrected().saturating_add(JOIN_PENDING_TTL_MS));
-        put(&self.provider, &key, &pending)?;
-        self.enqueue_committed_admission(gid, &pending, admitted)
+        put(provider, &key, &pending)?;
+        Ok(Some((pending, admitted.clone())))
+    }
+
+    /// Runs AFTER `reading.rs::apply()`'s savepoint commits: enqueues the committed admission upload or clears any
+    /// stale retry entry if the admission was dropped.
+    pub(crate) fn finish_admission_after_apply(
+        &mut self,
+        gid: &[u8],
+        ending: u64,
+        to_enqueue: Option<(PendingAdmission, Admitted)>,
+    ) -> Result<()> {
+        match to_enqueue {
+            Some((pending, admitted)) => self.enqueue_committed_admission(gid, &pending, &admitted),
+            None => {
+                self.admitting_retry.remove(&(gid.to_vec(), ending));
+                Ok(())
+            }
+        }
     }
 
     /// Seals and enqueues `Upload` for a committed `PendingAdmission`, authenticated by `pending.invite_sk`

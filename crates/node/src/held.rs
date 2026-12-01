@@ -796,20 +796,40 @@ impl Inner {
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts of epoch `<= epoch` that are within their per-epoch `epoch_seq`
-    /// window, and drops the rest if `going` is true. Returns `Ok(opened_count)`.
-    pub(crate) fn open_all(&self, st: &mut State, gid: &[u8], epoch: u64, going: bool) -> Result<usize> {
+    /// window. Returns `Ok(opened_count)`.
+    pub(crate) fn open_all(&self, st: &mut State, gid: &[u8], epoch: u64) -> Result<usize> {
+        self.open_all_bounded(st, gid, epoch, None)
+    }
+
+    /// Like [`Self::open_all`], optionally filtering to authors present in `only_authors` and capping each named
+    /// author at its optional `max_seq` bound (used for pre-removal quiescence on `ending` without disturbing
+    /// surviving authors' windows).
+    fn open_all_bounded(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        epoch: u64,
+        only_authors: Option<&BTreeMap<Bytes, Option<u64>>>,
+    ) -> Result<usize> {
         let mut opened_count = 0usize;
         let claims: Vec<_> = st
             .group(gid)?
             .unopened_meta
             .iter()
-            .filter(|&(_, &(ep, _, _))| ep <= epoch)
+            .filter(|((key, _, _), (ep, _, _))| {
+                *ep <= epoch && only_authors.is_none_or(|bounds| bounds.contains_key(key))
+            })
             .map(|(claim, &(ep, es, _))| (claim.clone(), ep, es))
             .collect();
         for (claim, ep, es) in claims {
             let (obsolete, within) = {
                 let g = st.group(gid)?;
-                if g.evict.exceeds_final_seq(&claim.0.0, claim.2) {
+                let exceeds_bound = g.evict.exceeds_final_seq(&claim.0.0, claim.2)
+                    || only_authors
+                        .and_then(|bounds| bounds.get(&claim.0))
+                        .and_then(|b| *b)
+                        .is_some_and(|max_seq| claim.2 > max_seq);
+                if exceeds_bound {
                     (true, false)
                 } else {
                     match g.author(&claim.0.0, claim.1) {
@@ -836,27 +856,40 @@ impl Inner {
                 } else {
                     st.drop_unopened(gid, &claim)?;
                 }
-            } else if going {
-                st.drop_unopened(gid, &claim)?;
             }
         }
         Ok(opened_count)
     }
 
-    /// At eviction of `e_evicted`, loops: open everything in window -> mark window-blocking absent gaps in
-    /// `author.epoch_skipped[e_evicted]` -> recompute `lowest_epoch_seq` -> `open_all(e_evicted, false)` until
-    /// quiescence so losing `epoch_seq = 1` never drops `501..2000` waiting in `SavedUnopened`.
-    pub(crate) fn drain_evicting_epoch(&self, st: &mut State, gid: &[u8], e_evicted: u64) -> Result<()> {
+    /// Drains buffered `SavedUnopened` entries in `target_epoch` to quiescence: opens everything in window, marks
+    /// window-blocking absent gaps in `author.epoch_skipped[target_epoch]`, recomputes `lowest_epoch_seq`, and repeats
+    /// until no further progress is possible so losing `epoch_seq = 1` never drops `501..2000` waiting in
+    /// `SavedUnopened`.
+    ///
+    /// When `only_authors` is `Some(bounds)`, only skips gaps and drains for authors named in `bounds` (respecting
+    /// each author's optional `max_seq` cap), leaving surviving authors' windows untouched.
+    pub(crate) fn drain_evicting_epoch(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        target_epoch: u64,
+        only_authors: Option<&BTreeMap<Bytes, Option<u64>>>,
+    ) -> Result<()> {
         for _ in 0..=MAX_UNOPENED_PER_AUTHOR_ITEMS {
-            let opened = self.open_all(st, gid, e_evicted, false)?;
-            // Find any remaining buffered entries in `e_evicted` that are currently above `lowest_epoch_seq + WINDOW`.
+            let opened = self.open_all_bounded(st, gid, target_epoch, only_authors)?;
             let mut progressed = opened > 0;
             let blocked_authors: Vec<(Bytes, u64, u64)> = {
                 let g = st.group(gid)?;
                 let mut min_es_by_author: BTreeMap<(Bytes, u64), u64> = BTreeMap::new();
                 for ((key, joined, seq), &(ep, es, _)) in &g.unopened_meta {
-                    if ep != e_evicted || g.evict.exceeds_final_seq(&key.0, *seq) {
+                    if ep != target_epoch || g.evict.exceeds_final_seq(&key.0, *seq) {
                         continue;
+                    }
+                    if let Some(bounds) = only_authors {
+                        let Some(bound) = bounds.get(key) else { continue };
+                        if bound.is_some_and(|max_seq| *seq > max_seq) {
+                            continue;
+                        }
                     }
                     let Some(author) = g.author(&key.0, *joined) else { continue };
                     if author.ended || (author.baseline_exact && *seq <= author.baseline) {
@@ -869,7 +902,7 @@ impl Inner {
                     .into_iter()
                     .filter_map(|((k, j), min_es)| {
                         let a = g.author(&k.0, j)?;
-                        let lowest = a.lowest_epoch_seq(e_evicted);
+                        let lowest = a.lowest_epoch_seq(target_epoch);
                         (min_es > lowest).then_some((k, j, min_es))
                     })
                     .collect()
@@ -878,12 +911,12 @@ impl Inner {
                 let g = st.group_mut(gid)?;
                 for (key, joined, min_es) in blocked_authors {
                     if let Some(author) = g.author_mut(&key.0, joined) {
-                        let lowest = author.lowest_epoch_seq(e_evicted);
+                        let lowest = author.lowest_epoch_seq(target_epoch);
                         if min_es > lowest {
-                            let opened_in_ep = author.epoch_opened.get(&e_evicted).cloned().unwrap_or_default();
+                            let opened_in_ep = author.epoch_opened.get(&target_epoch).cloned().unwrap_or_default();
                             let gap = Ranges::range(lowest, min_es - 1).difference(&opened_in_ep);
                             if !gap.is_empty() {
-                                let skipped = author.epoch_skipped.entry(e_evicted).or_default();
+                                let skipped = author.epoch_skipped.entry(target_epoch).or_default();
                                 *skipped = skipped.union(&gap);
                                 progressed = true;
                             }

@@ -230,7 +230,7 @@ impl State {
         if why == Rearm::BreakerRecovered
             && let Ok(g) = self.group_mut(gid)
         {
-            g.evict.clear_catchup();
+            g.evict.clear_catchup_for_url(url);
             g.evict.clear_retry_backoff();
         }
 
@@ -246,8 +246,19 @@ impl State {
         match why {
             Rearm::StoreEpochWipe => {
                 if let Ok(g) = self.group_mut(gid) {
-                    // Force prompt unbatched `/heads` check in case an `EpochMoved` hint was wiped.
+                    // Force prompt unbatched `/heads` check in case an `EpochMoved` hint was wiped,
+                    // and invalidate pre-wipe drain and sweep evidence for `url`.
                     g.next_heads_check_at = now_ms;
+                    g.evict.invalidate_url(url);
+                    let wipe_epochs: Vec<u64> = g
+                        .epochs
+                        .iter()
+                        .filter(|(_, ec)| ec.carrier_url == url)
+                        .map(|(&ep, _)| ep)
+                        .collect();
+                    for ep in wipe_epochs {
+                        g.last_pull_started_at.remove(&ep);
+                    }
                 }
                 if allow_expensive_reenqueue && self.at_head(gid) {
                     if let Ok(g) = self.group_mut(gid) {

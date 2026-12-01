@@ -94,11 +94,6 @@ pub(crate) enum UploadMode {
 }
 
 impl State {
-    /// Returns `true` iff SQLite has at least one pending `outbox_meta` row for `(gid, epoch)`.
-    pub(crate) fn has_outbox_for_epoch(&self, gid: &[u8], epoch: u64) -> Result<bool> {
-        Ok(!self.provider.list_prefix(&outbox_meta_epoch_prefix(gid, epoch))?.is_empty())
-    }
-
     /// Returns distinct `carrier_url`s of pending `outbox_meta` rows for `(gid, epoch)`.
     pub(crate) fn outbox_urls_for_epoch(&self, gid: &[u8], epoch: u64) -> Result<Vec<String>> {
         let mut urls = Vec::new();
