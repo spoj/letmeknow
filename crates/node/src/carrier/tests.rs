@@ -3113,7 +3113,10 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         "Astra M2: concurrent complete_carrier_success during Hydrating must report hydration_failed"
     );
     // Commit first hydration -> subsequent RPCs on `"ep-A"` now take `Unchanged`!
-    assert!(first_guard.commit(), "uncontested first hydration must commit cleanly");
+    assert!(
+        matches!(first_guard.commit(now()), super::breaker::HydrationCommit::Committed),
+        "uncontested first hydration must commit cleanly"
+    );
     let after_commit = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
     assert!(matches!(after_commit.epoch_action, StoreEpochAction::Unchanged));
 
@@ -3170,7 +3173,10 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         st.quiet = true;
     }
     assert!(
-        !mgr.persist_first_store_epoch(&alice.inner, url_race, race_guard, tok_race),
+        matches!(
+            mgr.persist_first_store_epoch(&alice.inner, url_race, race_guard, tok_race),
+            super::store_epoch::PersistFirstOutcome::Failed
+        ),
         "Astra A-L1: production persist_first_store_epoch must reject Ok(Some(ep-newer)) conflict"
     );
     {
@@ -4491,24 +4497,34 @@ async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
     alice.shutdown().await.unwrap();
 }
 
-/// Round 4 Astra R4-5: First hydration atomically claims `Hydrating` under `servers.lock()` BEFORE reading SQLite
-/// and tracks `conflict_seen` for any competing different epoch arriving while hydrating, blocking delayed
-/// pre-wipe PUT ACKs from returning `Unchanged` and retiring their outbox row in ALL interleavings:
+/// Round 4 Astra R4-5 + Round 5 Neon M1 / Astra Med #2: First hydration atomically claims `Hydrating` under
+/// `servers.lock()` BEFORE reading SQLite and captures `conflict_ep: Option<String>` for any competing different
+/// epoch arriving while hydrating, immediately claiming a wipe reset and fencing ALL concurrent pre-wipe RPCs
+/// (PUT 1, concurrent PUT 2, `EvictPull`, and delayed past-epoch `507 Tag`):
 /// - (a) Watcher observes `"ep-B"` first from `Unhydrated` (SQLite has `"ep-A"`): concurrent PUT ACK from `"ep-A"`
-///   receives `HydrationPending` (`hydration_failed = true`), NOT `Unchanged`!
-/// - (b) Delayed PUT ACK observes `"ep-A"` first from `Unhydrated` (SQLite has `"ep-A"`): concurrent Watcher
-///   observes `"ep-B"` before PUT calls `finish_hydration` -> PUT gets `Superseded` (NOT `Unchanged`), and
-///   Watcher's next retry immediately claims `ResetClaimed("ep-B")`!
-/// - (c) First-contact `PersistFirst` (SQLite has `None`): Watcher observes `"ep-B"` while `"ep-A"` is persisting ->
-///   `persist_first_store_epoch` returns `false` (`hydration_failed = true`) while promoting `Known("ep-A")`, so
-///   PUT does NOT retire its row and Watcher's next retry immediately claims `ResetClaimed("ep-B")`!
+///   receives `HydrationPending` (`hydration_failed = true`), AND a delayed `507 Tag` (`fail_outbox_row_fenced`)
+///   cannot fail its outbox row while Watcher is hydrating `"ep-B"`!
+/// - (b) Delayed PUT 1 observes `"ep-A"` first from `Unhydrated` (SQLite has `"ep-A"`): concurrent Watcher
+///   observes `"ep-B"` before PUT 1 calls `finish_hydration` -> delayed `507 Tag` is fenced during hydration,
+///   PUT 1's `finish_hydration` IMMEDIATELY claims `ResetClaimed("ep-B")` (invalidating `tok_b` immediately!),
+///   and a second concurrent pre-wipe PUT 2 AND delayed `507 Tag` from `"ep-A"` cannot retire/fail!
+/// - (c) First-contact `PersistFirst` (SQLite has `None`): PUT 1 enters `PersistFirst("ep-A")`, Watcher observes
+///   `"ep-B"` BEFORE `persist_first_store_epoch` commits -> `persist_first_store_epoch` IMMEDIATELY returns
+///   `PersistFirstOutcome::ConflictReset(claimed("ep-B"))` (invalidating `tok_c` immediately!), executing wipe reset
+///   to `"ep-B"` so concurrent PUT 2 AND delayed `507 Tag` from `"ep-A"` cannot retire/fail!
+/// - (d) First-contact SQLite read (`None` in SQLite): PUT 1 claims `Hydrating("ep-A")`, Watcher observes `"ep-B"`
+///   BEFORE `finish_hydration` -> `finish_hydration(..., None, ...)` IMMEDIATELY claims `ResetClaimed("ep-B")`,
+///   invalidating `tok_d` for concurrent PUT 2 AND delayed `507 Tag`!
 #[tokio::test(flavor = "multi_thread")]
 async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     use super::breaker::{HydrationResult, StoreEpochAction};
     use super::keys::store_epoch_key;
+    use super::store_epoch::PersistFirstOutcome;
+    use super::uplink::fail_outbox_row_fenced;
 
     let net = TestNet::new();
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
     let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
     for t in &tasks {
         t.abort();
@@ -4517,16 +4533,41 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         let _ = t.await;
     }
     let mgr = &alice.inner.carrier;
+    let ep = alice.epoch(&gid.0).unwrap();
+
+    let seed_outbox = |seq: u64, url: &str| -> OutboxMeta {
+        let meta = OutboxMeta {
+            id: Bytes(vec![seq as u8; 16]),
+            epoch: ep,
+            seq,
+            tag: [seq as u8; 32],
+            carrier_url: url.to_owned(),
+            write_pk: [0x11; 32],
+            put_sig: [0x22; 64],
+            wire_len: 10,
+            created_at: now(),
+            is_control: false,
+            what: "message".into(),
+        };
+        let mut st = alice.inner.lock();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, seq), &meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, seq), b"wire-bytes").unwrap();
+        st.quiet = true;
+        meta
+    };
 
     // (a) SQLite has `"ep-A"`, registry `Unhydrated`. Watcher observes `"ep-B"` first -> atomically claims
-    //     `Hydrating("ep-B")` BEFORE reading SQLite! Delayed PUT ACK from `"ep-A"` MUST get `HydrationPending`!
+    //     `Hydrating("ep-B")` BEFORE reading SQLite! Delayed PUT ACK from `"ep-A"` MUST get `HydrationPending`,
+    //     AND a delayed past-epoch `507 Tag` MUST be fenced while `Hydrating("ep-B")` is in flight!
     let url_a = "https://r4-5-watcher-first.example";
     {
         let mut st = alice.inner.lock();
         put(&st.provider, &store_epoch_key(url_a), &"ep-A".to_owned()).unwrap();
         st.quiet = true;
     }
-    let tok_a = mgr.registry.store_epoch_gen(url_a).token().unwrap();
+    let meta_a = seed_outbox(10, url_a);
+    let gen_a = mgr.registry.store_epoch_gen(url_a);
+    let tok_a = gen_a.token().unwrap();
     let guard_b = match mgr.registry.record_success(url_a, Some("ep-B".to_owned()), tok_a, now()).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected Watcher observing ep-B to claim NeedsHydration(guard)"),
@@ -4536,49 +4577,99 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         delayed_put_comp.hydration_failed && !delayed_put_comp.wiped,
         "Astra R4-5(a): delayed PUT ACK from ep-A MUST get hydration_failed while Watcher is hydrating ep-B"
     );
+    let failed_507_during_hyd_a = fail_outbox_row_fenced(
+        &alice.inner,
+        &gid.0,
+        &meta_a,
+        "carrier tag full in past epoch",
+        false,
+        Some((&gen_a, tok_a)),
+    )
+    .unwrap();
+    assert!(
+        !failed_507_during_hyd_a,
+        "Astra R5 Med #2(a): delayed 507 Tag MUST be fenced while Watcher is hydrating ep-B"
+    );
+    assert!(alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 10)).unwrap().is_some());
     let watcher_res = mgr.registry.finish_hydration(guard_b, Some("ep-A".to_owned()), tok_a, now());
     let claimed_b = match watcher_res {
         HydrationResult::ResetClaimed(c) => c,
         _ => panic!("Astra R4-5(a): Watcher finishing hydration against persisted ep-A must claim ResetClaimed(ep-B)"),
     };
     assert_eq!(claimed_b.new_epoch, "ep-B");
-    drop(claimed_b.reset_guard);
+    assert!(!gen_a.still(&tok_a));
+    assert!(mgr.execute_store_epoch_reset(&alice.inner, url_a, claimed_b));
+    assert!(!gen_a.still(&tok_a));
 
-    // (b) SQLite has `"ep-A"`, registry `Unhydrated`. Delayed PUT ACK observes `"ep-A"` FIRST -> Watcher observes
-    //     `"ep-B"` while PUT is still hydrating -> PUT's `finish_hydration` MUST return `Superseded` (NOT `Unchanged`),
-    //     and Watcher's next call MUST immediately claim `ResetClaimed("ep-B")`!
+    // (b) SQLite has `"ep-A"`, registry `Unhydrated`. Delayed PUT 1 observes `"ep-A"` FIRST -> Watcher observes
+    //     `"ep-B"` while PUT 1 is still hydrating -> delayed `507 Tag` is fenced during hydration, PUT 1's
+    //     `finish_hydration` IMMEDIATELY claims `ResetClaimed("ep-B")` (invalidating `tok_b` with ZERO window!),
+    //     so neither a second concurrent pre-wipe PUT 2 nor a delayed `507 Tag` from `"ep-A"` can retire/fail!
     let url_b = "https://r4-5-put-first.example";
     {
         let mut st = alice.inner.lock();
         put(&st.provider, &store_epoch_key(url_b), &"ep-A".to_owned()).unwrap();
         st.quiet = true;
     }
-    let tok_b = mgr.registry.store_epoch_gen(url_b).token().unwrap();
+    let meta_b = seed_outbox(11, url_b);
+    let gen_b = mgr.registry.store_epoch_gen(url_b);
+    let tok_b = gen_b.token().unwrap();
     let guard_a = match mgr.registry.record_success(url_b, Some("ep-A".to_owned()), tok_b, now()).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
-        _ => panic!("expected PUT observing ep-A to claim NeedsHydration(guard)"),
+        _ => panic!("expected PUT 1 observing ep-A to claim NeedsHydration(guard)"),
     };
     let watcher_pending = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b, now());
     assert!(matches!(watcher_pending.epoch_action, StoreEpochAction::HydrationPending));
-    let put_res = mgr.registry.finish_hydration(guard_a, Some("ep-A".to_owned()), tok_b, now());
     assert!(
-        matches!(put_res, HydrationResult::Superseded),
-        "Astra R4-5(b): PUT hydrating ep-A after conflicting ep-B arrived MUST get Superseded, NOT Unchanged"
+        !fail_outbox_row_fenced(
+            &alice.inner,
+            &gid.0,
+            &meta_b,
+            "carrier tag full in past epoch",
+            false,
+            Some((&gen_b, tok_b)),
+        )
+        .unwrap(),
+        "Astra R5 Med #2(b): delayed 507 Tag must be fenced during conflicted hydration"
     );
-    let watcher_retry = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b, now());
-    let claimed_b2 = match watcher_retry.epoch_action {
-        StoreEpochAction::ResetClaimed(c) => c,
-        _ => panic!("Astra R4-5(b): Watcher retry after Known(ep-A) must immediately claim ResetClaimed(ep-B)"),
+    let claimed_b2 = match mgr.registry.finish_hydration(guard_a, Some("ep-A".to_owned()), tok_b, now()) {
+        HydrationResult::ResetClaimed(c) => c,
+        _ => panic!("Neon M1 / Astra Med #2(b): finish_hydration with conflict_ep must immediately claim ResetClaimed(ep-B)"),
     };
     assert_eq!(claimed_b2.new_epoch, "ep-B");
-    drop(claimed_b2.reset_guard);
+    assert!(!gen_b.still(&tok_b), "tok_b must be invalidated immediately while ResetInFlight is raised");
+    assert!(mgr.execute_store_epoch_reset(&alice.inner, url_b, claimed_b2));
+    // Second concurrent pre-wipe PUT 2 from `"ep-A"` carrying `tok_b` MUST see `!gen_b.still(&tok_b)` (cannot retire!)
+    let _put2_comp = mgr.complete_carrier_success(&alice.inner, url_b, Some("ep-A".to_owned()), tok_b);
+    assert!(
+        !gen_b.still(&tok_b),
+        "Neon M1(b): concurrent pre-wipe PUT 2 carrying tok_b must fail epoch_gen.still(&tok_b) and keep its row"
+    );
+    assert!(
+        !fail_outbox_row_fenced(
+            &alice.inner,
+            &gid.0,
+            &meta_b,
+            "carrier tag full in past epoch",
+            false,
+            Some((&gen_b, tok_b)),
+        )
+        .unwrap(),
+        "Astra R5 Med #2(b): delayed 507 Tag carrying tok_b must remain fenced after immediate reset"
+    );
+    assert_eq!(
+        get::<String>(&alice.inner.read_state().provider, &store_epoch_key(url_b)).unwrap().as_deref(),
+        Some("ep-B")
+    );
 
-    // (c) First-contact `PersistFirst` (SQLite has `None`): PUT enters `PersistFirst("ep-A")`, Watcher observes
-    //     `"ep-B"` BEFORE `persist_first_store_epoch` commits -> `persist_first_store_epoch` MUST return `false`
-    //     (`hydration_failed = true`) while promoting `Known("ep-A")`, so PUT does NOT retire its row and
-    //     Watcher's next call immediately claims `ResetClaimed("ep-B")`!
+    // (c) First-contact `PersistFirst` (SQLite has `None`): PUT 1 enters `PersistFirst("ep-A")`, Watcher observes
+    //     `"ep-B"` BEFORE `persist_first_store_epoch` commits -> `persist_first_store_epoch` MUST immediately return
+    //     `PersistFirstOutcome::ConflictReset(claimed("ep-B"))` (invalidating `tok_c` immediately!), executing wipe
+    //     reset to `"ep-B"` so concurrent PUT 2 and delayed `507 Tag` from `"ep-A"` cannot retire/fail!
     let url_c = "https://r4-5-first-contact-conflict.example";
-    let tok_c = mgr.registry.store_epoch_gen(url_c).token().unwrap();
+    let meta_c = seed_outbox(12, url_c);
+    let gen_c = mgr.registry.store_epoch_gen(url_c);
+    let tok_c = gen_c.token().unwrap();
     let raw_c = match mgr.registry.record_success(url_c, Some("ep-A".to_owned()), tok_c, now()).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration on unhydrated url_c"),
@@ -4589,17 +4680,68 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     };
     let watcher_c = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c, now());
     assert!(matches!(watcher_c.epoch_action, StoreEpochAction::HydrationPending));
-    assert!(
-        !mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c),
-        "Astra R4-5(c): PersistFirst must report conflict (false -> hydration_failed) when ep-B arrived during persist"
-    );
-    let watcher_c_retry = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c, now());
-    let claimed_c = match watcher_c_retry.epoch_action {
-        StoreEpochAction::ResetClaimed(c) => c,
-        _ => panic!("Astra R4-5(c): Watcher retry after PersistFirst promoted Known(ep-A) must claim ResetClaimed(ep-B)"),
+    let claimed_c = match mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c) {
+        PersistFirstOutcome::ConflictReset(c) => c,
+        _ => panic!("Neon M1 / Astra Med #2(c): PersistFirst must immediately return ConflictReset(ep-B)"),
     };
     assert_eq!(claimed_c.new_epoch, "ep-B");
-    drop(claimed_c.reset_guard);
+    assert!(!gen_c.still(&tok_c));
+    assert!(mgr.execute_store_epoch_reset(&alice.inner, url_c, claimed_c));
+    let _put2_c = mgr.complete_carrier_success(&alice.inner, url_c, Some("ep-A".to_owned()), tok_c);
+    assert!(!gen_c.still(&tok_c), "Neon M1(c): concurrent PUT 2 from ep-A cannot retire after PersistFirst conflict");
+    assert!(
+        !fail_outbox_row_fenced(
+            &alice.inner,
+            &gid.0,
+            &meta_c,
+            "carrier tag full in past epoch",
+            false,
+            Some((&gen_c, tok_c)),
+        )
+        .unwrap(),
+        "Astra R5 Med #2(c): delayed 507 Tag from ep-A cannot fail row after PersistFirst conflict"
+    );
+    assert_eq!(
+        get::<String>(&alice.inner.read_state().provider, &store_epoch_key(url_c)).unwrap().as_deref(),
+        Some("ep-B")
+    );
+
+    // (d) First-contact SQLite read (`None` in SQLite): PUT 1 claims `Hydrating("ep-A")`, Watcher observes `"ep-B"`
+    //     BEFORE `finish_hydration` -> `finish_hydration(..., None, ...)` MUST immediately claim `ResetClaimed("ep-B")`!
+    let url_d = "https://r4-5-first-contact-read-conflict.example";
+    let meta_d = seed_outbox(13, url_d);
+    let gen_d = mgr.registry.store_epoch_gen(url_d);
+    let tok_d = gen_d.token().unwrap();
+    let raw_d = match mgr.registry.record_success(url_d, Some("ep-A".to_owned()), tok_d, now()).epoch_action {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration on unhydrated url_d"),
+    };
+    let watcher_d = mgr.registry.record_success(url_d, Some("ep-B".to_owned()), tok_d, now());
+    assert!(matches!(watcher_d.epoch_action, StoreEpochAction::HydrationPending));
+    let claimed_d = match mgr.registry.finish_hydration(raw_d, None, tok_d, now()) {
+        HydrationResult::ResetClaimed(c) => c,
+        _ => panic!("Neon M1(d): finish_hydration(None) with conflict_ep must immediately claim ResetClaimed(ep-B)"),
+    };
+    assert_eq!(claimed_d.new_epoch, "ep-B");
+    assert!(!gen_d.still(&tok_d));
+    assert!(mgr.execute_store_epoch_reset(&alice.inner, url_d, claimed_d));
+    let _put2_d = mgr.complete_carrier_success(&alice.inner, url_d, Some("ep-A".to_owned()), tok_d);
+    assert!(!gen_d.still(&tok_d));
+    assert!(
+        !fail_outbox_row_fenced(
+            &alice.inner,
+            &gid.0,
+            &meta_d,
+            "carrier tag full in past epoch",
+            false,
+            Some((&gen_d, tok_d)),
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        get::<String>(&alice.inner.read_state().provider, &store_epoch_key(url_d)).unwrap().as_deref(),
+        Some("ep-B")
+    );
 
     alice.shutdown().await.unwrap();
 }

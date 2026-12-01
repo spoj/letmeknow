@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::breaker::{ClaimedReset, HydrationGuard, HydrationResult, StoreEpochAction};
+use super::breaker::{ClaimedReset, HydrationCommit, HydrationGuard, HydrationResult, StoreEpochAction};
 use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
@@ -285,6 +285,12 @@ impl State {
     }
 }
 
+pub(super) enum PersistFirstOutcome {
+    Committed,
+    ConflictReset(ClaimedReset),
+    Failed,
+}
+
 impl CarrierManager {
     /// Single post-success completion entry point for PUT, WATCH, and PULL: atomically validates `token` and claims
     /// any store-epoch reset under ONE `servers.lock()` acquisition (zero gap between `Changed(B)` and
@@ -343,10 +349,14 @@ impl CarrierManager {
                                 drop(guard);
                                 return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
                             }
-                            if !self.persist_first_store_epoch(inner, url, guard, token) {
-                                hydration_failed = true;
+                            match self.persist_first_store_epoch(inner, url, guard, token) {
+                                PersistFirstOutcome::Committed => None,
+                                PersistFirstOutcome::ConflictReset(c) => Some(c),
+                                PersistFirstOutcome::Failed => {
+                                    hydration_failed = true;
+                                    None
+                                }
                             }
-                            None
                         }
                     },
                 }
@@ -365,15 +375,16 @@ impl CarrierManager {
 
     /// Persists the initial `store_epoch_key(url)` to SQLite under `inner.lock()` while holding `HydrationGuard`,
     /// refusing to overwrite a concurrently persisted different epoch (Neon L4) and promoting `Hydrating -> Known`
-    /// only after `Step::drop` commits (Astra M2 / Opus L10). Returns `true` iff persisted cleanly with no
-    /// competing conflict epoch observed during hydration (Astra R4-5).
+    /// only after `Step::drop` commits (Astra M2 / Opus L10). If a competing different epoch arrived while
+    /// persisting, immediately returns [`PersistFirstOutcome::ConflictReset`] so the caller runs
+    /// `execute_store_epoch_reset` right away (Neon M1 / Astra R5 Med #2).
     pub(super) fn persist_first_store_epoch(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         url: &str,
         guard: HydrationGuard,
         token: GenToken,
-    ) -> bool {
+    ) -> PersistFirstOutcome {
         let ep = guard.epoch().to_owned();
         let epoch_gen = self.store_epoch_gen(url);
         enum FirstWrite {
@@ -410,12 +421,17 @@ impl CarrierManager {
                 }
             }
         };
-        // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote `Hydrating -> Known(ep)`.
+        // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote `Hydrating -> Known(ep)`
+        // (or immediately claim a wipe reset if a competing epoch arrived during persistence).
         match write_res {
-            FirstWrite::Persisted => guard.commit(),
+            FirstWrite::Persisted => match guard.commit(now()) {
+                HydrationCommit::Committed => PersistFirstOutcome::Committed,
+                HydrationCommit::ConflictReset(c) => PersistFirstOutcome::ConflictReset(c),
+                HydrationCommit::Superseded => PersistFirstOutcome::Failed,
+            },
             FirstWrite::Superseded | FirstWrite::Failed => {
                 drop(guard);
-                false
+                PersistFirstOutcome::Failed
             }
         }
     }
@@ -437,7 +453,7 @@ impl CarrierManager {
     /// persists `store_epoch_key(url)` and resets ALL affected durable cursors (plus own `Control::Leave` recovery
     /// records) inside ONE checked SQLite savepoint; rolls back `last_store_epoch` on SQLite error so the next RPC
     /// retries cleanly.
-    fn execute_store_epoch_reset(
+    pub(super) fn execute_store_epoch_reset(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         url: &str,

@@ -1704,7 +1704,7 @@ pub(super) fn fail_outbox_row_fenced(
 ) -> anyhow::Result<bool> {
     let mut st = inner.lock();
     if let Some((epoch_gen, tok)) = fence
-        && !epoch_gen.still(&tok)
+        && (!epoch_gen.still(&tok) || !inner.carrier.registry.fence_still_settled(&meta.carrier_url, &tok))
     {
         st.quiet = true;
         return Ok(false);

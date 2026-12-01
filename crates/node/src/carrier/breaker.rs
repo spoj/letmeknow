@@ -27,12 +27,13 @@ impl Default for Breaker {
     }
 }
 
-/// Explicit store-epoch hydration state machine for one carrier URL (Astra M2 / Opus L10 / Astra R4-5).
+/// Explicit store-epoch hydration state machine for one carrier URL (Astra M2 / Opus L10 / Astra R4-5 / Neon M1).
 ///
 /// Atomically claims hydration on the first observation from `Unhydrated` (BEFORE reading SQLite), holds the
 /// state across both SQLite read and first-contact `PersistFirst` persistence behind [`HydrationGuard`], and
-/// marks `conflict_seen = true` whenever a concurrent observer reports a different epoch while hydration is in
-/// flight so a delayed pre-wipe ACK can NEVER return `Unchanged` and retire its row.
+/// captures `conflict_ep = Some(new_ep)` whenever a concurrent observer reports a different epoch while hydration
+/// is in flight so finishing hydration immediately claims `ResetInFlight` for `new_ep` (bumping `store_epoch_gen`
+/// and fencing every concurrent pre-wipe PUT, `EvictPull`, and delayed `507 Tag`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum StoreEpochState {
     #[default]
@@ -42,7 +43,7 @@ enum StoreEpochState {
     Hydrating {
         claim_id: u64,
         observed_ep: String,
-        conflict_seen: bool,
+        conflict_ep: Option<String>,
     },
     /// Store epoch `ep` is durably persisted in SQLite (or a wipe reset to `ep` has been claimed under `ResetInFlight`).
     Known(String),
@@ -111,25 +112,36 @@ pub(super) struct HydrationGuard {
     resolved: bool,
 }
 
+/// Outcome of [`HydrationGuard::commit`] after first-contact `store_epoch_key(url)` committed to SQLite.
+pub(super) enum HydrationCommit {
+    Committed,
+    ConflictReset(ClaimedReset),
+    Superseded,
+}
+
 impl HydrationGuard {
     pub(super) fn epoch(&self) -> &str {
         &self.epoch
     }
 
     /// Promotes `Hydrating -> Known(self.epoch)` after `store_epoch_key(url)` committed to SQLite.
-    /// Returns `true` iff no conflicting different epoch arrived while hydration was in flight.
-    pub(super) fn commit(mut self) -> bool {
+    /// If a conflicting different epoch arrived while hydration was in flight, immediately claims a wipe reset
+    /// to that epoch under `servers.lock()` (raising `ResetInFlight` and invalidating all pre-wipe tokens).
+    pub(super) fn commit(mut self, now_ms: u64) -> HydrationCommit {
         self.resolved = true;
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && let StoreEpochState::Hydrating { claim_id, conflict_seen, .. } = &st.store_epoch
+            && let StoreEpochState::Hydrating { claim_id, conflict_ep, .. } = &mut st.store_epoch
             && *claim_id == self.claim_id
         {
-            let conflicted = *conflict_seen;
+            let conflict = conflict_ep.take();
             st.store_epoch = StoreEpochState::Known(self.epoch.clone());
-            return !conflicted;
+            return match conflict {
+                Some(next_ep) => HydrationCommit::ConflictReset(st.claim_reset(next_ep, now_ms)),
+                None => HydrationCommit::Committed,
+            };
         }
-        false
+        HydrationCommit::Superseded
     }
 }
 
@@ -140,9 +152,16 @@ impl Drop for HydrationGuard {
         }
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
-            && matches!(st.store_epoch, StoreEpochState::Hydrating { claim_id, .. } if claim_id == self.claim_id)
+            && let StoreEpochState::Hydrating { claim_id, conflict_ep, .. } = &mut st.store_epoch
+            && *claim_id == self.claim_id
         {
+            let had_conflict = conflict_ep.is_some();
             st.store_epoch = StoreEpochState::Unhydrated;
+            if had_conflict {
+                // A conflicting epoch was already observed on this URL before hydration aborted: bump
+                // `store_epoch_gen` so pre-conflict tokens (PUTs, pulls, delayed `507 Tag`) are immediately fenced.
+                drop(st.store_epoch_gen.begin_reset());
+            }
         }
     }
 }
@@ -236,6 +255,17 @@ impl ServerRegistry {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().store_epoch_gen.clone()
     }
 
+    /// Returns `true` iff `url`'s `store_epoch_gen` still matches `token` AND `url` is NOT currently
+    /// `StoreEpochState::Hydrating` (atomically under `servers.lock()` so a delayed `507 Tag` cannot fail an
+    /// outbox row while a replacement store epoch is hydrating or transitioning into `ResetInFlight`).
+    pub(super) fn fence_still_settled(&self, url: &str, token: &GenToken) -> bool {
+        let servers = self.servers.lock().unwrap();
+        let Some(st) = servers.get(url) else {
+            return true;
+        };
+        st.store_epoch_gen.still(token) && !matches!(st.store_epoch, StoreEpochState::Hydrating { .. })
+    }
+
     pub(super) fn breaker_recovery_gen(&self, url: &str) -> u64 {
         self.servers.lock().unwrap().get(url).map_or(0, |st| st.breaker_recovery_gen)
     }
@@ -323,7 +353,7 @@ impl ServerRegistry {
                         st.store_epoch = StoreEpochState::Hydrating {
                             claim_id,
                             observed_ep: new_ep.clone(),
-                            conflict_seen: false,
+                            conflict_ep: None,
                         };
                         StoreEpochAction::NeedsHydration(HydrationGuard {
                             registry: self.clone(),
@@ -333,12 +363,12 @@ impl ServerRegistry {
                             resolved: false,
                         })
                     }
-                    StoreEpochState::Hydrating { observed_ep, conflict_seen, .. } => {
-                        // Astra R4-5: if a competing DIFFERENT epoch arrives while hydration is in flight, mark
-                        // `conflict_seen = true` so the claimant CANNOT silently return `Unchanged` and retire a
-                        // pre-wipe outbox row!
+                    StoreEpochState::Hydrating { observed_ep, conflict_ep, .. } => {
+                        // Astra R4-5 / Neon M1: capture any competing DIFFERENT epoch while hydration is in
+                        // flight so `finish_hydration` / `HydrationGuard::commit` immediately claims a wipe
+                        // reset to `new_ep` and invalidates all pre-wipe tokens!
                         if observed_ep.as_str() != new_ep.as_str() {
-                            *conflict_seen = true;
+                            *conflict_ep = Some(new_ep);
                         }
                         StoreEpochAction::HydrationPending
                     }
@@ -365,11 +395,11 @@ impl ServerRegistry {
     ) -> HydrationResult {
         let mut servers = self.servers.lock().unwrap();
         let st = servers.entry(guard.url.clone()).or_default();
-        let (observed_ep, conflict_seen) = match &st.store_epoch {
-            StoreEpochState::Hydrating { claim_id, observed_ep, conflict_seen }
+        let (observed_ep, conflict_ep) = match &mut st.store_epoch {
+            StoreEpochState::Hydrating { claim_id, observed_ep, conflict_ep }
                 if *claim_id == guard.claim_id =>
             {
-                (observed_ep.clone(), *conflict_seen)
+                (observed_ep.clone(), conflict_ep.take())
             }
             _ => {
                 guard.resolved = true;
@@ -386,17 +416,19 @@ impl ServerRegistry {
             guard.resolved = true;
             if prev != observed_ep {
                 HydrationResult::ResetClaimed(st.claim_reset(observed_ep, now_ms))
-            } else if conflict_seen {
-                // Competing different epoch arrived while hydrating `prev`: refuse `Unchanged` so a delayed
-                // PUT ACK cannot retire its row; `Known(prev)` lets the replacement immediately claim a wipe!
-                HydrationResult::Superseded
+            } else if let Some(next_ep) = conflict_ep {
+                // Neon M1 / Astra R5 Med #2: a competing different epoch arrived while hydrating `prev`:
+                // immediately claim a wipe reset to `next_ep` (raising `ResetInFlight` and invalidating `token`
+                // for PUT 1, concurrent PUT 2, `EvictPull`, and delayed `507 Tag` with zero window!).
+                HydrationResult::ResetClaimed(st.claim_reset(next_ep, now_ms))
             } else {
                 HydrationResult::Unchanged
             }
-        } else if conflict_seen {
-            st.store_epoch = StoreEpochState::Unhydrated;
+        } else if let Some(next_ep) = conflict_ep {
+            // First contact (`persisted = None`), but a competing epoch already arrived during SQLite read:
+            // claim wipe reset to `next_ep` immediately so no second pre-wipe RPC can persist `observed_ep`.
             guard.resolved = true;
-            HydrationResult::Superseded
+            HydrationResult::ResetClaimed(st.claim_reset(next_ep, now_ms))
         } else {
             HydrationResult::PersistFirst(guard)
         }
