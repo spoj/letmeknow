@@ -38,6 +38,9 @@ pub(crate) struct EvictOutcome {
     pub(crate) epoch: u64,
     pub(crate) carrier_url: String,
     pub(crate) ok: bool,
+    /// True iff the carrier network pull itself failed (distinct from local `CapFull` / `EvictOverflowStep::Unresolved`
+    /// or concurrent overflow retries on a healthy carrier, Neon R10 M3 / Astra R10 H2).
+    pub(crate) transport_failed: bool,
     pub(crate) token: Option<GenToken>,
 }
 
@@ -82,6 +85,11 @@ pub(crate) struct Evict {
     /// Epochs that suffered a failed `EvictPull` for the active waiting `position`: `epoch -> carrier_url`.
     /// Cleared on success, `on_epoch_applied()`, position change, or `StoreEpochWipe` for that URL (Astra R9 H2).
     failed_epochs: HashMap<u64, String>,
+    /// Carrier URLs that completed at least one healthy network pull during the active commit `drained_position`
+    /// (including clean drains and local-only `CapFull`/`Unresolved` pulls). Prevents local overflow timeouts or
+    /// mixed-pass prior-tag-only failures from poisoning `catchup_since[url]` across `on_epoch_applied()` into the
+    /// next commit (Neon R10 M3 / Astra R10 H2).
+    healthy_urls: HashSet<String>,
     /// Active commit `position` that `drained` and `failed_epochs` belong to (late completions for older positions
     /// are discarded).
     drained_position: Option<u64>,
@@ -124,6 +132,7 @@ impl Evict {
     pub(crate) fn invalidate_url(&mut self, url: &str) {
         self.drained.retain(|_, (u, _)| u != url);
         self.failed_epochs.retain(|_, u| u != url);
+        self.healthy_urls.remove(url);
         self.overflow_pulled.retain(|_, (_, u)| u != url);
     }
 
@@ -221,6 +230,7 @@ impl Evict {
         if self.drained_position != Some(position) {
             self.drained.clear();
             self.failed_epochs.clear();
+            self.healthy_urls.clear();
             self.overflow_pulled.clear();
             self.drained_position = Some(position);
         }
@@ -253,7 +263,8 @@ impl Evict {
                 .map_or(since, |c| c.min(since));
             if now.saturating_sub(start) >= limit {
                 for u in &all_urls {
-                    if let Some(entry) = self.catchup_since.get_mut(u)
+                    if !self.healthy_urls.contains(u)
+                        && let Some(entry) = self.catchup_since.get_mut(u)
                         && now.saturating_sub(entry.0.min(since)) >= limit
                     {
                         entry.1 = true;
@@ -354,25 +365,32 @@ impl Evict {
         if all_ok {
             self.clear_retry_backoff();
         }
-        let failed_urls: HashSet<String> = outcomes
+        let transport_failed_urls: HashSet<String> = outcomes
             .iter()
-            .filter(|o| !o.ok || o.token.is_none())
+            .filter(|o| o.transport_failed)
             .map(|o| o.carrier_url.clone())
             .collect();
+        for outcome in &outcomes {
+            if !outcome.transport_failed {
+                self.healthy_urls.insert(outcome.carrier_url.clone());
+            }
+        }
         let mut any_epoch_drained = false;
         for outcome in outcomes {
             if outcome.ok
                 && let Some(tok) = outcome.token
             {
-                if !failed_urls.contains(&outcome.carrier_url) {
+                if !transport_failed_urls.contains(&outcome.carrier_url) {
                     self.catchup_since.remove(&outcome.carrier_url);
                 }
                 self.failed_epochs.remove(&outcome.epoch);
                 self.drained.insert(outcome.epoch, (outcome.carrier_url, tok));
                 any_epoch_drained = true;
             } else {
-                let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
-                entry.1 = true;
+                if outcome.transport_failed && !self.healthy_urls.contains(&outcome.carrier_url) {
+                    let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
+                    entry.1 = true;
+                }
                 self.failed_epochs.insert(outcome.epoch, outcome.carrier_url);
             }
         }
@@ -380,8 +398,8 @@ impl Evict {
     }
 
     /// Resets the per-commit gate and clears all drained epoch markers on commit application.
-    /// Drops non-failed `catchup_since` entries (e.g. outbox-only waits that finished without any pull failure) while
-    /// preserving failed per-URL budgets across consecutive failing commits.
+    /// Drops non-failed `catchup_since` entries (and any URL that completed a healthy network pull in the applied
+    /// commit) while preserving genuinely dead-URL budgets across consecutive failing commits.
     pub(crate) fn on_epoch_applied(&mut self) {
         self.gate = EvictGate::Idle;
         self.active_final_seqs.clear();
@@ -389,7 +407,9 @@ impl Evict {
         self.failed_epochs.clear();
         self.overflow_pulled.clear();
         self.drained_position = None;
-        self.catchup_since.retain(|_, &mut (_, had_failure)| had_failure);
+        let healthy = std::mem::take(&mut self.healthy_urls);
+        self.catchup_since
+            .retain(|url, &mut (_, had_failure)| had_failure && !healthy.contains(url));
     }
 
     /// Absolute wait deadline factoring in per-URL shared `catchup_since`.

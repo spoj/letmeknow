@@ -490,6 +490,7 @@ impl CarrierManager {
             let mut cur_from_token = target.from_cursor_token;
             let mut cur_overflow_authors = target.overflow_authors.clone();
             let mut ok = false;
+            let mut transport_failed = false;
             let mut token = None;
             let mut overflows = HashMap::new();
             let mut final_from_cursor = cur_from_cursor;
@@ -515,11 +516,13 @@ impl CarrierManager {
                         .is_some_and(|t| self.registry.fence_still_settled(&target.carrier_url, t))
                 }) else {
                     ok = false;
+                    transport_failed = true;
                     token = None;
                     overflows.clear();
                     break;
                 };
                 ok = true;
+                transport_failed = false;
                 token = res.token;
                 // If `pull_tag_from` clamped a pre-wipe explicit cursor to `0`, record `0` (the actual drained start).
                 final_from_cursor = if cur_from_cursor.is_some() && cur_from_token != token {
@@ -748,6 +751,7 @@ impl CarrierManager {
                     epoch: target.epoch,
                     carrier_url: target.carrier_url.clone(),
                     ok,
+                    transport_failed,
                     token: if ok { token } else { None },
                 },
                 from_cursor: final_from_cursor,
