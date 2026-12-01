@@ -2184,49 +2184,11 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
     }
 
     // 4. Restart Carol: self-removal `EvictPull` for `ep_cur` MUST treat surviving Alice's overflow as relevant
-    //    (`only_authors == None`), keeping eviction retryable (`ok = false`) instead of forgetting the group!
+    //    (`only_authors == None`), automatically quiesce already-pulled `ep_prev` to free Alice's shared 32 MiB
+    //    unopened buffer (Astra R6 H2), recover `id_alice_501`, deliver it via `Event::Message`, and THEN emit
+    //    `Event::Removed` — all WITHOUT manual `drop_unopened` and well before the 30 s deadline!
     let (carol, mut carol_events) =
         Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
-        loop {
-            {
-                let st = carol.inner.read_state();
-                if let Some(g) = st.groups.get(&gid.0)
-                    && matches!(g.evict.gate, EvictGate::Waiting { in_flight: None, retry_at: Some(_), .. })
-                    && g.author(&alice_key.0, alice_joined)
-                        .is_some_and(|a| a.overflow_retry_cursor.contains_key(&ep_cur))
-                {
-                    break;
-                }
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("Astra R5 High #2: self-removal EvictPull must keep surviving Alice's overflow retryable");
-
-    {
-        let st = carol.inner.read_state();
-        let g = st.groups.get(&gid.0).expect("Carol must NOT be forgotten while Alice's overflow is unresolved");
-        let pos = g.rec.position + 1;
-        assert!(
-            !g.evict.is_drained(pos, ep_cur),
-            "Astra R5 High #2: ep_cur must NOT be marked drained while surviving Alice has unresolved overflow"
-        );
-    }
-
-    // 5. Free Alice's 28 MiB dummy unopened rows and wake retry -> Carol MUST recover and quiesce Alice's
-    //    out-of-window `id_alice_501`, deliver it via `Event::Message`, and THEN emit `Event::Removed`!
-    {
-        let mut st = carol.inner.lock();
-        for claim in &dummy_claims {
-            st.drop_unopened(&gid.0, claim).unwrap();
-        }
-        if let EvictGate::Waiting { ref mut retry_at, .. } = st.group_mut(&gid.0).unwrap().evict.gate {
-            *retry_at = Some(0);
-        }
-        st.save(&gid.0).unwrap();
-    }
 
     let mut delivered_ids = Vec::new();
     let mut saw_removed = false;
@@ -2243,7 +2205,7 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
         }
     })
     .await
-    .expect("Carol must recover Alice's suffix and then apply self-removal");
+    .expect("Carol must auto-quiesce ep_prev, recover Alice's suffix, and then apply self-removal");
 
     assert!(saw_removed, "Carol must complete self-removal after recovering surviving Alice's suffix");
     assert!(
@@ -3607,5 +3569,338 @@ async fn r6_astra_h3_restart_with_pending_self_removal_and_second_group() {
     );
 
     alice.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Round 6 Astra H2: Fill most of Alice's shared 32 MiB unopened allowance with VALID out-of-window rows from `e - 1`
+/// behind a missing gap at the start of `e - 1`, put a VALID out-of-window row from `e` exceeding the remaining
+/// allowance on the carrier, then remove Carol. Without any manual buffer cleanup and well before the 30 s deadline,
+/// Carol's self-removal `EvictPull` MUST automatically quiesce already-pulled `e - 1` (opening & freeing its rows),
+/// re-pull `e`'s overflow row, and deliver ALL recovered messages from BOTH `e - 1` and `e` before `Event::Removed`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_overflow() {
+    use std::time::Duration;
+
+    use crate::held::Bucket;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    carol.caught_up(&gid.0).await.unwrap();
+
+    let ep_prev = alice.epoch(&gid.0).unwrap();
+    let carol_key = carol.key();
+    let alice_key = alice.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
+
+    // Shut Carol down while Alice produces a missing gap `1..=500` followed by 4 VALID 7 MiB out-of-window rows
+    // (`epoch_seq = 501..=504`, ~28 MiB total!) in `ep_prev`.
+    carol.shutdown().await.unwrap();
+
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("p-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.wipe();
+
+    let mut prev_big_ids = Vec::new();
+    let big_7m = "P".repeat(7 * 1024 * 1024);
+    for _ in 0..4 {
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        let id = alice
+            .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_7m }), None)
+            .await
+            .unwrap();
+        prev_big_ids.push(id);
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // Start Carol briefly so Carol pulls and durably buffers all 4 valid 7 MiB out-of-window rows of `ep_prev`
+    // (~28 MiB occupying Alice's shared 32 MiB unopened allowance behind missing `epoch_seq = 1..=500`)!
+    let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let buffered = {
+                let st = carol.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                let count = g
+                    .unopened_meta
+                    .iter()
+                    .filter(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_prev)
+                    .count();
+                count == 4
+            };
+            if buffered {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Carol must buffer all 4 valid 7 MiB out-of-window rows of ep_prev");
+
+    // Advance one ordinary commit `ep_prev -> ep_cur` (retaining `{ep_prev, ep_cur}`) and catch Carol up to `ep_cur`!
+    // Notice `ep_prev` is NOT evicted yet, so its 4 valid 7 MiB rows stay buffered in Carol's `SavedUnopened`.
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[94; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    carol.caught_up(&gid.0).await.unwrap();
+    let ep_cur = carol.epoch(&gid.0).unwrap();
+    assert_eq!(ep_cur, ep_prev + 1);
+    assert_eq!(
+        carol
+            .inner
+            .read_state()
+            .group(&gid.0)
+            .unwrap()
+            .unopened_meta
+            .iter()
+            .filter(|((k, j, _), (ep, _, _))| *k == alice_key && *j == alice_joined && *ep == ep_prev)
+            .count(),
+        4,
+        "all 4 valid 7 MiB ep_prev rows must still occupy Alice's shared buffer in ep_cur"
+    );
+    carol.shutdown().await.unwrap();
+
+    // Now in `ep_cur`, Alice sends `epoch_seq = 1..=500`, wipes the carrier so `1..=500` are absent, uploads
+    // ONE valid ~6 MiB out-of-window row (`epoch_seq = 501`, exceeding `32 - 28 = 4 MiB` remaining allowance!),
+    // and removes Carol!
+    for batch_start in (1..=500u64).step_by(64) {
+        let batch_end = (batch_start + 63).min(500);
+        alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+        for i in batch_start..=batch_end {
+            alice
+                .send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("c-{i}") }), None)
+                .await
+                .unwrap();
+        }
+        timeout(Duration::from_secs(15), async {
+            while !alice.only_here(&gid.0).unwrap().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    net.carrier.wipe();
+
+    let big_6m = "C".repeat(6 * 1024 * 1024);
+    alice.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
+    let id_cur_501 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        while !alice.only_here(&gid.0).unwrap().is_empty() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
+
+    // Restart Carol: with ZERO manual buffer cleanup and well under the 30 s `EVICT_WAIT_FAST_MS` deadline,
+    // Carol MUST auto-quiesce `ep_prev`, re-pull `ep_cur`'s 6 MiB overflow row, deliver ALL 5 valid messages
+    // (4 from `ep_prev` + 1 from `ep_cur`), and THEN emit `Event::Removed`!
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    let mut delivered_ids = Vec::new();
+    let mut saw_removed = false;
+    timeout(Duration::from_secs(15), async {
+        while let Some(ev) = carol_events.recv().await {
+            match ev {
+                crate::Event::Message(msg) if msg.group == gid => delivered_ids.push(msg.id),
+                crate::Event::Removed { group, .. } if group == gid => {
+                    saw_removed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Astra R6 H2: Carol must auto-quiesce ep_prev and recover ep_cur overflow well before 30 s deadline");
+
+    assert!(saw_removed);
+    for id in &prev_big_ids {
+        assert!(
+            delivered_ids.contains(id),
+            "Astra R6 H2: valid out-of-window ep_prev message must be delivered before Event::Removed"
+        );
+    }
+    assert!(
+        delivered_ids.contains(&id_cur_501),
+        "Astra R6 H2: valid 6 MiB ep_cur overflow message must be recovered and delivered before Event::Removed"
+    );
+
+    alice.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
+/// Round 6 Astra M2: When Carol opens Bob's allowed seq 2 while seq 1 is missing (baseline_exact=true, baseline=0),
+/// and in a single offline catch-up Alice removes Bob (`final_seq = 2`), applies an ordinary update evicting the
+/// epoch containing seq 2, and then removes Carol, the ended-author branch MUST finalize Bob's missing hole (seq 1)
+/// into `author.given_up` BEFORE pruning `epoch_bases` (without emitting `Event::Lost` for ended Bob) so Carol
+/// delivers Bob's allowed seq 2 (with `missing` reporting seq 1) before `forget()`!
+#[tokio::test(flavor = "multi_thread")]
+async fn r6_astra_m2_previously_ended_author_allowed_message_survives_terminal_catchup() {
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let carol_db = tmp.path().join("carol.db");
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    // Join Carol BEFORE Bob so Bob's membership starts at `bob_joined >= carol.rec.since` (`baseline_exact = true, baseline = 0`).
+    carol.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    let bob_key = bob.key();
+    let carol_key = carol.key();
+    let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let ep_e = carol.epoch(&gid.0).unwrap();
+    let tag_e = carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_e].keys.tag;
+
+    // Pause Carol while Bob sends seq 1 (delivered to Alice, then evicted from carrier so Carol misses seq 1!) and
+    // then Bob sends seq 2 (delivered to Alice AND kept on carrier so Carol opens seq 2 while seq 1 is missing!).
+    carol.shutdown().await.unwrap();
+
+    let id_bob_1 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-1-dropped" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_1)
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Evict seq 1 from the carrier tag so Carol misses Bob's seq 1 while keeping store_epoch stable!
+    net.carrier.evict_tag(&tag_e);
+
+    let id_bob_2 = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-2-allowed-must-deliver" }), None)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_2)
+            || !bob.only_here(&gid.0).unwrap().is_empty()
+        {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Start Carol briefly so Carol opens Bob's seq 2 (held behind missing seq 1, with `baseline_exact=true, baseline=0`)!
+    let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let held_2 = {
+                let st = carol.inner.read_state();
+                st.group(&gid.0)
+                    .unwrap()
+                    .author(&bob_key.0, bob_joined)
+                    .is_some_and(|a| a.baseline_exact && a.baseline == 0 && a.held.contains(2) && !a.delivered.contains(2))
+            };
+            if held_2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Carol must open and hold Bob's seq 2 behind missing seq 1");
+    carol.shutdown().await.unwrap();
+
+    // While Carol is offline, Alice performs the exact 3-commit sequence:
+    // 1. Remove Bob (`final_seq = 2`, marking Bob `author.ended = true`);
+    // 2. Ordinary update evicting the epoch containing Bob's seq 2;
+    // 3. Remove Carol (terminal self-removal -> `deliver_ready_unconditional` + `forget`)!
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes().to_vec());
+    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
+
+    // Restart Carol for terminal catch-up -> Carol MUST deliver Bob's allowed seq 2 (reporting seq 1 missing)
+    // BEFORE `Event::Removed`, and MUST NOT emit `Event::Lost` for ended Bob!
+    let (carol, mut carol_events) =
+        Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    let mut delivered_bob_2 = None;
+    let mut bob_lost_events = Vec::new();
+    let mut saw_removed = false;
+    timeout(Duration::from_secs(15), async {
+        while let Some(ev) = carol_events.recv().await {
+            match ev {
+                crate::Event::Message(msg) if msg.group == gid && msg.id == id_bob_2 => {
+                    assert!(!saw_removed, "Bob's allowed seq 2 must deliver before Event::Removed");
+                    delivered_bob_2 = Some(msg);
+                }
+                crate::Event::Lost(lost) if lost.group == gid => {
+                    if lost.messages.iter().any(|m| m.from.key == bob_key) {
+                        bob_lost_events.push(lost);
+                    }
+                }
+                crate::Event::Removed { group, .. } if group == gid => {
+                    saw_removed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Carol must complete terminal catch-up and emit Event::Removed");
+
+    assert!(saw_removed);
+    let msg2 = delivered_bob_2.expect("Astra R6 M2: previously ended Bob's allowed seq 2 MUST be delivered before forget()");
+    assert!(
+        msg2.missing.iter().any(|s| s.key == bob_key && s.seqs.contains(1)),
+        "Bob's seq 2 must report missing seq 1 in Message.missing (got {:?})",
+        msg2.missing
+    );
+    assert!(
+        bob_lost_events.is_empty(),
+        "ended Bob must NOT emit Event::Lost on eviction (got {bob_lost_events:?})"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }

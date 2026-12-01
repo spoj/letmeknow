@@ -663,6 +663,7 @@ impl Inner {
                     from_cursor_token,
                     overflow_authors,
                     only_authors,
+                    self_removed,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -1233,7 +1234,11 @@ fn sync_memberships_and_evict_lost_in(
                 }
             }
             if !newly_lost.is_empty() {
-                author.lost = author.lost.union(&newly_lost);
+                if author.ended {
+                    author.given_up = author.given_up.union(&newly_lost);
+                } else {
+                    author.lost = author.lost.union(&newly_lost);
+                }
             }
             author.epoch_bases.clear();
             author.epoch_opened.clear();
@@ -1251,13 +1256,6 @@ fn sync_memberships_and_evict_lost_in(
     g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(e_evicted, |prev| prev.max(e_evicted)));
 
     for author in &mut g.rec.authors {
-        if author.ended {
-            author.epoch_bases.retain(|&ep, _| ep > e_evicted);
-            author.epoch_opened.retain(|&ep, _| ep > e_evicted);
-            author.epoch_skipped.retain(|&ep, _| ep > e_evicted);
-            continue;
-        }
-
         let mut newly_lost = Ranges::default();
 
         // 1. Cross-epoch prefix loss & joiner baseline finalization for every `epoch_bases` entry with
@@ -1317,9 +1315,16 @@ fn sync_memberships_and_evict_lost_in(
         author.overflow_retry_cursor.retain(|&ep, _| ep > e_evicted);
 
         if !newly_lost.is_empty() {
-            author.lost = author.lost.union(&newly_lost);
-            if let Some(s) = author.seqs(&newly_lost) {
-                evicted_lost.push(s);
+            if author.ended {
+                // Ended memberships never emit `Event::Lost` / `Control::Lost`, but MUST still resolve evicted
+                // missing holes into `author.given_up` BEFORE pruning `epoch_bases` so already-opened allowed
+                // records remain deliverable (including before `forget()` on terminal catch-up, Astra R6 M2).
+                author.given_up = author.given_up.union(&newly_lost);
+            } else {
+                author.lost = author.lost.union(&newly_lost);
+                if let Some(s) = author.seqs(&newly_lost) {
+                    evicted_lost.push(s);
+                }
             }
         }
     }
