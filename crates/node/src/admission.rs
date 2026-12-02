@@ -137,7 +137,7 @@ pub(crate) struct AdmittingKey {
 
 /// Disposition of a persisted `node/admitting/<gid>/<epoch>` row across startup recovery, polling retries,
 /// and URL recovery/wipe re-enqueue.
-enum AdmissionDisposition {
+pub(crate) enum AdmissionDisposition {
     /// Delete the row, remove its retry entry, and mark `scrub = true`.
     /// Invariant (F23): NEVER returned while `g.mls.posted().is_some()`, `g.mls.epoch() <= pending.epoch`,
     /// or an upload for the row is currently in flight.
@@ -601,7 +601,7 @@ impl State {
 
     /// Handles post-PUT completion for an outbound `SfJoinRequest`.
     pub(crate) fn finish_join_request_upload(&mut self, secret_hash: [u8; 32], ok: bool, now_ms: u64) {
-        if !self.pending_joins.contains_key(&secret_hash) {
+        if !self.pending_joins.contains_key(&secret_hash) || self.pending_welcomes.contains_key(&secret_hash) {
             self.joining_retry.remove(&secret_hash);
             self.quiet = true;
             return;
@@ -623,11 +623,11 @@ impl State {
     }
 
     /// Shared disposition logic for `node/admitting/*` rows across `resume_committed_admissions`,
-    /// `poll_admission_outbox`, and `reenqueue_admission_outbox_for_url`.
+    /// `poll_admission_outbox`, `reenqueue_admission_outbox_for_url`, and `duties::expire`.
     ///
     /// F23 invariant: NEVER returns [`AdmissionDisposition::Drop`] while `g.mls.posted().is_some()`,
     /// `g.mls.epoch() <= pending.epoch`, or an upload for the row is currently in flight.
-    fn admission_disposition(
+    pub(crate) fn admission_disposition(
         &self,
         key: &AdmittingKey,
         pending: &PendingAdmission,
@@ -669,8 +669,8 @@ impl State {
             return;
         }
         let key = admitting_key(gid, epoch);
-        if ok {
-            if self.provider.get(&key).ok().flatten().is_some() {
+        match self.provider.get(&key) {
+            Ok(Some(_)) if ok => {
                 if let Err(err) = self.drop_admission(&AdmittingKey { gid: gid.to_vec(), epoch }) {
                     tracing::warn!("deleting completed admission row failed: {err:#}");
                     self.admitting_retry
@@ -678,16 +678,23 @@ impl State {
                         .or_default()
                         .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
                 }
-            } else {
+            }
+            Ok(Some(_)) => {
+                self.admitting_retry
+                    .entry(retry_key)
+                    .or_default()
+                    .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+            }
+            Ok(None) => {
                 self.admitting_retry.remove(&retry_key);
             }
-        } else if self.provider.get(&key).ok().flatten().is_some() {
-            self.admitting_retry
-                .entry(retry_key)
-                .or_default()
-                .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
-        } else {
-            self.admitting_retry.remove(&retry_key);
+            Err(err) => {
+                tracing::warn!("checking admission row failed: {err:#}");
+                self.admitting_retry
+                    .entry(retry_key)
+                    .or_default()
+                    .finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
+            }
         }
     }
 
@@ -985,56 +992,63 @@ impl Inner {
                 }
                 None => None,
             };
-            // Atomically create KeyPackage (if new), seal JoinRequest, and persist PendingJoin inside one savepoint
-            // so invalid/low-order `invite_pk` or storage faults roll back both OpenMLS KeyPackage and SQLite cleanly.
-            let (pending, op) = {
-                let sp = st.provider.begin_savepoint()?;
-                let body_res = (|| -> Result<(PendingJoin, CarrierOp)> {
-                    let pending = match reusable {
-                        Some(mut existing) => {
-                            existing.carrier_url = carrier_url;
-                            if leave.is_some() {
-                                existing.leave = leave;
+            if reusable.is_some()
+                && let Some(pw) = st.pending_welcomes.get_mut(&secret_hash)
+            {
+                pw.retry.rearm();
+                st.joining_retry.remove(&secret_hash);
+            } else {
+                // Atomically create KeyPackage (if new), seal JoinRequest, and persist PendingJoin inside one savepoint
+                // so invalid/low-order `invite_pk` or storage faults roll back both OpenMLS KeyPackage and SQLite cleanly.
+                let (pending, op) = {
+                    let sp = st.provider.begin_savepoint()?;
+                    let body_res = (|| -> Result<(PendingJoin, CarrierOp)> {
+                        let pending = match reusable {
+                            Some(mut existing) => {
+                                existing.carrier_url = carrier_url;
+                                if leave.is_some() {
+                                    existing.leave = leave;
+                                }
+                                existing
                             }
-                            existing
-                        }
-                        None => {
-                            let key_package_bytes = st.session.key_package(&st.provider)?;
-                            let key_package_ref = key_package_reference(&st.provider, &key_package_bytes)?;
-                            let (joiner_eph_sk, joiner_eph_pk) = sf::x25519_keypair();
-                            let req_ch = sf::join_req_keys(&link.group, &invite_hash);
-                            let resp_ch = sf::join_resp_keys(&link.group, &invite_hash, &joiner_eph_pk);
-                            PendingJoin {
-                                secret: link.secret,
-                                domain: link.domain.clone(),
-                                service_key: link.key,
-                                group: link.group,
-                                by: link.by,
-                                joined: link.joined,
-                                invite_pk: link.invite_pk,
-                                carrier_url,
-                                key_package: Bytes(key_package_bytes),
-                                key_package_ref,
-                                joiner_eph_sk: *joiner_eph_sk,
-                                joiner_eph_pk,
-                                join_req_tag: req_ch.tag,
-                                join_resp_tag: resp_ch.tag,
-                                leave,
-                                expires: now_corrected.unwrap_or(now_local).saturating_add(JOIN_PENDING_TTL_MS),
-                                created_local_ms: now(),
+                            None => {
+                                let key_package_bytes = st.session.key_package(&st.provider)?;
+                                let key_package_ref = key_package_reference(&st.provider, &key_package_bytes)?;
+                                let (joiner_eph_sk, joiner_eph_pk) = sf::x25519_keypair();
+                                let req_ch = sf::join_req_keys(&link.group, &invite_hash);
+                                let resp_ch = sf::join_resp_keys(&link.group, &invite_hash, &joiner_eph_pk);
+                                PendingJoin {
+                                    secret: link.secret,
+                                    domain: link.domain.clone(),
+                                    service_key: link.key,
+                                    group: link.group,
+                                    by: link.by,
+                                    joined: link.joined,
+                                    invite_pk: link.invite_pk,
+                                    carrier_url,
+                                    key_package: Bytes(key_package_bytes),
+                                    key_package_ref,
+                                    joiner_eph_sk: *joiner_eph_sk,
+                                    joiner_eph_pk,
+                                    join_req_tag: req_ch.tag,
+                                    join_resp_tag: resp_ch.tag,
+                                    leave,
+                                    expires: now_corrected.unwrap_or(now_local).saturating_add(JOIN_PENDING_TTL_MS),
+                                    created_local_ms: now(),
+                                }
                             }
-                        }
-                    };
-                    let op = seal_join_request(secret_hash, &pending)?;
-                    put(&st.provider, &joining_key(&secret_hash), &pending)?;
-                    Ok((pending, op))
-                })();
-                resolve_savepoint(sp, "persisting a pending join", body_res)?
-            };
-            st.pending_joins.insert(secret_hash, pending);
-            st.joining_retry.entry(secret_hash).or_default().begin_fresh();
-            st.carrier_out.push(op);
-            st.carrier_out.push(CarrierOp::SyncSubscriptions);
+                        };
+                        let op = seal_join_request(secret_hash, &pending)?;
+                        put(&st.provider, &joining_key(&secret_hash), &pending)?;
+                        Ok((pending, op))
+                    })();
+                    resolve_savepoint(sp, "persisting a pending join", body_res)?
+                };
+                st.pending_joins.insert(secret_hash, pending);
+                st.joining_retry.entry(secret_hash).or_default().begin_fresh();
+                st.carrier_out.push(op);
+                st.carrier_out.push(CarrierOp::SyncSubscriptions);
+            }
         }
 
         let deadline = Instant::now() + limit;
@@ -2766,5 +2780,328 @@ mod tests {
             slow_sk.is_expired(slow_sk.expires, Some(slow_sk.expires)),
             "SavedInviteSk still expires cleanly at service deadline"
         );
+    }
+
+    /// Wave 1B Test 1: `duties::expire` MUST consult `admission_disposition` and NOT drop an expired
+    /// `node/admitting/*` row while `admitting_retry` reports `in_flight == true`, dropping it once no longer in flight
+    /// (and never enqueueing uploads from `expire`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn duties_expire_respects_admitting_in_flight_guard() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let gid = alice.create(net.settings()).unwrap();
+
+        // Advance epoch to 1 so `cur_epoch > pending.epoch (0)` and `posted().is_none()`.
+        let dev = Bytes(SigningKey::from_bytes(&[11u8; 32]).verifying_key().to_bytes().to_vec());
+        alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+        assert_eq!(alice.epoch(&gid.0).unwrap(), 1);
+
+        // Stop background tasks for deterministic state assertions.
+        alice.inner.carrier.shutdown();
+        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        let (invite_sk, _invite_pk) = sf::x25519_keypair();
+        let (_joiner_sk, joiner_eph_pk) = sf::x25519_keypair();
+        let expired_pa = PendingAdmission {
+            epoch: 0,
+            key_package_ref: [0x11; 32],
+            joiner_eph_pk,
+            invite_sk: *invite_sk,
+            join_resp_tag: [0x22; 32],
+            join_resp_write_sk: [0x33; 32],
+            carrier_url: url,
+            committed: true,
+            created_at: 1,
+            expires: 1,
+            expires_local_ms: 1,
+        };
+
+        {
+            let mut st = alice.inner.lock();
+            put(&st.provider, &admitting_key(&gid.0, 0), &expired_pa).unwrap();
+            st.admitting_retry.entry((gid.0.clone(), 0)).or_default().begin();
+            st.carrier_out.clear();
+            st.scrub = false;
+
+            st.expire(&gid.0).unwrap();
+            assert!(
+                st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_some(),
+                "duties::expire must not drop expired admitting row while admitting_retry is in flight"
+            );
+            assert!(
+                st.admitting_retry.get(&(gid.0.clone(), 0)).is_some_and(|r| r.is_in_flight()),
+                "in-flight admitting_retry entry must stay intact"
+            );
+            assert!(
+                !st.carrier_out.iter().any(|op| matches!(
+                    op,
+                    CarrierOp::Upload { then: UploadCompletion::JoinResponse { .. }, .. }
+                )),
+                "duties::expire must never enqueue admission uploads"
+            );
+
+            // Clear in-flight state and re-run expire -> now `admission_disposition` returns Drop.
+            let mono_now = st.mono_ms();
+            st.admitting_retry
+                .get_mut(&(gid.0.clone(), 0))
+                .unwrap()
+                .finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
+            st.expire(&gid.0).unwrap();
+            assert!(
+                st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_none(),
+                "duties::expire must drop expired admitting row once no longer in flight"
+            );
+            assert!(!st.admitting_retry.contains_key(&(gid.0.clone(), 0)));
+            assert!(st.scrub);
+        }
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// Wave 1B Test 2: `finish_join_response_upload` with a transient SQLite read error MUST retain the
+    /// `admitting_retry` entry with bounded backoff (for both `ok = true` and `ok = false`) instead of deleting it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finish_join_response_upload_retains_retry_on_sqlite_read_error() {
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice-adm-read-err.db");
+        let net = TestNet::new();
+        let url = format!("https://{}", net.domain);
+        let (alice, _events) = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap();
+        let gid = alice.create(net.settings()).unwrap();
+
+        // Stop background tasks before injecting a SQLite fault on `lmk`.
+        alice.inner.carrier.shutdown();
+        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+
+        let (invite_sk, _invite_pk) = sf::x25519_keypair();
+        let (_joiner_sk, joiner_eph_pk) = sf::x25519_keypair();
+        let pa = PendingAdmission {
+            epoch: 0,
+            key_package_ref: [0x11; 32],
+            joiner_eph_pk,
+            invite_sk: *invite_sk,
+            join_resp_tag: [0x22; 32],
+            join_resp_write_sk: [0x33; 32],
+            carrier_url: url,
+            committed: true,
+            created_at: now(),
+            expires: corrected().saturating_add(600_000),
+            expires_local_ms: now().saturating_add(600_000),
+        };
+        {
+            let mut st = alice.inner.lock();
+            put(&st.provider, &admitting_key(&gid.0, 0), &pa).unwrap();
+            st.admitting_retry.entry((gid.0.clone(), 0)).or_default().begin();
+        }
+
+        // Inject a SQLite read failure by renaming `lmk` so `SELECT value FROM lmk WHERE key = ?1` returns Err.
+        let fault_conn = rusqlite::Connection::open(&alice_db).unwrap();
+        fault_conn.execute_batch("ALTER TABLE lmk RENAME TO lmk_bak;").unwrap();
+
+        let mono_t0 = 10_000u64;
+        {
+            let mut st = alice.inner.lock();
+            st.finish_join_response_upload(&gid.0, 0, true, mono_t0);
+            let lane = st
+                .admitting_retry
+                .get(&(gid.0.clone(), 0))
+                .expect("SQLite read error on ok=true must retain admitting_retry");
+            assert!(!lane.is_in_flight());
+            assert!(!lane.is_due(mono_t0), "retained lane must back off");
+            assert!(lane.is_due(mono_t0 + OUTBOX_RETRY_BACKOFF_MS[0]));
+
+            // Also verify `ok = false` under SQLite read error retains and advances backoff.
+            st.admitting_retry.get_mut(&(gid.0.clone(), 0)).unwrap().begin();
+            st.finish_join_response_upload(&gid.0, 0, false, mono_t0);
+            let lane = st
+                .admitting_retry
+                .get(&(gid.0.clone(), 0))
+                .expect("SQLite read error on ok=false must retain admitting_retry");
+            assert!(!lane.is_in_flight());
+            assert!(!lane.is_due(mono_t0));
+            assert!(lane.is_due(mono_t0 + OUTBOX_RETRY_BACKOFF_MS[1]));
+        }
+
+        // Restore `lmk` and verify the durable row survived and now completes cleanly on `ok = true`.
+        fault_conn.execute_batch("ALTER TABLE lmk_bak RENAME TO lmk;").unwrap();
+        drop(fault_conn);
+        {
+            let mut st = alice.inner.lock();
+            assert!(st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_some());
+            st.finish_join_response_upload(&gid.0, 0, true, mono_t0 + 20_000);
+            assert!(st.provider.get(&admitting_key(&gid.0, 0)).unwrap().is_none());
+            assert!(!st.admitting_retry.contains_key(&(gid.0.clone(), 0)));
+        }
+
+        alice.shutdown().await.unwrap();
+    }
+
+    /// Wave 1B Test 3: When a `PendingWelcome` is retained for `secret_hash`, neither a late
+    /// `finish_join_request_upload(..., false, ...)` nor an explicit re-join (`join_link`) creates a competing
+    /// `joining_retry` entry or discards the retained `PendingWelcome`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_welcome_preserved_against_late_join_request_upload_and_rejoin() {
+        use std::sync::Mutex as StdMutex;
+        use crate::test_support::TestNet;
+        use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, PullPage, WatchResult};
+        use lmk_core::provider::SqliteProvider;
+
+        #[derive(Clone)]
+        struct TagRecordingCarrier {
+            inner: lmk_carrier::MemoryCarrier,
+            put_tags: Arc<StdMutex<Vec<[u8; 32]>>>,
+        }
+        impl EnvelopeCarrier for TagRecordingCarrier {
+            fn put_signed<'a>(
+                &'a self,
+                tag: &'a [u8; 32],
+                write_pk: &'a [u8; 32],
+                put_sig: &'a [u8; 64],
+                wire: Vec<u8>,
+            ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+                self.put_tags.lock().unwrap().push(*tag);
+                self.inner.put_signed(tag, write_pk, put_sig, wire)
+            }
+            fn pull<'a>(
+                &'a self,
+                tag: &'a [u8; 32],
+                cursor: &'a Cursor,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+                self.inner.pull(tag, cursor, limit)
+            }
+            fn watch<'a>(
+                &'a self,
+                tags: &'a [([u8; 32], Cursor)],
+                timeout: Duration,
+            ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+                self.inner.watch(tags, timeout)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bob_db = dir.path().join("bob-pw-preserve.db");
+        let net = TestNet::new();
+        let bob_put_tags = Arc::new(StdMutex::new(Vec::new()));
+        let recording = TagRecordingCarrier { inner: net.carrier.clone(), put_tags: bob_put_tags.clone() };
+        let mut bob_cfg = net.config(2);
+        bob_cfg.carriers = Arc::new(move |_| Ok(Arc::new(recording.clone())));
+
+        let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), bob_cfg).await.unwrap();
+
+        let gid = alice.create(net.settings()).unwrap();
+        let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        let secret_hash: [u8; 32] = Sha256::digest(invite.secret).into();
+
+        let trigger_conn = rusqlite::Connection::open(&bob_db).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_bob_pw_groups
+                 BEFORE INSERT ON lmk
+                 WHEN NEW.key = X'6e6f64652f67726f757073'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected persistent storage fault');
+                 END;",
+            )
+            .unwrap();
+
+        let bob_join1 = {
+            let b = bob.clone();
+            let inv = invite.clone();
+            tokio::spawn(async move { b.join(&inv, None).await })
+        };
+
+        let join_req_tag = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                {
+                    let st = bob.inner.read_state();
+                    if st.pending_welcomes.contains_key(&secret_hash)
+                        && let Some(pj) = st.pending_joins.get(&secret_hash)
+                    {
+                        return pj.join_req_tag;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Bob must retain Admitted in pending_welcomes");
+
+        let join_req_puts_before = bob_put_tags.lock().unwrap().iter().filter(|&&t| t == join_req_tag).count();
+
+        // 1. Late `finish_join_request_upload(..., false, ...)` MUST NOT recreate `joining_retry` or drop `pending_welcomes`.
+        {
+            let mut st = bob.inner.lock();
+            let t = st.mono_ms();
+            st.finish_join_request_upload(secret_hash, false, t);
+            assert!(
+                !st.joining_retry.contains_key(&secret_hash),
+                "late finish_join_request_upload must not recreate joining_retry when PendingWelcome is retained"
+            );
+            assert!(
+                st.pending_welcomes.contains_key(&secret_hash),
+                "late finish_join_request_upload must keep retained PendingWelcome"
+            );
+        }
+
+        // 2. Explicit re-join (`join_link`) while storage fault persists MUST NOT create `joining_retry`,
+        //    send a redundant SfJoinRequest, or discard `PendingWelcome`.
+        let rejoin_res = bob.inner.join_link(&invite, None, Duration::from_millis(250)).await;
+        assert!(rejoin_res.is_err(), "re-join while storage fault persists should time out without joining");
+        {
+            let st = bob.inner.read_state();
+            assert!(
+                !st.joining_retry.contains_key(&secret_hash),
+                "explicit join_link must not create joining_retry when PendingWelcome is retained"
+            );
+            assert!(
+                st.pending_welcomes.contains_key(&secret_hash),
+                "explicit join_link must preserve retained PendingWelcome"
+            );
+        }
+        assert_eq!(
+            bob_put_tags.lock().unwrap().iter().filter(|&&t| t == join_req_tag).count(),
+            join_req_puts_before,
+            "explicit join_link must send zero redundant SfJoinRequest PUTs"
+        );
+
+        // 3. Clear storage fault and explicitly re-join (`join_link`) -> immediate local retry applies retained Welcome!
+        trigger_conn.execute_batch("DROP TRIGGER fail_bob_pw_groups;").unwrap();
+        drop(trigger_conn);
+
+        let joined_gid = bob.inner.join_link(&invite, None, Duration::from_secs(10)).await.unwrap();
+        assert_eq!(joined_gid, gid);
+        assert_eq!(bob_join1.await.unwrap().unwrap(), gid);
+        assert_eq!(
+            bob_put_tags.lock().unwrap().iter().filter(|&&t| t == join_req_tag).count(),
+            join_req_puts_before,
+            "re-join recovery must apply retained Welcome locally with zero redundant SfJoinRequest PUTs"
+        );
+        assert!(bob.groups().contains(&gid));
+        assert!(bob.inner.read_state().pending_welcomes.is_empty());
+        assert!(bob.inner.read_state().pending_joins.is_empty());
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
     }
 }

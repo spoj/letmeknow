@@ -19,7 +19,9 @@ use lmk_proto::ranges::Ranges;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-use crate::admission::{AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key};
+use crate::admission::{
+    AdmissionDisposition, AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key,
+};
 use crate::carrier::{CarrierOp, invite_sk_key, outbox_meta_key, send_failed_prefix};
 use crate::held::{MAX_CONTROL_LOST_AUTHORS, MAX_CONTROL_LOST_RANGES, delivered_key};
 use crate::logs::LAPSE_WAIT;
@@ -57,7 +59,7 @@ impl State {
     /// Drops what the group kept past H: delivered messages (skipping any own record whose `outbox_meta` row is still
     /// pending!), commit entries, invites, expired `node/invite_sk/*` and `node/admitting/*` records, earlier logs,
     /// and ended memberships.
-    fn expire(&mut self, gid: &[u8]) -> Result<()> {
+    pub(crate) fn expire(&mut self, gid: &[u8]) -> Result<()> {
         let now_local = now();
         let now_corrected = corrected();
         let now_corrected_opt = lmk_proto::clock::correct_if_synced(now_local);
@@ -84,21 +86,20 @@ impl State {
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
 
-        // Scrub expired `node/admitting/<gid>/*` entries, never while a commit is posted or the group
-        // has not yet advanced past `pending.epoch`.
-        let (cur_epoch, has_posted) = {
-            let g = self.group(gid)?;
-            (g.mls.epoch(), g.mls.posted().is_some())
-        };
+        // Scrub `node/admitting/<gid>/*` entries via `admission_disposition`, never while a commit is
+        // posted, the group has not yet advanced past `pending.epoch`, or an upload is in flight.
         let adm_prefix = admitting_prefix(gid);
         for (raw_key, val) in self.provider.list_prefix(&adm_prefix)? {
             if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
                 && let Some((row_gid, row_epoch)) = parse_admitting_key(&raw_key)
-                && pending.is_expired(now_local, now_corrected_opt)
-                && !has_posted
-                && cur_epoch > pending.epoch
             {
-                self.drop_admission(&AdmittingKey { gid: row_gid, epoch: row_epoch })?;
+                let key = AdmittingKey { gid: row_gid, epoch: row_epoch };
+                if matches!(
+                    self.admission_disposition(&key, &pending, now_local, now_corrected_opt)?,
+                    AdmissionDisposition::Drop
+                ) {
+                    self.drop_admission(&key)?;
+                }
             }
         }
 
