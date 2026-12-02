@@ -915,15 +915,15 @@ impl CarrierManager {
                 attempt = 0;
             }
 
-            let fail_row_and_wake = |reason: &str, apply_leave_backoff: bool, fence: Option<GenToken>|
+            let fail_row_and_wake = |reason: &str, apply_leave_backoff: bool, precond: FailPrecondition|
              -> anyhow::Result<bool> {
-                fail_outbox_row_fenced(&inner, &gid, &meta, reason, apply_leave_backoff, fence)
+                fail_outbox_row_checked(&inner, &gid, &meta, reason, apply_leave_backoff, precond)
             };
 
             // 1. Immediate fail-closed actions (stale epoch, past epoch with confirmed full tag, dead old carrier).
             match action {
                 RowAction::FailStale => {
-                    if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false, None) {
+                    if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false, FailPrecondition::None) {
                         tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
                         io_backoff.record_error(self.mono_ms());
                         continue;
@@ -934,7 +934,7 @@ impl CarrierManager {
                 }
                 RowAction::FailPastTagFull(tag_full_tok) => {
                     if let Err(err) =
-                        fail_row_and_wake("carrier tag full in past epoch", false, Some(tag_full_tok))
+                        fail_row_and_wake("carrier tag full in past epoch", false, FailPrecondition::Settled(tag_full_tok))
                     {
                         tracing::warn!("failing tag-full past-epoch outbox row for {} failed: {err:#}", hex(&gid));
                         io_backoff.record_error(self.mono_ms());
@@ -946,7 +946,11 @@ impl CarrierManager {
                     continue;
                 }
                 RowAction::FailDeadOldCarrier => {
-                    if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false, None) {
+                    if let Err(err) = fail_row_and_wake(
+                        "old carrier unreachable after failover",
+                        false,
+                        FailPrecondition::DeadOldCarrier,
+                    ) {
                         tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
                         io_backoff.record_error(self.mono_ms());
                         continue;
@@ -967,7 +971,7 @@ impl CarrierManager {
                 Ok(Some(wire)) => wire,
                 Ok(None) => {
                     // Truly missing wire blob: clean up dangling meta row.
-                    if let Err(err) = fail_row_and_wake("outbox wire payload missing", false, None) {
+                    if let Err(err) = fail_row_and_wake("outbox wire payload missing", false, FailPrecondition::None) {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
                         io_backoff.record_error(self.mono_ms());
                         continue;
@@ -1042,9 +1046,11 @@ impl CarrierManager {
                     other_full_until = 0;
                 }
                 PutOutcome::SemanticRejected(reason) => {
-                    if let Err(err) =
-                        fail_row_and_wake(&format!("carrier rejected upload: {reason}"), true, None)
-                    {
+                    if let Err(err) = fail_row_and_wake(
+                        &format!("carrier rejected upload: {reason}"),
+                        true,
+                        FailPrecondition::None,
+                    ) {
                         tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
                         io_backoff.record_error(self.mono_ms());
                         continue;
@@ -1090,7 +1096,7 @@ impl CarrierManager {
                                 match fail_row_and_wake(
                                     "carrier tag full in past epoch",
                                     false,
-                                    Some(token),
+                                    FailPrecondition::Settled(token),
                                 ) {
                                     Err(err) => {
                                         tracing::warn!(
@@ -1758,9 +1764,17 @@ pub(super) fn trigger_self_rotate_fenced(
     true
 }
 
-/// Fails an outbox row under `inner.lock()`, checking an optional store-epoch generation fence `token` strictly
-/// INSIDE `inner.lock()` before deleting the row (Astra R4-4) so a concurrent wipe preserves the row for clean
-/// retry onto the replacement store. Returns `Ok(true)` iff the row was failed.
+/// Precondition verified strictly inside `inner.lock()` before destructively failing an outbox row.
+pub(super) enum FailPrecondition {
+    None,
+    /// Store-epoch generation `GenToken` must still be settled on `meta.carrier_url` (Astra R4-4).
+    Settled(GenToken),
+    /// `meta.carrier_url` must still differ from the group's current carrier AND its breaker must still have
+    /// been open for at least `EVICT_WAIT_FAST_MS` (prevents failing a row after concurrent breaker recovery).
+    DeadOldCarrier,
+}
+
+#[cfg(test)]
 pub(super) fn fail_outbox_row_fenced(
     inner: &Arc<Inner>,
     gid: &[u8],
@@ -1769,12 +1783,46 @@ pub(super) fn fail_outbox_row_fenced(
     apply_leave_backoff: bool,
     fence: Option<GenToken>,
 ) -> anyhow::Result<bool> {
+    let precond = match fence {
+        Some(tok) => FailPrecondition::Settled(tok),
+        None => FailPrecondition::None,
+    };
+    fail_outbox_row_checked(inner, gid, meta, reason, apply_leave_backoff, precond)
+}
+
+/// Fails an outbox row under `inner.lock()`, checking `precond` strictly INSIDE `inner.lock()` before deleting
+/// the row so concurrent wipes or breaker recovery preserve the row cleanly. Returns `Ok(true)` iff failed.
+pub(super) fn fail_outbox_row_checked(
+    inner: &Arc<Inner>,
+    gid: &[u8],
+    meta: &OutboxMeta,
+    reason: &str,
+    apply_leave_backoff: bool,
+    precond: FailPrecondition,
+) -> anyhow::Result<bool> {
     let mut st = inner.lock();
-    if let Some(tok) = fence
-        && !inner.carrier.registry.fence_still_settled(&meta.carrier_url, &tok)
-    {
-        st.quiet = true;
-        return Ok(false);
+    match precond {
+        FailPrecondition::None => {}
+        FailPrecondition::Settled(tok) => {
+            if !inner.carrier.registry.fence_still_settled(&meta.carrier_url, &tok) {
+                st.quiet = true;
+                return Ok(false);
+            }
+        }
+        FailPrecondition::DeadOldCarrier => {
+            let still_dead_old = st
+                .groups
+                .get(gid)
+                .is_some_and(|g| g.mls.carrier() != meta.carrier_url)
+                && inner
+                    .carrier
+                    .open_since(&meta.carrier_url)
+                    .is_some_and(|opened| st.mono_ms().saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
+            if !still_dead_old {
+                st.quiet = true;
+                return Ok(false);
+            }
+        }
     }
     let mono_now = st.mono_ms();
     let (failed_id, wake_duties) = st.fail_outbox_row(gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;

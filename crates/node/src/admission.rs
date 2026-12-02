@@ -817,21 +817,42 @@ impl State {
             .map(|(k, _)| k.clone())
             .collect();
         for (gid, epoch) in due_admissions {
-            let key = AdmittingKey { gid, epoch };
-            let Some(pending) = get::<PendingAdmission>(&self.provider, &admitting_key(&key.gid, key.epoch))? else {
-                self.admitting_retry.remove(&(key.gid, key.epoch));
-                continue;
+            let key = AdmittingKey { gid: gid.clone(), epoch };
+            let pending = match get::<PendingAdmission>(&self.provider, &admitting_key(&gid, epoch)) {
+                Ok(Some(pending)) => pending,
+                Ok(None) => {
+                    self.admitting_retry.remove(&(gid, epoch));
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!("reading admitting row for {} epoch {} failed: {err:#}", crate::hex(&gid), epoch);
+                    self.admitting_retry
+                        .entry((gid, epoch))
+                        .or_default()
+                        .finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
+                    continue;
+                }
             };
-            match self.admission_disposition(&key, &pending, now_local, now_corrected)? {
-                AdmissionDisposition::Drop => self.drop_admission(&key)?,
-                AdmissionDisposition::Keep { clear_retry } => {
-                    if clear_retry {
-                        self.admitting_retry.remove(&(key.gid, key.epoch));
+            let step_res = (|| -> Result<()> {
+                match self.admission_disposition(&key, &pending, now_local, now_corrected)? {
+                    AdmissionDisposition::Drop => self.drop_admission(&key)?,
+                    AdmissionDisposition::Keep { clear_retry } => {
+                        if clear_retry {
+                            self.admitting_retry.remove(&(gid.clone(), epoch));
+                        }
+                    }
+                    AdmissionDisposition::Enqueue(admitted) => {
+                        self.enqueue_committed_admission(&gid, &pending, &admitted)?;
                     }
                 }
-                AdmissionDisposition::Enqueue(admitted) => {
-                    self.enqueue_committed_admission(&key.gid, &pending, &admitted)?;
-                }
+                Ok(())
+            })();
+            if let Err(err) = step_res {
+                tracing::warn!("polling admitting row for {} epoch {} failed: {err:#}", crate::hex(&gid), epoch);
+                self.admitting_retry
+                    .entry((gid, epoch))
+                    .or_default()
+                    .finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
             }
         }
 
@@ -3099,5 +3120,55 @@ mod tests {
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
+    }
+
+    /// Astra Wave 1 Medium #2 regression: when a due `admitting_retry` lane hits a SQLite/deserialization error in
+    /// `poll_admission_outbox`, that lane must advance its backoff (no 10 ms spin) and polling must continue to the
+    /// remaining admitting lanes instead of aborting the sweep early.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn astra_r1_m2_poll_admission_outbox_advances_backoff_and_continues_on_error() {
+        use crate::carrier::OutboxLane;
+        use crate::test_support::TestNet;
+        use lmk_core::provider::SqliteProvider;
+
+        let net = TestNet::new();
+        let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        alice.inner.wait_resumed().await;
+        let gid = alice.create(net.settings()).unwrap();
+
+        {
+            let mut st = alice.inner.lock();
+            // Lane 1 (epoch 1): corrupt JSON so `get::<PendingAdmission>` returns Err.
+            st.provider.put(&admitting_key(&gid.0, 1), b"{not-valid-json").unwrap();
+            st.admitting_retry.insert((gid.0.clone(), 1), OutboxLane::default());
+
+            // Lane 2 (epoch 2): missing row so `poll_admission_outbox` must reach and prune it!
+            st.admitting_retry.insert((gid.0.clone(), 2), OutboxLane::default());
+
+            let mono_now = st.mono_ms();
+            st.poll_admission_outbox(mono_now).unwrap();
+
+            // Lane 1 must still exist with a future backoff deadline (> mono_now).
+            let lane1 = st
+                .admitting_retry
+                .get(&(gid.0.clone(), 1))
+                .expect("failing admitting lane must be retained for retry");
+            assert!(
+                !lane1.is_due(mono_now),
+                "failing admitting lane must advance backoff past mono_now so polling does not spin at 10 ms"
+            );
+            assert!(
+                lane1.is_due(mono_now + OUTBOX_RETRY_BACKOFF_MS[0]),
+                "failing admitting lane must become due once backoff elapses"
+            );
+
+            // Lane 2 must have been visited and pruned cleanly (not starved by Lane 1's error!).
+            assert!(
+                !st.admitting_retry.contains_key(&(gid.0.clone(), 2)),
+                "later admitting lanes must still be processed after an earlier lane fails"
+            );
+        }
+
+        alice.shutdown().await.unwrap();
     }
 }

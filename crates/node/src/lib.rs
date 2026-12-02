@@ -442,6 +442,10 @@ pub(crate) struct G {
     /// Monotonic timestamp stamped by `mark_log_catchup()`; any `/heads` or `read_log` request started BEFORE this
     /// fence (`asked < catchup_fence_at`) cannot re-enable `at_log_head = true` (Astra R7 H1).
     pub(crate) catchup_fence_at: Option<tokio::time::Instant>,
+    /// Set when `fence_log_catchup()` failed to persist `rec.catchup_fenced = true`; cleared once `save(gid)`
+    /// persists the fence (or once head verification clears it) so repeated `/heads` retry persistence without
+    /// advancing `catchup_fence_at` (Astra Wave 1 High #2).
+    pub(crate) catchup_fence_dirty: bool,
 }
 
 impl G {
@@ -479,6 +483,7 @@ impl G {
             leave_retry_after: 0,
             deliver_retry_needed: false,
             catchup_fence_at,
+            catchup_fence_dirty: false,
         }
     }
 

@@ -6780,3 +6780,101 @@ async fn w2_dead_old_carrier_open_since_advances_via_mono_clock() {
 
     alice.shutdown().await.unwrap();
 }
+
+/// Astra Wave 1 Medium #3 regression: `FailDeadOldCarrier` must revalidate strictly inside `inner.lock()` that the
+/// carrier is still NOT the group's current carrier AND its breaker is still open past `EVICT_WAIT_FAST_MS`, so a
+/// concurrent breaker recovery never permanently fails a pending row.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_r1_m3_dead_old_carrier_revalidates_breaker_recovery_under_lock() {
+    use super::uplink::{FailPrecondition, fail_outbox_row_checked};
+
+    let net = TestNet::new();
+    let url_a = "https://astra-m3-old.example".to_owned();
+    let url_b = "https://astra-m3-new.example".to_owned();
+    let _cb = net.add_carrier(&url_b);
+
+    let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+    alice.inner.wait_resumed().await;
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    // Seed an outbox row targeting `url_a` (not the group's current carrier `url_b`).
+    let ep = alice.epoch(&gid.0).unwrap();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    let wire = b"astra-m3-wire".to_vec();
+    let meta = OutboxMeta {
+        id: Bytes(vec![0x93; 16]),
+        epoch: ep,
+        seq: 1,
+        tag: ec.keys.tag,
+        carrier_url: url_a.clone(),
+        write_pk: [1u8; 32],
+        put_sig: [2u8; 64],
+        wire_len: wire.len(),
+        what: "message".into(),
+        created_at: now(),
+        is_control: false,
+    };
+    {
+        let st = alice.inner.lock();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, 1), &meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, 1), &wire).unwrap();
+    }
+    assert!(
+        alice
+            .set_carrier(&gid.0, Carrier::Mailbox { url: url_b.clone(), rest: Default::default() })
+            .await
+            .unwrap()
+    );
+
+    // Trip `url_a`'s breaker and advance MonoClock past EVICT_WAIT_FAST_MS, then simulate concurrent recovery!
+    for _ in 0..5 {
+        alice.inner.carrier.record_error(&alice.inner, &url_a, &CarrierError::Transport("down".into()));
+    }
+    alice.inner.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
+    assert!(alice.inner.carrier.open_since(&url_a).is_some());
+
+    // Concurrent success closes `url_a`'s breaker right before `FailDeadOldCarrier` acquires `inner.lock()`.
+    let tok = alice.inner.carrier.store_epoch_gen(&url_a).token().unwrap();
+    alice.inner.carrier.complete_carrier_success(&alice.inner, &url_a, None, tok);
+    assert!(alice.inner.carrier.open_since(&url_a).is_none());
+
+    let failed_after_recovery = fail_outbox_row_checked(
+        &alice.inner,
+        &gid.0,
+        &meta,
+        "old carrier unreachable after failover",
+        false,
+        FailPrecondition::DeadOldCarrier,
+    )
+    .unwrap();
+    assert!(!failed_after_recovery, "M3: recovered carrier must NOT permanently fail the pending row");
+    {
+        let st = alice.inner.read_state();
+        assert!(st.provider.get(&outbox_meta_key(&gid.0, ep, 1)).unwrap().is_some());
+        assert!(st.provider.get(&outbox_wire_key(&gid.0, ep, 1)).unwrap().is_some());
+    }
+
+    // Re-trip `url_a`'s breaker past EVICT_WAIT_FAST_MS -> now `DeadOldCarrier` genuinely fails the row.
+    for _ in 0..5 {
+        alice.inner.carrier.record_error(&alice.inner, &url_a, &CarrierError::Transport("down again".into()));
+    }
+    alice.inner.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
+    let failed_when_dead = fail_outbox_row_checked(
+        &alice.inner,
+        &gid.0,
+        &meta,
+        "old carrier unreachable after failover",
+        false,
+        FailPrecondition::DeadOldCarrier,
+    )
+    .unwrap();
+    assert!(failed_when_dead, "M3: genuinely dead old carrier past EVICT_WAIT_FAST_MS must fail closed");
+    {
+        let st = alice.inner.read_state();
+        assert!(st.provider.get(&outbox_meta_key(&gid.0, ep, 1)).unwrap().is_none());
+        assert!(st.provider.get(&outbox_wire_key(&gid.0, ep, 1)).unwrap().is_none());
+    }
+
+    alice.shutdown().await.unwrap();
+}

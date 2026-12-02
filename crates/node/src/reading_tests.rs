@@ -7229,12 +7229,19 @@ async fn astra_6_2_clear_fence_save_failure_keeps_fence_and_holds_intact() {
     ))
     .unwrap();
 
-    // Both `mark_initial_head_checked_at` and `mark_verified` must fail closed when `save(gid)` fails.
+    // Both `mark_initial_head_checked_at` and `mark_verified` must fail closed AND propagate the storage error
+    // when `save(gid)` fails (so `refresh`/`send` surfaces the DB error instead of looping indefinitely).
     {
         let mut st = alice.inner.lock();
         let asked = tokio::time::Instant::now();
-        assert!(!st.mark_initial_head_checked_at(&gid.0, Some(asked)));
-        assert!(st.mark_verified(&log_id, asked).is_none());
+        assert!(
+            st.mark_initial_head_checked_at(&gid.0, Some(asked)).is_err(),
+            "failed clear-fence save must return Err instead of swallowing as Ok(false)"
+        );
+        assert!(
+            st.mark_verified(&log_id, asked).is_err(),
+            "mark_verified must propagate failed clear-fence save as Err"
+        );
 
         let g = st.group(&gid.0).unwrap();
         assert!(g.rec.catchup_fenced, "rec.catchup_fenced must stay true after failed clear save");
@@ -7259,7 +7266,7 @@ async fn astra_6_2_clear_fence_save_failure_keeps_fence_and_holds_intact() {
     {
         let mut st = alice.inner.lock();
         let asked = tokio::time::Instant::now();
-        assert_eq!(st.mark_verified(&log_id, asked), Some(gid.0.clone()));
+        assert_eq!(st.mark_verified(&log_id, asked).unwrap(), Some(gid.0.clone()));
 
         let g = st.group(&gid.0).unwrap();
         assert!(!g.rec.catchup_fenced, "rec.catchup_fenced must clear after recovery save");
@@ -7289,4 +7296,176 @@ async fn astra_6_2_clear_fence_save_failure_keeps_fence_and_holds_intact() {
     let alice2 = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
     assert!(!alice2.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
     alice2.shutdown().await.unwrap();
+}
+
+/// Astra Wave 1 High #1 + High #2 + Medium #1 regressions:
+/// - H1: `take_entries` must fence `head_ready() == false` & `rec.catchup_fenced = true` BEFORE the first fallible
+///   entry/log write so a SQLite write error after validating a newer page never leaves delivery enabled.
+/// - H2: After a failed fence save on `/heads`, repeating the exact same signed head once SQLite recovers must retry
+///   persisting `rec.catchup_fenced = true` (surviving restart) without advancing `catchup_fence_at`.
+/// - M1: A persistent SQLite error while clearing `catchup_fenced` must propagate from `evaluate_head_answer` /
+///   `read_log` so `send()` returns `Err` promptly instead of looping `/heads` and `/read` indefinitely.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propagation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    alice.join(&bob.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Stop Alice's background tasks so fault injection is deterministic.
+    alice.inner.carrier.shutdown();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let (log_id, cap, service, frontier) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.head_ready());
+        let log_id = g.rec.log.0.clone();
+        let log = st.log(&log_id).unwrap();
+        (log_id.clone(), st.capability(&log_id).unwrap(), log.service.clone(), log.frontier(&log_id).unwrap())
+    };
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let rec_hex = crate::hex(&crate::rec_key(&gid.0)).to_uppercase();
+
+    // --- Part M1: persistent clear-fence save failure propagates Err to `send()` instead of infinite loop! ---
+    {
+        let mut st = alice.inner.lock();
+        st.fence_log_catchup(&gid.0).unwrap();
+        st.logs.get_mut(&log_id).unwrap().verified = None;
+    }
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_rec_m1
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{rec_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected m1 clear fence failure');
+         END;"
+    ))
+    .unwrap();
+    let send_res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        alice.send(&gid.0, &serde_json::json!({"text": "m1"}), None),
+    )
+    .await
+    .expect("M1: send() must return Err promptly instead of looping /heads + /read indefinitely");
+    assert!(
+        send_res.is_err(),
+        "M1: send() must propagate persistent clear-fence SQLite error"
+    );
+    conn.execute_batch("DROP TRIGGER fail_rec_m1;").unwrap();
+    {
+        let mut st = alice.inner.lock();
+        assert_eq!(st.mark_verified(&log_id, tokio::time::Instant::now()).unwrap(), Some(gid.0.clone()));
+    }
+
+    // Bob advances the group by 1 commit so a real signed page + head ahead of Alice exist on Plane 1.
+    bob.change_settings(&gid.0, |s| s.admins.push(alice.key())).await.unwrap();
+    let page = alice.inner.clients.client(&service).unwrap().read(&cap, &frontier).await.unwrap();
+    assert!(!page.entries.is_empty());
+    let ahead_head = page.head.clone();
+
+    // --- Part H2: failed fence save on `/heads` sets `catchup_fence_dirty`; repeating SAME head persists it
+    // without moving `catchup_fence_at` forward! ---
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_rec_h2
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{rec_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected h2 rec failure');
+         END;"
+    ))
+    .unwrap();
+
+    let fence1 = {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .evaluate_head_answer(&mut st, &log_id, tokio::time::Instant::now(), Ok(ahead_head.clone()), false)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected h2 rec failure"));
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.head_ready());
+        assert!(g.rec.catchup_fenced);
+        assert!(g.catchup_fence_dirty, "failed fence save must mark catchup_fence_dirty");
+        g.catchup_fence_at.expect("catchup_fence_at must be armed")
+    };
+
+    // Drop trigger and replay the EXACT SAME signed head: must persist `catchup_fenced = true` without advancing fence1!
+    conn.execute_batch("DROP TRIGGER fail_rec_h2;").unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let verdict = alice
+            .inner
+            .evaluate_head_answer(&mut st, &log_id, tokio::time::Instant::now(), Ok(ahead_head.clone()), false)
+            .unwrap();
+        assert!(matches!(verdict, crate::logs::HeadVerdict::CatchUp));
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.catchup_fence_dirty, "repeated head must persist and clear catchup_fence_dirty");
+        assert_eq!(
+            g.catchup_fence_at,
+            Some(fence1),
+            "retrying dirty fence persistence must NOT advance catchup_fence_at"
+        );
+    }
+    // Verify SQLite persisted `catchup_fenced = true`!
+    {
+        let st = alice.inner.read_state();
+        let raw = st.provider.get(&crate::rec_key(&gid.0)).unwrap().unwrap();
+        let persisted: crate::Rec = serde_json::from_slice(&raw).unwrap();
+        assert!(persisted.catchup_fenced, "H2: repeated head must durably persist catchup_fenced = true");
+    }
+
+    // --- Part H1: `take_entries` fences BEFORE first fallible entry write! ---
+    {
+        // Reset Alice back to ready-at-head so we observe `take_entries` flipping `head_ready()` before entry write.
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.catchup_fence_at = None;
+        g.rec.catchup_fenced = false;
+        g.catchup_fence_dirty = false;
+        st.logs.get_mut(&log_id).unwrap().seen_heads.clear();
+        st.save(&gid.0).unwrap();
+    }
+    let next_entry_pos = alice.inner.read_state().log(&log_id).unwrap().length() + 1;
+    let entry_hex = crate::hex(&[b"node/entry/".as_slice(), &log_id, b"/", &next_entry_pos.to_be_bytes()].concat())
+        .to_uppercase();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_entry_h1
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{entry_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected h1 entry write failure');
+         END;"
+    ))
+    .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .take_entries(&mut st, &log_id, page.after, page.entries.clone(), page.head.clone())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected h1 entry write failure"));
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.head_ready(), "H1: take_entries must fence head_ready() BEFORE entry write");
+        assert!(g.rec.catchup_fenced, "H1: take_entries must persist catchup_fenced BEFORE entry write");
+    }
+    conn.execute_batch("DROP TRIGGER fail_entry_h1;").unwrap();
+    drop(conn);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
 }
