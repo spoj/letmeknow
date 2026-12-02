@@ -216,6 +216,9 @@ impl CarrierManager {
         *self.subscriptions.lock().unwrap() = new_subs;
 
         let mut watchers = self.watchers.lock().unwrap();
+        if self.is_shutdown() {
+            return;
+        }
         watchers.retain(|url, handle| {
             if urls.contains(url) && !handle.is_finished() {
                 true

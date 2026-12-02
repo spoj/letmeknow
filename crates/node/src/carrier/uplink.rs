@@ -600,6 +600,9 @@ impl CarrierManager {
         }
         let key = (gid.clone(), carrier_url.clone());
         let mut workers = self.outbox_workers.lock().unwrap();
+        if self.is_shutdown() {
+            return;
+        }
         if let Some(existing) = workers.get_mut(&key) {
             if !existing.handle.is_finished() {
                 existing.dirty = true;
@@ -1181,6 +1184,9 @@ impl CarrierManager {
             return;
         }
         let mut term = self.terminal_outbox.lock().unwrap();
+        if self.is_shutdown() {
+            return;
+        }
         if term.worker_id.is_some() && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {
             term.dirty = true;
             term.notify.notify_one();

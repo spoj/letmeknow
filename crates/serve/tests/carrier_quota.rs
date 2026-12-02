@@ -988,6 +988,17 @@ async fn pull_503_refuses_without_uncharged_sqlite_read_amplification() {
         assert_eq!(resp.status(), 200);
     }
 
+    // Ensure all Part 2 pulls run inside the same fixed 60 s `pull_bytes_per_minute` window so a
+    // wall-clock minute boundary between `stalled` and `ok_pull` cannot reset the quota bucket.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let into_min = now_ms % 60_000;
+    if into_min > 50_000 {
+        tokio::time::sleep(Duration::from_millis(60_050 - into_min)).await;
+    }
+
     // Stall one 4 MiB pull over a small-window H2 connection to occupy 4 MiB of 6 MiB headroom.
     let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
         .await

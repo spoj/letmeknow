@@ -19,15 +19,25 @@ const NOT_ADMIN: &str = "this session is no admin of the group: only its admins 
 impl Node {
     /// Stops all carrier and background tasks, zeroizes in-memory keys, and closes the provider.
     pub async fn shutdown(&self) -> Result<()> {
-        for task in self.inner.tasks.lock().unwrap().drain(..) {
-            task.abort();
+        // Fence new task spawns, abort every node & carrier task, and await full task exit BEFORE closing
+        // `st.provider` (so no stopping worker thread can hit `st.provider.close()`'s empty in-memory DB).
+        self.inner.shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            let mut handles: Vec<_> = self.inner.tasks.lock().unwrap().drain(..).collect();
+            for h in &handles {
+                h.abort();
+            }
+            handles.extend(self.inner.carrier.abort_all());
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let _ = h.await;
+            }
         }
-        self.inner.carrier.shutdown();
         // Not a step (`lock`), which commits when it ends: after the close.
         let mut st = self.inner.state.lock().unwrap();
-        for g in st.groups.values_mut() {
-            g.epochs.clear();
-        }
+        st.groups.clear();
         st.invite_sks.clear();
         st.pending_joins.clear();
         st.pending_welcomes.clear();

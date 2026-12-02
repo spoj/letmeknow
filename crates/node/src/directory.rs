@@ -653,6 +653,7 @@ mod tests {
 
         let alice_db = tempfile::NamedTempFile::new().unwrap();
         let alice = Node::start(SqliteProvider::open(alice_db.path()).unwrap(), net.config(1)).await.unwrap().0;
+        alice.inner.wait_resumed().await;
         let gid = alice.create(net.settings()).unwrap();
         assert_eq!(alice.carrier(&gid.0).unwrap(), url_a);
 

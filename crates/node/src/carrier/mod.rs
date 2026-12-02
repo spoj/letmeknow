@@ -209,6 +209,7 @@ impl CarrierManager {
         self.shutdown.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub(crate) fn shutdown(&self) {
         for h in self.abort_all() {
             drop(h);
@@ -222,7 +223,7 @@ impl CarrierManager {
         }
     }
 
-    fn abort_all(&self) -> Vec<tokio::task::JoinHandle<()>> {
+    pub(crate) fn abort_all(&self) -> Vec<tokio::task::JoinHandle<()>> {
         self.shutdown.store(true, Ordering::SeqCst);
         self.sub_notify.notify_waiters();
         let mut handles = Vec::new();
@@ -260,12 +261,18 @@ impl CarrierManager {
 
     fn spawn_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap();
+        if self.is_shutdown() {
+            return;
+        }
         tasks.retain(|h| !h.is_finished());
         tasks.push(tokio::spawn(fut));
     }
 
     fn spawn_group_task(&self, gid: Vec<u8>, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut map = self.group_tasks.lock().unwrap();
+        if self.is_shutdown() {
+            return;
+        }
         let tasks = map.entry(gid).or_default();
         tasks.retain(|h| !h.is_finished());
         tasks.push(tokio::spawn(fut));

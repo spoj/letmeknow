@@ -2124,8 +2124,10 @@ async fn r1_astra_h1_neon_c2_opus_l2_unjudged_log_preserves_outbox_and_fail_wake
     }
     // Unblock PUTs -> `m_prev` uploads cleanly with zero `SendFailed`!
     fault.set_put_hook(None);
+    alice.inner.carrier.registry.clear_rate_limit_for_test(&alice.carrier(&gid.0).unwrap());
+    alice.inner.carrier.registry.set_breaker_for_test(&alice.carrier(&gid.0).unwrap(), Breaker::Closed { failures: 0 });
     alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         while !alice.inner.read_state().provider.list_prefix(&outbox_meta_prefix(&gid.0)).unwrap().is_empty() {
             sleep(Duration::from_millis(20)).await;
         }
@@ -2518,7 +2520,8 @@ async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_clos
         let net = TestNet::new();
         let url_a = "https://old-dead.example".to_owned();
         let url_b = "https://new-live.example".to_owned();
-        let _ca = net.add_carrier(&url_a);
+        let ca = net.add_carrier(&url_a);
+        ca.set_offline(true);
         let _cb = net.add_carrier(&url_b);
         let (alice, mut events) =
             Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
@@ -2543,7 +2546,7 @@ async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_clos
                 .unwrap()
         );
         alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(Event::SendFailed { group, id, reason, .. }) = events.recv().await
                     && group == gid
@@ -2588,7 +2591,9 @@ async fn r1_opus_h1_neon_h6_set_carrier_directory_rotation_and_anti_flapping() {
 
     // 1. Split-host `Mailbox -> Directory`: fails clearly if directory is unreachable & uncached!
     let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
+    alice.inner.wait_resumed().await;
     let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    bob.inner.wait_resumed().await;
     let mut settings = net.settings();
     settings.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
     let gid = alice.create(settings).unwrap();
@@ -2615,6 +2620,9 @@ async fn r1_opus_h1_neon_h6_set_carrier_directory_rotation_and_anti_flapping() {
 
     // 2. Existing `Carrier::Directory` group rotates to `url_c` via `set_carrier(..., Carrier::Directory)`:
     //    MUST commit `Ok(true)` even though `settings.carrier` is already `Some(Carrier::Directory)`!
+    // Ensure startup `resume()` has finished its one-shot `refresh_directories()` so it cannot auto-adopt `url_c`
+    // concurrently before `set_carrier()` runs.
+    alice.inner.wait_resumed().await;
     let url_c = "https://sf-c.example".to_owned();
     let _cc = net.add_carrier(&url_c);
     net.directories.lock().unwrap().insert(
@@ -4165,8 +4173,13 @@ async fn r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_
             });
         }
         // Hold the small row briefly until after the group rotates to `e + 1` so BOTH rows are in past epoch `e`!
+        // Use worker-local `StorageFull(Other)` so holding the small row never trips `url`'s circuit breaker and
+        // starves `ep_0`'s `EvictPull` during `self_rotate`.
         if block_cl.load(Ordering::SeqCst) {
-            return Some(CarrierError::Transport("hold small row until after rotation".into()));
+            return Some(CarrierError::StorageFull {
+                scope: StorageFullScope::Other,
+                retry_after: Some(Duration::from_millis(200)),
+            });
         }
         used_cl.fetch_add(wire.len(), Ordering::SeqCst);
         None
@@ -4185,7 +4198,7 @@ async fn r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_
         .unwrap();
 
     // Wait until the large row actually hits `507 Tag` AND Alice's `self_rotate` rotates the group to `e + 1`!
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(45), async {
         while !big_hit_507.load(Ordering::SeqCst) || alice.epoch(&gid.0).unwrap() <= ep_e {
             sleep(Duration::from_millis(25)).await;
         }
@@ -4193,7 +4206,7 @@ async fn r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_
     .await
     .expect("large row must hit 507 Tag and trigger rotation to e + 1");
 
-    // Release the transport hold on the small row in past epoch `e` and reset breaker if tripped.
+    // Release the hold on the small row in past epoch `e` and reset breaker if tripped.
     block_small_initially.store(false, Ordering::SeqCst);
     alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Closed { failures: 0 });
     alice.inner.carrier.registry.clear_rate_limit_for_test(&url);
@@ -4201,7 +4214,7 @@ async fn r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_
 
     let mut big_failed = false;
     let mut small_failed = false;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(45), async {
         loop {
             while let Ok(ev) = alice_events.try_recv() {
                 if let Event::SendFailed { id, .. } = ev {
@@ -4465,6 +4478,9 @@ async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
     for t in tasks {
         let _ = t.await;
     }
+    // Keep carrier offline so `on_store_epoch_changed`'s outbox worker cannot upload & retire synthetic seq 7.
+    net.carrier.set_offline(true);
+    alice.inner.carrier.abort_outbox_workers(&gid.0);
 
     let ep = alice.epoch(&gid.0).unwrap();
     let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();

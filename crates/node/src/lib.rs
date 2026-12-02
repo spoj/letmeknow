@@ -25,6 +25,7 @@ pub(crate) mod test_support;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
@@ -685,6 +686,9 @@ pub(crate) struct Inner {
     pub(crate) passing: Mutex<HashMap<Vec<u8>, bool>>,
     /// When each group's next timed pass of its duties is due.
     pub(crate) timers: Mutex<HashMap<Vec<u8>, u64>>,
+    pub(crate) shutdown: AtomicBool,
+    #[cfg(test)]
+    pub(crate) resumed: AtomicBool,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The contradictions reported, each once.
     pub(crate) contradictions: Mutex<HashSet<Contradicted>>,
@@ -878,6 +882,9 @@ pub(crate) fn reload_or_abort(context: &str, res: Result<()>) {
 impl Inner {
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap();
+        if self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
         tasks.retain(|task| !task.is_finished());
         tasks.push(tokio::spawn(task));
     }
@@ -1246,5 +1253,26 @@ mod tests {
             "expected SendError::Unverified, got: {err:#}"
         );
         alice.shutdown().await.unwrap();
+    }
+
+    /// Regression: `Node::shutdown()` must fence new task spawns and await all background node + carrier task exit
+    /// BEFORE closing `st.provider` (so a still-stopping worker thread cannot hit the closed empty in-memory DB).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_waits_for_tasks_before_closing_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("node.db");
+        let net = TestNet::new();
+        for i in 0..8u8 {
+            let (node, _events) = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap();
+            if i == 0 {
+                let _gid = node.create(net.settings()).unwrap();
+            } else if let Some(gid) = node.groups().into_iter().next() {
+                let _ = node.set_intro(&gid.0, Some(format!("intro-{i}")));
+                node.inner.poke.notify_one();
+            }
+            node.shutdown().await.unwrap();
+            assert!(node.inner.tasks.lock().unwrap().is_empty());
+            assert!(node.inner.read_state().groups.is_empty());
+        }
     }
 }

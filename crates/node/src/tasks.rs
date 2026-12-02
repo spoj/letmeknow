@@ -53,6 +53,9 @@ impl Node {
             poke: tokio::sync::Notify::new(),
             passing: Mutex::default(),
             timers: Mutex::default(),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            resumed: std::sync::atomic::AtomicBool::new(false),
             tasks: Mutex::default(),
             contradictions: Mutex::default(),
             warned: Mutex::default(),
@@ -374,6 +377,15 @@ impl Inner {
         }
         // Refresh directories without stalling startup `/heads` & outbox recovery (`dir_carrier` is already persisted).
         self.refresh_directories().await;
+        #[cfg(test)]
+        self.resumed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_resumed(&self) {
+        while !self.resumed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Periodically refreshes `Directory` single-carrier URLs for domains used by `Carrier::Directory` groups.

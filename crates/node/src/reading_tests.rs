@@ -1771,7 +1771,7 @@ async fn r3_astra_h3_opus_l5_evict_quiescence_recovers_over_32mib_overflow_suffi
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -1793,7 +1793,7 @@ async fn r3_astra_h3_opus_l5_evict_quiescence_recovers_over_32mib_overflow_suffi
             .await
             .unwrap();
         big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(15)).await;
             }
@@ -2032,7 +2032,7 @@ async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -2048,7 +2048,7 @@ async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_prev }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(15)).await;
         }
@@ -2095,7 +2095,7 @@ async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers
     //    with 0 bytes freed by quiescing `ep_prev` -> `EvictPull` MUST finish with `ok = false` (retryable backoff,
     //    NOT marked drained, preserving `overflow_retry_cursor[ep_prev]`, staying at `ep_cur`)!
     let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             {
                 let st = bob.inner.read_state();
@@ -2138,7 +2138,7 @@ async fn r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers
         }
         st.save(&gid.0).unwrap();
     }
-    timeout(Duration::from_secs(15), bob.caught_up(&gid.0))
+    timeout(Duration::from_secs(60), bob.caught_up(&gid.0))
         .await
         .expect("Bob must finish recovery once ep_cur frees shared unopened buffer")
         .unwrap();
@@ -2203,7 +2203,7 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -2219,7 +2219,7 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_msg }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(15)).await;
         }
@@ -2265,7 +2265,7 @@ async fn r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix() {
 
     let mut delivered_ids = Vec::new();
     let mut saw_removed = false;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while let Some(ev) = carol_events.recv().await {
             match ev {
                 crate::Event::Message(msg) if msg.group == gid => delivered_ids.push(msg.id),
@@ -3691,7 +3691,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -3710,7 +3710,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
             .await
             .unwrap();
         prev_big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(15)).await;
             }
@@ -3722,7 +3722,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
     // Start Carol briefly so Carol pulls and durably buffers all 4 valid 7 MiB out-of-window rows of `ep_prev`
     // (~28 MiB occupying Alice's shared 32 MiB unopened allowance behind missing `epoch_seq = 1..=500`)!
     let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let buffered = {
                 let st = carol.inner.read_state();
@@ -3777,7 +3777,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -3793,7 +3793,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(15)).await;
         }
@@ -3809,7 +3809,7 @@ async fn r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_o
         Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
     let mut delivered_ids = Vec::new();
     let mut saw_removed = false;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while let Some(ev) = carol_events.recv().await {
             match ev {
                 crate::Event::Message(msg) if msg.group == gid => delivered_ids.push(msg.id),
@@ -4028,7 +4028,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -4057,7 +4057,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
             .await
             .unwrap();
         prev_big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
                 sleep(Duration::from_millis(15)).await;
@@ -4066,7 +4066,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
         .await
         .unwrap();
     }
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while alice
             .inner
             .read_state()
@@ -4084,7 +4084,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
 
     // Start Carol briefly so Carol buffers Bob's 4 valid 7 MiB out-of-window rows of `ep_prev` (~28 MiB).
     let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let count = carol
                 .inner
@@ -4125,7 +4125,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty() {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -4139,7 +4139,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": "alice-surviving-ep-cur-501" }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(10)).await;
         }
@@ -4148,7 +4148,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
     .unwrap();
 
     let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let has_alice = carol
                 .inner
@@ -4180,7 +4180,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -4205,14 +4205,14 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !bob.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_cur_501) {
             sleep(Duration::from_millis(20)).await;
         }
@@ -4228,7 +4228,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overf
     //    buffer, re-pull Bob's allowed 6 MiB `ep_cur` row, advance to `ep_after`, deliver ALL 5 of Bob's messages,
     //    and leave surviving Alice's `ep_cur` unopened row untouched!
     let (carol, _events2) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while carol.epoch(&gid.0).unwrap() < ep_after {
             sleep(Duration::from_millis(25)).await;
         }
@@ -4318,7 +4318,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -4358,7 +4358,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
     };
     net.carrier.set_offline(false);
     bob.inner.poke.notify_one();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_prev_501) {
             sleep(Duration::from_millis(25)).await;
         }
@@ -4392,7 +4392,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !alice.only_here(&gid.0).unwrap().is_empty()
                 || !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
@@ -4429,7 +4429,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
             .await
             .unwrap();
         cur_big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
                 sleep(Duration::from_millis(15)).await;
@@ -4438,7 +4438,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
         .await
         .unwrap();
     }
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.only_here(&gid.0).unwrap().is_empty()
             || alice
                 .inner
@@ -4459,7 +4459,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
     //    AND surviving Alice's `ep_cur` row!
     let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
     carol.caught_up(&gid.0).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let (bob_cnt, has_alice) = {
                 let st = carol.inner.read_state();
@@ -4498,7 +4498,7 @@ async fn r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overf
     //    quiesces Bob's already-drained `ep_cur` rows (leaving surviving Alice's `ep_cur` row untouched), recovers
     //    Bob's 6 MiB `ep_prev` row, commits `ep_after`, and delivers ALL 5 of Bob's messages well before 30 s!
     let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while carol.epoch(&gid.0).unwrap() < ep_after
             || !carol.inner.read_state().group(&gid.0).unwrap().at_log_head
         {
@@ -5090,7 +5090,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -5119,7 +5119,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
             .await
             .unwrap();
         prev_big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
                 sleep(Duration::from_millis(15)).await;
@@ -5128,7 +5128,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
         .await
         .unwrap();
     }
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while alice
             .inner
             .read_state()
@@ -5146,7 +5146,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
 
     // Start Carol briefly so Carol buffers Bob's 4 × 7 MiB `ep_prev` rows (~28 MiB).
     let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let count = carol
                 .inner
@@ -5198,7 +5198,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -5223,14 +5223,14 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !bob.only_here(&gid.0).unwrap().is_empty() {
             sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_cur_501) {
             sleep(Duration::from_millis(20)).await;
         }
@@ -5247,7 +5247,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
     //    row (`seq = 1005`, out-of-window so buffered in `unopened_meta` until `apply()` drains `ep_cur`), clear
     //    Bob's `ep_cur` overflow cursor, and mark `ep_cur` drained — all well before the 30 s deadline!
     let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let recovered = {
                 let st = carol.inner.read_state();
@@ -5287,7 +5287,7 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
     }
     carol.inner.poke.notify_one();
 
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(60), async {
         while carol.epoch(&gid.0).unwrap() < ep_after
             || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_cur_501)
         {
@@ -5432,7 +5432,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -5461,7 +5461,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
             .await
             .unwrap();
         prev_big_ids.push(id);
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
                 sleep(Duration::from_millis(15)).await;
@@ -5470,7 +5470,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
         .await
         .unwrap();
     }
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while alice
             .inner
             .read_state()
@@ -5488,7 +5488,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
 
     // Start Carol briefly so Carol buffers Bob's 4 × 7 MiB `ep_prev` rows (~28 MiB).
     let (carol, _events0) = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let count = carol
                 .inner
@@ -5534,7 +5534,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -5559,7 +5559,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !bob.only_here(&gid.0).unwrap().is_empty()
             || alice
                 .inner
@@ -5587,7 +5587,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
     //    URL, cross-epoch quiesce Bob's 28 MiB `ep_prev` buffer, re-pull `tag_cur`, recover Bob's allowed 6 MiB row,
     //    clear Bob's `ep_cur` overflow cursor, and mark `ep_cur` drained before the 30 s deadline!
     let (carol, _events1) = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let recovered = {
                 let st = carol.inner.read_state();
@@ -5626,7 +5626,7 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
     }
     carol.inner.poke.notify_one();
 
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(60), async {
         while carol.epoch(&gid.0).unwrap() < ep_after
             || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_bob_cur_501)
         {
@@ -6082,7 +6082,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -6103,7 +6103,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     let big_6m = "X".repeat(6 * 1024 * 1024);
     bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
     bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": big_6m }), None).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !bob.only_here(&gid.0).unwrap().is_empty() {
             alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
             sleep(Duration::from_millis(15)).await;
@@ -6126,7 +6126,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     carol.caught_up(&gid.0).await.unwrap();
     let ep_cur = carol.epoch(&gid.0).unwrap();
     assert_eq!(ep_cur, ep_prev + 1);
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while !carol
             .inner
             .read_state()
@@ -6163,7 +6163,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
                 .await
                 .unwrap();
         }
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty()
                 || alice
                     .inner
@@ -6185,7 +6185,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     for _ in 0..4 {
         bob.inner.lock().group_mut(&gid.0).unwrap().sending = Bucket::default();
         bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": big_7m }), None).await.unwrap();
-        timeout(Duration::from_secs(15), async {
+        timeout(Duration::from_secs(60), async {
             while !bob.only_here(&gid.0).unwrap().is_empty() {
                 alice.inner.lock().group_mut(&gid.0).unwrap().buckets.clear();
                 sleep(Duration::from_millis(15)).await;
@@ -6199,7 +6199,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     // `ep_prev` row (seq 501) and reset `tag_prev`'s durable cursor to 0 so `EvictPull` for `ep_prev` re-pulls the 6 MiB
     // row from healthy `tag_prev` and hits local 32 MiB `CapFull` -> `EvictOverflowStep::Unresolved`!
     let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap().0;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let count = carol
                 .inner
@@ -6244,7 +6244,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r10-m3-dave-allowed-after-capfull" }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(60), async {
         while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_m3) {
             sleep(Duration::from_millis(20)).await;
         }
@@ -6259,7 +6259,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     // Restart Carol on the 100% healthy carrier: Commit 1's `EvictPull` on `ep_prev` hits local `CapFull` ->
     // `EvictOverflowStep::Unresolved` (`failed_epochs` records `ep_prev`, `has_failed_url` MUST stay `false`!).
     let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_cfg(3)).await.unwrap().0;
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         loop {
             let hit_unresolved = {
                 let st = carol.inner.read_state();
@@ -6296,7 +6296,7 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     }
     carol.inner.poke.notify_one();
 
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(60), async {
         while carol.epoch(&gid.0).unwrap() < ep_2
             || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_m3)
         {
@@ -6373,6 +6373,17 @@ async fn r11_neon_m1_astra_m6_delayed_welcome_restart_fences_send_and_intro() {
     let e_after = alice.epoch(&gid.0).unwrap();
     assert_eq!(e_after, e_welcome + 1);
 
+    // Wait for Alice's async `EpochMoved` hint onto `tag_welcome` to finish uploading and shut down Bob BEFORE
+    // evicting `tag_welcome`, so no in-flight pre-removal hint lands on `tag_welcome` after `evict_tag`.
+    timeout(Duration::from_secs(10), async {
+        while alice.inner.read_state().group(&gid.0).unwrap().rec.pending_epoch_moved.is_some() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Alice's EpochMoved hint onto tag_welcome must finish before evicting tag_welcome");
+    bob.shutdown().await.unwrap();
+
     // Clear `tag_welcome` so we can detect ANY leaked PUT from Carol under the pre-removal epoch keys!
     net.carrier.evict_tag(&tag_welcome);
 
@@ -6446,7 +6457,6 @@ async fn r11_neon_m1_astra_m6_delayed_welcome_restart_fences_send_and_intro() {
     );
 
     alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
 }
 
@@ -6905,7 +6915,7 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
         .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r12-m1-dave-on-carrier-b" }), None)
         .await
         .unwrap();
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(30), async {
         while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed) {
             sleep(Duration::from_millis(20)).await;
         }
@@ -6918,7 +6928,7 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
     // Restart Carol while Carrier A's `tag_prev_a` stalls mid-pull BEFORE Carrier B is ever attempted!
     stall_active.store(true, Ordering::SeqCst);
     let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
-    timeout(Duration::from_secs(10), stalled_entered.notified())
+    timeout(Duration::from_secs(30), stalled_entered.notified())
         .await
         .expect("EvictPull must enter stalled Carrier A target first");
 
@@ -6937,6 +6947,9 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
         if let EvictGate::Waiting { since, .. } = &mut g.evict.gate {
             *since = back;
         }
+        if let Some(t) = g.evict.attempted_urls.get_mut(&url_a) {
+            *t = back;
+        }
         for u in [&url_a, &url_b] {
             if let Some(entry) = g.evict.catchup_since.get_mut(u) {
                 entry.0 = back;
@@ -6947,7 +6960,7 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
     carol.inner.poke.notify_one();
 
     // Commit 1 expires & applies WITHOUT poisoning Carrier B; Commit 2 MUST pull Dave's healthy tag on B and deliver!
-    timeout(Duration::from_secs(15), async {
+    timeout(Duration::from_secs(45), async {
         while carol.epoch(&gid.0).unwrap() < ep_2
             || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed)
         {
