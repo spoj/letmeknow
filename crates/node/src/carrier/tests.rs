@@ -2644,9 +2644,22 @@ async fn r1_opus_h1_neon_h6_set_carrier_directory_rotation_and_anti_flapping() {
 
     // 2. Existing `Carrier::Directory` group rotates to `url_c` via `set_carrier(..., Carrier::Directory)`:
     //    MUST commit `Ok(true)` even though `settings.carrier` is already `Some(Carrier::Directory)`!
-    // Ensure startup `resume()` has finished its one-shot `refresh_directories()` so it cannot auto-adopt `url_c`
-    // concurrently before `set_carrier()` runs.
+    // Ensure startup `resume()` AND any `Work::Duties(gid)` pass queued by the `url_a -> url_b` commit above have
+    // completely finished before mutating the directory to `url_c`, so an already-in-flight `duties()` pass cannot
+    // race ahead of `set_carrier()` and auto-adopt `url_c` itself.
     alice.inner.wait_resumed().await;
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+        if !alice.inner.passing.lock().unwrap().contains_key(&gid.0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !alice.inner.passing.lock().unwrap().contains_key(&gid.0) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let url_c = "https://sf-c.example".to_owned();
     let _cc = net.add_carrier(&url_c);
     net.directories.lock().unwrap().insert(

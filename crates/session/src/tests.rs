@@ -2822,21 +2822,27 @@ fn prune_streams_log_and_batches_held_rows_over_500() {
         std::fs::write(&log_path, &raw_log).unwrap();
 
         // Populate 1,250 held rows (>2 batches of 500) mixing kept, expired, and gone-group rows.
-        db.execute("DELETE FROM held", []).unwrap();
+        // Batch the fixture inserts in a single SQLite transaction so Windows NTFS doesn't spend ~60s doing
+        // 1,250 sequential fsyncs and starving background `lmk_node` writes into `SQLITE_BUSY`.
         let mut expected_kept_seqs = Vec::new();
         {
-            let mut stmt = db.prepare("INSERT INTO held (seq, line) VALUES (?, ?)").unwrap();
-            for seq in 1..=1250i64 {
-                let line = match seq % 3 {
-                    0 => {
-                        expected_kept_seqs.push(seq);
-                        json!({ "type": "message", "at": now_iso, "content": format!("keep-{seq}") }).to_string()
-                    }
-                    1 => json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": format!("gone-{seq}") }).to_string(),
-                    _ => json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": format!("old-{seq}") }).to_string(),
-                };
-                stmt.execute(rusqlite::params![seq, line]).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            db.execute("DELETE FROM held", []).unwrap();
+            {
+                let mut stmt = db.prepare("INSERT INTO held (seq, line) VALUES (?, ?)").unwrap();
+                for seq in 1..=1250i64 {
+                    let line = match seq % 3 {
+                        0 => {
+                            expected_kept_seqs.push(seq);
+                            json!({ "type": "message", "at": now_iso, "content": format!("keep-{seq}") }).to_string()
+                        }
+                        1 => json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": format!("gone-{seq}") }).to_string(),
+                        _ => json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": format!("old-{seq}") }).to_string(),
+                    };
+                    stmt.execute(rusqlite::params![seq, line]).unwrap();
+                }
             }
+            db.execute_batch("COMMIT;").unwrap();
         }
 
         session.prune(Some(&gone_gid)).unwrap();

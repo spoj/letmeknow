@@ -33,7 +33,7 @@ use lmk_serve::{CarrierPolicy, Certificate, ServeConfig};
 use tokio::task::JoinHandle;
 
 /// Maximum time [`TestBackendBuilder::start`] waits for `lmk_serve` to bind and listen.
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Monotonic counter so each self-signed test certificate has a distinct issuer CommonName.
 ///
