@@ -317,12 +317,17 @@ async fn inviter_only_invite_admits_once_and_enforces_rules() {
     assert_eq!(erin.node.join(&daves_invite2, None).await.unwrap(), gid);
 
     // 6. Invite dies when inviter leaves!
+    // Shut down other peers first so none of them remove Dave (causing Dave to forget the group & unsubscribe from
+    // `dying_invite`'s join tag) before Carol sends her join request and receives Dave's `"inviter left"` refusal.
+    for s in [alice, bob, erin] {
+        s.node.shutdown().await.unwrap();
+    }
     let dying_invite = dave.node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     dave.node.leave(&gid.0).unwrap();
     let err = carol.node.join(&dying_invite, None).await.unwrap_err();
     assert!(format!("{err:#}").contains("inviter left"), "{err:#}");
 
-    for s in [alice, bob, carol, dave, erin] {
+    for s in [carol, dave] {
         s.node.shutdown().await.unwrap();
     }
     // Verify Carol's refused joins left zero `node/joining/` keys in SQLite!

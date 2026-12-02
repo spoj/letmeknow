@@ -88,15 +88,18 @@ impl Node {
         }
         let url = resolved.dir.carrier(domain);
         if let Ok(canonical) = check_carrier_url(&url) {
-            self.inner.apply_resolved_directories(vec![(
-                domain.to_owned(),
-                resolved.dir.key,
-                ResolvedCarrier {
-                    url: canonical,
-                    verified_at: resolved.verified_at,
-                    source: resolved.source,
-                },
-            )]);
+            self.inner.apply_resolved_directories(
+                vec![(
+                    domain.to_owned(),
+                    resolved.dir.key,
+                    ResolvedCarrier {
+                        url: canonical,
+                        verified_at: resolved.verified_at,
+                        source: resolved.source,
+                    },
+                )],
+                None,
+            );
         }
     }
 }
@@ -143,7 +146,11 @@ impl Inner {
     ///   groups (whose `desired_carrier_for_adoption` enforces a safety margin above `retired_carriers`).
     /// - `OfflineFallback`: never overwrites an existing entry; may only seed an empty `(domain, service_key)` slot
     ///   in memory with `verified_at = 0, verified_in_process = false` (never wakes `Duties` or triggers adoption).
-    fn apply_resolved_directories(&self, resolved: Vec<(String, [u8; 32], ResolvedCarrier)>) {
+    fn apply_resolved_directories(
+        &self,
+        resolved: Vec<(String, [u8; 32], ResolvedCarrier)>,
+        skip_duties_for: Option<&[u8]>,
+    ) {
         if resolved.is_empty() {
             return;
         }
@@ -229,6 +236,9 @@ impl Inner {
         let me = st.me().to_vec();
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in gids {
+            if skip_duties_for.is_some_and(|s| s == gid.as_slice()) {
+                continue;
+            }
             let Some(g) = st.groups.get(&gid) else { continue };
             if !g.mls.active() || !g.mls.admin(&me) {
                 continue;
@@ -259,7 +269,7 @@ impl Inner {
     pub(crate) async fn resolve_directory_url(&self, domain: &str, expected_key: &[u8; 32]) -> String {
         if let Some(rc) = self.try_resolve_directory_url(domain, expected_key).await {
             let fallback_url = rc.url.clone();
-            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)]);
+            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)], None);
             return self
                 .read_state()
                 .dir_carriers
@@ -275,12 +285,18 @@ impl Inner {
     }
 
     /// Resolves the single active carrier URL for `domain` for explicit admin `Node::set_carrier(..., Directory)`.
-    /// Updates `dir_carriers` per its [`DirectorySource`] provenance; falls back to persisted entries if unreachable,
-    /// failing clearly if neither is available.
-    pub(crate) async fn resolve_directory_url_strict(&self, domain: &str, expected_key: &[u8; 32]) -> Result<String> {
+    /// Updates `dir_carriers` per its [`DirectorySource`] provenance (skipping background `Work::Duties` for
+    /// `caller_gid` so `set_carrier` commits deterministically without racing auto-adoption); falls back to
+    /// persisted entries if unreachable, failing clearly if neither is available.
+    pub(crate) async fn resolve_directory_url_strict(
+        &self,
+        domain: &str,
+        expected_key: &[u8; 32],
+        caller_gid: &[u8],
+    ) -> Result<String> {
         if let Some(rc) = self.try_resolve_directory_url(domain, expected_key).await {
             let fallback_url = rc.url.clone();
-            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)]);
+            self.apply_resolved_directories(vec![(domain.to_owned(), *expected_key, rc)], Some(caller_gid));
             return Ok(self
                 .read_state()
                 .dir_carriers
@@ -324,7 +340,7 @@ impl Inner {
                 resolved.push((domain, key, rc));
             }
         }
-        self.apply_resolved_directories(resolved);
+        self.apply_resolved_directories(resolved, None);
     }
 }
 

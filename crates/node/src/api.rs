@@ -195,7 +195,7 @@ impl Node {
                     bail!("unsupported membership service authority");
                 };
                 let key_arr: [u8; 32] = key.0.as_slice().try_into().context("a service key is 32 bytes")?;
-                let url = self.inner.resolve_directory_url_strict(&domain, &key_arr).await?;
+                let url = self.inner.resolve_directory_url_strict(&domain, &key_arr, gid).await?;
                 (Carrier::Directory, url)
             }
             Carrier::Newer(_) => bail!("unsupported carrier kind"),

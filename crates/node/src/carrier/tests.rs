@@ -2379,6 +2379,9 @@ async fn r1_astra_h6_put_fenced_against_store_epoch_wipe_and_atomic_reset_rollba
         assert_eq!(get::<u64>(&st.provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(99));
     }
     trigger_conn.execute_batch("DROP TRIGGER fail_cursor_reset;").unwrap();
+    // Advance the simulated carrier's own `X-Lmk-Store-Epoch` to `"ep-C"` too so the background watcher doesn't
+    // immediately observe stale `"ep-B"` and trigger another store-epoch reset backwards before the assertion.
+    *pause_carrier.store_epoch.lock().unwrap() = "ep-C".into();
     assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-C"));
     {
         let st = alice.inner.read_state();
@@ -3842,10 +3845,12 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
         .await
         .unwrap()
         .0;
+    alice.inner.wait_resumed().await;
     let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(2, advertised.clone()))
         .await
         .unwrap()
         .0;
+    bob.inner.wait_resumed().await;
     let gid = alice.create(net.settings()).unwrap();
     bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.change_settings(&gid.0, |s| s.admins.push(bob.key())).await.unwrap();
@@ -4271,6 +4276,16 @@ async fn r3_opus_l3_neon_l2_overtaking_cap_triggers_self_rotate() {
     }
     for t in tasks {
         let _ = t.await;
+    }
+    // Drain any in-flight group carrier task from `alice.create()` (e.g. initial intro upload) before sampling `puts_before`.
+    let group_tasks = alice.inner.carrier.group_tasks.lock().unwrap().remove(&gid.0);
+    if let Some(group_tasks) = group_tasks {
+        for t in &group_tasks {
+            t.abort();
+        }
+        for t in group_tasks {
+            let _ = t.await;
+        }
     }
 
     // Simulate a pre-startup held row at `seq = 1` (`!initial_head_checked`) and a fresh row at
@@ -5172,7 +5187,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
 /// Round 7 Astra M1: A headerless `A` PUT that completed `put_signed_once` (returning `PutOutcome::Ok(tok_a)`)
 /// BEFORE `B` claimed `Hydrating` and paused before acquiring `inner.lock()` MUST NOT retire its outbox row
 /// (in either `outbox_worker_loop` OR `terminal_outbox_loop`) once `B` has claimed `Hydrating`!
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
     use super::breaker::StoreEpochAction;
     use super::keys::{store_epoch_key, terminal_outbox_key, terminal_outbox_wire_key};
@@ -5318,7 +5333,9 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
             let _hold_inner = alice.inner.lock();
             allow.notify_one();
             // Give the worker task time to pass `complete_carrier_success(None)` and block on `inner.lock()`.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Use `std::thread::sleep` (not `tokio::time::sleep().await`) so holding `Step`'s `MutexGuard` can never
+            // starve the Tokio timer driver on low-core CI runners.
+            std::thread::sleep(Duration::from_millis(50));
             let tok_b = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
             match alice
                 .inner
@@ -5424,7 +5441,7 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
         let guard_b = {
             let _hold_inner = bob.inner.lock();
             allow.notify_one();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::thread::sleep(Duration::from_millis(50));
             let tok_b = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
             match bob
                 .inner
