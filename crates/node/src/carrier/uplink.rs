@@ -1267,6 +1267,8 @@ impl CarrierManager {
             in_flight_urls.remove(&done.url);
             in_flight_rows.remove(&done.row_id);
             if done.io_err {
+                #[cfg(test)]
+                self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
                 let wait_ms = sqlite_io_backoff_ms(*io_err);
                 *io_err = io_err.saturating_add(1);
                 *next_io_retry_at = mono.ms().saturating_add(wait_ms);
@@ -1314,6 +1316,8 @@ impl CarrierManager {
                 Ok(rows) => rows,
                 Err(err) => {
                     tracing::warn!("reading terminal_outbox failed: {err:#}");
+                    #[cfg(test)]
+                    self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
                     next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
@@ -1383,6 +1387,8 @@ impl CarrierManager {
             if !to_drop.is_empty() {
                 if let Err(err) = delete_rows(&to_drop) {
                     tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
+                    #[cfg(test)]
+                    self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
                     next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
@@ -1471,6 +1477,8 @@ impl CarrierManager {
                     Ok(None) => {
                         if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
                             tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
+                            #[cfg(test)]
+                            self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
                             let wait_ms = sqlite_io_backoff_ms(io_err);
                             io_err = io_err.saturating_add(1);
                             next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
@@ -1483,6 +1491,8 @@ impl CarrierManager {
                     }
                     Err(err) => {
                         tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
+                        #[cfg(test)]
+                        self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
                         next_io_retry_at = self.mono_ms().saturating_add(wait_ms);

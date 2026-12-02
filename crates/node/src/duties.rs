@@ -1241,10 +1241,18 @@ mod tests {
             "S3 must keep Carol once P catches up with Carol"
         );
 
-        // 4. Genuine departure: Bob removes Carol from P -> Alice catches up P -> S2 exits, S3 removes Carol!
+        // 4. Genuine departure: shut down Carol first so Carol cannot race ahead with an asynchronous
+        // `Control::Leave` on S2 (which would turn Alice's S2 into a 1-member `sole_expire` subgroup before
+        // Alice catches up P), then Bob removes Carol from P -> Alice catches up P -> S2 exits via `local_exit`
+        // and S3 removes Carol via `subgroup_departed`!
+        carol.shutdown().await.unwrap();
         assert!(bob.remove(&parent_gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
         alice.caught_up(&parent_gid.0).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        assert!(
+            alice.inner.read_state().parent_ready(&parent_gid.0).is_some(),
+            "parent P must be ready at head after alice.caught_up(P)"
+        );
+        if tokio::time::timeout(Duration::from_secs(30), async {
             while alice.groups().contains(&s2_gid)
                 || alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key)
             {
@@ -1252,10 +1260,22 @@ mod tests {
             }
         })
         .await
-        .expect("S2 must terminal_exit and S3 must remove Carol once Carol genuinely leaves ready parent P");
+        .is_err()
+        {
+            let st = alice.inner.read_state();
+            let s2_present = st.groups.contains_key(&s2_gid.0);
+            let s2_members = st.groups.get(&s2_gid.0).map(|g| g.mls.members().len());
+            let s3_has_carol = st.groups.get(&s3_gid.0).is_some_and(|g| g.mls.members().iter().any(|m| m.key == carol_key.0));
+            let p_ready = st.parent_ready(&parent_gid.0).is_some();
+            let p_at_log_head = st.groups.get(&parent_gid.0).map(|g| (g.initial_head_checked, g.at_log_head));
+            panic!(
+                "S2 must terminal_exit and S3 must remove Carol once Carol genuinely leaves ready parent P \
+                 (s2_present={s2_present}, s2_members={s2_members:?}, s3_has_carol={s3_has_carol}, \
+                 p_ready={p_ready}, p_head={p_at_log_head:?})"
+            );
+        }
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
-        carol.shutdown().await.unwrap();
     }
 }

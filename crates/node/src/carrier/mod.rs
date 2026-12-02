@@ -181,6 +181,9 @@ pub(crate) struct CarrierManager {
     group_tasks: Mutex<HashMap<Vec<u8>, Vec<JoinHandle<()>>>>,
     /// Group-independent background tasks spawned by `CarrierManager` (aborted on shutdown).
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Counts SQLite I/O error backoff entries in `terminal_outbox_loop` for deterministic backoff tests.
+    #[cfg(test)]
+    pub(crate) terminal_io_errors: std::sync::atomic::AtomicUsize,
 }
 
 impl CarrierManager {
@@ -204,6 +207,8 @@ impl CarrierManager {
             epoch_moved_verify_times: Mutex::new(SlidingWindowLimiter::new(60_000, EPOCH_MOVED_VERIFY_PER_MIN)),
             group_tasks: Mutex::default(),
             tasks: Mutex::default(),
+            #[cfg(test)]
+            terminal_io_errors: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 

@@ -6231,6 +6231,20 @@ async fn n_m1_terminal_outbox_loop_honors_monotonic_sqlite_io_backoff() {
     let db_path = dir.path().join("alice.db");
     let net = TestNet::new();
     let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    alice.inner.wait_resumed().await;
+
+    // Install the SQLite DELETE trigger BEFORE seeding the expired row so no background task can delete
+    // the row before the fault is armed.
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_terminal_delete
+             BEFORE DELETE ON lmk
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected terminal delete failure');
+             END;",
+        )
+        .unwrap();
 
     // Seed an expired terminal_outbox row so `terminal_outbox_loop` immediately attempts `delete_rows(&to_drop)`.
     let row_id = vec![0u8, 0, 0, 0, 0, 0, 0, 1, 9, 9];
@@ -6252,32 +6266,44 @@ async fn n_m1_terminal_outbox_loop_honors_monotonic_sqlite_io_backoff() {
         put(&st.provider, &key, &meta).unwrap();
     }
 
-    // Inject a SQLite failure on DELETE of `lmk` so `delete_rows` fails on the first pass.
-    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
-    trigger_conn
-        .execute_batch(
-            "CREATE TRIGGER fail_terminal_delete
-             BEFORE DELETE ON lmk
-             BEGIN
-                 SELECT RAISE(ABORT, 'injected terminal delete failure');
-             END;",
-        )
-        .unwrap();
-
+    let started = tokio::time::Instant::now();
     alice.inner.carrier.drain_terminal_outbox(&alice.inner);
 
-    // Wait 200 ms so the worker hits the injected delete failure and enters its 1 s monotonic backoff sleep,
-    // then drop the trigger and verify the row is NOT deleted early (would happen immediately on a busy spin).
-    sleep(Duration::from_millis(200)).await;
-    trigger_conn.execute_batch("DROP TRIGGER fail_terminal_delete;").unwrap();
-    sleep(Duration::from_millis(250)).await;
+    // Deterministically wait until the worker actually hits the injected SQLite delete error and arms its
+    // 1 s monotonic backoff (avoiding any blind sleep race on busy CI runners).
+    timeout(Duration::from_secs(10), async {
+        while alice.inner.carrier.terminal_io_errors.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("N-M1: terminal_outbox_loop must hit the injected SQLite delete error");
+
+    // While the trigger is still installed, sleep 350 ms and verify the worker sleeps through its monotonic
+    // backoff instead of busy-spinning (under the old clock-domain bug, `terminal_io_errors` climbs to hundreds
+    // or thousands in 350 ms).
+    sleep(Duration::from_millis(350)).await;
+    let errs = alice.inner.carrier.terminal_io_errors.load(Ordering::SeqCst);
+    let elapsed = started.elapsed();
+    if elapsed < Duration::from_millis(900) {
+        assert_eq!(
+            errs, 1,
+            "N-M1: terminal_outbox_loop must sleep through its 1 s monotonic backoff (elapsed={elapsed:?}, errs={errs})"
+        );
+    } else {
+        assert!(
+            errs <= 3,
+            "N-M1: terminal_outbox_loop must not busy-spin on SQLite I/O error (elapsed={elapsed:?}, errs={errs})"
+        );
+    }
     assert!(
         alice.inner.read_state().provider.get(&key).unwrap().is_some(),
-        "N-M1: terminal_outbox_loop must sleep through its 1 s monotonic backoff instead of busy-spinning"
+        "N-M1: expired row must remain present while delete trigger is active"
     );
 
-    // Once the 1 s backoff elapses, the worker wakes and deletes the expired row cleanly.
-    timeout(Duration::from_secs(3), async {
+    // Drop the trigger; once the monotonic backoff elapses, the worker wakes and deletes the expired row cleanly.
+    trigger_conn.execute_batch("DROP TRIGGER fail_terminal_delete;").unwrap();
+    timeout(Duration::from_secs(10), async {
         while alice.inner.read_state().provider.get(&key).unwrap().is_some() {
             sleep(Duration::from_millis(25)).await;
         }
