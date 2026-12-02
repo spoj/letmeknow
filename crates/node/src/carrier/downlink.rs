@@ -114,9 +114,9 @@ struct VerifiedEpochMoved {
 #[derive(Default)]
 struct HintCheckResult {
     verified: Vec<VerifiedEpochMoved>,
-    /// `(gid, cur_epoch)` for which a candidate `EpochMoved` hint was skipped because the per-group verification
-    /// rate limiter was at capacity; page delivery MUST still be fenced (`mark_log_catchup`) before opening
-    /// messages on this page (Astra R7 H1).
+    /// `(gid, cur_epoch)` for which a signature-verified `EpochMoved` hint was skipped by the per-group
+    /// rate limiter; page delivery MUST still be fenced (`mark_log_catchup`) before opening messages on this page
+    /// (Astra R7 H1).
     rate_limited: Vec<(Vec<u8>, u64)>,
 }
 
@@ -817,6 +817,8 @@ impl CarrierManager {
             }
             out
         };
+        type SeenHintCandidate = (Vec<u8>, u64, u64, u64, [u8; 32], Vec<u8>);
+        let mut seen_candidates: HashSet<SeenHintCandidate> = HashSet::new();
         let mut verified_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
         let mut verified = Vec::new();
         let mut rate_limited: Vec<(Vec<u8>, u64)> = Vec::new();
@@ -825,19 +827,29 @@ impl CarrierManager {
             if verified_groups.contains(&key) {
                 continue;
             }
+            if !seen_candidates.insert((
+                gid.clone(),
+                cur_epoch,
+                head.length,
+                head.time,
+                head.hash,
+                head.sig.0.clone(),
+            )) {
+                continue;
+            }
+            let Ok(vk) = VerifyingKey::from_bytes(&auth) else { continue };
+            if !head.verify(&vk) {
+                continue;
+            }
             if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), now()) {
                 if !rate_limited.contains(&key) {
                     rate_limited.push(key);
                 }
                 continue;
             }
-            if let Ok(vk) = VerifyingKey::from_bytes(&auth)
-                && head.verify(&vk)
-            {
-                verified_groups.insert(key.clone());
-                rate_limited.retain(|k| k != &key);
-                verified.push(VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head });
-            }
+            verified_groups.insert(key.clone());
+            rate_limited.retain(|k| k != &key);
+            verified.push(VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head });
         }
         HintCheckResult { verified, rate_limited }
     }
@@ -910,10 +922,10 @@ impl CarrierManager {
             ingested_any = true;
         }
 
-        // Astra R7 H1: if a candidate `EpochMoved` hint on this page was skipped because the per-group verification
-        // rate limiter was at capacity, do NOT treat the page as verified-at-head: clear `at_log_head`, `log.verified`,
-        // reset `next_heads_check_at = 0` (`mark_log_catchup()`), and wake bounded catch-up BEFORE opening/delivering
-        // ANY message from this page.
+        // Astra R7 H1: if a signature-verified `EpochMoved` hint on this page hit the per-group rate limiter,
+        // do NOT treat the page as verified-at-head: clear `at_log_head`, `log.verified`, reset
+        // `next_heads_check_at = 0` (`mark_log_catchup()`), persist `catchup_fenced`, and wake bounded catch-up
+        // BEFORE opening/delivering ANY message from this page. Forged hints never enter `rate_limited`.
         for (gid, cur_epoch) in hints.rate_limited {
             let Some(log_id) = st
                 .groups

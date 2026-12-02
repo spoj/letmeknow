@@ -4957,6 +4957,147 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
     carol.shutdown().await.unwrap();
 }
 
+/// B-L1 regression: A malicious group member flooding >30 forged `EpochMoved` hints (invalid membership-service
+/// signatures) onto `tag_e` while Carol's Plane 1 is down MUST NOT consume `epoch_moved_verify_times`, MUST NOT fence
+/// `at_log_head` or clear `log.verified`, and MUST NOT persist `rec.catchup_fenced = true`. A subsequent genuine
+/// `EpochMoved` hint MUST still verify and fence cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn b_l1_forged_epoch_moved_hints_do_not_spend_budget_or_persist_catchup_fenced() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use lmk_carrier::EnvelopeCarrier;
+    use lmk_proto::head::Head;
+    use lmk_proto::sf::{self, EpochMoved};
+    use tokio::time::{sleep, timeout};
+
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+    let block_carol_p1 = Arc::new(AtomicBool::new(false));
+    let mut carol_cfg = net.config(3);
+    {
+        let base_post = net.post();
+        let block = block_carol_p1.clone();
+        carol_cfg.post = Arc::new(move |domain, route, body| {
+            let base = base_post.clone();
+            let blocked = block.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if blocked {
+                    anyhow::bail!("simulated Plane 1 block for Carol");
+                }
+                base(domain, route, body).await
+            })
+        });
+    }
+    let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap().0;
+
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    for n in [&alice, &bob, &carol] {
+        n.caught_up(&gid.0).await.unwrap();
+    }
+    carol.inner.refresh(&gid.0, crate::logs::Check::Strict).await.unwrap();
+
+    let e_start = carol.epoch(&gid.0).unwrap();
+    let (log_e_id, ec, log_e_len) = {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        let ec = g.epochs.get(&e_start).unwrap().clone();
+        let log_len = st.logs.get(&g.rec.log.0).unwrap().length();
+        assert!(st.logs.get(&g.rec.log.0).is_some_and(|l| l.verified.is_some()));
+        (g.rec.log.0.clone(), ec, log_len)
+    };
+    let cursor_key = crate::carrier::keys::cursor_key(&gid.0, e_start, &ec.carrier_url);
+    let cursor_before = crate::get::<u64>(&carol.inner.read_state().provider, &cursor_key).unwrap().unwrap_or(0);
+
+    // Block Carol's Plane 1 while leaving her carrier online.
+    block_carol_p1.store(true, Ordering::SeqCst);
+
+    // Bob floods 35 distinct forged `EpochMoved` hints onto `tag_e` (exceeding EPOCH_MOVED_VERIFY_PER_MIN = 30).
+    let log_ref: [u8; 32] = log_e_id.as_slice().try_into().unwrap();
+    for i in 1..=35u64 {
+        let forged = EpochMoved {
+            epoch: e_start + 1,
+            head: Head {
+                log_ref,
+                length: log_e_len + i,
+                hash: [i as u8; 32],
+                time: crate::now(),
+                sig: Bytes(vec![0xAA; 64]),
+            },
+        };
+        let inner = serde_json::to_vec(&forged).unwrap();
+        let wire = sf::seal_v1(
+            &ec.keys.tag,
+            &ec.keys.outer_aead_key,
+            &ec.keys.nonce_key,
+            sf::SF_KIND_EPOCH_MOVED,
+            &inner,
+        )
+        .unwrap();
+        let (wpk, psig) = sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
+        net.carrier.put_signed(&ec.keys.tag, &wpk, &psig, wire).await.unwrap();
+    }
+
+    // Wait for Carol's carrier watcher to pull and advance `durable_cursor` past all 35 forged hints.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let cur = crate::get::<u64>(&carol.inner.read_state().provider, &cursor_key).unwrap().unwrap_or(0);
+            if cur >= cursor_before + 35 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Carol must pull all 35 forged EpochMoved items");
+
+    // Verify forged hints did NOT fence Carol, did NOT clear `log.verified`, did NOT persist `catchup_fenced`,
+    // and did NOT exhaust `epoch_moved_verify_times`.
+    {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.at_log_head, "B-L1: forged EpochMoved hints must NOT clear at_log_head");
+        assert!(!g.rec.catchup_fenced, "B-L1: forged EpochMoved hints must NOT persist catchup_fenced = true");
+        assert!(
+            st.logs.get(&log_e_id).is_some_and(|l| l.verified.is_some()),
+            "B-L1: forged EpochMoved hints must NOT clear log.verified"
+        );
+    }
+    assert!(
+        carol.send(&gid.0, &serde_json::json!({ "type": "message", "content": "still-unfenced" }), None).await.is_ok(),
+        "B-L1: forged hints must NOT fence send() while Plane 1 is down"
+    );
+
+    // Subsequent genuine `EpochMoved` hint from Alice removing Bob MUST NOT be starved by the 35 forged hints!
+    let bob_key = bob.key();
+    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let fenced = {
+                let st = carol.inner.read_state();
+                let g = st.group(&gid.0).unwrap();
+                !g.at_log_head
+                    && g.rec.catchup_fenced
+                    && st.logs.get(&log_e_id).is_some_and(|l| l.behind_seen())
+            };
+            if fenced {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("B-L1: genuine EpochMoved hint must still verify into seen_heads and fence after forged flood");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
+}
+
 /// Round 8 Astra H2: When `e - 1` and `e` use different carrier URLs (`carrier_old` -> `carrier_new`) and ONLY
 /// `carrier_old` becomes unavailable while removed peer Bob has ~28 MiB buffered in `e - 1` and an allowed 6 MiB
 /// out-of-window row on healthy `carrier_new` in `e`, Carol's eviction sweep MUST still cross-epoch-quiesce Bob's
