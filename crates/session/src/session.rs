@@ -364,15 +364,20 @@ impl Session {
     /// Hands the node the machine's leaves (`crate::keep_leave`), and deletes those of its groups that name a membership
     /// that ended.
     fn deliver(&mut self) {
-        let delivered = || -> Result<()> {
+        let mut warnings = Vec::new();
+        let mut delivered = || -> Result<()> {
             let mut leaves = Vec::new();
             // One is deleted meanwhile as another session found its membership ended; a file whose name begins with a dot is
             // being written.
             for entry in std::fs::read_dir(&self.leaves).into_iter().flatten().flatten() {
-                if !entry.file_name().to_string_lossy().starts_with('.')
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with('.')
                     && let Ok(leave) = std::fs::read(entry.path())
                 {
-                    leaves.push(serde_json::from_slice(&leave)?);
+                    match serde_json::from_slice(&leave) {
+                        Ok(leave) => leaves.push(leave),
+                        Err(error) => warnings.push(format!("ignoring malformed leave file {}: {error:#}", name.to_string_lossy())),
+                    }
                 }
             }
             for ended in self.node.take_leaves(leaves)? {
@@ -383,7 +388,11 @@ impl Session {
             }
             Ok(())
         };
-        if let Err(error) = delivered() {
+        let res = delivered();
+        for warning in warnings {
+            self.warn(warning);
+        }
+        if let Err(error) = res {
             self.warn(format!("handing the node this machine's leaves: {error:#}"));
         }
     }
@@ -586,17 +595,23 @@ impl Session {
     /// group's H, or than `KEEP` days where the session is in no such group; the lines held for a reader go as theirs in
     /// the log go.
     pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
-        let policy = RetentionPolicy::snapshot(&self.node, gone, lmk_proto::clock::now())?;
-        self.rewrite_log(&policy)?;
-        self.prune_held_batched(&policy)?;
-        self.node.scrub()
+        let _ = self.prune_counting_malformed(gone)?;
+        Ok(())
     }
 
-    fn rewrite_log(&self, policy: &RetentionPolicy) -> Result<()> {
+    fn prune_counting_malformed(&self, gone: Option<&Bytes>) -> Result<(usize, usize)> {
+        let policy = RetentionPolicy::snapshot(&self.node, gone, lmk_proto::clock::now())?;
+        let bad_log = self.rewrite_log(&policy)?;
+        let bad_held = self.prune_held_batched(&policy)?;
+        self.node.scrub()?;
+        Ok((bad_log, bad_held))
+    }
+
+    fn rewrite_log(&self, policy: &RetentionPolicy) -> Result<usize> {
         let path = self.log_path();
         let src = match std::fs::File::open(&path) {
             Ok(src) => src,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(error.into()),
         };
         let tmp = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
@@ -607,11 +622,12 @@ impl Session {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let stream_res = (|| -> Result<()> {
+        let stream_res = (|| -> Result<usize> {
             let dst = opts.open(&tmp)?;
             let mut reader = BufReader::new(src);
             let mut writer = BufWriter::new(dst);
             let mut buf = Vec::new();
+            let mut malformed = 0usize;
             loop {
                 buf.clear();
                 let n = reader.read_until(b'\n', &mut buf)?;
@@ -626,34 +642,51 @@ impl Session {
                 if buf.ends_with(b"\r") {
                     buf.pop();
                 }
-                let line = std::str::from_utf8(&buf)?;
-                if policy.keeps(line)? {
-                    writer.write_all(line.as_bytes())?;
+                let keep = match std::str::from_utf8(&buf) {
+                    Ok(line) => match policy.keeps(line) {
+                        Ok(keep) => keep,
+                        Err(_) => {
+                            // Preserve malformed complete lines verbatim so one bad line never blocks startup or pruning.
+                            malformed += 1;
+                            true
+                        }
+                    },
+                    Err(_) => {
+                        malformed += 1;
+                        true
+                    }
+                };
+                if keep {
+                    writer.write_all(&buf)?;
                     writer.write_all(b"\n")?;
                 }
             }
             writer.flush()?;
             let dst = writer.into_inner().map_err(|err| err.into_error())?;
             dst.sync_all()?;
-            Ok(())
+            Ok(malformed)
         })();
-        if let Err(err) = stream_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
+        let malformed = match stream_res {
+            Ok(malformed) => malformed,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
         sync_parent_dir(&path)?;
-        Ok(())
+        Ok(malformed)
     }
 
-    fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<()> {
+    fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<usize> {
         const HELD_PRUNE_BATCH: i64 = 500;
         let mut cursor = i64::MIN;
         let mut select = self.db.prepare("SELECT seq, line FROM held WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
         let mut delete = self.db.prepare("DELETE FROM held WHERE seq = ?1")?;
+        let mut malformed = 0usize;
         loop {
             let batch: Vec<(i64, String)> = select
                 .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -661,15 +694,21 @@ impl Session {
             let count = batch.len();
             for (seq, line) in batch {
                 cursor = seq;
-                if !policy.keeps(&line)? {
-                    delete.execute([seq])?;
+                match policy.keeps(&line) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        delete.execute([seq])?;
+                    }
+                    Err(_) => {
+                        malformed += 1;
+                    }
                 }
             }
             if count < HELD_PRUNE_BATCH as usize {
                 break;
             }
         }
-        Ok(())
+        Ok(malformed)
     }
 
     /// Takes a reader attaching, or a request: what may wait on the network goes on in `running`, and is answered once done.
@@ -1342,9 +1381,15 @@ impl Session {
     /// Forgets the messages taken in more than the group's H ago (or `KEEP` days for departed groups), with the copies
     /// of their attachments and their lines in the log: no member can send them again by then. Also retries any
     /// previously incomplete group cleanups and removes aged orphan attachment files in departed-group directories.
-    fn forget_old(&self) -> Result<()> {
+    fn forget_old(&mut self) -> Result<()> {
         self.retry_pending_forgets()?;
-        self.prune(None)?;
+        let (bad_log, bad_held) = self.prune_counting_malformed(None)?;
+        if bad_log > 0 {
+            self.warn(format!("preserving {bad_log} malformed line(s) in log.jsonl"));
+        }
+        if bad_held > 0 {
+            self.warn(format!("preserving {bad_held} malformed line(s) in held backlog"));
+        }
         let node = &self.node;
         let now_ms = lmk_proto::clock::now();
         let active_groups = node.groups();

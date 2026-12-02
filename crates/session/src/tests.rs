@@ -5530,3 +5530,191 @@ fn r11_astra_m3_torn_final_newline_replays_removed_without_erasure() {
     });
 }
 
+/// C-M1: A detached session in ONE group (no second group) that is removed while no reader is attached
+/// holds its final message + `removed` line in SQLite `held`, ACKs `node/notify/*`, and MUST NOT delete its
+/// directory on stop (`remove_empty_session`) or on GC (`delete_stopped`) until a reader prints them.
+#[test]
+fn c_m1_detached_session_in_no_group_keeps_held_lines_until_printed() {
+    local(async {
+        let world = world("cm1-detached-held").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.stop().await;
+
+        // While Bob is stopped, Alice sends a final urgent message and removes Bob from his ONLY group.
+        let final_text = "final-urgent-cm1-single-group";
+        alice.cmd(&["send", "--urgent", final_text]).await.unwrap();
+        alice.cmd(&["remove", &bob.fp]).await.unwrap();
+
+        // Start Bob detached with NO reader attached; wait until `removed` is logged & `node/notify/*` is ACKed.
+        let detached = || Config { detached: true, ..world.config("bob", "bob") };
+        let mut bob = world.launch(detached(), usize::MAX).await;
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        until(
+            || async {
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                let removed_logged = bob.log().into_iter().any(|l| l.contains("\"removed\"") && l.contains(&group));
+                json!(removed_logged && prov.list_prefix(b"node/notify/").unwrap().is_empty())
+            },
+            |done| done.as_bool() == Some(true),
+        )
+        .await;
+
+        // Stop Bob before any reader attaches: `remove_empty_session` must NOT wipe Bob's directory!
+        bob.stop().await;
+        assert!(bob_dir.exists(), "C-M1: remove_empty_session must preserve unprinted held lines in 0-group session");
+        assert!(crate::store::has_held_lines(&db_path).unwrap(), "held table must still hold final message + removed");
+
+        // GC (`delete_stopped`) from another session must ALSO preserve Bob's directory while `held` is non-empty!
+        let other_dir = bob.home.join("sessions").join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let warnings = crate::delete_stopped(bob.home.clone(), other_dir).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(bob_dir.exists(), "C-M1: GC delete_stopped must preserve 0-group session with unprinted held lines");
+
+        // Restart Bob detached and attach a reader: it must print `ready`, the final message, and `removed`.
+        let mut bob = world.launch(detached(), usize::MAX).await;
+        let (mut printed, reading) = attached(&bob);
+        assert_eq!(read(&mut printed).await["type"], "ready");
+        let got_msg = read(&mut printed).await;
+        assert_eq!(got_msg["type"], "message");
+        assert_eq!(got_msg["content"], final_text);
+        let got_rem = read(&mut printed).await;
+        assert_eq!(got_rem["type"], "removed");
+        assert_eq!(got_rem["group"], group);
+
+        until(
+            || async { json!(crate::store::has_held_lines(&db_path).unwrap()) },
+            |has| has.as_bool() == Some(false),
+        )
+        .await;
+        reading.abort();
+
+        // Once all held lines are printed and Bob stops in 0 groups, `remove_empty_session` cleans up cleanly.
+        bob.stop().await;
+        assert!(!bob_dir.exists(), "C-M1: once held is drained, stopping in 0 groups must delete the session dir");
+    });
+}
+
+/// C-L3: A malformed or non-UTF8 complete line in `log.jsonl` must not block `Session::open` / `forget_old` /
+/// `rewrite_log`, and a malformed file in `<home>/leaves` must not block `deliver()` for valid leaves.
+#[test]
+fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
+    local(async {
+        let world = world("cl3-malformed").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        let mut carol = world.start_in("bob", "carol").await;
+        let invite = alice.cmd(&["invite", "--group", &group]).await.unwrap()["link"].as_str().unwrap().to_owned();
+        carol.cmd(&["join", &invite]).await.unwrap();
+
+        // Part A: malformed + non-UTF8 lines in `log.jsonl` must not block startup or pruning.
+        bob.stop().await;
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let log_path = bob_dir.join("log.jsonl");
+        let now_iso = crate::short::iso(lmk_proto::clock::now());
+        let fresh_line = json!({ "type": "warning", "text": "keep-fresh", "at": now_iso }).to_string();
+        let expired_line = json!({ "type": "warning", "text": "drop-expired", "at": "2000-01-01T00:00:00Z" }).to_string();
+        let bad_json = "{not-valid-json";
+        let bad_utf8 = b"corrupt-\xff-utf8";
+        {
+            let mut raw = Vec::new();
+            for line in [expired_line.as_bytes(), bad_json.as_bytes(), bad_utf8, fresh_line.as_bytes()] {
+                raw.extend_from_slice(line);
+                raw.push(b'\n');
+            }
+            std::fs::write(&log_path, &raw).unwrap();
+        }
+        let mut bob = world.start_in("bob", "bob").await;
+        let warn = bob.expect("warning").await;
+        assert!(warn["text"].as_str().unwrap_or_default().contains("malformed line"), "{warn}");
+        let rewritten = std::fs::read(&log_path).unwrap();
+        assert!(!rewritten.windows(b"drop-expired".len()).any(|w| w == b"drop-expired"), "valid expired line must still be pruned");
+        assert!(rewritten.windows(b"keep-fresh".len()).any(|w| w == b"keep-fresh"), "valid fresh line must remain");
+        assert!(rewritten.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON line must be preserved verbatim");
+        assert!(rewritten.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 line must be preserved verbatim");
+
+        // Part B: malformed file in `<home>/leaves` must not prevent valid leaves from being delivered.
+        bob.cmd(&["leave"]).await.unwrap();
+        bob.stop().await;
+        let leaves_dir = bob.home.join("leaves");
+        crate::cli::private_dir(&leaves_dir).unwrap();
+        let corrupt_leave = leaves_dir.join("corrupt-leave");
+        std::fs::write(&corrupt_leave, b"{not-a-leave").unwrap();
+        let bob_leave = {
+            let prov = lmk_core::provider::SqliteProvider::open(&bob_dir.join("session.db")).unwrap();
+            lmk_node::leaves(&prov).unwrap().into_iter().next().expect("bob has a signed leave")
+        };
+        crate::keep_leave(&leaves_dir, &bob_leave).unwrap();
+        let valid_leave_path = leaves_dir.join(lmk_node::fp(&bob_leave.sig.0));
+        assert!(valid_leave_path.exists());
+
+        // Carol joins a new group to trigger `publish_strict()` -> `deliver()`.
+        carol.cmd(&["invite"]).await.unwrap();
+        let warn = carol.expect("warning").await;
+        assert!(warn["text"].as_str().unwrap_or_default().contains("corrupt-leave"), "{warn}");
+        // Carol received Bob's valid leave and removed Bob (or queued removal) via `take_leaves`; verify Bob is
+        // removed from `group` (meaning `take_leaves` consumed Bob's valid leave despite `corrupt-leave`).
+        until(
+            || async {
+                let members = carol.cmd(&["members", "--group", &group, "--all"]).await.unwrap();
+                json!(!members["members"].as_array().unwrap().iter().any(|m| m["fp"] == bob.fp))
+            },
+            |gone| gone.as_bool() == Some(true),
+        )
+        .await;
+        assert!(corrupt_leave.exists(), "malformed leave file is skipped, not silently deleted");
+    });
+}
+
+/// C-L4: Pre-removal attachments are deleted immediately on departure (`complete_forget`), while attachments on
+/// `final_messages` delivered with `Event::Removed` remain readable on disk and are cleaned up after `KEEP` (7 days).
+#[test]
+fn c_l4_pre_removal_attachments_deleted_on_departure_while_final_attachments_survive_until_keep() {
+    local(async {
+        let world = world("cl4-attachments").await;
+        let (alice, mut bob, group) = pair(&world).await;
+        bob.cmd(&["invite"]).await.unwrap();
+
+        // 1. Pre-removal attachment delivered while Bob is in the group.
+        let pre_file = world.root.path().join("pre.bin");
+        std::fs::write(&pre_file, b"pre-removal-payload").unwrap();
+        alice.cmd(&["send", "--group", &group, "--urgent", "--attach", pre_file.to_str().unwrap(), "pre-msg"]).await.unwrap();
+        let pre_ev = bob.expect("message").await;
+        let pre_path = PathBuf::from(pre_ev["attachment"]["path"].as_str().unwrap());
+        assert!(pre_path.is_file(), "pre-removal attachment must be saved while in group");
+        bob.stop().await;
+
+        // 2. Final-message attachment delivered atomically with `Event::Removed`.
+        let final_file = world.root.path().join("final.bin");
+        std::fs::write(&final_file, b"final-removal-payload").unwrap();
+        alice.cmd(&["send", "--group", &group, "--urgent", "--attach", final_file.to_str().unwrap(), "final-msg"]).await.unwrap();
+        alice.cmd(&["remove", &bob.fp]).await.unwrap();
+
+        let mut bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        let final_ev = bob2.expect("message").await;
+        assert_eq!(final_ev["content"], "final-msg");
+        let final_path = PathBuf::from(final_ev["attachment"]["path"].as_str().unwrap());
+        bob2.expect("removed").await;
+        bob2.stop().await;
+
+        assert!(!pre_path.exists(), "C-L4: pre-removal attachment must be deleted immediately on departure");
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            b"final-removal-payload",
+            "C-L4: final-message attachment must remain readable after removal"
+        );
+
+        // 3. Age the departed group's `taken` row past `KEEP` (7 days) and verify `forget_old` cleans it up.
+        let bob_dir = session_dir(&bob.home, "bob").unwrap();
+        let db_path = bob_dir.join("session.db");
+        let old_ms = lmk_proto::clock::now().saturating_sub(8 * 24 * 3600 * 1000);
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute("UPDATE taken SET at = ?1", [old_ms])
+            .unwrap();
+        let mut bob3 = world.launch(world.config("bob", "bob"), usize::MAX).await;
+        assert!(!final_path.exists(), "C-L4: final-message attachment must be deleted after KEEP (7 days)");
+        bob3.stop().await;
+    });
+}
+

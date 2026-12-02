@@ -98,6 +98,7 @@ struct CandidateEvidence {
     has_pending_outbox: bool,
     has_pending_notifications: bool,
     has_pending_joins: bool,
+    has_held_lines: bool,
 }
 
 /// Restores a file's modification time on drop unless disarmed.
@@ -158,8 +159,9 @@ impl LockedCandidate {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
-        let (actual_groups, has_pending_outbox, has_pending_notifications, has_pending_joins): (
+        let (actual_groups, has_pending_outbox, has_pending_notifications, has_pending_joins, has_held_lines): (
             Vec<String>,
+            bool,
             bool,
             bool,
             bool,
@@ -172,16 +174,18 @@ impl LockedCandidate {
                 let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
                 let pending_notifications = lmk_node::has_pending_notifications(&provider)?;
                 let pending_joins = lmk_node::has_pending_joins(&provider)?;
+                // Query `held` before `provider` drops so the RW connection's final close cleans up `-wal`/`-shm`.
+                let held_lines = crate::store::has_held_lines(&db_path)?;
                 let groups = lmk_node::groups(&provider)?
                     .into_iter()
                     .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
                     .collect();
-                (groups, pending_outbox, pending_notifications, pending_joins)
+                (groups, pending_outbox, pending_notifications, pending_joins, held_lines)
             };
             db_guard.restore()?;
             res
         } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
-            (Vec::new(), false, false, false)
+            (Vec::new(), false, false, false, false)
         } else {
             return Ok(None);
         };
@@ -198,6 +202,7 @@ impl LockedCandidate {
                 has_pending_outbox,
                 has_pending_notifications,
                 has_pending_joins,
+                has_held_lines,
             },
         }))
     }
@@ -223,6 +228,7 @@ fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, 
     if candidate.has_pending_outbox
         || candidate.has_pending_notifications
         || candidate.has_pending_joins
+        || candidate.has_held_lines
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
         || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
@@ -386,6 +392,7 @@ mod tests {
             has_pending_outbox: false,
             has_pending_notifications: false,
             has_pending_joins: false,
+            has_held_lines: false,
         }
     }
 
@@ -402,6 +409,10 @@ mod tests {
         let c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
         assert!(is_eligible(&c, None, &[]));
         assert!(is_eligible(&c, Some(ts(BASE)), &[]));
+
+        // Held lines waiting for a detached reader => never eligible, even with empty groups.
+        let with_held = CandidateEvidence { has_held_lines: true, ..candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]) };
+        assert!(!is_eligible(&with_held, Some(ts(BASE + 10 * DAY)), &[]));
 
         // Missing groups.json => eligible iff at least BEHIND behind newest_other.
         let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &[]);
@@ -809,6 +820,43 @@ mod tests {
             removed_dir.exists(),
             "Neon M1 / Astra H6: remove_empty_session must NOT delete session with un-acked node/notify/*"
         );
+    }
+
+    #[tokio::test]
+    async fn c_m1_gc_and_teardown_preserve_unprinted_held_lines_until_drained() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let held_dir = sessions.join("detached-held");
+        std::fs::create_dir_all(&held_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&held_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+            provider.put(b"node/groups", b"[]").unwrap();
+            drop(provider);
+            let db = crate::store::open(&held_dir.join("session.db")).unwrap();
+            db.execute("INSERT INTO held (seq, line) VALUES (1, '{\"type\":\"removed\"}')", []).unwrap();
+        }
+        std::fs::write(held_dir.join("groups.json"), "[]").unwrap();
+
+        let warnings = delete_stopped(home.path().to_owned(), own.clone()).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(held_dir.exists(), "C-M1: GC must preserve stopped 0-group session with unprinted held lines");
+
+        let lock = std::sync::Arc::new(SessionLock::try_acquire(&held_dir).unwrap());
+        crate::remove_empty_session(&held_dir, lock).unwrap();
+        assert!(held_dir.exists(), "C-M1: remove_empty_session must preserve 0-group session with unprinted held lines");
+
+        // Once held is drained, GC deletes the stopped 0-group session.
+        {
+            let db = crate::store::open(&held_dir.join("session.db")).unwrap();
+            db.execute("DELETE FROM held", []).unwrap();
+        }
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!held_dir.exists(), "C-M1: GC must delete stopped 0-group session once held is drained");
     }
 
     /// Round 4 Astra R4-8: An unexpired `node/joining/*` `PendingJoin` (e.g. a first join waiting for Welcome

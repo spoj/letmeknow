@@ -25,3 +25,24 @@ pub fn open(path: &Path) -> Result<Connection> {
     db.execute_batch(SCHEMA)?;
     Ok(db)
 }
+
+/// Returns whether `db_path` has any unprinted rows in `held` waiting for a detached reader.
+/// Returns `Ok(false)` when the `held` table has not been created yet, while propagating genuine
+/// SQLite errors so teardown/GC fail closed instead of deleting unverified session state.
+pub(crate) fn has_held_lines(db_path: &Path) -> Result<bool> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+    let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(lmk_core::provider::BUSY)?;
+    let has_table: Option<i64> = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'held' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_table.is_none() {
+        return Ok(false);
+    }
+    let has_row: Option<i64> = db.query_row("SELECT 1 FROM held LIMIT 1", [], |row| row.get(0)).optional()?;
+    Ok(has_row.is_some())
+}
