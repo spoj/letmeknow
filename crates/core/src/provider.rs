@@ -175,6 +175,13 @@ impl SqliteProvider {
         Ok(self.db.execute_batch("COMMIT")?)
     }
 
+    /// Rolls back the active step transaction and resets savepoint nesting depth.
+    pub fn rollback(&self) -> Result<()> {
+        self.db.execute_batch("ROLLBACK")?;
+        self.savepoints.set(0);
+        Ok(())
+    }
+
     /// Begins a nested SQLite savepoint guarded by an RAII [`Savepoint`] handle.
     pub fn begin_savepoint(&self) -> Result<Savepoint<'_>> {
         let depth = self.savepoint()?;
@@ -398,6 +405,30 @@ mod tests {
         assert_eq!(reader.get(b"head").unwrap(), Some(b"one".to_vec()));
         drop((reader, provider));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_discards_uncommitted_writes_and_resets_savepoints() {
+        let provider = SqliteProvider::open(":memory:".as_ref()).unwrap();
+        provider.begin().unwrap();
+        provider.put(b"committed", b"v1").unwrap();
+        provider.commit().unwrap();
+
+        provider.begin().unwrap();
+        let _sp = provider.begin_savepoint().unwrap();
+        provider.put(b"committed", b"v2").unwrap();
+        provider.put(b"uncommitted", b"drop").unwrap();
+        std::mem::forget(_sp);
+        provider.rollback().unwrap();
+
+        assert_eq!(provider.savepoints.get(), 0);
+        assert_eq!(provider.get(b"committed").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(provider.get(b"uncommitted").unwrap(), None);
+
+        provider.begin().unwrap();
+        provider.put(b"after_rollback", b"ok").unwrap();
+        provider.commit().unwrap();
+        assert_eq!(provider.get(b"after_rollback").unwrap(), Some(b"ok".to_vec()));
     }
 
     /// The database files that hold `secret`. The `-shm` file holds only the WAL's index, and Windows locks parts of it.

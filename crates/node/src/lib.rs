@@ -610,10 +610,13 @@ impl DerefMut for Step<'_> {
 
 impl Drop for Step<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.guard.provider.rollback();
+            fail_stop("panicking inside a step", &"unwinding with uncommitted step");
+        }
         // Nothing a step produced may leave unless it committed, and its state in memory no longer matches storage.
         if let Err(error) = self.guard.provider.commit() {
-            tracing::error!("committing a step: {error:#}; stopping");
-            std::process::abort();
+            fail_stop("committing a step", &error);
         }
         if std::mem::take(&mut self.guard.scrub)
             && let Err(error) = self.guard.provider.scrub()
@@ -902,18 +905,21 @@ impl Inner {
         self.fast_commits.lock().unwrap().get(gid).is_some_and(|&n| n > 0)
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|err| fail_stop("state mutex poisoned", &err))
+    }
+
     /// Acquires read-only access to state without opening a SQLite write transaction or waking `polling()`.
     pub(crate) fn read_state(&self) -> ReadStep<'_> {
-        ReadStep { guard: self.state.lock().unwrap() }
+        ReadStep { guard: self.lock_state() }
     }
 
     /// Starts a step.
     pub(crate) fn lock(&self) -> Step<'_> {
-        let guard = self.state.lock().unwrap();
+        let guard = self.lock_state();
         // A step outside a transaction could commit half of what it does.
         if let Err(error) = guard.provider.begin() {
-            tracing::error!("starting a step: {error:#}; stopping");
-            std::process::abort();
+            fail_stop("starting a step", &error);
         }
         Step { guard, inner: self }
     }
