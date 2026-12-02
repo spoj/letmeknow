@@ -394,12 +394,30 @@ impl G {
         self.author(key, self.mls.joined(key)?)
     }
 
-    /// Returns `true` iff every retained epoch `ep <= req_epoch` has completed a pull started strictly after `opened`.
-    pub(crate) fn epoch_swept_after(&self, req_epoch: u64, opened: u64) -> bool {
+    /// Returns `true` iff every retained epoch `ep <= req_epoch` has completed a pull started strictly after
+    /// `opened_mono` (in the monotonic `MonoClock` domain; `0` means opened before this process started).
+    pub(crate) fn epoch_swept_after(&self, req_epoch: u64, opened_mono: u64) -> bool {
         self.epochs
             .keys()
             .filter(|&&ep| ep <= req_epoch)
-            .all(|ep| self.last_pull_started_at.get(ep).copied().unwrap_or(0) > opened)
+            .all(|ep| self.last_pull_started_mono.get(ep).copied().unwrap_or(0) > opened_mono)
+    }
+
+    /// Monotonic open timestamp (ms) if this record was opened in the current process, or `0` if loaded from disk.
+    pub(crate) fn record_opened_mono(&self, id: &Bytes) -> u64 {
+        self.opened_mono.get(id).copied().unwrap_or(0)
+    }
+
+    /// Elapsed wait time (ms) since `record` was opened: strictly monotonic for records opened in this process,
+    /// and `wall_now.saturating_sub(record.opened).max(mono_now)` for pre-restart records so a pre-restart forward
+    /// clock excursion can never permanently wedge `give_up()` after restart.
+    pub(crate) fn record_waited_ms(&self, record: &Record, wall_now: u64, mono_now: u64) -> u64 {
+        let opened_mono = self.record_opened_mono(&record.id);
+        if opened_mono > 0 {
+            mono_now.saturating_sub(opened_mono)
+        } else {
+            wall_now.saturating_sub(record.opened).max(mono_now)
+        }
     }
 }
 
@@ -746,6 +764,7 @@ pub(crate) fn purge_held_above_final_seqs_in(
                     if let Some(raw) = provider.get(&sk)? {
                         if let Ok(entry) = decode_seq_entry(&raw) {
                             provider.delete(&record_key(gid, &entry.id.0))?;
+                            g.opened_mono.remove(&entry.id);
                         }
                         provider.delete(&sk)?;
                     }
@@ -804,7 +823,7 @@ impl Inner {
         ciphertext: Vec<u8>,
         item_cursor: Option<u64>,
     ) -> Result<(TakeResult, OpenedHeld, Option<OverflowAuthor>)> {
-        let now = st.tick();
+        let mono_now = st.mono_ms();
         if ciphertext.len() > MAX_MESSAGE {
             return Ok((TakeResult::Done, None, None));
         }
@@ -876,7 +895,7 @@ impl Inner {
         let ct_len = ciphertext.len();
         let taken = {
             let g = st.group_mut(gid)?;
-            in_window && (waiting || g.buckets.entry(membership).or_default().take(ct_len, 2.0, now))
+            in_window && (waiting || g.buckets.entry(membership).or_default().take(ct_len, 2.0, mono_now))
         };
         if !taken {
             let mut put_res = st.put_unopened(
@@ -1042,7 +1061,7 @@ impl Inner {
         }
         let mut opened_any = false;
         loop {
-            let now = st.tick();
+            let mono_now = st.mono_ms();
             let next_claim = {
                 let g = st.group_mut(gid)?;
                 let waiting = g.evict.is_waiting();
@@ -1063,7 +1082,7 @@ impl Inner {
                     .collect();
                 ready
                     .into_iter()
-                    .find(|(claim, size)| waiting || g.buckets.entry((claim.0.clone(), claim.1)).or_default().take(*size, 2.0, now))
+                    .find(|(claim, size)| waiting || g.buckets.entry((claim.0.clone(), claim.1)).or_default().take(*size, 2.0, mono_now))
                     .map(|(claim, _)| claim)
             };
             let Some(claim) = next_claim else { break };
@@ -1233,13 +1252,14 @@ impl Inner {
         ciphertext: Vec<u8>,
         unopened_claim: Option<&(Bytes, u64, u64)>,
     ) -> Result<Option<(Vec<u8>, u64)>> {
-        let now = st.tick();
+        let wall_now = crate::now();
+        let mono_now = st.mono_ms();
         let me = st.me().to_vec();
         let ct_len = ciphertext.len();
         let saved_rec = st.group(gid)?.rec.clone();
         let saved_quotas = st.group(gid)?.epoch_quotas.clone();
 
-        let body_res: std::result::Result<(Vec<u8>, u64, bool), OpenFailure>;
+        let body_res: std::result::Result<(Vec<u8>, u64, bool, Bytes, bool), OpenFailure>;
         let savepoint_res = {
             let State { provider, groups, .. } = st;
             let sp = provider.begin_savepoint()?;
@@ -1425,7 +1445,7 @@ impl Inner {
                     }
                 }
 
-                g.note_seen(&me, &h.author.0, now);
+                g.note_seen(&me, &h.author.0, wall_now);
                 let already_delivered = {
                     let author = g.author_mut(&h.author.0, h.joined).context("an author")?;
                     // Joiner exact baseline proofs (never mutate once `baseline_exact == true`).
@@ -1478,10 +1498,11 @@ impl Inner {
                     missing: Vec::new(),
                     late: false,
                 });
+                let rec_id = Bytes(id.to_vec());
                 let record = Record {
-                    id: Bytes(id.to_vec()),
+                    id: rec_id.clone(),
                     header: h,
-                    opened: now,
+                    opened: wall_now,
                     released_deps: Vec::new(),
                     send_failed: false,
                     delivered,
@@ -1500,7 +1521,7 @@ impl Inner {
                     provider.delete(&unopened_key(gid, &claim.0.0, claim.1, claim.2))?;
                 }
                 put(provider, &rec_key(gid), &g.rec)?;
-                Ok((ciphertext, record.header.epoch, wake_duties))
+                Ok((ciphertext, record.header.epoch, wake_duties, rec_id, already_delivered))
             })();
             match body_res {
                 Ok(tuple) => resolve_savepoint(sp, "opening a held message", Ok(tuple)).map_err(OpenFailure::Storage),
@@ -1514,11 +1535,16 @@ impl Inner {
         };
 
         match savepoint_res {
-            Ok((ct, epoch, wake_duties)) => {
-                if let Some(claim) = unopened_claim {
-                    if let Ok(g) = st.group_mut(gid) {
+            Ok((ct, epoch, wake_duties, rec_id, already_delivered)) => {
+                if let Ok(g) = st.group_mut(gid) {
+                    if !already_delivered {
+                        g.opened_mono.insert(rec_id, mono_now);
+                    }
+                    if let Some(claim) = unopened_claim {
                         g.unopened_meta.remove(claim);
                     }
+                }
+                if unopened_claim.is_some() {
                     st.scrub = true;
                 }
                 if wake_duties {
@@ -1625,16 +1651,16 @@ impl Inner {
     /// (`given_up ∪ lost`), sets `late`, persists index + record + `Rec`, and queues `Event::Message` only after the
     /// savepoint releases. Returns `Ok(true)` iff `Work::Duties` should be signaled.
     pub(crate) fn deliver_in(&self, st: &mut State, gid: &[u8], record: Record) -> Result<bool> {
-        let now = st.tick();
+        let wall_now = crate::now();
         let me = st.me().to_vec();
         let State { provider, groups, events, .. } = st;
         let g = groups.get_mut(gid).context("this session is not in that group")?;
-        deliver_in_parts(provider, &me, g, events, now, gid, record)
+        deliver_in_parts(provider, &me, g, events, wall_now, gid, record)
     }
 
     /// Per-epoch pull-gated `give_up()`:
     /// - Never gives up while `!g.carrier_healthy`.
-    /// - Never gives up on a requirement in `req_epoch` before `g.last_pull_started_at[ep] > record.opened` for every
+    /// - Never gives up on a requirement in `req_epoch` before `g.last_pull_started_mono[ep] > opened_mono` for every
     ///   retained epoch `ep <= req_epoch`.
     /// - Third-party `dep`s past `required.known` release ONLY that specific `(key, joined)` dep in
     ///   `record.released_deps` (never releasing unrelated live-epoch deps and never mutating target `known`).
@@ -1644,7 +1670,8 @@ impl Inner {
         if !st.at_head(gid) {
             return Ok(());
         }
-        let now = st.tick();
+        let wall_now = crate::now();
+        let mono_now = st.mono_ms();
         let g = st.group(gid)?;
         if !g.carrier_healthy {
             return Ok(());
@@ -1655,7 +1682,8 @@ impl Inner {
         for author in &g.rec.authors {
             let Some(seq) = author.held.difference(&author.delivered).first() else { continue };
             let Some(record) = st.record_at(gid, &author.key.0, author.joined, seq)? else { continue };
-            let waited = now.saturating_sub(record.opened);
+            let waited = g.record_waited_ms(&record, wall_now, mono_now);
+            let opened_mono = g.record_opened_mono(&record.id);
             let mut requirements: Vec<(Bytes, u64, u64, u64, bool)> = g
                 .deps(&record.header)
                 .map(|dep| (dep.key.clone(), dep.joined, dep.seq, dep.epoch, true))
@@ -1671,7 +1699,7 @@ impl Inner {
             for (key, joined, req_seq, req_epoch, is_dep) in requirements {
                 let Some(required) = g.author(&key.0, joined) else { continue };
                 let dep_evicted = is_dep && evicted_epoch.is_some_and(|ev| req_epoch <= ev);
-                let swept = dep_evicted || g.epoch_swept_after(req_epoch, record.opened);
+                let swept = dep_evicted || g.epoch_swept_after(req_epoch, opened_mono);
                 settled &= swept && waited >= GIVE_UP;
                 if waited < HOLD_OFF && !dep_evicted {
                     continue;
@@ -1921,6 +1949,7 @@ pub(crate) fn deliver_in_parts(
 
     match resolve_savepoint(sp, "delivering a held message", body_res) {
         Ok((wake_duties, maybe_msg, maybe_lost)) => {
+            g.opened_mono.remove(&record.id);
             if let Some(message) = maybe_msg {
                 events.push(Event::Message(message));
             }

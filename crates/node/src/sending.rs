@@ -299,7 +299,7 @@ impl State {
         expected_id: Option<&Bytes>,
         reason: &str,
     ) -> Result<(Option<Bytes>, bool)> {
-        let now_ms = self.tick();
+        let wall_now = crate::now();
         let meta_k = outbox_meta_key(gid, epoch, seq);
         let wire_k = outbox_wire_key(gid, epoch, seq);
         let me = self.me().to_vec();
@@ -344,7 +344,7 @@ impl State {
                         group: Bytes(gid.to_vec()),
                         id: meta.id.clone(),
                         reason: reason.to_owned(),
-                        at: now_ms,
+                        at: wall_now,
                     };
                     put(provider, &send_failed_key(gid, &meta.id.0), &persisted)?;
                     let eid = persist_notification_in(provider, |event_id| PersistedNotification::SendFailed {
@@ -619,7 +619,8 @@ impl Inner {
         pinned: Option<&[Bytes]>,
         wake_duties_on_epoch_cap: bool,
     ) -> Result<Bytes> {
-        let now = st.tick();
+        let wall_now = crate::now();
+        let mono_now = st.mono_ms();
         let me = st.me().to_vec();
         let control = Control::TYPES.contains(&type_of(payload));
 
@@ -748,7 +749,7 @@ impl Inner {
         let saved_events_len = st.events.len();
         let saved_carrier_out_len = st.carrier_out.len();
 
-        if !st.group_mut(gid)?.sending.take(plaintext.len(), 1.0, now) {
+        if !st.group_mut(gid)?.sending.take(plaintext.len(), 1.0, mono_now) {
             return Err(SendError::Rate.into());
         }
 
@@ -799,14 +800,14 @@ impl Inner {
                 let record = Record {
                     id: id.clone(),
                     header,
-                    opened: now,
+                    opened: wall_now,
                     released_deps: Vec::new(),
                     send_failed: false,
                     delivered: None,
                 };
                 store_in(provider, gid, &record)?;
                 let control_duties = control_on_open_in_parts(g, &record.header);
-                let deliver_duties = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
+                let deliver_duties = deliver_in_parts(provider, &me, g, events, wall_now, gid, record)?;
 
                 let meta = OutboxMeta {
                     id: id.clone(),
@@ -817,7 +818,7 @@ impl Inner {
                     put_sig,
                     carrier_url: carrier_url.clone(),
                     what,
-                    created_at: now,
+                    created_at: wall_now,
                     is_control: control,
                     wire_len,
                 };

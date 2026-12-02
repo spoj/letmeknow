@@ -592,7 +592,7 @@ impl Inner {
     /// into durable group-independent `node/terminal_outbox/*`, and runs `forget()` DB deletes. On ANY failure, rolls
     /// back the entire savepoint and restores in-memory state cleanly without dispatching carrier ops or `Event::Removed`.
     pub(crate) fn terminal_exit(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        let now_ms = st.tick();
+        let now_ms = crate::now();
         let (members_len, parent, leave_artifact, leave_payload) = {
             let g = st.group(gid)?;
             let members_len = g.mls.members().len();
@@ -780,7 +780,7 @@ mod tests {
                 let g = st.group_mut(&gid.0).unwrap();
                 g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
                 g.intro.mark_dirty();
-                g.last_pull_started_at.insert(0, 77_777);
+                g.last_pull_started_mono.insert(0, 77_777);
                 g.next_heads_check_at = 99_999;
                 while g.sending.take(0, 1.0, 1_000) {}
             }
@@ -792,7 +792,7 @@ mod tests {
             let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
             assert!(g.evict.is_drained(1, 0), "evict state must survive forget() rollback");
             assert!(g.intro.is_dirty(), "intro retry lane must survive forget() rollback");
-            assert_eq!(g.last_pull_started_at.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
+            assert_eq!(g.last_pull_started_mono.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
             assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");
             assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket state must survive forget() rollback");
             assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "message record must survive rollback");

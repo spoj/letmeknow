@@ -372,9 +372,10 @@ impl Inner {
             };
             let mut leave_wait_at = u64::MAX;
             if let Some(joined) = resend_leave {
+                let mono_now = st.mono_ms();
                 let retry_after = st.group(gid)?.leave_retry_after;
-                if retry_after > now() {
-                    leave_wait_at = retry_after;
+                if retry_after > mono_now {
+                    leave_wait_at = now().saturating_add(retry_after.saturating_sub(mono_now));
                 } else {
                     let sig = st.group(gid)?.mls.leave(&st.session)?;
                     let leave = serde_json::to_value(Control::Leave { sig })?;

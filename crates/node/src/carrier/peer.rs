@@ -293,16 +293,20 @@ pub(crate) fn ensure_epoch_keys_in(
     let scrubbed = !old_epochs.is_empty();
     let g = groups.get_mut(gid).context("this session is not in that group")?;
     g.epoch_quotas.retain(|&(_, _, ep), _| ep >= min_keep);
-    g.last_pull_started_at.retain(|&ep, _| ep >= min_keep);
+    g.last_pull_started_mono.retain(|&ep, _| ep >= min_keep);
     g.epochs.insert(epoch, ec.clone());
     Ok((ec, scrubbed))
 }
 
 impl State {
-    /// Now, never before an earlier step's now.
-    pub(crate) fn tick(&mut self) -> u64 {
-        self.time = self.time.max(now());
-        self.time
+    /// Monotonic milliseconds elapsed since this node started (`>= 1` so `0` remains "unset / before startup").
+    pub(crate) fn mono_ms(&self) -> u64 {
+        self.mono.ms()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_mono_ms(&self, delta_ms: u64) {
+        self.mono.advance(delta_ms);
     }
 
     /// Whether this session has applied the group's log to its head as last read.
@@ -370,7 +374,8 @@ impl State {
         intro: Intro,
         pre_verified: bool,
     ) -> Result<bool> {
-        let now = self.tick();
+        let mono_now = self.mono_ms();
+        let wall_now = now();
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
         if intro.group.0 != gid
@@ -380,7 +385,7 @@ impl State {
             return Ok(false);
         }
         let membership = (intro.member.clone(), intro.joined);
-        if !g.intro_verify_times.has_capacity(&membership, now) {
+        if !g.intro_verify_times.has_capacity(&membership, mono_now) {
             return Ok(false);
         }
         let newer = g
@@ -392,8 +397,8 @@ impl State {
         if !pre_verified && !lmk_core::group::verify(&intro.member.0, INTRO, &signed.body.0, &signed.sig.0) {
             return Ok(false);
         }
-        g.intro_verify_times.record(membership, now);
-        g.note_seen(&me, &intro.member.0, now);
+        g.intro_verify_times.record(membership, mono_now);
+        g.note_seen(&me, &intro.member.0, wall_now);
         g.keep_intro(&intro, signed);
         self.save(gid)?;
         Ok(true)
@@ -428,13 +433,13 @@ impl State {
     /// the group is verified at log head (deferring upload while fenced so removed members cannot read new text).
     pub(crate) fn introduce(&mut self, gid: &[u8], text: Option<String>) -> Result<()> {
         ensure!(text.as_ref().is_none_or(|text| text.len() <= MAX_INTRO), "an intro is at most {MAX_INTRO} bytes");
-        let (me, now) = (self.me().to_vec(), self.tick());
+        let (me, wall_now) = (self.me().to_vec(), now());
         let allowed = self.intro_upload_allowed(gid);
         let g = self.group(gid)?;
         let last = g.intros().find(|(intro, _)| intro.member.0 == me).map_or(0, |(intro, _)| intro.version);
         let joined = g.mls.joined(&me).context("a member of its group")?;
         let shown = Shown { epoch: g.mls.epoch(), capability: g.mls.capability(&self.provider)? };
-        let intro = Intro { group: Bytes(gid.to_vec()), member: Bytes(me), joined, version: (last + 1).max(now), shown, text };
+        let intro = Intro { group: Bytes(gid.to_vec()), member: Bytes(me), joined, version: (last + 1).max(wall_now), shown, text };
         let body = serde_json::to_vec(&intro)?;
         let sig = self.session.sign(&[INTRO, &body].concat());
         let signed = Signed { body: Bytes(body), sig: Bytes(sig) };

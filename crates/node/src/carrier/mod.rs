@@ -151,6 +151,7 @@ pub(crate) fn url_seed(url: &str) -> u64 {
 ///   (`breaker::ServerRegistry` enforces `servers` structurally: `breaker.rs` cannot access `Inner` or `State`.)
 pub(crate) struct CarrierManager {
     factory: CarrierFactory,
+    mono: crate::MonoClock,
     shutdown: AtomicBool,
     sub_version: AtomicU64,
     sub_notify: Notify,
@@ -183,9 +184,10 @@ pub(crate) struct CarrierManager {
 }
 
 impl CarrierManager {
-    pub(crate) fn new(factory: CarrierFactory) -> Self {
+    pub(crate) fn new(factory: CarrierFactory, mono: crate::MonoClock) -> Self {
         CarrierManager {
             factory,
+            mono,
             shutdown: AtomicBool::new(false),
             sub_version: AtomicU64::new(0),
             sub_notify: Notify::new(),
@@ -203,6 +205,10 @@ impl CarrierManager {
             group_tasks: Mutex::default(),
             tasks: Mutex::default(),
         }
+    }
+
+    pub(crate) fn mono_ms(&self) -> u64 {
+        self.mono.ms()
     }
 
     pub(crate) fn is_shutdown(&self) -> bool {

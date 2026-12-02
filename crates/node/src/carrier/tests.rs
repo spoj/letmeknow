@@ -589,8 +589,7 @@ async fn f15_backpressure_does_not_advance_durable_cursor() {
 
     {
         let mut st = bob.inner.lock();
-        st.time = now() + 60_000;
-        let t = st.time;
+        let t = st.mono_ms() + 60_000;
         let b = st.group_mut(&gid.0).unwrap().buckets.entry((alice_key.clone(), alice_joined)).or_default();
         while b.take(1 << 20, 2.0, t) {}
         while b.take(0, 2.0, t) {}
@@ -3246,7 +3245,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         let mut st = alice.inner.lock();
         st.group_mut(&gid.0).unwrap().rec.pending_epoch_moved = Some((ep, dummy_head));
         st.group_mut(&gid.0).unwrap().epoch_moved.begin();
-        st.group_mut(&gid.0).unwrap().last_pull_started_at.clear();
+        st.group_mut(&gid.0).unwrap().last_pull_started_mono.clear();
         let fake_pa = PendingAdmission {
             epoch: ep,
             key_package_ref: [0x11; 32],
@@ -3282,12 +3281,12 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
             "Astra H5 / Neon M1: stale token must NOT delete PendingAdmission"
         );
         assert!(
-            !st.group(&gid.0).unwrap().last_pull_started_at.contains_key(&ep),
-            "Astra H5: stale token must NOT publish last_pull_started_at"
+            !st.group(&gid.0).unwrap().last_pull_started_mono.contains_key(&ep),
+            "Astra H5: stale token must NOT publish last_pull_started_mono"
         );
     }
 
-    // Now apply with fresh `tok_url_b` -> retires both cleanly and publishes `last_pull_started_at`!
+    // Now apply with fresh `tok_url_b` -> retires both cleanly and publishes `last_pull_started_mono`!
     UploadCompletion::EpochMoved { gid: gid.0.clone(), ending_epoch: ep }
         .apply(&alice.inner, mgr, &url, Some(tok_url_b));
     UploadCompletion::JoinResponse { gid: gid.0.clone(), admitting_epoch: Some(ep) }
@@ -3297,7 +3296,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
         let st = alice.inner.read_state();
         assert!(st.group(&gid.0).unwrap().rec.pending_epoch_moved.is_none());
         assert!(st.provider.get(&admitting_key(&gid.0, ep)).unwrap().is_none());
-        assert!(st.group(&gid.0).unwrap().last_pull_started_at.contains_key(&ep));
+        assert!(st.group(&gid.0).unwrap().last_pull_started_mono.contains_key(&ep));
     }
 
     alice.shutdown().await.unwrap();
@@ -3761,7 +3760,7 @@ async fn r2_astra_m7_neon_m2_persistent_leave_reject_backoff_across_worker_exit(
                 let g = st.group(&gid.0).unwrap();
                 (g.leave_reject_streak, g.leave_retry_after)
             };
-            if streak >= 2 && retry_after > now() {
+            if streak >= 2 && retry_after > bob.inner.mono.ms() {
                 break;
             }
             sleep(Duration::from_millis(25)).await;
@@ -4918,6 +4917,7 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
     // `EvictPull` starting at cursor `40` is in flight and gets a clean terminal page!
     {
         let mut st = alice.inner.lock();
+        let mono_now = st.mono_ms();
         let g = st.group_mut(&gid.0).unwrap();
         let mut a = Author::new(author_a_key.clone(), 0, 0, true);
         a.overflow_retry_cursor.insert(ep, 40);
@@ -4925,7 +4925,7 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
         g.rec.authors.push(a);
         let b = Author::new(author_b_key.clone(), 0, 0, true);
         g.rec.authors.push(b);
-        assert!(matches!(g.evict.arm(now(), 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
+        assert!(matches!(g.evict.arm(mono_now, 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
         st.save(&gid.0).unwrap();
     }
 
@@ -4993,12 +4993,13 @@ async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overfl
     // keeps `ep` undrained and retryable!
     {
         let mut st = alice.inner.lock();
+        let mono_now = st.mono_ms();
         let g = st.group_mut(&gid.0).unwrap();
         g.evict.clear_gate();
         let a = g.author_mut(&author_a_key.0, 0).unwrap();
         a.overflow_retry_cursor.insert(ep, 40);
         a.overflow_gen = 5;
-        assert!(matches!(g.evict.arm(now(), 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
+        assert!(matches!(g.evict.arm(mono_now, 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
         st.save(&gid.0).unwrap();
     }
 
@@ -5780,7 +5781,7 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
     let race_url = "https://r8-h3-evict-race.example".to_owned();
     let mgr = {
         let rc = race_carrier.clone();
-        Arc::new(CarrierManager::new(Arc::new(move |_| Ok(rc.clone()))))
+        Arc::new(CarrierManager::new(Arc::new(move |_| Ok(rc.clone())), alice.inner.mono.clone()))
     };
 
     let position = 99u64;
@@ -5789,7 +5790,8 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
         let g = st.group_mut(&gid.0).unwrap();
         g.epochs.get_mut(&ep_cur).unwrap().carrier_url = race_url.clone();
         g.epochs.get_mut(&ep_prev).unwrap().carrier_url = race_url.clone();
-        g.evict.arm(now(), 30_000, position, std::slice::from_ref(&race_url), &[]);
+        let mono_now = alice.inner.mono.ms();
+        g.evict.arm(mono_now, 30_000, position, std::slice::from_ref(&race_url), &[]);
         put(&st.provider, &store_epoch_key(&race_url), &"ep-A".to_owned()).unwrap();
         put(&st.provider, &cursor_key(&gid.0, ep_cur, &race_url), &5u64).unwrap();
         put(&st.provider, &cursor_key(&gid.0, ep_prev, &race_url), &5u64).unwrap();
@@ -5846,7 +5848,7 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
         epoch: ep_cur,
         outer_aead_key: ec_cur.keys.outer_aead_key,
     };
-    let prev_ts = alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_at.get(&ep_cur).copied();
+    let prev_ts = alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_mono.get(&ep_cur).copied();
     mgr.note_group_pull_completed(
         &alice.inner,
         &race_url,
@@ -5855,7 +5857,7 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
         tok_before_hydrating,
     );
     assert_eq!(
-        alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_at.get(&ep_cur).copied(),
+        alice.inner.read_state().group(&gid.0).unwrap().last_pull_started_mono.get(&ep_cur).copied(),
         prev_ts,
         "Neon R8 L2: note_group_pull_completed must NOT commit while Hydrating is in flight"
     );
@@ -5890,11 +5892,12 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
     // Re-run eviction pull against store B -> recovers Bob's allowed message at seq 1 AND drains `ep_cur` cleanly!
     {
         let mut st = alice.inner.lock();
+        let mono_now = st.mono_ms();
         st.group_mut(&gid.0).unwrap().evict.clear_retry_backoff();
         st.group_mut(&gid.0)
             .unwrap()
             .evict
-            .arm(now(), 30_000, position, std::slice::from_ref(&race_url), &[]);
+            .arm(mono_now, 30_000, position, std::slice::from_ref(&race_url), &[]);
     }
     mgr.run_evict_pull(
         &alice.inner,
@@ -6090,8 +6093,9 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
         let mut st = alice.inner.lock();
         put(&st.provider, &store_epoch_key(&url_1), &"ep-A".to_owned()).unwrap();
         put(&st.provider, &cursor_key(&gid.0, ep_cur, &url_1), &5u64).unwrap();
+        let mono_now = st.mono_ms();
         let g = st.group_mut(&gid.0).unwrap();
-        g.evict.arm(now(), 30_000, position, &[url_1.clone(), url_2.clone()], &[]);
+        g.evict.arm(mono_now, 30_000, position, &[url_1.clone(), url_2.clone()], &[]);
         assert!(g.evict.merge_outcomes(
             position,
             vec![
@@ -6176,9 +6180,10 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
     // Re-pull `ep_cur` against replacement store B from cursor 0 -> recovers Bob's allowed message at seq 1!
     {
         let mut st = alice.inner.lock();
+        let mono_now = st.mono_ms();
         let g = st.group_mut(&gid.0).unwrap();
         g.evict.clear_retry_backoff();
-        g.evict.arm(now(), 30_000, position, std::slice::from_ref(&url_1), &[]);
+        g.evict.arm(mono_now, 30_000, position, std::slice::from_ref(&url_1), &[]);
     }
     alice
         .inner

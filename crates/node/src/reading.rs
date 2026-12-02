@@ -551,6 +551,7 @@ impl Inner {
                 Err(err) => {
                     // Schedule a bounded local apply retry so a clean savepoint rollback never strands a stored
                     // winning entry until restart (Astra H2).
+                    let mono_now = st.mono_ms();
                     if let Ok(held_to) = st.held_to(gid)
                         && let Some(g) = st.groups.get_mut(gid)
                         && g.mls.active()
@@ -559,7 +560,7 @@ impl Inner {
                     {
                         let idx = (g.apply_retry_step as usize).min(APPLY_RETRY_BACKOFF_MS.len() - 1);
                         g.apply_retry_step = g.apply_retry_step.saturating_add(1);
-                        g.apply_retry_at = Some(crate::now().saturating_add(APPLY_RETRY_BACKOFF_MS[idx]));
+                        g.apply_retry_at = Some(mono_now.saturating_add(APPLY_RETRY_BACKOFF_MS[idx]));
                     }
                     return Err(err);
                 }
@@ -682,7 +683,7 @@ impl Inner {
         final_seqs: &[(Bytes, u64)],
         removed_bounds: Option<&BTreeMap<Bytes, Option<u64>>>,
     ) -> Result<bool> {
-        let now = st.tick();
+        let mono_now = st.mono_ms();
         if has_removals {
             // Merge `final_seqs` and any tightened `removed_bounds` (`final_seqs` or held `Leave` seq) so both
             // `evict.exceeds_final_seq` and immediate held-record purging enforce the winning removal bound (Astra H2).
@@ -832,8 +833,8 @@ impl Inner {
         // failed commit, while still pulling any healthy or unattempted URLs on the same commit.
         {
             let g = st.group(gid)?;
-            targets.retain(|t| !g.evict.url_budget_exceeded(&t.carrier_url, now, limit));
-            own_outbox_urls.retain(|u| !g.evict.url_budget_exceeded(u, now, limit));
+            targets.retain(|t| !g.evict.url_budget_exceeded(&t.carrier_url, mono_now, limit));
+            own_outbox_urls.retain(|u| !g.evict.url_budget_exceeded(u, mono_now, limit));
         }
         if targets.is_empty() && own_outbox_urls.is_empty() {
             st.group_mut(gid)?.evict.clear_gate();
@@ -850,7 +851,7 @@ impl Inner {
 
         let pull_urls: Vec<String> = targets.iter().map(|t| t.carrier_url.clone()).collect();
         let g = st.group_mut(gid)?;
-        match g.evict.arm(now, limit, position, &pull_urls, &own_outbox_urls) {
+        match g.evict.arm(mono_now, limit, position, &pull_urls, &own_outbox_urls) {
             ArmOutcome::TimedOut => {
                 tracing::debug!(
                     "EvictPull wait bound ({limit} ms) elapsed at position {position} (has_removals={has_removals}, carrier_changed={carrier_changed}, url_differs={evicting_url_differs}, fast_commit={fast_commit}); proceeding"
@@ -920,7 +921,8 @@ impl Inner {
         )? {
             return Ok(false);
         }
-        let now = st.tick();
+        let wall_now = crate::now();
+        let mono_now = st.mono_ms();
         let ending = st.group(gid)?.mls.epoch();
         let prev_carrier = st.group(gid)?.mls.carrier().to_owned();
         let ending_log_id = st.group(gid)?.rec.log.0.clone();
@@ -957,6 +959,7 @@ impl Inner {
             saved_unopened_meta,
             saved_epoch_quotas,
             saved_last_pull,
+            saved_opened_mono,
             saved_intro_verify,
             saved_self_rotate,
             saved_leave_reject_streak,
@@ -972,7 +975,8 @@ impl Inner {
                 g.evict.clone(),
                 g.unopened_meta.clone(),
                 g.epoch_quotas.clone(),
-                g.last_pull_started_at.clone(),
+                g.last_pull_started_mono.clone(),
+                g.opened_mono.clone(),
                 g.intro_verify_times.clone(),
                 g.self_rotate,
                 g.leave_reject_streak,
@@ -1057,7 +1061,7 @@ impl Inner {
                         .find(|m| m.index == applied.by)
                         .expect("a committer stays a member"),
                 );
-                g.note_seen(&me, &by.key.0, now);
+                g.note_seen(&me, &by.key.0, wall_now);
 
                 if !applied.added.is_empty() || !applied.removed.is_empty() {
                     g.rec.stirred = true;
@@ -1065,7 +1069,7 @@ impl Inner {
                 if applied.own {
                     g.rec.committed = current;
                     if applied.updated {
-                        (g.rec.updated, g.rec.stirred) = (now, false);
+                        (g.rec.updated, g.rec.stirred) = (wall_now, false);
                     }
                 }
 
@@ -1082,7 +1086,7 @@ impl Inner {
                         sig: Bytes(sig),
                     };
                     put(provider, &commit_key(gid, ending), &admitted)?;
-                    g.rec.commits.push((ending, now));
+                    g.rec.commits.push((ending, wall_now));
                     State::commit_admission_db(provider, g, gid, ending, Some(&admitted))?
                 } else {
                     State::commit_admission_db(provider, g, gid, ending, None)?
@@ -1101,7 +1105,7 @@ impl Inner {
 
                 // Sync active memberships, end removed authors, drop their unopened rows, and detect eviction `Lost`.
                 let evicted_lost =
-                    sync_memberships_and_evict_lost_in(provider, g, gid, &applied, ending, now)?;
+                    sync_memberships_and_evict_lost_in(provider, g, gid, &applied, ending, wall_now)?;
 
                 for member in &applied.removed {
                     unhear_in(g, &member.key);
@@ -1143,7 +1147,8 @@ impl Inner {
                         g.evict = saved_evict;
                         g.unopened_meta = saved_unopened_meta;
                         g.epoch_quotas = saved_epoch_quotas;
-                        g.last_pull_started_at = saved_last_pull;
+                        g.last_pull_started_mono = saved_last_pull;
+                        g.opened_mono = saved_opened_mono;
                         g.intro_verify_times = saved_intro_verify;
                         g.self_rotate = saved_self_rotate;
                         g.leave_reject_streak = saved_leave_reject_streak;
@@ -1221,7 +1226,7 @@ impl Inner {
                 st.admitting_retry
                     .entry((gid.to_vec(), ending))
                     .or_default()
-                    .finish(false, now, &OUTBOX_RETRY_BACKOFF_MS);
+                    .finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
             }
         }
         if own && st.groups.get(gid).is_some_and(|g| g.rec.pending_epoch_moved.is_some())
@@ -1229,7 +1234,7 @@ impl Inner {
         {
             tracing::warn!("enqueueing pending EpochMoved after apply failed: {err:#}");
             if let Some(g) = st.groups.get_mut(gid) {
-                g.epoch_moved.finish(false, now, &OUTBOX_RETRY_BACKOFF_MS);
+                g.epoch_moved.finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
             }
         }
         if let Err(err) = self.deliver_ready(st, gid) {
@@ -1255,12 +1260,12 @@ impl Inner {
         applied: &core::Applied,
         ending: u64,
     ) -> Result<()> {
-        let now = st.tick();
+        let wall_now = crate::now();
         let me = st.me().to_vec();
         let evicted_lost = {
             let State { provider, groups, .. } = st;
             let g = groups.get_mut(gid).context("this session is not in that group")?;
-            sync_memberships_and_evict_lost_in(provider, g, gid, applied, ending, now)?
+            sync_memberships_and_evict_lost_in(provider, g, gid, applied, ending, wall_now)?
         };
         if !evicted_lost.is_empty() {
             let messages: Vec<LostOf> = evicted_lost

@@ -67,15 +67,15 @@ fn seal(node: &Node, gid: &Bytes, seq: u64, prev: Option<(Bytes, u64)>, text: &s
     seal_with(node, gid, 1, seq, seq, 0, prev, text)
 }
 
-/// Marks a completed full pull sweep strictly after the current `st.time` for every retained epoch so `give_up()`
+/// Marks a completed full pull sweep at the current `st.mono_ms()` for every retained epoch so `give_up()`
 /// per-epoch sweep gate passes in unit tests.
 fn mark_swept(st: &mut State, gid: &[u8]) {
-    let t = st.time;
+    let t = st.mono_ms();
     let g = st.group_mut(gid).unwrap();
     g.carrier_healthy = true;
     let epochs: Vec<u64> = g.epochs.keys().copied().collect();
     for ep in epochs {
-        g.last_pull_started_at.insert(ep, t);
+        g.last_pull_started_mono.insert(ep, t);
     }
 }
 
@@ -206,15 +206,15 @@ async fn a_ciphertext_past_the_flood_bucket_opens_after_it_refills() {
     let (id, ciphertext) = seal(&alice, &gid, 1, None, "past the bucket");
     {
         let mut st = bob.inner.lock();
-        st.time = crate::now() + 60_000;
-        let at = st.time;
+        st.advance_mono_ms(60_000);
+        let at = st.mono_ms();
         st.group_mut(&gid.0).unwrap().buckets.insert((alice.key(), 1), Bucket { messages: 0.0, bytes: 0.0, at });
         assert!(bob.inner.take_one(&mut st, &gid.0, ciphertext).unwrap().is_none());
         assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 1);
         assert!(st.record(&gid.0, &id.0).unwrap().is_none());
         bob.inner.open_unopened(&mut st, &gid.0).unwrap();
         assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 1);
-        st.time += 1000;
+        st.advance_mono_ms(1000);
         bob.inner.open_unopened(&mut st, &gid.0).unwrap();
         assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty());
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 1).unwrap(), Some(id));
@@ -235,8 +235,8 @@ async fn a_spent_bucket_holds_up_no_other_memberships_unopened_ciphertexts() {
     let [(spent, held, first), (refilled, id, second)] = waiting;
     {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
-        let at = st.time;
+        st.advance_mono_ms(60_000);
+        let at = st.mono_ms();
         for membership in [&spent, &refilled] {
             st.group_mut(&gid.0).unwrap().buckets.insert(membership.clone(), Bucket { messages: 0.0, bytes: 0.0, at });
         }
@@ -266,18 +266,18 @@ async fn a_sealing_its_author_did_not_sign_spends_and_replaces_nothing_and_caps_
     };
     {
         let mut st = bob.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         // 10 bad sigs (below MAX_AUTHOR_EPOCH_INVALID = 64) do not drain Alice's bucket.
         for n in 1..=10 {
             assert!(bob.inner.take_one(&mut st, &gid.0, forged(&first, n)).unwrap().is_none());
         }
         assert!(bob.inner.take_one(&mut st, &gid.0, first).unwrap().is_some(), "Alice's bucket is full");
-        let at = st.time;
+        let at = st.mono_ms();
         st.group_mut(&gid.0).unwrap().buckets.insert((alice.key(), 1), Bucket { messages: 0.0, bytes: 0.0, at });
         for item in [next.clone(), forged(&next, 1)] {
             assert!(bob.inner.take_one(&mut st, &gid.0, item).unwrap().is_none());
         }
-        st.time += 1000;
+        st.advance_mono_ms(1000);
         bob.inner.open_unopened(&mut st, &gid.0).unwrap();
         assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 2).unwrap(), Some(second));
     }
@@ -324,7 +324,6 @@ async fn a_ciphertext_past_the_window_is_dropped_when_its_epochs_keys_go() {
     let (far, huge) = seal_with(&alice, &gid, 1, 1 << 62, 1 << 62, 0, Some((Bytes(vec![0; 32]), 2)), "far past the window");
     {
         let mut st = bob.inner.lock();
-        st.time = crate::now();
         for ciphertext in [past, huge] {
             assert!(bob.inner.take_one(&mut st, &gid.0, ciphertext).unwrap().is_none());
         }
@@ -340,7 +339,7 @@ async fn a_ciphertext_past_the_window_is_dropped_when_its_epochs_keys_go() {
             st.drop_unopened(&gid.0, &claim).unwrap();
         }
         assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty());
-        st.time += HOLD_OFF + 1;
+        st.advance_mono_ms(HOLD_OFF + 1);
         mark_swept(&mut st, &gid.0);
         bob.inner.give_up(&mut st, &gid.0).unwrap();
         assert!(st.record(&gid.0, &edge.0).unwrap().is_none());
@@ -399,9 +398,9 @@ async fn give_up_requires_post_open_sweep_and_never_fires_while_carrier_unhealth
     let (a2, second) = seal(&alice, &gid, 2, Some((a1, epoch)), "second");
     {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         assert!(carol.inner.open_one(&mut st, &gid.0, second).unwrap().is_some());
-        st.time += HOLD_OFF + 100;
+        st.advance_mono_ms(HOLD_OFF + 100);
         // Carrier unhealthy -> NEVER give up!
         st.group_mut(&gid.0).unwrap().carrier_healthy = false;
         carol.inner.give_up(&mut st, &gid.0).unwrap();
@@ -409,10 +408,10 @@ async fn give_up_requires_post_open_sweep_and_never_fires_while_carrier_unhealth
 
         // Carrier healthy, but sweep started BEFORE record.opened -> NEVER give up!
         st.group_mut(&gid.0).unwrap().carrier_healthy = true;
-        let stale_ts = st.time - HOLD_OFF - 200;
+        let stale_ts = st.mono_ms() - HOLD_OFF - 200;
         let epochs: Vec<u64> = st.group(&gid.0).unwrap().epochs.keys().copied().collect();
         for ep in epochs {
-            st.group_mut(&gid.0).unwrap().last_pull_started_at.insert(ep, stale_ts);
+            st.group_mut(&gid.0).unwrap().last_pull_started_mono.insert(ep, stale_ts);
         }
         carol.inner.give_up(&mut st, &gid.0).unwrap();
         assert!(st.message(&gid.0, &a2.0).unwrap().is_none(), "sweep started before open must not trigger give_up");
@@ -436,11 +435,11 @@ async fn giving_up_leaves_what_is_held_in_causal_order_neither_late_nor_missing(
     let (b1, reply) = depending(&bob, &gid, 0, lmk_proto::held::Ref { key: alice_key.clone(), joined: 1, seq: 2, id: a2.clone(), epoch });
     let delivered = {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         for ciphertext in [second, reply] {
             assert!(carol.inner.open_one(&mut st, &gid.0, ciphertext).unwrap().is_some());
         }
-        st.time += GIVE_UP;
+        st.advance_mono_ms(GIVE_UP);
         mark_swept(&mut st, &gid.0);
         carol.inner.give_up(&mut st, &gid.0).unwrap();
         st.messages(&gid.0).unwrap()
@@ -470,10 +469,10 @@ async fn third_party_dep_past_known_releases_only_dependent_record_without_mutat
     );
     let delivered = {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         assert!(carol.inner.open_one(&mut st, &gid.0, reply).unwrap().is_some());
         assert!(st.message(&gid.0, &b1.0).unwrap().is_none(), "waits until GIVE_UP");
-        st.time += GIVE_UP;
+        st.advance_mono_ms(GIVE_UP);
         mark_swept(&mut st, &gid.0);
         carol.inner.give_up(&mut st, &gid.0).unwrap();
         let alice_author = st.group(&gid.0).unwrap().author(&alice_key.0, 1).unwrap();
@@ -496,11 +495,11 @@ async fn giving_up_breaks_two_messages_requiring_each_other() {
     let (b1, second) = depending(&bob, &gid, 0, lmk_proto::held::Ref { key: alice_key, joined: 1, seq: 1, id: a1.clone(), epoch });
     let late = {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         for ciphertext in [first, second] {
             assert!(carol.inner.open_one(&mut st, &gid.0, ciphertext).unwrap().is_some());
         }
-        st.time += GIVE_UP;
+        st.advance_mono_ms(GIVE_UP);
         mark_swept(&mut st, &gid.0);
         carol.inner.give_up(&mut st, &gid.0).unwrap();
         [a1, b1].map(|id| st.message(&gid.0, &id.0).unwrap().is_some_and(|m| m.late))
@@ -518,8 +517,8 @@ async fn unopened_ciphertexts_within_the_window_open_before_their_epochs_keys_go
     let (first, blocked) = seal(&alice, &gid, 1, None, "past the bucket");
     {
         let mut st = bob.inner.lock();
-        st.time = crate::now() + 60_000;
-        let at = st.time;
+        st.advance_mono_ms(60_000);
+        let at = st.mono_ms();
         st.group_mut(&gid.0).unwrap().buckets.insert((alice.key(), 1), Bucket { messages: 0.0, bytes: 0.0, at });
         for ciphertext in [ciphertext, blocked] {
             assert!(bob.inner.take_one(&mut st, &gid.0, ciphertext).unwrap().is_none());
@@ -694,13 +693,13 @@ async fn v028_joiner_after_500_prior_messages_and_out_of_order_tag_pull() {
 
         // Drop `epoch_seq = 1` (501); Carol receives only `502` -> opens immediately because `epoch_seq = 2 < WINDOW`!
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         assert!(carol.inner.take_one(&mut st, &gid.0, ct502).unwrap().is_some());
         let alice_author = st.group(&gid.0).unwrap().author(&alice_key.0, 1).unwrap();
         assert!(alice_author.baseline_exact, "prior_epoch < own must prove exact baseline even without epoch_seq == 1");
         assert_eq!(alice_author.baseline, 500);
         // Must wait ONLY for 501 (not 1..=500); after HOLD_OFF + sweep, delivers 502 with missing = [501].
-        st.time += HOLD_OFF + 100;
+        st.advance_mono_ms(HOLD_OFF + 100);
         mark_swept(&mut st, &gid.0);
         carol.inner.give_up(&mut st, &gid.0).unwrap();
         let m502 = st.message(&gid.0, &id502.0).unwrap().expect("502 must deliver");
@@ -805,14 +804,14 @@ async fn v028_lost_epoch_seq_1_unlocks_501_via_give_up_and_eviction_quiescence()
         let (id501, ct501) = seal(&alice, &gid, WINDOW + 1, Some((Bytes(vec![0x33; 32]), cur_ep)), "msg-501");
         {
             let mut st = bob.inner.lock();
-            st.time = crate::now() + 60_000;
+            st.advance_mono_ms(60_000);
             // Buffer 501 (past window while 1 is missing) and open 2 (in window).
             assert!(bob.inner.take_one(&mut st, &gid.0, ct501).unwrap().is_none());
             assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 1);
             assert!(bob.inner.take_one(&mut st, &gid.0, ct2).unwrap().is_some());
             assert!(st.record(&gid.0, &id501.0).unwrap().is_none());
             // `give_up` skips missing 1 -> updates `epoch_skipped[ep]` -> `open_unopened` opens 501!
-            st.time += HOLD_OFF + 100;
+            st.advance_mono_ms(HOLD_OFF + 100);
             mark_swept(&mut st, &gid.0);
             bob.inner.give_up(&mut st, &gid.0).unwrap();
             assert!(st.message(&gid.0, &id2.0).unwrap().is_some());
@@ -872,7 +871,7 @@ async fn v028_forged_dep_1e9_cannot_mute_or_oom_and_author_jump_is_compact() {
 
     {
         let mut st = carol.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         assert!(carol.inner.open_one(&mut st, &gid.0, reply).unwrap().is_some());
         // Evicting `epoch` immediately releases Bob's dep without touching Alice!
         st.group_mut(&gid.0).unwrap().rec.evicted_epoch = Some(epoch);
@@ -1141,20 +1140,20 @@ async fn r1_astra_h8_neon_h3_per_dep_eviction_and_timeout_release_preserves_live
 
     {
         let mut st = alice.inner.lock();
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         assert!(alice.inner.open_one(&mut st, &gid.0, d1_ct).unwrap().is_some());
         assert_eq!(st.group(&gid.0).unwrap().author(&carol.key().0, carol_j).unwrap().known, 0);
 
         // Evict ONLY `e_old` (releasing Bob's expired dep) while `e_cur` is STILL LIVE and NOT yet swept!
         st.group_mut(&gid.0).unwrap().rec.evicted_epoch = Some(e_old);
-        st.time += GIVE_UP + 1_000;
+        st.advance_mono_ms(GIVE_UP + 1_000);
         // Mark `e_old` swept, leave `e_cur` UNSWEPT -> `give_up` and `deliver_ready` MUST keep `d1` HELD for Carol's live dep!
         {
-            let t = st.time;
+            let t = st.mono_ms();
             let g = st.group_mut(&gid.0).unwrap();
             g.carrier_healthy = true;
-            g.last_pull_started_at.insert(e_old, t);
-            g.last_pull_started_at.remove(&e_cur);
+            g.last_pull_started_mono.insert(e_old, t);
+            g.last_pull_started_mono.remove(&e_cur);
         }
         alice.inner.give_up(&mut st, &gid.0).unwrap();
         alice.inner.deliver_ready(&mut st, &gid.0).unwrap();
@@ -1399,7 +1398,7 @@ async fn r1_astra_m5_neon_l3_opus_l4_control_lost_coalesces_and_finds_retained_h
                 reply_to: None,
                 payload: serde_json::json!({ "type": "message", "content": "still-retained-high-seq" }),
             },
-            opened: st.tick(),
+            opened: crate::now(),
             released_deps: Vec::new(),
             send_failed: false,
             delivered: None,
@@ -1631,7 +1630,7 @@ async fn r2_astra_m5_opus_ln4_control_lost_uses_bounded_list_range_without_readi
                     reply_to: None,
                     payload,
                 },
-                opened: st.tick(),
+                opened: crate::now(),
                 released_deps: Vec::new(),
                 send_failed: false,
                 delivered: None,
@@ -1763,6 +1762,269 @@ async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
     }
 
     for node in [bob, alice, carol] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+thread_local! {
+    static TEST_WALL_CLOCK_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn test_wall_clock_now() -> u64 {
+    let v = TEST_WALL_CLOCK_MS.get();
+    if v != 0 {
+        v
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+}
+
+struct WallClockGuard;
+
+impl Drop for WallClockGuard {
+    fn drop(&mut self) {
+        TEST_WALL_CLOCK_MS.set(0);
+    }
+}
+
+fn install_test_wall_clock(initial_ms: u64) -> WallClockGuard {
+    TEST_WALL_CLOCK_MS.set(initial_ms);
+    lmk_proto::clock::set(test_wall_clock_now);
+    WallClockGuard
+}
+
+/// B-M1 regression: a backward wall-clock step Δ must NEVER freeze send/receive `Bucket::take`,
+/// `Evict` retry/deadline, or `OutboxLane` `is_due`.
+#[tokio::test(flavor = "multi_thread")]
+async fn b_m1_backward_wall_clock_step_does_not_freeze_buckets_evict_or_outbox_lanes() {
+    let (bob, alice, carol, gid) = three().await;
+    let t0 = 1_800_000_000_000u64;
+    let _clock_guard = install_test_wall_clock(t0);
+    let (a1, ct1) = seal(&alice, &gid, 1, None, "alice-msg-1");
+    let (_, ct2) = seal(&alice, &gid, 2, Some((a1.clone(), alice.epoch(&gid.0).unwrap())), "alice-msg-2");
+
+    {
+        let mut st = carol.inner.lock();
+        let mono_t0 = st.mono_ms();
+
+        // 1. Drain send bucket and Alice's receive bucket, verify both block at t0.
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            while g.sending.take(0, 1.0, mono_t0) {}
+            g.buckets.insert((alice.key(), 1), Bucket { messages: 0.0, bytes: 0.0, at: mono_t0 });
+        }
+        assert!(matches!(
+            carol
+                .inner
+                .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "rate-blocked" }), None, None)
+                .unwrap_err()
+                .downcast_ref::<crate::SendError>(),
+            Some(crate::SendError::Rate)
+        ));
+        assert!(carol.inner.take_one(&mut st, &gid.0, ct1).unwrap().is_none());
+        assert_eq!(st.group(&gid.0).unwrap().unopened_meta.len(), 1);
+
+        // Step wall clock BACKWARD by 1 hour (Δ = 3_600_000 ms), then advance monotonic clock by 1_000 ms.
+        TEST_WALL_CLOCK_MS.set(t0 - 3_600_000);
+        st.advance_mono_ms(1_000);
+
+        // Both send bucket and receive bucket refill via monotonic time and succeed!
+        carol
+            .inner
+            .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "after-backstep" }), None, None)
+            .expect("send bucket must refill monotonically across backward wall-clock step");
+        carol.inner.open_unopened(&mut st, &gid.0).unwrap();
+        assert!(
+            st.group(&gid.0).unwrap().unopened_meta.is_empty(),
+            "receive bucket must refill monotonically across backward wall-clock step"
+        );
+        assert_eq!(st.id_at(&gid.0, &alice.key().0, 1, 1).unwrap(), Some(a1));
+        assert!(carol.inner.take_one(&mut st, &gid.0, ct2).unwrap().is_some());
+
+        // 2. Evict retry backoff and deadline advance despite further backward wall-clock step.
+        let pos = st.group(&gid.0).unwrap().rec.position + 1;
+        assert!(!carol.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap());
+        let fail_mono = st.mono_ms();
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            let cur_url = g.mls.carrier().to_owned();
+            g.evict.pull_done(pos);
+            g.evict.merge_outcomes(
+                pos,
+                vec![crate::reading::EvictOutcome {
+                    epoch: g.mls.epoch().saturating_sub(1),
+                    carrier_url: cur_url,
+                    ok: false,
+                    transport_failed: true,
+                    token: None,
+                }],
+                fail_mono,
+            );
+            g.evict.arm_retry_backoff(fail_mono, None);
+        }
+        TEST_WALL_CLOCK_MS.set(t0 - 5_400_000);
+        assert!(!st.group(&gid.0).unwrap().evict.should_poll_advance(st.mono_ms()));
+        st.advance_mono_ms(2_000);
+        assert!(
+            st.group(&gid.0).unwrap().evict.should_poll_advance(st.mono_ms()),
+            "Evict retry_at must become due monotonically across backward wall-clock step"
+        );
+        st.advance_mono_ms(crate::reading::EVICT_WAIT_FAST_MS);
+        assert!(
+            carol.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(),
+            "Evict deadline must time out monotonically across backward wall-clock step"
+        );
+
+        // 3. OutboxLane (Intro & EpochMoved) retry `is_due` advances despite another backward wall-clock step.
+        let lane_mono = st.mono_ms();
+        {
+            let g = st.group_mut(&gid.0).unwrap();
+            g.intro.mark_dirty();
+            g.intro.finish(false, lane_mono, &crate::carrier::OUTBOX_RETRY_BACKOFF_MS);
+            g.epoch_moved.finish(false, lane_mono, &crate::carrier::OUTBOX_RETRY_BACKOFF_MS);
+            assert!(!g.intro.is_due(lane_mono));
+            assert!(!g.epoch_moved.is_due(lane_mono));
+        }
+        TEST_WALL_CLOCK_MS.set(t0 - 9_000_000);
+        st.advance_mono_ms(crate::carrier::OUTBOX_RETRY_BACKOFF_MS[0] + 500);
+        let due_mono = st.mono_ms();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.intro.is_due(due_mono), "IntroLane must become due across backward wall-clock step");
+        assert!(g.epoch_moved.is_due(due_mono), "OutboxLane must become due across backward wall-clock step");
+    }
+
+    for node in [bob, alice, carol] {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// B-M1 regression: a forward wall-clock excursion F followed by clock correction back to T0 must NOT latch F into
+/// `Delivered.at` / `rec.updated` / `Record.opened`, and must NOT wedge `give_up` / `epoch_swept_after` in the
+/// same process OR across restart with a persisted future `Record.opened`.
+#[tokio::test(flavor = "current_thread")]
+async fn b_m1_forward_wall_clock_excursion_does_not_latch_timestamps_or_wedge_give_up_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let carol_db = dir.path().join("carol.db");
+    let net = TestNet::new();
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+    let gid = bob.create(net.settings()).unwrap();
+    for joiner in [&alice, &carol] {
+        joiner.join(&bob.invite(&gid.0, INVITE_VALID, Some(&joiner.key().0)).await.unwrap(), None).await.unwrap();
+    }
+    for node in [&bob, &alice, &carol] {
+        node.caught_up(&gid.0).await.unwrap();
+    }
+    for node in [&bob, &alice] {
+        stop_tasks(node).await;
+    }
+    let t0 = crate::now();
+    let far_future = t0 + 10 * 86_400_000;
+    let _clock_guard = install_test_wall_clock(t0);
+
+    let (alice_key, bob_key, epoch) = (alice.key(), bob.key(), carol.epoch(&gid.0).unwrap());
+    let (a1, _) = seal(&alice, &gid, 1, None, "withheld-a1");
+    let (a2, ct_a2) = seal(&alice, &gid, 2, Some((a1.clone(), epoch)), "a2-during-excursion");
+    let (b1, ct_b1) = seal_with(&bob, &gid, 0, 1, 1, 0, None, "b1-after-correction");
+    let (d1, _) = seal_with(&bob, &gid, 0, 2, 2, 0, Some((b1.clone(), epoch)), "withheld-d1");
+    let (d2, ct_d2) = seal_with(&bob, &gid, 0, 3, 3, 0, Some((d1, epoch)), "d2-persisted-future");
+
+    // 1. Simulate forward wall-clock excursion F: touch mono_ms and open `a2` while wall clock is at F.
+    TEST_WALL_CLOCK_MS.set(far_future);
+    {
+        let mut st = carol.inner.lock();
+        let _ = st.mono_ms();
+        assert!(carol.inner.open_one(&mut st, &gid.0, ct_a2).unwrap().is_some());
+        assert_eq!(st.record(&gid.0, &a2.0).unwrap().unwrap().opened, far_future);
+    }
+
+    // Correct wall clock back to T0 (10 days earlier than F).
+    TEST_WALL_CLOCK_MS.set(t0);
+
+    // 2. New opens, deliveries, sends, and update commits after clock correction must stamp T0, NOT latched F!
+    {
+        let mut st = carol.inner.lock();
+        carol.inner.take(&mut st, &gid.0, vec![ct_b1]).unwrap();
+        let rec_b1 = st.record(&gid.0, &b1.0).unwrap().unwrap();
+        assert_eq!(rec_b1.opened, t0, "Record.opened must track current wall clock T0, not latched F");
+        assert_eq!(rec_b1.delivered.unwrap().at, t0, "Delivered.at must track current wall clock T0, not latched F");
+
+        let c1 = carol
+            .inner
+            .send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "own-at-t0" }), None, None)
+            .unwrap();
+        let rec_c1 = st.record(&gid.0, &c1.0).unwrap().unwrap();
+        assert_eq!(rec_c1.opened, t0);
+        assert_eq!(rec_c1.delivered.unwrap().at, t0);
+        // Ensure `due()` schedules a leaf update immediately on `merge()` (which must stamp `rec.updated = t0`).
+        let g = st.group_mut(&gid.0).unwrap();
+        g.rec.stirred = true;
+        g.rec.updated = 0;
+    }
+    // Commit Carol's leaf update (`rec.stirred == true` from `b1`) and verify `rec.updated` uses T0, not F.
+    carol.inner.merge(&gid.0).await.unwrap();
+    assert_eq!(
+        carol.inner.read_state().group(&gid.0).unwrap().rec.updated,
+        t0,
+        "rec.updated must track current wall clock T0, not latched F"
+    );
+
+    stop_tasks(&carol).await;
+
+    // 3. Same-process `give_up` on `a2` (opened while wall clock was at F, now corrected to T0):
+    //    `opened_mono` and `last_pull_started_mono` are both monotonic, so `give_up` succeeds cleanly!
+    {
+        let mut st = carol.inner.lock();
+        st.advance_mono_ms(HOLD_OFF + 100);
+        mark_swept(&mut st, &gid.0);
+        carol.inner.give_up(&mut st, &gid.0).unwrap();
+        let m_a2 = st
+            .message(&gid.0, &a2.0)
+            .unwrap()
+            .expect("same-process give_up must not wedge after forward excursion + clock correction");
+        assert_eq!(m_a2.missing, vec![Seqs { key: alice_key, joined: 1, seqs: Ranges::range(1, 1) }]);
+    }
+
+    // 4. Persisted future `Record.opened == F` across restart:
+    //    Open `d2` during another forward excursion F, shut down, correct wall clock to T0, and restart Carol.
+    TEST_WALL_CLOCK_MS.set(far_future);
+    {
+        let mut st = carol.inner.lock();
+        assert!(carol.inner.open_one(&mut st, &gid.0, ct_d2).unwrap().is_some());
+        assert_eq!(st.record(&gid.0, &d2.0).unwrap().unwrap().opened, far_future);
+    }
+    carol.shutdown().await.unwrap();
+
+    TEST_WALL_CLOCK_MS.set(t0);
+    let carol2 = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+    stop_tasks(&carol2).await;
+    carol2.inner.read_group(&gid.0).await.unwrap();
+    {
+        let mut st = carol2.inner.lock();
+        assert_eq!(st.record(&gid.0, &d2.0).unwrap().unwrap().opened, far_future);
+        assert_eq!(st.group(&gid.0).unwrap().record_opened_mono(&d2), 0);
+
+        // Before any post-restart sweep, `give_up` must still wait for a post-restart sweep.
+        st.advance_mono_ms(HOLD_OFF + 100);
+        carol2.inner.give_up(&mut st, &gid.0).unwrap();
+        assert!(st.message(&gid.0, &d2.0).unwrap().is_none(), "post-restart give_up must still require a fresh sweep");
+
+        // After a post-restart sweep (`last_pull_started_mono[ep] > 0`) and monotonic uptime >= HOLD_OFF,
+        // `give_up` unblocks cleanly despite persisted `Record.opened == F > T0`!
+        mark_swept(&mut st, &gid.0);
+        carol2.inner.give_up(&mut st, &gid.0).unwrap();
+        let m_d2 = st
+            .message(&gid.0, &d2.0)
+            .unwrap()
+            .expect("post-restart give_up must not wedge permanently on future Record.opened");
+        assert_eq!(m_d2.missing, vec![Seqs { key: bob_key, joined: 0, seqs: Ranges::range(2, 2) }]);
+    }
+
+    for node in [bob, alice, carol2] {
         node.shutdown().await.unwrap();
     }
 }

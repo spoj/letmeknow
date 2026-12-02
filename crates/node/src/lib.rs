@@ -346,6 +346,43 @@ fn days(days: u32) -> u64 {
     days as u64 * 24 * 3600 * 1000
 }
 
+/// Monotonic millisecond clock shared by `State`, `Inner`, and `CarrierManager` for all in-memory
+/// durations, rate buckets, deadlines, backoffs, and retry schedules (never affected by wall-clock jumps).
+/// Starts at `1` so `0` strictly means "unset / before this process started".
+#[derive(Clone, Debug)]
+pub(crate) struct MonoClock {
+    origin: std::time::Instant,
+    #[cfg(test)]
+    offset_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MonoClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            #[cfg(test)]
+            offset_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub(crate) fn ms(&self) -> u64 {
+        let base = 1u64.saturating_add(self.origin.elapsed().as_millis() as u64);
+        #[cfg(test)]
+        {
+            base.saturating_add(self.offset_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(&self, delta_ms: u64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct G {
     pub(crate) mls: Group,
     pub(crate) rec: Rec,
@@ -366,8 +403,11 @@ pub(crate) struct G {
     pub(crate) evict: reading::Evict,
     /// Single-URL carrier health for the current epoch (`false` iff current epoch's carrier breaker is `Open`).
     pub(crate) carrier_healthy: bool,
-    /// Per-epoch timestamp (ms) when the most recent completed pull sweep started on `tag_epoch`.
-    pub(crate) last_pull_started_at: BTreeMap<u64, u64>,
+    /// Per-epoch monotonic timestamp (ms) when the most recent completed pull sweep started on `tag_epoch`.
+    pub(crate) last_pull_started_mono: BTreeMap<u64, u64>,
+    /// In-memory monotonic open timestamp (ms) per undelivered held record ID opened in this process;
+    /// absent (`0`) for records loaded from disk before this process started.
+    pub(crate) opened_mono: HashMap<Bytes, u64>,
     /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created
     /// groups; `false` on reload or delayed Welcome until `/heads` or terminal catch-up verifies the current log).
     pub(crate) initial_head_checked: bool,
@@ -423,7 +463,8 @@ impl G {
             seen: VecDeque::new(),
             evict: reading::Evict::default(),
             carrier_healthy: true,
-            last_pull_started_at: BTreeMap::new(),
+            last_pull_started_mono: BTreeMap::new(),
+            opened_mono: HashMap::new(),
             initial_head_checked: false,
             at_log_head: false,
             initial_heads_retry_step: 0,
@@ -483,7 +524,8 @@ impl G {
             seen,
             evict,
             carrier_healthy,
-            last_pull_started_at,
+            last_pull_started_mono,
+            opened_mono,
             initial_head_checked,
             at_log_head,
             initial_heads_retry_step,
@@ -511,7 +553,8 @@ impl G {
             seen,
             evict,
             carrier_healthy,
-            last_pull_started_at,
+            last_pull_started_mono,
+            opened_mono,
             initial_head_checked,
             at_log_head,
             initial_heads_retry_step,
@@ -569,8 +612,8 @@ pub(crate) struct State {
     pub(crate) emitted_notify_ids: HashSet<u64>,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
-    /// The latest time a step saw, in milliseconds.
-    pub(crate) time: u64,
+    /// Monotonic millisecond clock shared with `Inner` and `CarrierManager`.
+    pub(crate) mono: MonoClock,
 }
 
 /// Read-only view of state: holds the state mutex without opening a SQLite write transaction, flushing outbox,
@@ -659,6 +702,7 @@ pub(crate) type InviteRateLimiter = SlidingWindowLimiter<(Vec<u8>, [u8; 32])>;
 pub(crate) struct Inner {
     /// Local timestamp (ms) when `Node::start()` created this node instance.
     pub(crate) started_at: u64,
+    pub(crate) mono: MonoClock,
     pub(crate) state: Mutex<State>,
     pub(crate) carrier: Arc<CarrierManager>,
     pub(crate) clients: logs::Clients,

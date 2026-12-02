@@ -567,7 +567,7 @@ impl CarrierManager {
         let epoch_gen = self.store_epoch_gen(url);
         let mut explicit_cursor = explicit_cursor;
         let mut pass_token: Option<GenToken> = None;
-        let mut sweep_started = now();
+        let mut sweep_started = self.mono_ms();
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         loop {
             if self.is_shutdown() {
@@ -591,7 +591,7 @@ impl CarrierManager {
                         *cur_tok = Some(token);
                     }
                     pass_token = Some(token);
-                    sweep_started = now();
+                    sweep_started = self.mono_ms();
                 }
                 Some(prev) if prev != token => {
                     cursors.reset_tag(tag);
@@ -601,7 +601,7 @@ impl CarrierManager {
                     }
                     overflows.clear();
                     pass_token = Some(token);
-                    sweep_started = now();
+                    sweep_started = self.mono_ms();
                 }
                 Some(_) => {}
             }
@@ -841,7 +841,7 @@ impl CarrierManager {
             if !head.verify(&vk) {
                 continue;
             }
-            if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), now()) {
+            if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), self.mono_ms()) {
                 if !rate_limited.contains(&key) {
                     rate_limited.push(key);
                 }
@@ -1177,7 +1177,7 @@ impl CarrierManager {
         if self.is_shutdown() {
             return;
         }
-        let now_ms = now();
+        let mono_now = self.mono_ms();
         {
             let mut w = self.wakeup.lock().unwrap();
             if w.in_flight.contains(&gid) {
@@ -1185,7 +1185,7 @@ impl CarrierManager {
                 return;
             }
             if let Some(&(_, next_at)) = w.cooldowns.get(&(gid.clone(), epoch))
-                && now_ms < next_at
+                && mono_now < next_at
             {
                 return;
             }
@@ -1220,7 +1220,7 @@ impl CarrierManager {
                         }
                         w.in_flight.remove(&gid_task);
                         let entry = w.cooldowns.entry((gid_task, cur_epoch)).or_insert((0, 0));
-                        *entry = advance_backoff(entry.0, now(), &WAKEUP_COOLDOWN_MS);
+                        *entry = advance_backoff(entry.0, mgr.mono_ms(), &WAKEUP_COOLDOWN_MS);
                         return;
                     }
                     Some((ep, false)) if ep == cur_epoch => {

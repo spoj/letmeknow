@@ -800,12 +800,13 @@ impl State {
     }
 
     /// Drives bounded in-process retries for committed `node/admitting/*` and unexpired `pending_joins` from `poll()`.
-    pub(crate) fn poll_admission_outbox(&mut self, now_ms: u64) -> Result<()> {
-        let now_corrected = lmk_proto::clock::correct_if_synced(now_ms);
+    pub(crate) fn poll_admission_outbox(&mut self, mono_now: u64) -> Result<()> {
+        let now_local = now();
+        let now_corrected = lmk_proto::clock::correct_if_synced(now_local);
         let due_admissions: Vec<(Vec<u8>, u64)> = self
             .admitting_retry
             .iter()
-            .filter(|(_, r)| r.is_due(now_ms))
+            .filter(|(_, r)| r.is_due(mono_now))
             .map(|(k, _)| k.clone())
             .collect();
         for (gid, epoch) in due_admissions {
@@ -814,7 +815,7 @@ impl State {
                 self.admitting_retry.remove(&(key.gid, key.epoch));
                 continue;
             };
-            match self.admission_disposition(&key, &pending, now_ms, now_corrected)? {
+            match self.admission_disposition(&key, &pending, now_local, now_corrected)? {
                 AdmissionDisposition::Drop => self.drop_admission(&key)?,
                 AdmissionDisposition::Keep { clear_retry } => {
                     if clear_retry {
@@ -830,7 +831,7 @@ impl State {
         let due_joins: Vec<[u8; 32]> = self
             .joining_retry
             .iter()
-            .filter(|(h, r)| r.is_due(now_ms) && !self.pending_welcomes.contains_key(*h))
+            .filter(|(h, r)| r.is_due(mono_now) && !self.pending_welcomes.contains_key(*h))
             .map(|(h, _)| *h)
             .collect();
         for secret_hash in due_joins {
@@ -838,7 +839,7 @@ impl State {
                 self.joining_retry.remove(&secret_hash);
                 continue;
             };
-            if pending.is_expired(now_ms, now_corrected) {
+            if pending.is_expired(now_local, now_corrected) {
                 self.cancel_pending_join(&secret_hash)?;
                 continue;
             }
@@ -1082,14 +1083,14 @@ impl Inner {
                         // Retain the valid `Admitted` payload in `pending_welcomes` for continued capped-backoff local
                         // retry instead of dropping it and re-uploading a carrier-deduped `SfJoinRequest` (Astra M1).
                         let mut st = self.lock();
-                        let now_ms = st.tick();
+                        let mono_now = st.mono_ms();
                         if st.pending_joins.contains_key(&secret_hash) {
                             st.joining_retry.remove(&secret_hash);
                             let entry = st.pending_welcomes.entry(secret_hash).or_insert_with(|| PendingWelcome {
                                 admitted,
                                 retry: crate::carrier::OutboxLane::default(),
                             });
-                            entry.retry.finish(false, now_ms, &WELCOME_RETRY_BACKOFF_MS);
+                            entry.retry.finish(false, mono_now, &WELCOME_RETRY_BACKOFF_MS);
                         }
                     }
                     Err(error) => {
@@ -1144,9 +1145,9 @@ impl Inner {
                     "retried local Welcome join hit storage error (keeping Admitted for next backoff): {error:#}"
                 );
                 let mut st = self.lock();
-                let now_ms = st.tick();
+                let mono_now = st.mono_ms();
                 if let Some(pw) = st.pending_welcomes.get_mut(&secret_hash) {
-                    pw.retry.finish(false, now_ms, &WELCOME_RETRY_BACKOFF_MS);
+                    pw.retry.finish(false, mono_now, &WELCOME_RETRY_BACKOFF_MS);
                 }
             }
             Err(error) => {
@@ -1296,7 +1297,7 @@ impl Inner {
         req: InboundJoinRequest,
         permit: OwnedSemaphorePermit,
     ) -> Option<AdmittedJoinRequest> {
-        if !self.join_req_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
+        if !self.join_req_times.lock().unwrap().try_take((gid.clone(), invite_hash), self.mono.ms()) {
             drop(permit);
             return None;
         }
@@ -1369,7 +1370,7 @@ impl Inner {
             }
         };
 
-        if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), now()) {
+        if !self.join_refusal_times.lock().unwrap().try_take((gid.clone(), invite_hash), self.mono.ms()) {
             tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
             return;
         }

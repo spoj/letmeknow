@@ -172,7 +172,7 @@ impl CarrierManager {
             if ec.carrier_url != url {
                 continue;
             }
-            let entry = g.last_pull_started_at.entry(*epoch).or_insert(0);
+            let entry = g.last_pull_started_mono.entry(*epoch).or_insert(0);
             *entry = (*entry).max(sweep_started);
             g.evict.clear_catchup_for_url(url);
             if g.mls.epoch() == *epoch {
@@ -317,7 +317,7 @@ impl CarrierManager {
                 {
                     if let Some(g) = st.groups.get_mut(&gid) {
                         if g.epochs.contains_key(&epoch) {
-                            let entry = g.last_pull_started_at.entry(epoch).or_insert(0);
+                            let entry = g.last_pull_started_mono.entry(epoch).or_insert(0);
                             *entry = (*entry).max(res.sweep_started);
                         }
                         g.evict.clear_catchup_for_url(&carrier_url);
@@ -341,7 +341,7 @@ impl CarrierManager {
                     tp.cooldowns.remove(&key);
                 } else {
                     let entry = tp.cooldowns.entry(key.clone()).or_insert((0, 0));
-                    *entry = advance_backoff(entry.0, now(), &PULL_CURRENT_COOLDOWN_MS);
+                    *entry = advance_backoff(entry.0, self.mono_ms(), &PULL_CURRENT_COOLDOWN_MS);
                 }
                 if succeeded {
                     tp.in_flight.get_mut(&key).and_then(Option::take)
@@ -423,7 +423,7 @@ impl CarrierManager {
                         continue;
                     }
                     if g.epochs.contains_key(ep) {
-                        let entry = g.last_pull_started_at.entry(*ep).or_insert(0);
+                        let entry = g.last_pull_started_mono.entry(*ep).or_insert(0);
                         *entry = (*entry).max(*ts);
                     }
                     g.evict.clear_catchup_for_url(url);
@@ -495,7 +495,7 @@ impl CarrierManager {
         for target in &targets {
             {
                 let mut st = inner.lock();
-                let ts = st.tick();
+                let ts = st.mono_ms();
                 if let Some(g) = st.groups.get_mut(&gid) {
                     g.evict.record_attempted_url(position, &target.carrier_url, ts);
                 }
@@ -792,7 +792,7 @@ impl CarrierManager {
         let continue_reading = {
             let mut st = inner.lock();
             guard.armed = false;
-            let now_ms = st.tick();
+            let mono_now = st.mono_ms();
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let mut rec_dirty = false;
             let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
@@ -857,7 +857,7 @@ impl CarrierManager {
                     outcomes.push(raw.outcome);
                 }
                 let any_epoch_drained = if is_active {
-                    g.evict.merge_outcomes(position, outcomes, now_ms)
+                    g.evict.merge_outcomes(position, outcomes, mono_now)
                 } else {
                     false
                 };
@@ -866,15 +866,16 @@ impl CarrierManager {
                         g.evict.record_overflow_pulled(position, ep, pulled_cursor, url);
                     }
                 }
-                let timed_out = is_active && g.evict.timed_out(now_ms);
+                let timed_out = is_active && g.evict.timed_out(mono_now);
                 // Arm retry backoff ONLY for the active commit when ANY target failed (including partial multi-target
                 // success) so a late completion from an older timed-out commit never delays a newer commit (Astra M2).
                 if is_active && !failed_urls.is_empty() && !timed_out {
+                    let wall_now = now();
                     let breaker_wait = failed_urls
                         .iter()
-                        .filter_map(|u| self.next_open_wait(u, now_ms))
+                        .filter_map(|u| self.next_open_wait(u, wall_now))
                         .min();
-                    g.evict.arm_retry_backoff(now_ms, breaker_wait);
+                    g.evict.arm_retry_backoff(mono_now, breaker_wait);
                 }
                 (any_epoch_drained, timed_out)
             } else {

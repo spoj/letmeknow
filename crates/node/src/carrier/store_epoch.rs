@@ -213,7 +213,6 @@ impl State {
         url: &str,
         why: Rearm,
         allow_expensive_reenqueue: bool,
-        now_ms: u64,
     ) -> RearmOutcome {
         let Some(g) = self.groups.get(gid) else {
             return RearmOutcome::NotAffected;
@@ -248,7 +247,7 @@ impl State {
                 if let Ok(g) = self.group_mut(gid) {
                     // Force prompt unbatched `/heads` check in case an `EpochMoved` hint was wiped,
                     // and invalidate pre-wipe drain and sweep evidence for `url`.
-                    g.next_heads_check_at = now_ms;
+                    g.next_heads_check_at = crate::now();
                     g.evict.invalidate_url(url);
                     let wipe_epochs: Vec<u64> = g
                         .epochs
@@ -257,7 +256,7 @@ impl State {
                         .map(|(&ep, _)| ep)
                         .collect();
                     for ep in wipe_epochs {
-                        g.last_pull_started_at.remove(&ep);
+                        g.last_pull_started_mono.remove(&ep);
                     }
                 }
                 if allow_expensive_reenqueue && self.at_head(gid) {
@@ -484,7 +483,6 @@ impl CarrierManager {
         );
         let failed_guard = {
             let mut st = inner.lock();
-            let now_ms = st.tick();
             let me = st.me().to_vec();
             let affected: Vec<(Vec<u8>, Vec<u64>, Option<u64>)> = st
                 .groups
@@ -568,7 +566,7 @@ impl CarrierManager {
             match db_res {
                 Ok(wake_duties) => {
                     for (gid, _, _) in &affected {
-                        let _ = st.rearm_for_url(gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue, now_ms);
+                        let _ = st.rearm_for_url(gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue);
                     }
                     // Drop any queued pre-wipe `PendingTargetedPull` targeting `url` so stale numeric cursors
                     // from the wiped store are never dispatched against the replacement store (Astra H4).
@@ -628,10 +626,9 @@ impl CarrierManager {
         self.update_group_health_from_breakers(inner);
         {
             let mut st = inner.lock();
-            let now_ms = st.tick();
             let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
             for gid in gids {
-                match st.rearm_for_url(&gid, url, Rearm::BreakerRecovered, true, now_ms) {
+                match st.rearm_for_url(&gid, url, Rearm::BreakerRecovered, true) {
                     RearmOutcome::NotAffected => {}
                     RearmOutcome::Rearmed => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);

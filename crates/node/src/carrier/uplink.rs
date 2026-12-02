@@ -272,26 +272,26 @@ impl UploadCompletion {
             UploadCompletion::Intro { gid } => {
                 let mut st = inner.lock();
                 let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let now_ms = st.tick();
-                st.finish_intro_upload(&gid, ok, now_ms);
+                let mono_now = st.mono_ms();
+                st.finish_intro_upload(&gid, ok, mono_now);
             }
             UploadCompletion::EpochMoved { gid, ending_epoch } => {
                 let mut st = inner.lock();
                 let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let now_ms = st.tick();
-                st.finish_epoch_moved_upload(&gid, ending_epoch, ok, now_ms);
+                let mono_now = st.mono_ms();
+                st.finish_epoch_moved_upload(&gid, ending_epoch, ok, mono_now);
             }
             UploadCompletion::JoinRequest { secret_hash } => {
                 let mut st = inner.lock();
                 let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let now_ms = st.tick();
-                st.finish_join_request_upload(secret_hash, ok, now_ms);
+                let mono_now = st.mono_ms();
+                st.finish_join_request_upload(secret_hash, ok, mono_now);
             }
             UploadCompletion::JoinResponse { gid, admitting_epoch: Some(epoch) } => {
                 let mut st = inner.lock();
                 let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let now_ms = st.tick();
-                st.finish_join_response_upload(&gid, epoch, ok, now_ms);
+                let mono_now = st.mono_ms();
+                st.finish_join_response_upload(&gid, epoch, ok, mono_now);
             }
         }
     }
@@ -424,14 +424,14 @@ impl CarrierManager {
                 });
             }
             CarrierOp::PullCurrent { gid } => {
-                let now_ms = now();
+                let mono_now = self.mono_ms();
                 {
                     let mut pc = self.pull_current.lock().unwrap();
                     if pc.in_flight.contains(&gid) {
                         return;
                     }
                     if let Some(&(_, next_at)) = pc.cooldowns.get(&gid)
-                        && now_ms < next_at
+                        && mono_now < next_at
                     {
                         return;
                     }
@@ -460,7 +460,7 @@ impl CarrierManager {
                             pc.cooldowns.remove(&gid_task);
                         } else {
                             let entry = pc.cooldowns.entry(gid_task).or_insert((0, 0));
-                            *entry = advance_backoff(entry.0, now(), &PULL_CURRENT_COOLDOWN_MS);
+                            *entry = advance_backoff(entry.0, mgr.mono_ms(), &PULL_CURRENT_COOLDOWN_MS);
                         }
                     }
                     drop(guard);
@@ -468,7 +468,7 @@ impl CarrierManager {
             }
             CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor, gen_token, authors } => {
                 let key = (gid.clone(), epoch);
-                let now_ms = now();
+                let mono_now = self.mono_ms();
                 {
                     let mut tp = self.targeted_pulls.lock().unwrap();
                     if let Some(pending_slot) = tp.in_flight.get_mut(&key) {
@@ -489,7 +489,7 @@ impl CarrierManager {
                         return;
                     }
                     if let Some(&(_, next_at)) = tp.cooldowns.get(&key)
-                        && now_ms < next_at
+                        && mono_now < next_at
                     {
                         return;
                     }
@@ -665,9 +665,9 @@ impl CarrierManager {
                 return;
             }
             // Honor SQLite I/O error backoff without shortening on ordinary notifications (Astra Low #1).
-            let now_ms = now();
-            if now_ms < next_io_retry_at {
-                sleep(Duration::from_millis(next_io_retry_at - now_ms)).await;
+            let mono_now = self.mono_ms();
+            if mono_now < next_io_retry_at {
+                sleep(Duration::from_millis(next_io_retry_at - mono_now)).await;
                 continue;
             }
 
@@ -707,9 +707,10 @@ impl CarrierManager {
             }
 
             let epoch_gen = self.store_epoch_gen(&carrier_url);
+            let wall_now = now();
             let dead_old_carrier = self
                 .open_since(&carrier_url)
-                .is_some_and(|opened| now_ms.saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
+                .is_some_and(|opened| wall_now.saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
 
             let next_step = {
                 let st = inner.read_state();
@@ -797,12 +798,12 @@ impl CarrierManager {
                                     continue;
                                 }
                                 if let Some(&(until, _)) = row_tag_full_until.get(&row_key)
-                                    && now_ms < until
+                                    && mono_now < until
                                 {
                                     min_backoff_until = Some(min_backoff_until.map_or(until, |m| m.min(until)));
                                     continue;
                                 }
-                                if now_ms < other_full_until {
+                                if mono_now < other_full_until {
                                     min_backoff_until =
                                         Some(min_backoff_until.map_or(other_full_until, |m| m.min(other_full_until)));
                                     continue;
@@ -862,7 +863,7 @@ impl CarrierManager {
                     tracing::warn!("reading outbox_meta for {} failed: {err:#}", hex(&gid));
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    next_io_retry_at = now().saturating_add(wait_ms);
+                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                     continue;
                 }
                 PeekOutcome::Empty => {
@@ -886,8 +887,8 @@ impl CarrierManager {
                         trigger_self_rotate(applied_epoch);
                     }
                     let sleep_ms = match (wake_at, wait_for_head) {
-                        (Some(at), true) => at.saturating_sub(now()).clamp(10, 500),
-                        (Some(at), false) => at.saturating_sub(now()).clamp(10, OUTBOX_RETRY_MAX_MS),
+                        (Some(at), true) => at.saturating_sub(self.mono_ms()).clamp(10, 500),
+                        (Some(at), false) => at.saturating_sub(self.mono_ms()).clamp(10, OUTBOX_RETRY_MAX_MS),
                         (None, _) => 500,
                     };
                     let notified = notify.notified();
@@ -926,7 +927,7 @@ impl CarrierManager {
                         tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     io_err = 0;
@@ -941,7 +942,7 @@ impl CarrierManager {
                         tracing::warn!("failing tag-full past-epoch outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     row_tag_full_until.remove(&(meta.epoch, meta.seq));
@@ -955,7 +956,7 @@ impl CarrierManager {
                         tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     io_err = 0;
@@ -979,7 +980,7 @@ impl CarrierManager {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     io_err = 0;
@@ -991,7 +992,7 @@ impl CarrierManager {
                     tracing::warn!("reading outbox_wire for {} failed: {err:#}", hex(&gid));
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    next_io_retry_at = now().saturating_add(wait_ms);
+                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                     continue;
                 }
             };
@@ -1034,7 +1035,7 @@ impl CarrierManager {
                         tracing::warn!("retiring outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     if fenced {
@@ -1064,7 +1065,7 @@ impl CarrierManager {
                         tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         continue;
                     }
                     io_err = 0;
@@ -1118,7 +1119,7 @@ impl CarrierManager {
                                         );
                                         let io_wait = sqlite_io_backoff_ms(io_err);
                                         io_err = io_err.saturating_add(1);
-                                        next_io_retry_at = now().saturating_add(io_wait);
+                                        next_io_retry_at = self.mono_ms().saturating_add(io_wait);
                                         continue;
                                     }
                                     Ok(false) => {
@@ -1147,7 +1148,7 @@ impl CarrierManager {
                                 // by `token` so smaller rows in the same epoch and post-rotation `e+1` rows upload
                                 // immediately, and trigger self-rotation!
                                 row_tag_full_until
-                                    .insert((meta.epoch, meta.seq), (now().saturating_add(wait_ms), token));
+                                    .insert((meta.epoch, meta.seq), (self.mono_ms().saturating_add(wait_ms), token));
                                 trigger_self_rotate(meta.epoch);
                                 attempt = attempt.saturating_add(1);
                             }
@@ -1155,7 +1156,7 @@ impl CarrierManager {
                         StorageFullScope::Other => {
                             // Source cap / global disk 507: NEVER trigger epoch-churn rotation; honor `retry_after`
                             // locally without touching URL-wide `rate_limited_until` (Opus N2).
-                            other_full_until = now().saturating_add(wait_ms);
+                            other_full_until = self.mono_ms().saturating_add(wait_ms);
                             attempt = attempt.saturating_add(1);
                         }
                     }
@@ -1314,7 +1315,7 @@ impl CarrierManager {
                     tracing::warn!("reading terminal_outbox failed: {err:#}");
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    next_io_retry_at = now().saturating_add(wait_ms);
+                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                     continue;
                 }
             };
@@ -1382,7 +1383,7 @@ impl CarrierManager {
                     tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
-                    next_io_retry_at = now().saturating_add(wait_ms);
+                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                     continue;
                 }
                 io_err = 0;
@@ -1481,7 +1482,7 @@ impl CarrierManager {
                         tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
                         let wait_ms = sqlite_io_backoff_ms(io_err);
                         io_err = io_err.saturating_add(1);
-                        next_io_retry_at = now().saturating_add(wait_ms);
+                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                         had_sqlite_err = true;
                         break;
                     }
@@ -1758,7 +1759,7 @@ pub(super) fn fail_outbox_row_fenced(
         st.quiet = true;
         return Ok(false);
     }
-    let now_ms = st.tick();
+    let mono_now = st.mono_ms();
     let (failed_id, wake_duties) = st.fail_outbox_row(gid, meta.epoch, meta.seq, Some(&meta.id), reason)?;
     if wake_duties {
         if apply_leave_backoff {
@@ -1770,9 +1771,8 @@ pub(super) fn fail_outbox_row_fenced(
                     g.leave_retry_after = 0;
                     inner.work.send(Work::Duties(gid.to_vec())).ok();
                 } else {
-                    let at = now_ms.saturating_add(wait_ms);
-                    g.leave_retry_after = at;
-                    inner.time(gid, at);
+                    g.leave_retry_after = mono_now.saturating_add(wait_ms);
+                    inner.time(gid, crate::now().saturating_add(wait_ms));
                 }
             }
         } else {

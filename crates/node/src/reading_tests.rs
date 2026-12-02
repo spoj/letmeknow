@@ -206,11 +206,11 @@ async fn evict_pull_bounds_offline_wait_and_skips_only_prior_stale_epochs() {
         }
     }
     let mut st = alice.inner.lock();
-    st.time = crate::now() + 60_000;
+    st.advance_mono_ms(60_000);
     let pos = st.group(&gid.0).unwrap().rec.position + 1;
     // Normal commit: waits up to 5 min (`EVICT_WAIT_NORMAL_MS`), surviving >60 s outages!
     assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-    st.time += 65_000;
+    st.advance_mono_ms(65_000);
     assert!(
         !alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
         "normal commit must survive >60 s outage (5m normal bound)"
@@ -262,10 +262,10 @@ async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_regardless_of_
     }
     // Note: breaker is NOT even Open here — simulates 429/5xx/HalfOpen consecutive failures.
     let mut st = alice.inner.lock();
-    st.time = crate::now() + 60_000;
+    st.advance_mono_ms(60_000);
     let pos = st.group(&gid.0).unwrap().rec.position + 1;
     assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-    st.time += EVICT_WAIT_NORMAL_MS;
+    st.advance_mono_ms(EVICT_WAIT_NORMAL_MS);
     assert!(
         alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
         "first commit clears at 5 min"
@@ -386,12 +386,12 @@ async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
         let mut st = alice.inner.lock();
         let cur = st.group(&gid.0).unwrap().mls.epoch();
         let prior = cur - 1;
-        st.time = crate::now() + 60_000;
+        st.advance_mono_ms(60_000);
         let pos = st.group(&gid.0).unwrap().rec.position + 1;
 
         // Trigger 1 & 2: `has_removals`, `self_removed`, `carrier_changed` clear at 30 s while normal waits past 60 s.
         assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        st.time += EVICT_WAIT_FAST_MS;
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS);
         assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
         assert!(alice.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(), "has_removals fast 30s");
         assert!(alice.inner.cleared(&mut st, &gid.0, pos, false, true, false, &[]).unwrap(), "self_removed fast 30s");
@@ -410,7 +410,7 @@ async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
         // Arm and advance 30 s against the distinct evicting URL (per-URL catchup budget starts on first attempt).
         st.group_mut(&gid.0).unwrap().evict.clear_gate();
         assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        st.time += EVICT_WAIT_FAST_MS;
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS);
         assert!(
             alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
             "evicting_url != current_url must apply fast 30s bound"
@@ -433,7 +433,7 @@ async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
             put_sig: [0; 64],
             carrier_url: st.group(&gid.0).unwrap().mls.carrier().to_owned(),
             what: "message".into(),
-            created_at: st.time,
+            created_at: crate::now(),
             is_control: false,
             wire_len: 4096,
         };
@@ -588,7 +588,7 @@ async fn v028_deterministic_lost_on_epoch_eviction_and_message_missing_union() {
                 reply_to: None,
                 payload: serde_json::json!({ "type": "message", "content": "after-evict" }),
             },
-            opened: st.tick(),
+            opened: crate::now(),
             released_deps: Vec::new(),
             send_failed: false,
             delivered: None,
@@ -1064,7 +1064,7 @@ async fn r1_neon_h1_opus_m3_eviction_finalizes_e_prime_le_evicted_without_floor_
             reply_to: None,
             payload: serde_json::json!({ "type": "message", "content": "depends-on-alice-42" }),
         },
-        opened: st.tick(),
+        opened: crate::now(),
         released_deps: Vec::new(),
         send_failed: false,
         delivered: None,
@@ -1703,7 +1703,7 @@ async fn r3_astra_h2_final_seq_purges_held_record_and_gates_startup_poll() {
         let mut st = carol.inner.lock();
         st.group_mut(&gid.0).unwrap().initial_head_checked = false;
         st.put_unopened(&gid.0, claim.key, claim.joined, claim.seq, claim.epoch, claim.epoch_seq, ct_alice).unwrap();
-        let now_ms = st.tick();
+        let now_ms = st.mono_ms();
         carol.inner.poll_group(&mut st, &gid.0, now_ms).unwrap();
         assert!(
             !st.group(&gid.0).unwrap().unopened_meta.is_empty(),
@@ -1718,7 +1718,7 @@ async fn r3_astra_h2_final_seq_purges_held_record_and_gates_startup_poll() {
     {
         let mut st = carol.inner.lock();
         st.group_mut(&gid.0).unwrap().initial_head_checked = true;
-        let now_ms = st.tick();
+        let now_ms = st.mono_ms();
         carol.inner.poll_group(&mut st, &gid.0, now_ms).unwrap();
     }
     assert!(
@@ -4720,7 +4720,7 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
     block_carol_p1.store(true, Ordering::SeqCst);
     block_carol_carrier.store(true, Ordering::SeqCst);
     sleep(Duration::from_millis(5)).await;
-    carol.inner.carrier.epoch_moved_verify_times.lock().unwrap().fill_for_test(gid.0.clone(), crate::now());
+    carol.inner.carrier.epoch_moved_verify_times.lock().unwrap().fill_for_test(gid.0.clone(), carol.inner.carrier.mono_ms());
 
     // Bob sends allowed seq 11 -> Alice delivers it -> Bob partitioned -> Alice removes Bob (`final_seq = 11`) ->
     // Alice posts genuine `EpochMoved` hint onto `tag_e` -> Bob uploads excluded seq 12 onto the SAME `tag_e` page!
@@ -5415,16 +5415,8 @@ async fn r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_hea
     // 5. Expire the 30 s wait on dead `url_old` (keeping `url_old` down!) -> Carol applies removal (`ep_cur ->
     //    ep_after`) and delivers ALL 5 of Bob's messages (the 4 × 7 MiB `ep_prev` rows AND the 6 MiB `ep_cur` row)!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
-        if let EvictGate::Waiting { since, retry_at, .. } = &mut g.evict.gate {
-            *since = back;
-            *retry_at = Some(back);
-        }
-        if let Some(entry) = g.evict.catchup_since.get_mut(&url_old) {
-            entry.0 = back;
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
     }
     carol.inner.poke.notify_one();
 
@@ -5754,16 +5746,8 @@ async fn r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recover
 
     // 5. Expire the 30 s wait on failing `tag_prev` -> Carol commits removal and delivers ALL 5 big messages!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
-        if let EvictGate::Waiting { since, retry_at, .. } = &mut g.evict.gate {
-            *since = back;
-            *retry_at = Some(back);
-        }
-        if let Some(entry) = g.evict.catchup_since.get_mut(&url_same) {
-            entry.0 = back;
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
     }
     carol.inner.poke.notify_one();
 
@@ -6085,16 +6069,8 @@ async fn r10_h2_m3_consecutive_removals_mixed_pass_prior_tag_failure_still_pulls
     // Expire Commit 1's 30 s wait bound -> Commit 1 applies, clears `catchup_since[url_same]`, and Commit 2
     // MUST still pull healthy `tag_1`, deliver Dave's allowed message, and advance Carol to `ep_2`!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
-        if let EvictGate::Waiting { since, retry_at, .. } = &mut g.evict.gate {
-            *since = back;
-            *retry_at = Some(back);
-        }
-        if let Some(entry) = g.evict.catchup_since.get_mut(&url_same) {
-            entry.0 = back;
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
     }
     carol.inner.poke.notify_one();
 
@@ -6424,16 +6400,8 @@ async fn r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_sinc
     // Expire Commit 1's normal wait bound -> Commit 1 applies, Commit 2 pulls healthy `tag_1`, delivers Dave's
     // allowed message, and advances Carol to `ep_2`!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_NORMAL_MS + 1_000);
-        if let EvictGate::Waiting { since, retry_at, .. } = &mut g.evict.gate {
-            *since = back;
-            *retry_at = Some(back);
-        }
-        if let Some(entry) = g.evict.catchup_since.get_mut(&url_same) {
-            entry.0 = back;
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_NORMAL_MS + 1_000);
     }
     carol.inner.poke.notify_one();
 
@@ -6770,15 +6738,8 @@ async fn r11_astra_h1_in_flight_evict_records_url_health_before_deadline() {
 
     // Expire Commit 1's eviction deadline WHILE Target 2 is still in flight!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
-        if let EvictGate::Waiting { since, .. } = &mut g.evict.gate {
-            *since = back;
-        }
-        if let Some(entry) = g.evict.catchup_since.get_mut(&url_same) {
-            entry.0 = back;
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
     }
     stall_active.store(false, Ordering::SeqCst);
     carol.inner.poke.notify_one();
@@ -7083,20 +7044,8 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
 
     // Expire Commit 1's 30 s deadline while Carrier A is still stalled and Carrier B was never attempted!
     {
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let back = crate::now().saturating_sub(EVICT_WAIT_FAST_MS + 1_000);
-        if let EvictGate::Waiting { since, .. } = &mut g.evict.gate {
-            *since = back;
-        }
-        if let Some(t) = g.evict.attempted_urls.get_mut(&url_a) {
-            *t = back;
-        }
-        for u in [&url_a, &url_b] {
-            if let Some(entry) = g.evict.catchup_since.get_mut(u) {
-                entry.0 = back;
-            }
-        }
+        let st = carol.inner.lock();
+        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
     }
     stall_active.store(false, Ordering::SeqCst);
     carol.inner.poke.notify_one();

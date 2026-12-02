@@ -20,21 +20,23 @@ use crate::carrier::{
     parse_outbox_meta_key, terminal_outbox_prefix,
 };
 use crate::sending::{OutboxMeta, PersistedNotification, TerminalOutboxMeta};
-use crate::{Config, Event, G, Inner, Leave, Node, Rec, State, Work, get, hex, logs, now, rec_key};
+use crate::{Config, Event, G, Inner, Leave, MonoClock, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
     /// Opens the session in `provider`, creating it on first use, synchronously seeds persisted directory carriers and
     /// durable outbox workers, and starts its S&F carrier tasks.
     pub async fn start(provider: SqliteProvider, config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
         let started_at = now();
+        let mono = MonoClock::new();
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let state = State::open(provider, &config.device, started_at)?;
+        let state = State::open(provider, &config.device, mono.clone())?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
-        let carrier = Arc::new(CarrierManager::new(config.carriers));
+        let carrier = Arc::new(CarrierManager::new(config.carriers, mono.clone()));
         let inner = Arc::new(Inner {
             started_at,
+            mono,
             state: Mutex::new(state),
             carrier,
             clients,
@@ -182,7 +184,7 @@ impl State {
     /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
     /// persisted `dir_carrier` URLs, epoch carrier keys, unopened queue metadata, durable outbox workers, invite
     /// secrets, and pending joins.
-    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey, started_at: u64) -> Result<Self> {
+    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey, mono: MonoClock) -> Result<Self> {
         if provider.get(b"session")?.is_none() {
             create(&provider)?;
         }
@@ -218,7 +220,7 @@ impl State {
             notifications_replayed: false,
             emitted_notify_ids: HashSet::new(),
             quiet: false,
-            time: started_at,
+            mono,
         };
         state.load_dir_carriers()?;
         let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
