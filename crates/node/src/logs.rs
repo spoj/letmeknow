@@ -880,16 +880,23 @@ impl Inner {
         };
         let is_current = st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id);
         let fresh = head.length > length;
-        // Astra R5 High #1 + Neon R11 M1 + Astra R2 H2: `head` was already authenticated by the membership client;
-        // fence the current group in memory BEFORE any fallible `hash_at` read or entry/log write so a local
-        // SQLite error never leaves delivery enabled on an obsolete head. Persist the newer entries + log frontier
-        // BEFORE `rec.catchup_fenced` so a fault confined to the group record still leaves durable evidence of the
-        // advance across restart (Astra R2 H1).
-        if is_current && fresh {
+        // Astra R5 High #1 + Neon R11 M1 + Astra R2/R3: `head` was already authenticated by the membership client;
+        // fence the current group in memory AND attempt durable `rec.catchup_fenced = true` BEFORE any fallible
+        // `hash_at` read or entry/log write (so entry-only, frontier-only, or read failures still leave the fence
+        // persisted on disk across restart). Do NOT let a rec-only save error prevent storing the validated entries
+        // and log frontier (so a rec-only failure still leaves `held_to > rec.position` on disk across restart),
+        // then propagate `fence_err` before `advance()`.
+        let fence_err = if is_current && fresh {
             let _ = st.mark_catchup_in_memory(&group);
-        }
+            st.persist_dirty_catchup_fence(&group).err()
+        } else {
+            None
+        };
         if after > length {
-            return Ok(());
+            return match fence_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
         let mut hashes = vec![st.hash_at(id, after)?.context("a held entry is missing")?];
         for entry in &entries {
@@ -897,13 +904,19 @@ impl Inner {
         }
         if after + entries.len() as u64 != head.length || *hashes.last().unwrap() != head.hash {
             tracing::debug!("entries that do not end at their head");
-            return Ok(());
+            return match fence_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
         let overlap = head.length.min(length);
         if st.hash_at(id, overlap)? != Some(hashes[(overlap - after) as usize]) {
             let ours = st.log(id)?.head.clone().context("a held entry without its head")?;
             self.contradicted(st, id, &Contradiction { ours, theirs: head }, "this session");
-            return Ok(());
+            return match fence_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
         }
         let checkpoints: Vec<(u64, Head)> = st
             .log(id)?
@@ -936,13 +949,14 @@ impl Inner {
             log.head = Some(head);
         }
         st.save_log(id)?;
+        if let Some(err) = fence_err {
+            return Err(err);
+        }
         let unapplied_idle = is_current
             && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
             && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
         if is_current && (fresh || unapplied_idle) {
-            if fresh {
-                st.persist_dirty_catchup_fence(&group)?;
-            } else {
+            if !fresh {
                 st.fence_log_catchup(&group)?;
             }
             self.advance(st, &group)?;

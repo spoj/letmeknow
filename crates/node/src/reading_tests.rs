@@ -7475,12 +7475,57 @@ async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propag
         assert!(format!("{err:#}").contains("injected h1 entry write failure"));
         let g = st.group(&gid.0).unwrap();
         assert!(!g.head_ready(), "H1: take_entries must fence head_ready() BEFORE entry write");
-        assert!(g.rec.catchup_fenced, "H1: take_entries must set catchup_fenced in memory BEFORE entry write");
-        assert!(g.catchup_fence_dirty, "H1: fence stays dirty until group rec persists");
+        assert!(g.rec.catchup_fenced, "H1: take_entries must set catchup_fenced BEFORE entry write");
+        assert!(!g.catchup_fence_dirty, "R3: fence must already be persisted on disk before entry write");
+    }
+    // Immediate reopen check after entry-only write failure: disk must have `catchup_fenced = true`!
+    {
+        let reopened = SqliteProvider::open(&db_path).unwrap();
+        let rec: crate::Rec = crate::get(&reopened, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        assert!(rec.catchup_fenced, "R3: entry-only write failure must leave catchup_fenced = true on disk across restart");
     }
     conn.execute_batch("DROP TRIGGER fail_entry_h1;").unwrap();
 
-    // --- Part R2-H2: local `hash_at` read failure on authenticated newer page STILL fences in memory! ---
+    // --- Part R3-LogFrontier: frontier-only (`save_log`) write failure must ALSO leave `catchup_fenced = true` on disk! ---
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.catchup_fence_at = None;
+        g.rec.catchup_fenced = false;
+        g.catchup_fence_dirty = false;
+        st.save(&gid.0).unwrap();
+    }
+    let log_hex = crate::hex(&[b"node/log/".as_slice(), &log_id].concat()).to_uppercase();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_log_r3
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{log_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected r3 log frontier write failure');
+         END;"
+    ))
+    .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .take_entries(&mut st, &log_id, page.after, page.entries.clone(), page.head.clone())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected r3 log frontier write failure"));
+        assert!(!st.group(&gid.0).unwrap().head_ready());
+        // Undo the in-memory `log.head` mutation so later parts see clean state (reopen reads disk directly).
+        st.logs = crate::State::load_logs(&st.provider).unwrap();
+    }
+    {
+        let reopened = SqliteProvider::open(&db_path).unwrap();
+        let rec: crate::Rec = crate::get(&reopened, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        assert!(rec.catchup_fenced, "R3: log-frontier write failure must leave catchup_fenced = true on disk across restart");
+    }
+    conn.execute_batch("DROP TRIGGER fail_log_r3;").unwrap();
+
+    // --- Part R2-H2: local `hash_at` read failure on authenticated newer page STILL fences in memory & on disk! ---
     {
         let mut st = alice.inner.lock();
         let g = st.group_mut(&gid.0).unwrap();
@@ -7501,7 +7546,7 @@ async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propag
         let g = st.group(&gid.0).unwrap();
         assert!(!g.head_ready(), "R2-H2: take_entries must fence in memory BEFORE hash_at read");
         assert!(g.rec.catchup_fenced);
-        assert!(g.catchup_fence_dirty);
+        assert!(!g.catchup_fence_dirty);
         // Restore held entry for R2-H1 below.
         st.provider.put(&crate::logs::entry_key(&log_id, page.after), &saved_entry).unwrap();
     }
