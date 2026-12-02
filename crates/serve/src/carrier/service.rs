@@ -37,7 +37,7 @@ use tokio::{
 };
 
 use crate::{
-    BoxBody, StreamBody, bounded_body, full_body,
+    BoxBody, DrainRate, ReadError, StreamBody, bounded_body, full_body, read_limited_body,
     carrier::{
         store::{
             FullScope, MailboxStore, PullEncoded, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT,
@@ -74,6 +74,8 @@ pub const SF_PUT_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SF_PULL_RESP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SF_PULL_CHUNK_STALL: Duration = Duration::from_secs(30);
+pub const SF_PULL_RATE_GRACE: Duration = Duration::from_secs(5);
+pub const SF_PULL_MIN_BYTES_PER_SEC: u64 = 64 << 10;
 pub const SF_WATCH_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const SF_WATCH_REQ_TIMEOUT: Duration = SF_WATCH_BODY_TIMEOUT;
 pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -145,6 +147,10 @@ pub struct CarrierPolicy {
     pub pull_resp_timeout: Duration,
     /// Per-stream chunk-stall deadline on `/sf/1/pull` responses (default `30 s`).
     pub pull_chunk_stall: Duration,
+    /// Initial grace window before enforcing `pull_min_bytes_per_sec` on `/sf/1/pull` (default `5 s`).
+    pub pull_rate_grace: Duration,
+    /// Minimum average drain rate in bytes/s on `/sf/1/pull` after `pull_rate_grace` (default `64 KiB/s`).
+    pub pull_min_bytes_per_sec: u64,
     /// Optional filesystem space probe override for deterministic tests.
     pub space_probe: Option<SpaceProbe>,
 }
@@ -191,6 +197,8 @@ impl Default for CarrierPolicy {
             maintain_interval: MAINTAIN_INTERVAL,
             pull_resp_timeout: SF_PULL_RESP_TIMEOUT,
             pull_chunk_stall: SF_PULL_CHUNK_STALL,
+            pull_rate_grace: SF_PULL_RATE_GRACE,
+            pull_min_bytes_per_sec: SF_PULL_MIN_BYTES_PER_SEC,
             space_probe: None,
         }
     }
@@ -575,13 +583,14 @@ impl CarrierService {
 
         // Read request body with 120s total cap, 10s per-chunk stall cap, and >= 64 KiB/s
         // minimum upload progress after 5s grace.
-        let body_bytes = match read_limited_put(
+        let body_bytes = match read_limited_body(
             req.into_body(),
             content_len,
             SF_PUT_REQ_TIMEOUT,
             SF_PUT_CHUNK_STALL,
             SF_PUT_RATE_GRACE,
             SF_PUT_MIN_BYTES_PER_SEC,
+            None,
         )
         .await
         {
@@ -704,6 +713,7 @@ impl CarrierService {
                 Bytes::from(resp_body),
                 SF_PUT_RESP_TIMEOUT,
                 SF_PUT_RESP_TIMEOUT,
+                None,
                 Some(admission),
                 deadline_tx,
             ))
@@ -790,6 +800,10 @@ impl CarrierService {
                 Bytes::from(encoded),
                 self.0.policy.pull_resp_timeout,
                 self.0.policy.pull_chunk_stall,
+                Some(DrainRate {
+                    grace: self.0.policy.pull_rate_grace,
+                    min_bytes_per_sec: self.0.policy.pull_min_bytes_per_sec,
+                }),
                 Some(req_admission),
                 deadline_tx,
             ))
@@ -902,6 +916,7 @@ impl CarrierService {
                 Bytes::from(resp_body),
                 SF_WATCH_RESP_TIMEOUT,
                 SF_WATCH_RESP_TIMEOUT,
+                None,
                 Some(watch_admission),
                 deadline_tx,
             ))
@@ -1046,22 +1061,6 @@ impl WatchSet {
     }
 }
 
-enum ReadError {
-    Timeout,
-    TooLarge,
-    Other,
-}
-
-impl From<ReadError> for StatusCode {
-    fn from(err: ReadError) -> Self {
-        match err {
-            ReadError::Timeout => StatusCode::REQUEST_TIMEOUT,
-            ReadError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ReadError::Other => StatusCode::BAD_REQUEST,
-        }
-    }
-}
-
 async fn read_limited(
     body: Incoming,
     max_bytes: usize,
@@ -1079,81 +1078,6 @@ async fn read_limited(
             }
         }
     }
-}
-
-async fn read_limited_put<B>(
-    mut body: B,
-    max_bytes: usize,
-    total_timeout: Duration,
-    chunk_stall: Duration,
-    rate_grace: Duration,
-    min_bytes_per_sec: u64,
-) -> Result<Bytes, ReadError>
-where
-    B: hyper::body::Body<Data = Bytes> + Unpin,
-{
-    let started = Instant::now();
-    let total_deadline = started + total_timeout;
-    let mut chunk_deadline = started + chunk_stall;
-    let mut chunks: Vec<Bytes> = Vec::new();
-    let mut bytes_read: usize = 0;
-
-    let rate_deadline_for = |read: usize| -> Instant {
-        let earned_ms =
-            (read as u128).saturating_mul(1_000) / (min_bytes_per_sec.max(1) as u128);
-        let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
-            .max(rate_grace)
-            .min(total_timeout);
-        started + budget
-    };
-
-    loop {
-        let step_deadline = total_deadline
-            .min(chunk_deadline)
-            .min(rate_deadline_for(bytes_read));
-
-        let frame = match tokio::time::timeout_at(step_deadline, body.frame()).await {
-            Err(_) => return Err(ReadError::Timeout),
-            Ok(None) => break,
-            Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(_))) => return Err(ReadError::Other),
-        };
-
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-        {
-            bytes_read = bytes_read
-                .checked_add(data.len())
-                .ok_or(ReadError::TooLarge)?;
-            if bytes_read > max_bytes {
-                return Err(ReadError::TooLarge);
-            }
-            chunks.push(data);
-            chunk_deadline = Instant::now() + chunk_stall;
-        }
-
-        // Enforce total and minimum-progress deadlines even when frames arrive without
-        // blocking (e.g. continuous 1-byte trickle below `min_bytes_per_sec` past `rate_grace`).
-        let now_inst = Instant::now();
-        if now_inst >= total_deadline {
-            return Err(ReadError::Timeout);
-        }
-        if bytes_read < max_bytes && now_inst >= rate_deadline_for(bytes_read) {
-            return Err(ReadError::Timeout);
-        }
-    }
-
-    Ok(match chunks.len() {
-        0 => Bytes::new(),
-        1 => chunks.pop().unwrap(),
-        _ => {
-            let mut out = Vec::with_capacity(bytes_read);
-            for chunk in chunks {
-                out.extend_from_slice(&chunk);
-            }
-            Bytes::from(out)
-        }
-    })
 }
 
 fn decode_strict_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
@@ -1517,12 +1441,13 @@ mod tests {
 
         let resp = resp_task.await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        // Response body (1 MiB) exceeds the 16 KiB duplex pipe, so StreamBody still holds the
-        // resized Admission while headers have already arrived.
+        // Response body (1 MiB) exceeds the 16 KiB duplex pipe + Hyper's write buffer, so
+        // StreamBody still holds the remaining un-yielded portion of the resized Admission while
+        // headers have already arrived (well above the initial 4 KiB request admission).
         assert_eq!(service.in_flight_requests(), 2);
         assert!(
-            service.in_flight_bytes() > (1 << 20),
-            "expected resized response admission > 1 MiB, got {}",
+            service.in_flight_bytes() > (512 << 10),
+            "expected remaining resized response admission > 512 KiB, got {}",
             service.in_flight_bytes()
         );
 

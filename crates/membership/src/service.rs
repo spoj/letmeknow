@@ -4,7 +4,7 @@ use std::{net::IpAddr, sync::{Arc, Mutex}, time::Duration};
 
 use anyhow::{Result, ensure};
 use ed25519_dalek::Signer;
-use lmk_proto::{Bytes, clock::now, membership::{Answer, Append, Appended, Expiry, HEAD_LOGS, Heads, Known, MAX_BODY, Moved, Page, Read, Refusal, expiry_message, refusal_message}};
+use lmk_proto::{Bytes, clock::now, membership::{Answer, Append, Appended, Expiry, Heads, Known, Moved, Page, Read, Refusal, expiry_message, refusal_message}};
 use n0_future::task::AbortOnDropHandle;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{sync::Semaphore, time::timeout};
@@ -12,7 +12,7 @@ use tokio::{sync::Semaphore, time::timeout};
 pub use crate::quota::Admission;
 use crate::{
     Expired, Refused,
-    quota::{InFlightGate, Quota, Source},
+    quota::{InFlightGate, Quota, Source, sources},
     store::{DAY_MS, DISK_BYTES, Log, Store},
 };
 
@@ -35,7 +35,7 @@ pub struct Policy {
     pub new_logs_per_day: u64,
     /// Per source: an IPv4 address, a /64, and a /48 at `WIDE` times as many.
     pub requests_at_once: usize,
-    /// Bodies and answers in flight, a body counted twice: as bytes and as its decoded value.
+    /// In-flight bytes across request bodies as received and response answers as streamed.
     pub bytes_at_once: u64,
     /// Over all addresses.
     pub bytes_at_once_in_all: u64,
@@ -67,15 +67,6 @@ impl Route {
             "/membership/6/read" => Some(Self::Read),
             "/membership/6/heads" => Some(Self::Heads),
             _ => None,
-        }
-    }
-
-    /// The most an answer takes: a page, or a few signed heads.
-    fn answer_bytes(self) -> u64 {
-        match self {
-            Self::Read => MAX_BODY as u64,
-            Self::Heads => (HEAD_LOGS << 10) as u64,
-            Self::Append => 4 << 10,
         }
     }
 }
@@ -173,11 +164,22 @@ impl Service {
         }
     }
 
-    /// Counts a request from `from` to `route` in flight, with a body of `body` bytes and its answer, unless that is
+    /// Counts a request from `from` to `route` in flight, reserving `bytes` initially, unless that is
     /// more than the service or one of its sources has room for.
-    pub fn admit(&self, from: IpAddr, route: Route, body: usize) -> Option<Admission> {
-        let bytes = (body as u64).saturating_mul(2).saturating_add(route.answer_bytes());
-        self.0.in_flight.admit(from, bytes)
+    pub fn admit(&self, from: IpAddr, _route: Route, bytes: usize) -> Option<Admission> {
+        self.0.in_flight.admit(from, bytes as u64)
+    }
+
+    /// Charges one request against `from`'s Plane 1 rate quota when reading the request body
+    /// fails (timeout, stall, oversized, or transport error) before reaching [`Self::post`].
+    pub fn charge_aborted(&self, from: IpAddr, route: Route) {
+        let at = now();
+        let sources = sources(from);
+        let mut budgets = self.0.budgets.lock().unwrap();
+        match route {
+            Route::Append => budgets.appends.charge(at, &sources, 1),
+            Route::Read | Route::Heads => budgets.reads.charge(at, &sources, 1),
+        }
     }
 
     /// Answers one request on the HTTPS routes: the body is the route's, and the answer is an `Answer` as JSON. An error
@@ -266,8 +268,10 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use lmk_proto::membership::MAX_BODY;
+
     use super::*;
-    use crate::quota::{WIDE, sources};
+    use crate::quota::WIDE;
 
     fn service(policy: Policy) -> (tempfile::TempDir, Service) {
         let dir = tempfile::tempdir().unwrap();
@@ -296,21 +300,21 @@ mod tests {
     async fn bytes_in_flight_are_bounded_per_source_until_the_answer_is_dropped() {
         let (_dir, service) = service(Policy::default());
         let one: IpAddr = "192.0.2.1".parse().unwrap();
-        let mut held = service.admit(one, Route::Append, MAX_BODY).unwrap();
-        assert!(service.admit(one, Route::Append, MAX_BODY).is_none(), "a body counts twice, with its answer");
+        let mut held: Vec<_> = (0..4).map(|_| service.admit(one, Route::Append, MAX_BODY).unwrap()).collect();
+        assert!(service.admit(one, Route::Append, MAX_BODY).is_none());
         assert!(service.admit("192.0.2.2".parse().unwrap(), Route::Append, MAX_BODY).is_some());
-        held.keep(100);
-        let mut reads: Vec<_> = (0..3).map(|_| service.admit(one, Route::Read, 0).unwrap()).collect();
-        assert!(service.admit(one, Route::Read, 0).is_none());
-        reads.pop();
-        assert!(service.admit(one, Route::Read, 0).is_some());
-        drop((held, reads));
+        held[3].keep(100);
+        let mut extra = service.admit(one, Route::Read, 100).unwrap();
+        assert!(extra.try_resize(MAX_BODY as u64).is_err());
+        held[0].keep(0);
+        extra.try_resize(MAX_BODY as u64).unwrap();
+        drop((held, extra));
     }
 
     #[tokio::test]
     async fn bytes_in_flight_are_bounded_in_all() {
         let (_dir, service) = service(Policy::default());
-        let per = 2 * MAX_BODY as u64 + Route::Append.answer_bytes();
+        let per = MAX_BODY as u64;
         let admit = |i: u64| service.admit(IpAddr::from(Ipv4Addr::from(i as u32)), Route::Append, MAX_BODY);
         let mut held: Vec<_> = (0..Policy::default().bytes_at_once_in_all / per).map(|i| admit(i).unwrap()).collect();
         assert!(admit(1 << 20).is_none());
@@ -467,5 +471,83 @@ mod tests {
         });
         assert_eq!(small.append_bytes.max_sources(), 1_000);
         assert_eq!(small.new_logs.max_sources(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_do_not_over_reserve_while_queued_for_db() {
+        let (_dir, service) = service(Policy {
+            db_work: 1,
+            // Tighter than 4 * MAX_BODY (16 MiB) and even tighter than 4 * actual_answer (~4 KiB)
+            // when all 4 were held at once, yet all 4 concurrent reads queue on db_work=1 and
+            // succeed cleanly without reserving 4 MiB each up front.
+            bytes_at_once: 2 << 10,
+            bytes_at_once_in_all: 3 << 10,
+            ..Policy::default()
+        });
+        let cap = [7u8; 32];
+        let append_body = serde_json::to_vec(&Append {
+            capability: cap,
+            entries: vec![Bytes(vec![0xab; 512])],
+        }).unwrap();
+        let append_adm = service.admit("192.0.2.100".parse().unwrap(), Route::Append, append_body.len()).unwrap();
+        let Answer::Ok(_) = serde_json::from_slice::<Answer<Appended>>(&service.post(Route::Append, &append_adm, &append_body).await.unwrap()).unwrap() else {
+            panic!("seed append failed");
+        };
+        drop(append_adm);
+
+        let read_body = serde_json::to_vec(&Read { capability: cap, after: 0 }).unwrap();
+        let permit = service.0.work.acquire().await.unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 1..=4u8 {
+            let service = service.clone();
+            let body = read_body.clone();
+            tasks.push(tokio::spawn(async move {
+                let ip = IpAddr::from(Ipv4Addr::new(192, 0, 2, i));
+                let mut admission = service.admit(ip, Route::Read, body.len()).expect("small read body must admit");
+                let answer = service.post(Route::Read, &admission, &body).await.unwrap();
+                admission.try_resize(answer.len() as u64).unwrap();
+                let parsed: Answer<Page> = serde_json::from_slice(&answer).unwrap();
+                assert!(matches!(parsed, Answer::Ok(page) if page.entries.len() == 1));
+                drop(admission);
+            }));
+        }
+
+        // Wait until all 4 admissions are live and queued on `db_work = 1`.
+        while service.0.in_flight.in_flight_requests() < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(service.0.in_flight.in_flight_bytes(), (4 * read_body.len()) as u64);
+
+        drop(permit);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(service.0.in_flight.in_flight_requests(), 0);
+        assert_eq!(service.0.in_flight.in_flight_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn charge_aborted_debits_reads_and_appends_quotas() {
+        lmk_proto::clock::set(|| 0);
+        let (_dir, service) = service(Policy {
+            reads_per_minute: 2,
+            appends_per_minute: 1,
+            ..Policy::default()
+        });
+        let ip: IpAddr = "192.0.2.50".parse().unwrap();
+        service.charge_aborted(ip, Route::Read);
+        service.charge_aborted(ip, Route::Heads);
+        service.charge_aborted(ip, Route::Append);
+
+        let read_body = serde_json::to_vec(&Read { capability: [1; 32], after: 0 }).unwrap();
+        let read_adm = service.admit(ip, Route::Read, read_body.len()).unwrap();
+        let read_ans: Answer<Page> = serde_json::from_slice(&service.post(Route::Read, &read_adm, &read_body).await.unwrap()).unwrap();
+        assert!(matches!(read_ans, Answer::Refused { refusal: Refusal::Rate, .. }));
+
+        let append_body = serde_json::to_vec(&Append { capability: [1; 32], entries: vec![Bytes(vec![1])] }).unwrap();
+        let append_adm = service.admit(ip, Route::Append, append_body.len()).unwrap();
+        let append_ans: Answer<Appended> = serde_json::from_slice(&service.post(Route::Append, &append_adm, &append_body).await.unwrap()).unwrap();
+        assert!(matches!(append_ans, Answer::Refused { refusal: Refusal::Rate, .. }));
     }
 }

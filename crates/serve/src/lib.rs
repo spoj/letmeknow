@@ -17,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use http::{Method, Request, Response, StatusCode, Version, header};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     service::{Service as HyperService, service_fn},
@@ -55,8 +55,20 @@ const ACCEPT: Duration = Duration::from_millis(100);
 const HEADERS: Duration = Duration::from_secs(20);
 /// Maximum time to read a Plane 1 membership request body.
 const BODY: Duration = Duration::from_secs(15);
+/// Per-chunk stall timeout when reading a Plane 1 membership request body.
+const BODY_CHUNK_STALL: Duration = Duration::from_secs(10);
+/// Initial grace window before enforcing Plane 1 minimum request upload rate.
+const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
+/// Minimum average Plane 1 request upload progress (bytes/s) after `BODY_RATE_GRACE`.
+const BODY_MIN_BYTES_PER_SEC: u64 = 64 << 10;
+/// Small initial in-flight byte allowance before Plane 1 request body chunks arrive.
+const MEMBERSHIP_INITIAL_ADMIT: usize = 4 << 10;
 /// Maximum time a Plane 1 membership response may take to drain per stream.
 const DRAIN: Duration = Duration::from_secs(30);
+/// Initial grace window before enforcing Plane 1 minimum response drain rate.
+const DRAIN_RATE_GRACE: Duration = Duration::from_secs(5);
+/// Minimum average Plane 1 response drain progress (bytes/s) after `DRAIN_RATE_GRACE`.
+const DRAIN_MIN_BYTES_PER_SEC: u64 = 64 << 10;
 /// Maximum time a non-streaming (`full_body`) response may take to drain.
 const SMALL_DRAIN: Duration = Duration::from_secs(15);
 /// Maximum time active connections are allowed to drain during graceful shutdown.
@@ -97,8 +109,121 @@ pub(crate) fn bounded_body(
     if data.is_empty() {
         full_body(data)
     } else {
-        StreamBody::boxed(data, SMALL_DRAIN, SMALL_DRAIN, None, deadline_tx)
+        StreamBody::boxed(data, SMALL_DRAIN, SMALL_DRAIN, None, None, deadline_tx)
     }
+}
+
+pub(crate) enum ReadError {
+    Timeout,
+    TooLarge,
+    Other,
+    Overloaded,
+}
+
+impl From<ReadError> for StatusCode {
+    fn from(err: ReadError) -> Self {
+        match err {
+            ReadError::Timeout => StatusCode::REQUEST_TIMEOUT,
+            ReadError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ReadError::Other => StatusCode::BAD_REQUEST,
+            ReadError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
+/// Reads a bounded HTTP request body while enforcing total timeout, per-chunk stall timeout, and
+/// minimum average upload rate after a grace period, optionally growing `admission` progressively.
+pub(crate) async fn read_limited_body<B>(
+    mut body: B,
+    max_bytes: usize,
+    total_timeout: Duration,
+    chunk_stall: Duration,
+    rate_grace: Duration,
+    min_bytes_per_sec: u64,
+    mut admission: Option<&mut Admission>,
+) -> std::result::Result<Bytes, ReadError>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let started = Instant::now();
+    let total_deadline = started + total_timeout;
+    let mut chunk_deadline = started + chunk_stall;
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut bytes_read: usize = 0;
+
+    let rate_deadline_for = |read: usize| -> Instant {
+        let earned_ms =
+            (read as u128).saturating_mul(1_000) / (min_bytes_per_sec.max(1) as u128);
+        let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
+            .max(rate_grace)
+            .min(total_timeout);
+        started + budget
+    };
+
+    loop {
+        let step_deadline = total_deadline
+            .min(chunk_deadline)
+            .min(rate_deadline_for(bytes_read));
+
+        let frame = match timeout_at_deadline(step_deadline, body.frame()).await {
+            Err(_) => return Err(ReadError::Timeout),
+            Ok(None) => break,
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(_))) => return Err(ReadError::Other),
+        };
+
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            bytes_read = bytes_read
+                .checked_add(data.len())
+                .ok_or(ReadError::TooLarge)?;
+            if bytes_read > max_bytes {
+                return Err(ReadError::TooLarge);
+            }
+            if let Some(adm) = admission.as_deref_mut()
+                && (bytes_read as u64) > adm.bytes()
+                && adm.try_resize(bytes_read as u64).is_err()
+            {
+                return Err(ReadError::Overloaded);
+            }
+            chunks.push(data);
+            chunk_deadline = Instant::now() + chunk_stall;
+        }
+
+        // Enforce total and minimum-progress deadlines even when frames arrive without
+        // blocking (e.g. continuous 1-byte trickle below `min_bytes_per_sec` past `rate_grace`).
+        let now_inst = Instant::now();
+        if now_inst >= total_deadline {
+            return Err(ReadError::Timeout);
+        }
+        if bytes_read < max_bytes && now_inst >= rate_deadline_for(bytes_read) {
+            return Err(ReadError::Timeout);
+        }
+    }
+
+    if let Some(adm) = admission {
+        adm.keep(bytes_read);
+    }
+
+    Ok(match chunks.len() {
+        0 => Bytes::new(),
+        1 => chunks.pop().unwrap(),
+        _ => {
+            let mut out = Vec::with_capacity(bytes_read);
+            for chunk in chunks {
+                out.extend_from_slice(&chunk);
+            }
+            Bytes::from(out)
+        }
+    })
+}
+
+async fn timeout_at_deadline<F: Future>(
+    deadline: Instant,
+    future: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::time::timeout_at(deadline, future).await
 }
 
 #[derive(Debug)]
@@ -112,19 +237,31 @@ impl fmt::Display for StreamTimedOut {
 
 impl std::error::Error for StreamTimedOut {}
 
+#[derive(Clone, Copy)]
+pub(crate) struct DrainRate {
+    pub grace: Duration,
+    pub min_bytes_per_sec: u64,
+}
+
 /// Per-stream timeout-enforcing response body holding its in-flight [`Admission`] guard.
 ///
-/// Enforces both a total drain deadline and a per-chunk stall deadline inside [`Body::poll_frame`]
-/// AND signals the active deadline to the stream's executor so stalled HTTP/2 streams reset
-/// individually (`RST_STREAM`) even while blocked on flow-control capacity, immediately releasing
-/// their [`Admission`] guard without affecting sibling streams on the same connection.
+/// Enforces a total drain deadline, a per-chunk stall deadline, and an optional minimum average
+/// drain rate after a grace window inside [`Body::poll_frame`], progressively releasing
+/// [`Admission`] bytes as chunks drain, AND signals the active deadline to the stream's executor
+/// so stalled HTTP/2 streams reset individually (`RST_STREAM`) even while blocked on flow-control
+/// capacity, immediately releasing their [`Admission`] guard without affecting sibling streams on
+/// the same connection.
 pub(crate) struct StreamBody {
     data: Bytes,
+    started: Instant,
+    sent: usize,
+    total_timeout: Duration,
     total_deadline: Pin<Box<Sleep>>,
     chunk_stall: Duration,
-    chunk_deadline: Pin<Box<Sleep>>,
+    rate: Option<DrainRate>,
+    step_deadline: Pin<Box<Sleep>>,
     deadline_tx: watch::Sender<Option<Instant>>,
-    _admission: Option<Admission>,
+    admission: Option<Admission>,
 }
 
 impl StreamBody {
@@ -132,22 +269,43 @@ impl StreamBody {
         data: Bytes,
         total_timeout: Duration,
         chunk_stall: Duration,
+        rate: Option<DrainRate>,
         admission: Option<Admission>,
         deadline_tx: watch::Sender<Option<Instant>>,
     ) -> BoxBody {
         let now = Instant::now();
         let total_at = now + total_timeout;
-        let chunk_at = (now + chunk_stall).min(total_at);
-        deadline_tx.send_replace(Some(chunk_at));
-        StreamBody {
+        let mut body = StreamBody {
             data,
+            started: now,
+            sent: 0,
+            total_timeout,
             total_deadline: Box::pin(sleep_until(total_at)),
             chunk_stall,
-            chunk_deadline: Box::pin(sleep_until(chunk_at)),
+            rate,
+            step_deadline: Box::pin(sleep_until(total_at)),
             deadline_tx,
-            _admission: admission,
+            admission,
+        };
+        let step_at = body.next_step_deadline(now);
+        body.step_deadline.as_mut().reset(step_at);
+        body.deadline_tx.send_replace(Some(step_at));
+        body.boxed()
+    }
+
+    fn next_step_deadline(&self, now: Instant) -> Instant {
+        let mut next = (now + self.chunk_stall).min(self.total_deadline.deadline());
+        if let Some(rate) = self.rate
+            && rate.min_bytes_per_sec > 0
+        {
+            let earned_ms =
+                (self.sent as u128).saturating_mul(1_000) / (rate.min_bytes_per_sec as u128);
+            let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
+                .max(rate.grace)
+                .min(self.total_timeout);
+            next = next.min(self.started + budget);
         }
-        .boxed()
+        next
     }
 }
 
@@ -166,17 +324,32 @@ impl Body for StreamBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         if self.data.is_empty() {
+            if let Some(admission) = self.admission.as_mut() {
+                admission.keep(0);
+            }
             return Poll::Ready(None);
         }
-        if self.total_deadline.as_mut().poll(cx).is_ready()
-            || self.chunk_deadline.as_mut().poll(cx).is_ready()
+        let now = Instant::now();
+        if now >= self.total_deadline.deadline()
+            || now >= self.step_deadline.deadline()
+            || self.total_deadline.as_mut().poll(cx).is_ready()
+            || self.step_deadline.as_mut().poll(cx).is_ready()
         {
             return Poll::Ready(Some(Err(Box::new(StreamTimedOut))));
         }
+
+        // Release bytes already consumed by Hyper on prior `poll_frame` calls before yielding the
+        // next chunk, keeping the currently buffered chunk accounted until Hyper polls again.
+        let remaining = self.data.len();
+        if let Some(admission) = self.admission.as_mut() {
+            admission.keep(remaining);
+        }
+
         let n = self.data.len().min(CHUNK);
         let chunk = self.data.split_to(n);
-        let next_at = (Instant::now() + self.chunk_stall).min(self.total_deadline.deadline());
-        self.chunk_deadline.as_mut().reset(next_at);
+        self.sent = self.sent.saturating_add(n);
+        let next_at = self.next_step_deadline(now);
+        self.step_deadline.as_mut().reset(next_at);
         self.deadline_tx.send_replace(Some(next_at));
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
@@ -905,36 +1078,61 @@ async fn answer_membership(
     match (req.method(), route) {
         (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body("not found", deadline_tx)),
         (&Method::POST, Some(route)) => {
-            let size = req
-                .body()
-                .size_hint()
+            let hint = req.body().size_hint();
+            if hint.lower() > MAX_BODY as u64 {
+                service.charge_aborted(peer, route);
+                return respond(StatusCode::PAYLOAD_TOO_LARGE).body(full_body(""));
+            }
+            let initial = hint
                 .upper()
-                .map_or(MAX_BODY, |upper| MAX_BODY.min(upper as usize));
-            let Some(mut admission) = service.admit(peer, route, size) else {
+                .map_or(MEMBERSHIP_INITIAL_ADMIT, |upper| {
+                    MEMBERSHIP_INITIAL_ADMIT.min(upper as usize)
+                });
+            let Some(mut admission) = service.admit(peer, route, initial) else {
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             };
-            let collected =
-                match timeout(BODY, Limited::new(req.into_body(), MAX_BODY).collect()).await {
-                    Err(_) => return respond(StatusCode::REQUEST_TIMEOUT).body(full_body("")),
-                    Ok(Ok(collected)) => collected,
-                    Ok(Err(_)) => return respond(StatusCode::BAD_REQUEST).body(full_body("")),
-                };
-            match service.post(route, &admission, &collected.to_bytes()).await {
-                Ok(answer) => {
-                    admission.keep(answer.len());
-                    respond(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .body(StreamBody::boxed(
-                            Bytes::from(answer),
-                            DRAIN,
-                            DRAIN,
-                            Some(admission),
-                            deadline_tx,
-                        ))
+            let body = match read_limited_body(
+                req.into_body(),
+                MAX_BODY,
+                BODY,
+                BODY_CHUNK_STALL,
+                BODY_RATE_GRACE,
+                BODY_MIN_BYTES_PER_SEC,
+                Some(&mut admission),
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(ReadError::Overloaded) => {
+                    return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
                 }
-                Err(_) => respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body("")),
+                Err(err) => {
+                    service.charge_aborted(peer, route);
+                    return respond(err.into()).body(full_body(""));
+                }
+            };
+            let answer = match service.post(route, &admission, &body).await {
+                Ok(answer) => answer,
+                Err(_) => return respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body("")),
+            };
+            drop(body);
+            if admission.try_resize(answer.len() as u64).is_err() {
+                return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             }
+            respond(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(StreamBody::boxed(
+                    Bytes::from(answer),
+                    DRAIN,
+                    DRAIN,
+                    Some(DrainRate {
+                        grace: DRAIN_RATE_GRACE,
+                        min_bytes_per_sec: DRAIN_MIN_BYTES_PER_SEC,
+                    }),
+                    Some(admission),
+                    deadline_tx,
+                ))
         }
         _ => respond(StatusCode::METHOD_NOT_ALLOWED)
             .header(header::ALLOW, "POST")
