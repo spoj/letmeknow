@@ -188,6 +188,7 @@ pub(crate) struct CarrierManager {
 
 impl CarrierManager {
     pub(crate) fn new(factory: CarrierFactory, mono: crate::MonoClock) -> Self {
+        let registry = Arc::new(ServerRegistry::new(mono.clone()));
         CarrierManager {
             factory,
             mono,
@@ -195,7 +196,7 @@ impl CarrierManager {
             sub_version: AtomicU64::new(0),
             sub_notify: Notify::new(),
             handles: Mutex::default(),
-            registry: Arc::new(ServerRegistry::default()),
+            registry,
             subscriptions: Mutex::default(),
             watchers: Mutex::default(),
             outbox_workers: Mutex::default(),
@@ -299,8 +300,8 @@ impl CarrierManager {
         Ok(h)
     }
 
-    fn try_acquire_attempt(&self, url: &str, now_ms: u64) -> Option<AttemptGuard> {
-        self.registry.try_acquire_attempt(url, now_ms)
+    fn try_acquire_attempt(&self, url: &str) -> Option<AttemptGuard> {
+        self.registry.try_acquire_attempt(url)
     }
 
     pub(crate) fn store_epoch_gen(&self, url: &str) -> StoreEpochGen {
@@ -315,8 +316,8 @@ impl CarrierManager {
         self.registry.breaker_recovery_gen(url)
     }
 
-    pub(crate) fn is_backed_off(&self, url: &str, now_ms: u64) -> bool {
-        self.registry.is_backed_off(url, now_ms)
+    pub(crate) fn is_backed_off(&self, url: &str) -> bool {
+        self.registry.is_backed_off(url)
     }
 
     #[cfg(test)]
@@ -328,15 +329,15 @@ impl CarrierManager {
         self.registry.open_since(url)
     }
 
-    pub(crate) fn next_open_wait(&self, url: &str, now_ms: u64) -> Option<u64> {
-        self.registry.next_open_wait(url, now_ms)
+    pub(crate) fn next_open_wait(&self, url: &str) -> Option<u64> {
+        self.registry.next_open_wait(url)
     }
 
     fn record_error(&self, inner: &Arc<Inner>, url: &str, err: &CarrierError) {
         if self.is_shutdown() {
             return;
         }
-        let transitioned_open = self.registry.record_error(url, err, crate::now());
+        let transitioned_open = self.registry.record_error(url, err);
         if transitioned_open {
             self.update_group_health_from_breakers(inner);
         }

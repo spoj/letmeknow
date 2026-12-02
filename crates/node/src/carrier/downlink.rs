@@ -286,9 +286,8 @@ impl CarrierManager {
 
             cursors.retain_subscribed(&tag_map);
 
-            let now_ms = now();
-            let Some(attempt) = self.try_acquire_attempt(&url, now_ms) else {
-                let wait_ms = self.next_open_wait(&url, now_ms).unwrap_or(5_000);
+            let Some(attempt) = self.try_acquire_attempt(&url) else {
+                let wait_ms = self.next_open_wait(&url).unwrap_or(5_000);
                 let notified = self.sub_notify.notified();
                 tokio::select! {
                     _ = sleep(Duration::from_millis(wait_ms.max(50))) => {}
@@ -303,7 +302,7 @@ impl CarrierManager {
                     tracing::debug!("carrier handle for {url} failed in watcher: {err:#}");
                     self.record_error(&inner, &url, &CarrierError::Transport(format!("{err:#}")));
                     drop(attempt);
-                    if !self.is_backed_off(&url, now()) {
+                    if !self.is_backed_off(&url) {
                         let notified = self.sub_notify.notified();
                         tokio::select! {
                             _ = sleep(Duration::from_secs(1)) => {}
@@ -342,7 +341,7 @@ impl CarrierManager {
             }
             if pull_failed {
                 drop(attempt);
-                if !self.is_backed_off(&url, now()) {
+                if !self.is_backed_off(&url) {
                     let notified = self.sub_notify.notified();
                     tokio::select! {
                         _ = sleep(Duration::from_secs(5)) => {}
@@ -462,7 +461,7 @@ impl CarrierManager {
                 }
             }
             drop(attempt);
-            if watch_failed && !self.is_backed_off(&url, now()) {
+            if watch_failed && !self.is_backed_off(&url) {
                 let notified = self.sub_notify.notified();
                 tokio::select! {
                     _ = sleep(Duration::from_secs(5)) => {}

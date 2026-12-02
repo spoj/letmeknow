@@ -280,7 +280,12 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
     .unwrap();
 
     fault.watch_timeouts.lock().unwrap().clear();
-    alice.inner.carrier.registry.set_breaker_for_test(&url, Breaker::Open { trips: 1, opened_at: now(), probe_at: now() });
+    let mono_now = alice.inner.carrier.mono_ms();
+    alice
+        .inner
+        .carrier
+        .registry
+        .set_breaker_for_test(&url, Breaker::Open { trips: 1, opened_at: mono_now, probe_at: mono_now });
     alice.inner.carrier.sub_notify.notify_waiters();
 
     let started = Instant::now();
@@ -1011,20 +1016,20 @@ async fn m1_overloaded_503_does_not_open_breaker_and_honors_retry_after() {
         );
     }
     assert!(!alice.inner.carrier.is_open(&url), "503 Overloaded must not open the circuit breaker");
-    let now_ms = now();
-    assert!(alice.inner.carrier.is_backed_off(&url, now_ms), "503 Overloaded must set Retry-After backoff");
-    assert!(alice.inner.carrier.try_acquire_attempt(&url, now_ms).is_none());
-    let wait_ms = alice.inner.carrier.next_open_wait(&url, now_ms).expect("expected Retry-After wait");
+    assert!(alice.inner.carrier.is_backed_off(&url), "503 Overloaded must set Retry-After backoff");
+    assert!(alice.inner.carrier.try_acquire_attempt(&url).is_none());
+    let wait_ms = alice.inner.carrier.next_open_wait(&url).expect("expected Retry-After wait");
     assert!((5_000..=7_500).contains(&wait_ms), "expected ~7s Retry-After wait, got {wait_ms} ms");
+    alice.inner.mono.advance(8_000);
     assert!(
-        alice.inner.carrier.try_acquire_attempt(&url, now_ms + 8_000).is_some(),
+        alice.inner.carrier.try_acquire_attempt(&url).is_some(),
         "URL must become usable again once Retry-After elapses without HalfOpen probe"
     );
 
     alice.inner.carrier.registry.clear_rate_limit_for_test(&url);
     assert!(!alice.inner.carrier.pull_current(&alice.inner, &gid.0, Duration::from_secs(2)).await);
     assert!(!alice.inner.carrier.is_open(&url), "pull_current 503 must not open breaker");
-    assert!(alice.inner.carrier.is_backed_off(&url, now()));
+    assert!(alice.inner.carrier.is_backed_off(&url));
 
     alice.inner.carrier.registry.clear_rate_limit_for_test(&url);
     assert_eq!(
@@ -1036,12 +1041,12 @@ async fn m1_overloaded_503_does_not_open_breaker_and_honors_retry_after() {
         PutOutcome::Retry
     );
     assert!(!alice.inner.carrier.is_open(&url), "put_signed_once 503 must not open breaker");
-    assert!(alice.inner.carrier.is_backed_off(&url, now()));
+    assert!(alice.inner.carrier.is_backed_off(&url));
 
     alice.inner.carrier.registry.clear_rate_limit_for_test(&url);
     alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Overloaded { retry_after: None });
     assert!(!alice.inner.carrier.is_open(&url));
-    assert!(alice.inner.carrier.is_backed_off(&url, now()));
+    assert!(alice.inner.carrier.is_backed_off(&url));
 
     alice.shutdown().await.unwrap();
 }
@@ -1866,18 +1871,23 @@ async fn v028_store_epoch_wipe_resets_cursors_unconditionally_while_rate_limitin
     {
         let mut st = alice.inner.lock();
         put(&st.provider, &ckey, &42u64).unwrap();
+        let mono_now = st.mono_ms();
         let g = st.group_mut(&gid.0).unwrap();
-        g.next_heads_check_at = now() + 900_000;
+        g.next_heads_check_at = mono_now + 900_000;
         g.intro.reset_clean_for_test();
     }
 
-    // Wipe #1: cursors MUST reset to 0, `next_heads_check_at` MUST reset to `<= now`, AND `Intro` MUST be re-enqueued!
+    // Wipe #1: cursors MUST reset to 0, `next_heads_check_at` MUST reset to `<= mono_now`, AND `Intro` MUST be re-enqueued!
     alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "epoch-wipe-1");
     {
         let mut st = alice.inner.lock();
         assert_eq!(get::<u64>(&st.provider, &ckey).unwrap(), Some(0), "wipe #1 must reset cursor to 0");
+        let mono_now = st.mono_ms();
         let g = st.group(&gid.0).unwrap();
-        assert!(g.next_heads_check_at <= now() + 50, "wipe #1 must schedule immediate /heads check");
+        assert!(
+            g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50,
+            "wipe #1 must schedule immediate /heads check"
+        );
         assert!(
             g.intro.is_in_flight() || g.intro.is_dirty(),
             "wipe #1 must allow expensive Intro re-enqueue"
@@ -1885,7 +1895,7 @@ async fn v028_store_epoch_wipe_resets_cursors_unconditionally_while_rate_limitin
         // Now re-seed cursor = 99, push `next_heads_check_at` far out, and reset Intro clean before Wipe #2!
         put(&st.provider, &ckey, &99u64).unwrap();
         let g = st.group_mut(&gid.0).unwrap();
-        g.next_heads_check_at = now() + 900_000;
+        g.next_heads_check_at = mono_now + 900_000;
         g.intro.reset_clean_for_test();
     }
 
@@ -1899,9 +1909,10 @@ async fn v028_store_epoch_wipe_resets_cursors_unconditionally_while_rate_limitin
             Some(0),
             "wipe #2 cursor reset must NEVER be rate-limited"
         );
+        let mono_now = st.mono_ms();
         let g = st.group(&gid.0).unwrap();
         assert!(
-            g.next_heads_check_at <= now() + 50,
+            g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50,
             "wipe #2 next_heads_check_at reset must NEVER be rate-limited"
         );
         assert!(
@@ -2536,11 +2547,17 @@ async fn r1_opus_m5_repeated_507_rotates_and_opus_l5_dead_old_carrier_fails_clos
         settings.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
         let gid = alice.create(settings).unwrap();
 
-        // Park an outbox row on `url_a` while breaker is already Open since `now() - 31s`, then fail over to `url_b`!
-        let opened_past = now().saturating_sub(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
+        // Park an outbox row on `url_a` while breaker is already Open past `EVICT_WAIT_FAST_MS` on `MonoClock`,
+        // then fail over to `url_b`!
+        let opened_past = alice.inner.carrier.mono_ms();
+        alice.inner.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
         alice.inner.carrier.registry.set_breaker_for_test(
             &url_a,
-            Breaker::Open { trips: 3, opened_at: opened_past, probe_at: now() + 600_000 },
+            Breaker::Open {
+                trips: 3,
+                opened_at: opened_past,
+                probe_at: alice.inner.carrier.mono_ms() + 600_000,
+            },
         );
         let msg_id = alice
             .send(&gid.0, &serde_json::json!({ "type": "message", "content": "stuck-on-old-carrier" }), None)
@@ -2700,9 +2717,10 @@ async fn r1_astra_h9_h10_neon_m1_opus_l8_terminal_non_hol_and_atomic_exit() {
         let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
 
         // Open breaker on `url_a` (causing `AdmissionWait`!) while `url_b` is healthy!
+        let mono_now = alice.inner.carrier.mono_ms();
         alice.inner.carrier.registry.set_breaker_for_test(
             &url_a,
-            Breaker::Open { trips: 5, opened_at: now(), probe_at: now() + 600_000 },
+            Breaker::Open { trips: 5, opened_at: mono_now, probe_at: mono_now + 600_000 },
         );
 
         let sk_a = SigningKey::from_bytes(&[111; 32]);
@@ -3127,19 +3145,19 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     assert!(!mgr.is_shutdown(), "Astra Low 1: carrier manager must remain active during fencing assertions");
     let url_h = "https://hydration-fence.example";
     let tok_init = mgr.registry.store_epoch_gen(url_h).token().expect("initial token before hydration");
-    let out1 = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), tok_init, now());
+    let out1 = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), tok_init);
     let hyd_guard = match out1.epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration(guard)"),
     };
     let hyd_tok = mgr.registry.store_epoch_gen(url_h).token().unwrap();
-    let first_guard = match mgr.registry.finish_hydration(hyd_guard, None, hyd_tok, now()) {
+    let first_guard = match mgr.registry.finish_hydration(hyd_guard, None, hyd_tok) {
         HydrationResult::PersistFirst(g) => g,
         _ => panic!("expected PersistFirst guard"),
     };
     // Concurrent pull observing the exact same `"ep-A"` while `first_guard` is uncommitted MUST see `HydrationPending`
     // (NOT `Unchanged`!), and `complete_carrier_success` MUST report `hydration_failed == true`!
-    let concurrent_out = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
+    let concurrent_out = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok);
     assert!(
         matches!(concurrent_out.epoch_action, StoreEpochAction::HydrationPending),
         "Astra M2: concurrent pull during Hydrating must get HydrationPending, not Unchanged"
@@ -3151,16 +3169,16 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     );
     // Commit first hydration -> subsequent RPCs on `"ep-A"` now take `Unchanged`!
     assert!(
-        matches!(first_guard.commit(now()), super::breaker::HydrationCommit::Committed),
+        matches!(first_guard.commit(), super::breaker::HydrationCommit::Committed),
         "uncontested first hydration must commit cleanly"
     );
-    let after_commit = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok, now());
+    let after_commit = mgr.registry.record_success(url_h, Some("ep-A".to_owned()), hyd_tok);
     assert!(matches!(after_commit.epoch_action, StoreEpochAction::Unchanged));
 
     // 2. Astra H4: Atomic `record_success` detects `Changed("ep-B")` and immediately transitions `epoch_gen` into
     //    `ResetInFlight` before releasing the registry lock -> concurrent `token()` returns `None`!
     let tok_a = mgr.registry.store_epoch_gen(url_h).token().expect("token in epoch A");
-    let out2 = mgr.registry.record_success(url_h, Some("ep-B".to_owned()), tok_a, now());
+    let out2 = mgr.registry.record_success(url_h, Some("ep-B".to_owned()), tok_a);
     let claimed = match out2.epoch_action {
         StoreEpochAction::ResetClaimed(c) => c,
         _ => panic!("Astra H4: expected atomic ResetClaimed on ep-A -> ep-B"),
@@ -3196,11 +3214,11 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     //        roll back `Hydrating -> Unhydrated`, and preserve `"ep-newer"` in SQLite!
     let url_race = "https://neon-l4-race.example";
     let tok_race = mgr.registry.store_epoch_gen(url_race).token().unwrap();
-    let raw_race_guard = match mgr.registry.record_success(url_race, Some("ep-older".to_owned()), tok_race, now()).epoch_action {
+    let raw_race_guard = match mgr.registry.record_success(url_race, Some("ep-older".to_owned()), tok_race).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration on unhydrated url_race"),
     };
-    let race_guard = match mgr.registry.finish_hydration(raw_race_guard, None, tok_race, now()) {
+    let race_guard = match mgr.registry.finish_hydration(raw_race_guard, None, tok_race) {
         HydrationResult::PersistFirst(g) => g,
         _ => panic!("expected PersistFirst on unhydrated url_race"),
     };
@@ -3351,7 +3369,7 @@ async fn r2_opus_n2_n3_astra_m1_scoped_507_and_eligible_row_selection() {
         .await
         .expect("Opus N2: Tag-scoped 507 must self-rotate to e+1");
         assert!(
-            alice.inner.carrier.registry.try_acquire_attempt(&url, now()).is_some(),
+            alice.inner.carrier.registry.try_acquire_attempt(&url).is_some(),
             "Opus N2: 507 StorageFull must NEVER trip circuit breaker or set URL-wide rate_limited_until!"
         );
 
@@ -3422,7 +3440,7 @@ async fn r2_opus_n2_n3_astra_m1_scoped_507_and_eligible_row_selection() {
             "Opus N2: Other-scoped 507 must NOT set self_rotate"
         );
         assert!(
-            alice.inner.carrier.registry.try_acquire_attempt(&url, now()).is_some(),
+            alice.inner.carrier.registry.try_acquire_attempt(&url).is_some(),
             "Opus N2: Other-scoped 507 must NEVER trip breaker or set URL-wide rate_limited_until"
         );
         alice.shutdown().await.unwrap();
@@ -4644,7 +4662,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     let meta_a = seed_outbox(10, url_a);
     let gen_a = mgr.registry.store_epoch_gen(url_a);
     let tok_a = gen_a.token().unwrap();
-    let guard_b = match mgr.registry.record_success(url_a, Some("ep-B".to_owned()), tok_a, now()).epoch_action {
+    let guard_b = match mgr.registry.record_success(url_a, Some("ep-B".to_owned()), tok_a).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected Watcher observing ep-B to claim NeedsHydration(guard)"),
     };
@@ -4667,7 +4685,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         "Astra R5 Med #2(a): delayed 507 Tag MUST be fenced while Watcher is hydrating ep-B"
     );
     assert!(alice.inner.read_state().provider.get(&outbox_meta_key(&gid.0, ep, 10)).unwrap().is_some());
-    let watcher_res = mgr.registry.finish_hydration(guard_b, Some("ep-A".to_owned()), tok_a, now());
+    let watcher_res = mgr.registry.finish_hydration(guard_b, Some("ep-A".to_owned()), tok_a);
     let claimed_b = match watcher_res {
         HydrationResult::ResetClaimed(c) => c,
         _ => panic!("Astra R4-5(a): Watcher finishing hydration against persisted ep-A must claim ResetClaimed(ep-B)"),
@@ -4690,11 +4708,11 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     let meta_b = seed_outbox(11, url_b);
     let gen_b = mgr.registry.store_epoch_gen(url_b);
     let tok_b = gen_b.token().unwrap();
-    let guard_a = match mgr.registry.record_success(url_b, Some("ep-A".to_owned()), tok_b, now()).epoch_action {
+    let guard_a = match mgr.registry.record_success(url_b, Some("ep-A".to_owned()), tok_b).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected PUT 1 observing ep-A to claim NeedsHydration(guard)"),
     };
-    let watcher_pending = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b, now());
+    let watcher_pending = mgr.registry.record_success(url_b, Some("ep-B".to_owned()), tok_b);
     assert!(matches!(watcher_pending.epoch_action, StoreEpochAction::HydrationPending));
     assert!(
         !fail_outbox_row_fenced(
@@ -4708,7 +4726,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         .unwrap(),
         "Astra R5 Med #2(b): delayed 507 Tag must be fenced during conflicted hydration"
     );
-    let claimed_b2 = match mgr.registry.finish_hydration(guard_a, Some("ep-A".to_owned()), tok_b, now()) {
+    let claimed_b2 = match mgr.registry.finish_hydration(guard_a, Some("ep-A".to_owned()), tok_b) {
         HydrationResult::ResetClaimed(c) => c,
         _ => panic!("Neon M1 / Astra Med #2(b): finish_hydration with conflict_ep must immediately claim ResetClaimed(ep-B)"),
     };
@@ -4746,15 +4764,15 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     let meta_c = seed_outbox(12, url_c);
     let gen_c = mgr.registry.store_epoch_gen(url_c);
     let tok_c = gen_c.token().unwrap();
-    let raw_c = match mgr.registry.record_success(url_c, Some("ep-A".to_owned()), tok_c, now()).epoch_action {
+    let raw_c = match mgr.registry.record_success(url_c, Some("ep-A".to_owned()), tok_c).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration on unhydrated url_c"),
     };
-    let persist_guard_c = match mgr.registry.finish_hydration(raw_c, None, tok_c, now()) {
+    let persist_guard_c = match mgr.registry.finish_hydration(raw_c, None, tok_c) {
         HydrationResult::PersistFirst(g) => g,
         _ => panic!("expected PersistFirst on empty SQLite"),
     };
-    let watcher_c = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c, now());
+    let watcher_c = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c);
     assert!(matches!(watcher_c.epoch_action, StoreEpochAction::HydrationPending));
     let claimed_c = match mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c) {
         PersistFirstOutcome::ConflictReset(c) => c,
@@ -4788,13 +4806,13 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     let meta_d = seed_outbox(13, url_d);
     let gen_d = mgr.registry.store_epoch_gen(url_d);
     let tok_d = gen_d.token().unwrap();
-    let raw_d = match mgr.registry.record_success(url_d, Some("ep-A".to_owned()), tok_d, now()).epoch_action {
+    let raw_d = match mgr.registry.record_success(url_d, Some("ep-A".to_owned()), tok_d).epoch_action {
         StoreEpochAction::NeedsHydration(g) => g,
         _ => panic!("expected NeedsHydration on unhydrated url_d"),
     };
-    let watcher_d = mgr.registry.record_success(url_d, Some("ep-B".to_owned()), tok_d, now());
+    let watcher_d = mgr.registry.record_success(url_d, Some("ep-B".to_owned()), tok_d);
     assert!(matches!(watcher_d.epoch_action, StoreEpochAction::HydrationPending));
-    let claimed_d = match mgr.registry.finish_hydration(raw_d, None, tok_d, now()) {
+    let claimed_d = match mgr.registry.finish_hydration(raw_d, None, tok_d) {
         HydrationResult::ResetClaimed(c) => c,
         _ => panic!("Neon M1(d): finish_hydration(None) with conflict_ep must immediately claim ResetClaimed(ep-B)"),
     };
@@ -5131,7 +5149,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         .inner
         .carrier
         .registry
-        .record_success(&url, Some("ep-B".into()), tok_b, now())
+        .record_success(&url, Some("ep-B".into()), tok_b)
         .epoch_action
     {
         StoreEpochAction::NeedsHydration(g) => g,
@@ -5146,7 +5164,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
             .unwrap(),
         "Astra R6+R7 M1: delayed 507 Tag must NOT delete outbox row while Hydrating is in flight"
     );
-    let headerless_out = alice.inner.carrier.registry.record_success(&url, None, tok_a, now());
+    let headerless_out = alice.inner.carrier.registry.record_success(&url, None, tok_a);
     assert!(
         matches!(headerless_out.epoch_action, StoreEpochAction::HydrationPending),
         "Astra R6 M1: headerless record_success(None) during Hydrating MUST return HydrationPending, not Unchanged"
@@ -5347,7 +5365,7 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
                 .inner
                 .carrier
                 .registry
-                .record_success(&url, Some("ep-B".into()), tok_b, now())
+                .record_success(&url, Some("ep-B".into()), tok_b)
                 .epoch_action
             {
                 StoreEpochAction::NeedsHydration(g) => g,
@@ -5370,7 +5388,7 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
             .inner
             .carrier
             .registry
-            .finish_hydration(guard_b, persisted, tok_finish, now())
+            .finish_hydration(guard_b, persisted, tok_finish)
         {
             super::breaker::HydrationResult::ResetClaimed(claimed) => {
                 alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url, claimed);
@@ -5453,7 +5471,7 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
                 .inner
                 .carrier
                 .registry
-                .record_success(&url, Some("ep-B".into()), tok_b, now())
+                .record_success(&url, Some("ep-B".into()), tok_b)
                 .epoch_action
             {
                 StoreEpochAction::NeedsHydration(g) => g,
@@ -5473,7 +5491,7 @@ async fn r7_astra_m1_headerless_ack_paused_during_hydration_does_not_retire() {
             .inner
             .carrier
             .registry
-            .finish_hydration(guard_b, persisted, tok_finish, now())
+            .finish_hydration(guard_b, persisted, tok_finish)
         {
             super::breaker::HydrationResult::ResetClaimed(claimed) => {
                 bob.inner.carrier.execute_store_epoch_reset(&bob.inner, &url, claimed);
@@ -5835,7 +5853,7 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
     // Claim `Hydrating` for replacement store B while Target 0's `raw_outcomes[0]` sits pending with `ok = true`!
     let guard_b = match mgr
         .registry
-        .record_success(&race_url, Some("ep-B".into()), tok_before_hydrating, now())
+        .record_success(&race_url, Some("ep-B".into()), tok_before_hydrating)
         .epoch_action
     {
         StoreEpochAction::NeedsHydration(g) => g,
@@ -5875,7 +5893,7 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
     switched_to_b.store(true, Ordering::SeqCst);
     let tok_finish = mgr.store_epoch_gen(&race_url).token().unwrap();
     let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&race_url)).unwrap();
-    match mgr.registry.finish_hydration(guard_b, persisted, tok_finish, now()) {
+    match mgr.registry.finish_hydration(guard_b, persisted, tok_finish) {
         super::breaker::HydrationResult::ResetClaimed(claimed) => {
             mgr.execute_store_epoch_reset(&alice.inner, &race_url, claimed);
         }
@@ -6124,7 +6142,7 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
         .inner
         .carrier
         .registry
-        .record_success(&url_1, Some("ep-B".into()), tok_url1, now())
+        .record_success(&url_1, Some("ep-B".into()), tok_url1)
         .epoch_action
     {
         StoreEpochAction::NeedsHydration(g) => g,
@@ -6170,7 +6188,7 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
     switched_to_b.store(true, Ordering::SeqCst);
     let tok_finish = alice.inner.carrier.store_epoch_gen(&url_1).token().unwrap();
     let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&url_1)).unwrap();
-    match alice.inner.carrier.registry.finish_hydration(guard_b, persisted, tok_finish, now()) {
+    match alice.inner.carrier.registry.finish_hydration(guard_b, persisted, tok_finish) {
         super::breaker::HydrationResult::ResetClaimed(claimed) => {
             alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url_1, claimed);
         }
@@ -6356,7 +6374,7 @@ async fn w1c_507_tag_current_epoch_requires_settlement_under_lock() {
         .inner
         .carrier
         .registry
-        .record_success(&url, Some("ep-B".into()), tok_b, now())
+        .record_success(&url, Some("ep-B".into()), tok_b)
         .epoch_action
     {
         StoreEpochAction::NeedsHydration(g) => g,
@@ -6557,7 +6575,7 @@ async fn w1c_outbox_507_tag_current_epoch_while_hydrating_does_not_self_rotate()
             .inner
             .carrier
             .registry
-            .record_success(&url, Some("ep-B".into()), tok_b, now())
+            .record_success(&url, Some("ep-B".into()), tok_b)
             .epoch_action
         {
             StoreEpochAction::NeedsHydration(g) => g,
@@ -6584,7 +6602,7 @@ async fn w1c_outbox_507_tag_current_epoch_while_hydrating_does_not_self_rotate()
         .inner
         .carrier
         .registry
-        .finish_hydration(guard_b, persisted, tok_finish, now())
+        .finish_hydration(guard_b, persisted, tok_finish)
     {
         HydrationResult::ResetClaimed(claimed) => {
             alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url, claimed);
@@ -6601,6 +6619,164 @@ async fn w1c_outbox_507_tag_current_epoch_while_hydrating_does_not_self_rotate()
     .await
     .expect("Wave 1C: genuinely settled 507 Tag on current epoch must trigger self_rotate and advance epoch");
     assert!(put_calls.load(Ordering::SeqCst) >= 2);
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Wave 2 regression: `reset_heads_timer`, `take_due_head_checks` (`heads_safety_loop` scheduling core),
+/// `update_group_health_from_breakers` offline clamping, and `Rearm::StoreEpochWipe` MUST operate strictly on
+/// `MonoClock` (preserving `0` as the unset/due-now sentinel, immune to wall-clock jumps).
+#[tokio::test(flavor = "multi_thread")]
+async fn w2_heads_safety_timer_and_health_clamp_use_mono_clock() {
+    use super::store_epoch::Rearm;
+
+    let net = TestNet::new();
+    let url = format!("https://{}", net.domain);
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    stop_node_tasks(&alice).await;
+    alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
+
+    // 1. Healthy `reset_heads_timer` schedules 15m ± 20% on MonoClock (never wall-clock).
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().carrier_healthy = true;
+        let t0 = st.mono_ms();
+        st.reset_heads_timer(&gid.0);
+        let next = st.group(&gid.0).unwrap().next_heads_check_at;
+        assert!(next > t0 && next < 1_000_000_000, "next_heads_check_at must be in MonoClock domain, got {next}");
+        let delta = next - t0;
+        let lo = HEADS_WATCHING_MS * 80 / 100;
+        let hi = HEADS_WATCHING_MS * 120 / 100;
+        assert!((lo..=hi).contains(&delta), "healthy timer must be 15m ± 20%, got {delta} ms");
+    }
+
+    // 2. `take_due_head_checks` respects `0` sentinel for `head_ready() == true` (arms without firing),
+    //    waits until MonoClock crosses `next_heads_check_at`, then fires and re-arms on MonoClock.
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.carrier_healthy = true;
+        g.next_heads_check_at = 0;
+        assert!(st.take_due_head_checks().is_empty(), "0 sentinel on head_ready group must arm without firing");
+        let armed = st.group(&gid.0).unwrap().next_heads_check_at;
+        assert!(armed > 0 && armed < 1_000_000_000);
+        assert!(st.take_due_head_checks().is_empty(), "must not fire before MonoClock reaches armed deadline");
+        st.advance_mono_ms(armed);
+        let due = st.take_due_head_checks();
+        assert_eq!(due.len(), 1, "must fire once MonoClock reaches next_heads_check_at");
+        assert_eq!(due[0].gid, gid.0);
+        let rearmed = st.group(&gid.0).unwrap().next_heads_check_at;
+        assert!(rearmed > st.mono_ms() && rearmed < 1_000_000_000, "re-armed timer must remain in MonoClock domain");
+    }
+
+    // 3. Breaker opening triggers `update_group_health_from_breakers`, clamping the healthy 15m timer down to
+    //    `HEADS_OFFLINE_MS ± 20%` on `MonoClock`.
+    for _ in 0..CB_FAILURE_THRESHOLD {
+        alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Transport("offline".into()));
+    }
+    {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.carrier_healthy, "open breaker must mark group carrier unhealthy");
+        let delta = g.next_heads_check_at.saturating_sub(st.mono_ms());
+        assert!(
+            g.next_heads_check_at > 0 && delta <= HEADS_OFFLINE_MS * 120 / 100 + 50,
+            "unhealthy clamp must tighten next_heads_check_at to <= 60s + 20% on MonoClock (delta={delta} ms)"
+        );
+    }
+
+    // 4. `Rearm::StoreEpochWipe` sets `next_heads_check_at = mono_now` (> 0) so `take_due_head_checks` fires
+    //    immediately even when `head_ready() == true`.
+    {
+        let mut st = alice.inner.lock();
+        let mono_now = st.mono_ms();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
+        let _ = st.rearm_for_url(&gid.0, &url, Rearm::StoreEpochWipe, false);
+        let wiped_at = st.group(&gid.0).unwrap().next_heads_check_at;
+        assert!(wiped_at > 0 && wiped_at <= st.mono_ms(), "wipe must set non-zero immediate MonoClock check");
+        let due = st.take_due_head_checks();
+        assert_eq!(due.len(), 1, "wipe next_heads_check_at must fire immediately on next heads_safety_loop tick");
+    }
+
+    // 5. `!head_ready()` (`mark_log_catchup` -> `next_heads_check_at = 0`) fires immediately on fast retry ladder
+    //    and advances strictly via MonoClock.
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().mark_log_catchup();
+        assert_eq!(st.group(&gid.0).unwrap().next_heads_check_at, 0);
+        let due1 = st.take_due_head_checks();
+        assert_eq!(due1.len(), 1, "!head_ready with 0 sentinel must fire immediately");
+        let retry_at = st.group(&gid.0).unwrap().next_heads_check_at;
+        let delta = retry_at.saturating_sub(st.mono_ms());
+        assert!((3_500..=6_500).contains(&delta), "step 0 fast retry must be 5s ± 20%, got {delta} ms");
+        assert!(st.take_due_head_checks().is_empty(), "must wait until MonoClock passes fast retry deadline");
+        st.advance_mono_ms(7_000);
+        let due2 = st.take_due_head_checks();
+        assert_eq!(due2.len(), 1, "must fire again once MonoClock advances past fast retry deadline");
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Wave 2 regression: dead old carrier detection (`open_since` -> `outbox_worker_loop`) tracks breaker open age
+/// strictly on `MonoClock` from real `record_error` trips without wall-clock mixing.
+#[tokio::test(flavor = "multi_thread")]
+async fn w2_dead_old_carrier_open_since_advances_via_mono_clock() {
+    let net = TestNet::new();
+    let url_a = "https://w2-dead-a.example".to_owned();
+    let url_b = "https://w2-live-b.example".to_owned();
+    let ca = net.add_carrier(&url_a);
+    ca.set_offline(true);
+    let _cb = net.add_carrier(&url_b);
+    let (alice, mut events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+    let mut settings = net.settings();
+    settings.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
+    let gid = alice.create(settings).unwrap();
+
+    // Trip `url_a` breaker through the real `record_error` path so `opened_at` is stamped by `MonoClock`.
+    for _ in 0..CB_FAILURE_THRESHOLD {
+        alice.inner.carrier.record_error(&alice.inner, &url_a, &CarrierError::Transport("dead".into()));
+    }
+    let opened = alice.inner.carrier.open_since(&url_a).expect("url_a breaker must be open");
+    assert!(opened > 0 && opened < 1_000_000_000, "open_since must be in MonoClock domain, got {opened}");
+
+    let msg_id = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "w2-mono-dead-carrier" }), None)
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .set_carrier(&gid.0, Carrier::Mailbox { url: url_b.clone(), rest: Default::default() })
+            .await
+            .unwrap()
+    );
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    sleep(Duration::from_millis(120)).await;
+    assert!(
+        alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == msg_id),
+        "outbox row must remain pending before EVICT_WAIT_FAST_MS elapses on MonoClock"
+    );
+
+    // Advance MonoClock past EVICT_WAIT_FAST_MS: outbox worker must immediately fail closed with SendFailed!
+    alice.inner.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1_000);
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(Event::SendFailed { group, id, reason, .. }) = events.recv().await
+                && group == gid
+                && id == msg_id
+            {
+                assert!(reason.contains("failover"), "expected failover reason, got {reason}");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Wave 2: advancing MonoClock past EVICT_WAIT_FAST_MS must fail dead old carrier row promptly");
 
     alice.shutdown().await.unwrap();
 }

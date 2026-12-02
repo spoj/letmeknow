@@ -3029,7 +3029,8 @@ async fn r6_opus_m1_neon_m1_astra_m7_log_catchup_resets_heads_timer_and_follows_
     let e0 = bob.epoch(&gid.0).unwrap();
     {
         let mut st = bob.inner.lock();
-        st.group_mut(&gid.0).unwrap().next_heads_check_at = crate::now() + 900_000;
+        let mono_now = st.mono_ms();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
         st.quiet = true;
     }
     block_bob_put.store(true, Ordering::SeqCst);
@@ -3091,7 +3092,8 @@ async fn r6_opus_m1_neon_m1_astra_m7_log_catchup_resets_heads_timer_and_follows_
     // recovers `at_log_head = true` and delivers Alice's `e0+2` message promptly (within ~8 s, NOT 12-18 min!).
     {
         let mut st = bob.inner.lock();
-        st.group_mut(&gid.0).unwrap().next_heads_check_at = crate::now() + 900_000;
+        let mono_now = st.mono_ms();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
         st.quiet = true;
     }
     fail_bob_p1_reads.store(1, Ordering::SeqCst);
@@ -3372,7 +3374,8 @@ async fn r6_astra_h1_epoch_moved_hint_fences_same_page_delivery_and_stale_heads(
     // Carol pulls one page containing BOTH `EpochMoved` AND Bob's seq 11 + seq 12!
     {
         let mut st = carol.inner.lock();
-        st.group_mut(&gid.0).unwrap().next_heads_check_at = crate::now() + 900_000;
+        let mono_now = st.mono_ms();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
         st.quiet = true;
     }
     block_carol_carrier.store(false, Ordering::SeqCst);
@@ -3407,7 +3410,7 @@ async fn r6_astra_h1_epoch_moved_hint_fences_same_page_delivery_and_stale_heads(
         let g = st.group(&gid.0).unwrap();
         assert!(!g.at_log_head, "Astra R6 H1: EpochMoved hint must clear at_log_head BEFORE page messages deliver");
         assert!(
-            g.next_heads_check_at <= crate::now() + 75_000,
+            g.next_heads_check_at <= st.mono_ms() + 75_000,
             "EpochMoved hint must reset next_heads_check_at onto short retry ladder (got {})",
             g.next_heads_check_at
         );
@@ -4766,7 +4769,8 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
     // Push Carol's `next_heads_check_at` far out, then release Carol's CARRIER FIRST while Plane 1 stays blocked!
     {
         let mut st = carol.inner.lock();
-        st.group_mut(&gid.0).unwrap().next_heads_check_at = crate::now() + 900_000;
+        let mono_now = st.mono_ms();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
         st.quiet = true;
     }
     block_carol_carrier.store(false, Ordering::SeqCst);
@@ -4800,7 +4804,7 @@ async fn r7_astra_h1_rate_limited_epoch_moved_hint_fences_same_page_delivery_and
         let g = st.group(&gid.0).unwrap();
         assert!(!g.at_log_head, "Astra R7 H1: rate-limited hint must clear at_log_head BEFORE opening page messages");
         assert!(
-            g.next_heads_check_at <= crate::now() + 75_000,
+            g.next_heads_check_at <= st.mono_ms() + 75_000,
             "Astra R7 H1: rate-limited hint must reset next_heads_check_at onto short retry ladder (got {})",
             g.next_heads_check_at
         );

@@ -449,7 +449,6 @@ impl Inner {
     /// Clears `Evict.catchup_since` for `gid`'s current carrier ONLY once its remote head is verified at head,
     /// no eviction wait is active, and the carrier is neither `Open` nor rate-limited (`429`).
     pub(crate) fn maybe_clear_verified_catchup(&self, st: &mut State, gid: &[u8]) {
-        let now_ms = crate::now();
         if st.at_head(gid)
             && let Some(g) = st.groups.get_mut(gid)
             && !g.evict.is_waiting()
@@ -457,7 +456,7 @@ impl Inner {
             && st.logs.get(&g.rec.log.0).is_some_and(|l| !l.behind_seen() && l.lapsed.is_none())
         {
             let url = g.mls.carrier().to_owned();
-            if !self.carrier.is_backed_off(&url, now_ms) {
+            if !self.carrier.is_backed_off(&url) {
                 g.evict.clear_catchup_for_url(&url);
             }
         }

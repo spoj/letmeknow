@@ -15,7 +15,7 @@ use super::uplink::advance_backoff;
 use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
 use crate::held::OverflowTarget;
 use crate::reading::EvictOutcome;
-use crate::{Inner, hex, now};
+use crate::{Inner, hex};
 
 /// Maximum quiescence + re-pull rounds inside a single `run_evict_pull` target when `CapFull` overflow recurs
 /// after freeing `SavedUnopened` space (Astra H3 + Opus L5).
@@ -189,14 +189,14 @@ impl CarrierManager {
         if self.is_shutdown() {
             return;
         }
-        let now_ms = now();
         let mut st = inner.lock();
+        let mono_now = self.mono_ms();
         for (gid, g) in st.groups.iter_mut() {
             let epoch = g.mls.epoch();
             if let Some(ec) = g.epochs.get(&epoch) {
                 g.carrier_healthy = self.registry.is_healthy(&ec.carrier_url);
                 if !g.carrier_healthy && g.next_heads_check_at > 0 {
-                    let clamp = now_ms + jitter_pct(HEADS_OFFLINE_MS, 20, now_ms ^ epoch_seed(gid));
+                    let clamp = mono_now.saturating_add(jitter_pct(HEADS_OFFLINE_MS, 20, mono_now ^ epoch_seed(gid)));
                     g.next_heads_check_at = g.next_heads_check_at.min(clamp);
                 }
             }
@@ -214,12 +214,11 @@ impl CarrierManager {
         roles: &[TagRole],
         cursors: &mut WatchCursors,
         limit: Duration,
-        now_ms: u64,
         from_cursor: Option<(u64, Option<GenToken>)>,
         evict_health: Option<(&[u8], u64)>,
         context: &str,
     ) -> Option<PullResult> {
-        let _attempt = self.try_acquire_attempt(url, now_ms)?;
+        let _attempt = self.try_acquire_attempt(url)?;
         let carrier = match self.get_carrier(url) {
             Ok(c) => c,
             Err(err) => {
@@ -300,7 +299,6 @@ impl CarrierManager {
                     &roles,
                     &mut cursors,
                     EVICT_PULL_TIMEOUT,
-                    now(),
                     Some((from_cursor, gen_token)),
                     None,
                     "TargetedPull",
@@ -391,7 +389,6 @@ impl CarrierManager {
                     &roles,
                     &mut cursors,
                     limit,
-                    now(),
                     None,
                     None,
                     "pull_current",
@@ -527,7 +524,6 @@ impl CarrierManager {
                         &roles,
                         &mut cursors,
                         EVICT_PULL_TIMEOUT,
-                        now(),
                         cur_from_cursor.map(|c| (c, cur_from_token)),
                         Some((&gid, position)),
                         "EvictPull",
@@ -870,10 +866,9 @@ impl CarrierManager {
                 // Arm retry backoff ONLY for the active commit when ANY target failed (including partial multi-target
                 // success) so a late completion from an older timed-out commit never delays a newer commit (Astra M2).
                 if is_active && !failed_urls.is_empty() && !timed_out {
-                    let wall_now = now();
                     let breaker_wait = failed_urls
                         .iter()
-                        .filter_map(|u| self.next_open_wait(u, wall_now))
+                        .filter_map(|u| self.next_open_wait(u))
                         .min();
                     g.evict.arm_retry_backoff(mono_now, breaker_wait);
                 }

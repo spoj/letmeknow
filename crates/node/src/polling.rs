@@ -15,15 +15,70 @@ use crate::{Inner, State, now};
 /// Fast startup `/heads` retry ladder while `!g.initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
 const INITIAL_HEADS_BACKOFF_MS: [u64; 4] = [5_000, 10_000, 30_000, 60_000];
 
+pub(crate) struct DueHeadCheck {
+    pub(crate) gid: Vec<u8>,
+    pub(crate) service: Service,
+    pub(crate) cap: [u8; 32],
+    pub(crate) log_id: Vec<u8>,
+}
+
 impl State {
-    /// Schedules the next unbatched `/heads` safety check for `gid` (`15m ± 20%` healthy vs `60s ± 20%` offline).
+    /// Schedules the next unbatched `/heads` safety check for `gid` (`15m ± 20%` healthy vs `60s ± 20%` offline)
+    /// on the monotonic `MonoClock`.
     pub(crate) fn reset_heads_timer(&mut self, gid: &[u8]) {
-        let now = now();
-        let seed = now ^ epoch_seed(gid);
+        let mono_now = self.mono_ms();
+        let seed = mono_now ^ epoch_seed(gid);
         if let Some(g) = self.groups.get_mut(gid) {
             let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
-            g.next_heads_check_at = now + jitter_pct(base, 20, seed);
+            g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, seed));
         }
+    }
+
+    /// Selects active groups whose unbatched `/heads` safety timer is due at `self.mono_ms()`, advancing each
+    /// group's `next_heads_check_at` on the monotonic `MonoClock` (`0` is strictly the unset/due-now sentinel).
+    pub(crate) fn take_due_head_checks(&mut self) -> Vec<DueHeadCheck> {
+        let mono_now = self.mono_ms();
+        let mut out = Vec::new();
+        let gids: Vec<Vec<u8>> = self.groups.keys().cloned().collect();
+        for gid in gids {
+            let Some(g) = self.groups.get_mut(&gid) else { continue };
+            if !g.mls.active() {
+                continue;
+            }
+            if !g.head_ready() {
+                let due = g.next_heads_check_at == 0 || mono_now >= g.next_heads_check_at;
+                if due {
+                    let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);
+                    g.initial_heads_retry_step = g.initial_heads_retry_step.saturating_add(1);
+                    g.next_heads_check_at = mono_now.saturating_add(jitter_pct(
+                        INITIAL_HEADS_BACKOFF_MS[idx],
+                        20,
+                        mono_now ^ epoch_seed(&gid),
+                    ));
+                    let log_id = g.rec.log.0.clone();
+                    let service = g.mls.settings().membership;
+                    if let Ok(cap) = self.capability(&log_id) {
+                        out.push(DueHeadCheck { gid, service, cap, log_id });
+                    }
+                }
+                continue;
+            }
+            if g.next_heads_check_at == 0 {
+                let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
+                g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, mono_now ^ epoch_seed(&gid)));
+                continue;
+            }
+            if mono_now >= g.next_heads_check_at {
+                let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
+                g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, mono_now ^ epoch_seed(&gid)));
+                let log_id = g.rec.log.0.clone();
+                let service = g.mls.settings().membership;
+                if let Ok(cap) = self.capability(&log_id) {
+                    out.push(DueHeadCheck { gid, service, cap, log_id });
+                }
+            }
+        }
+        out
     }
 
     /// Computes how long `polling` should wait before waking next if no step pokes it sooner.
@@ -224,54 +279,10 @@ impl Inner {
     pub(crate) async fn heads_safety_loop(self: Arc<Self>) {
         loop {
             sleep(Duration::from_secs(5)).await;
-            let now_ms = now();
-            struct DueHeadCheck {
-                gid: Vec<u8>,
-                service: Service,
-                cap: [u8; 32],
-                log_id: Vec<u8>,
-            }
-            let due_groups: Vec<DueHeadCheck> = {
+            let due_groups = {
                 let mut st = self.lock();
                 st.quiet = true;
-                let mut out = Vec::new();
-                let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
-                for gid in gids {
-                    let Some(g) = st.groups.get_mut(&gid) else { continue };
-                    if !g.mls.active() {
-                        continue;
-                    }
-                    if !g.head_ready() {
-                        let due = g.next_heads_check_at == 0 || now_ms >= g.next_heads_check_at;
-                        if due {
-                            let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);
-                            g.initial_heads_retry_step = g.initial_heads_retry_step.saturating_add(1);
-                            g.next_heads_check_at =
-                                now_ms + jitter_pct(INITIAL_HEADS_BACKOFF_MS[idx], 20, now_ms ^ epoch_seed(&gid));
-                            let log_id = g.rec.log.0.clone();
-                            let service = g.mls.settings().membership;
-                            if let Ok(cap) = st.capability(&log_id) {
-                                out.push(DueHeadCheck { gid, service, cap, log_id });
-                            }
-                        }
-                        continue;
-                    }
-                    if g.next_heads_check_at == 0 {
-                        let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
-                        g.next_heads_check_at = now_ms + jitter_pct(base, 20, now_ms ^ epoch_seed(&gid));
-                        continue;
-                    }
-                    if now_ms >= g.next_heads_check_at {
-                        let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
-                        g.next_heads_check_at = now_ms + jitter_pct(base, 20, now_ms ^ epoch_seed(&gid));
-                        let log_id = g.rec.log.0.clone();
-                        let service = g.mls.settings().membership;
-                        if let Ok(cap) = st.capability(&log_id) {
-                            out.push(DueHeadCheck { gid, service, cap, log_id });
-                        }
-                    }
-                }
-                out
+                st.take_due_head_checks()
             };
 
             // Strictly unbatched: one `/heads` request per group!

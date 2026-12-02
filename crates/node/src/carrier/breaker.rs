@@ -12,7 +12,7 @@ use lmk_carrier::CarrierError;
 
 use super::store_epoch::{GenToken, ResetInFlight, StoreEpochGen};
 use super::{CB_BACKOFF_MS, CB_FAILURE_THRESHOLD, STORE_EPOCH_REENQUEUE_COOLDOWN_MS, jitter_ms, url_seed};
-use crate::now;
+use crate::MonoClock;
 
 #[derive(Clone, Debug)]
 pub(super) enum Breaker {
@@ -91,7 +91,7 @@ impl Drop for AttemptGuard {
             st.breaker = Breaker::Open {
                 trips,
                 opened_at,
-                probe_at: st.rate_limited_until.max(now()),
+                probe_at: st.rate_limited_until.max(self.registry.mono.ms()),
             };
         }
     }
@@ -127,7 +127,7 @@ impl HydrationGuard {
     /// Promotes `Hydrating -> Known(self.epoch)` after `store_epoch_key(url)` committed to SQLite.
     /// If a conflicting different epoch arrived while hydration was in flight, immediately claims a wipe reset
     /// to that epoch under `servers.lock()` (raising `ResetInFlight` and invalidating all pre-wipe tokens).
-    pub(super) fn commit(mut self, now_ms: u64) -> HydrationCommit {
+    pub(super) fn commit(mut self) -> HydrationCommit {
         self.resolved = true;
         if let Ok(mut servers) = self.registry.servers.lock()
             && let Some(st) = servers.get_mut(&self.url)
@@ -136,8 +136,9 @@ impl HydrationGuard {
         {
             let conflict = conflict_ep.take();
             st.store_epoch = StoreEpochState::Known(self.epoch.clone());
+            let mono_now = self.registry.mono.ms();
             return match conflict {
-                Some(next_ep) => HydrationCommit::ConflictReset(st.claim_reset(next_ep, now_ms)),
+                Some(next_ep) => HydrationCommit::ConflictReset(st.claim_reset(next_ep, mono_now)),
                 None => HydrationCommit::Committed,
             };
         }
@@ -173,15 +174,15 @@ pub(super) struct ClaimedReset {
 }
 
 impl ServerState {
-    fn claim_reset(&mut self, new_epoch: String, now_ms: u64) -> ClaimedReset {
+    fn claim_reset(&mut self, new_epoch: String, mono_now: u64) -> ClaimedReset {
         let prev_epoch = self.store_epoch.as_known().map(str::to_owned);
         self.store_epoch = StoreEpochState::Known(new_epoch.clone());
         let prev_reenqueue_at = self.last_store_epoch_reenqueue_at;
         let allow_expensive_reenqueue = self
             .last_store_epoch_reenqueue_at
-            .is_none_or(|t| now_ms >= t.saturating_add(STORE_EPOCH_REENQUEUE_COOLDOWN_MS));
+            .is_none_or(|t| mono_now >= t.saturating_add(STORE_EPOCH_REENQUEUE_COOLDOWN_MS));
         if allow_expensive_reenqueue {
-            self.last_store_epoch_reenqueue_at = Some(now_ms);
+            self.last_store_epoch_reenqueue_at = Some(mono_now);
         }
         // Mark reset in-flight BEFORE releasing `servers.lock()` so no concurrent PUT or pull can observe
         // `Known(new_epoch)` or pass `store_epoch_gen.still(&tok)` before `inner.lock()` runs.
@@ -216,28 +217,38 @@ pub(super) enum HydrationResult {
     PersistFirst(HydrationGuard),
 }
 
-#[derive(Default)]
 pub(super) struct ServerRegistry {
+    mono: MonoClock,
     servers: Mutex<HashMap<String, ServerState>>,
     next_probe_id: AtomicU64,
     next_hydration_id: AtomicU64,
 }
 
 impl ServerRegistry {
+    pub(super) fn new(mono: MonoClock) -> Self {
+        Self {
+            mono,
+            servers: Mutex::default(),
+            next_probe_id: AtomicU64::new(0),
+            next_hydration_id: AtomicU64::new(0),
+        }
+    }
+
     /// Acquires an RAII [`AttemptGuard`] iff `url` is currently usable (`Closed`, or the single caller transitioning
     /// `Open -> HalfOpen` once `probe_at` arrives). Concurrent callers while `HalfOpen` wait until the single probe
     /// resolves or its `AttemptGuard` drops.
-    pub(super) fn try_acquire_attempt(self: &Arc<Self>, url: &str, now_ms: u64) -> Option<AttemptGuard> {
+    pub(super) fn try_acquire_attempt(self: &Arc<Self>, url: &str) -> Option<AttemptGuard> {
         let mut servers = self.servers.lock().unwrap();
+        let mono_now = self.mono.ms();
         let st = servers.entry(url.to_owned()).or_default();
-        if now_ms < st.rate_limited_until {
+        if mono_now < st.rate_limited_until {
             return None;
         }
         let probe_id = match st.breaker {
             Breaker::Closed { .. } => None,
             Breaker::HalfOpen { .. } => return None,
             Breaker::Open { trips, opened_at, probe_at } => {
-                if now_ms >= probe_at {
+                if mono_now >= probe_at {
                     let id = self.next_probe_id.fetch_add(1, Ordering::Relaxed) + 1;
                     st.breaker = Breaker::HalfOpen { trips, opened_at, probe_id: id };
                     Some(id)
@@ -275,10 +286,11 @@ impl ServerRegistry {
 
     /// Read-only check whether `url` is currently backed off (rate-limited, `Open`, or `HalfOpen`) without mutating
     /// circuit-breaker state.
-    pub(super) fn is_backed_off(&self, url: &str, now_ms: u64) -> bool {
+    pub(super) fn is_backed_off(&self, url: &str) -> bool {
         let servers = self.servers.lock().unwrap();
         let Some(st) = servers.get(url) else { return false };
-        if now_ms < st.rate_limited_until {
+        let mono_now = self.mono.ms();
+        if mono_now < st.rate_limited_until {
             return true;
         }
         matches!(st.breaker, Breaker::Open { .. } | Breaker::HalfOpen { .. })
@@ -289,7 +301,7 @@ impl ServerRegistry {
         matches!(servers.get(url).map(|s| &s.breaker), Some(Breaker::Open { .. }))
     }
 
-    /// Timestamp (ms) when `url`'s circuit breaker entered `Open` (preserved through `HalfOpen` probes).
+    /// Monotonic timestamp (ms, `MonoClock`) when `url`'s circuit breaker entered `Open` (preserved through `HalfOpen`).
     pub(super) fn open_since(&self, url: &str) -> Option<u64> {
         let servers = self.servers.lock().unwrap();
         match servers.get(url).map(|s| &s.breaker) {
@@ -303,16 +315,18 @@ impl ServerRegistry {
         !self.is_open(url)
     }
 
-    pub(super) fn next_open_wait(&self, url: &str, now_ms: u64) -> Option<u64> {
+    /// Relative wait duration (ms) until `url` may next be attempted (rate-limit / breaker `probe_at` / `HalfOpen`).
+    pub(super) fn next_open_wait(&self, url: &str) -> Option<u64> {
         let servers = self.servers.lock().unwrap();
         let st = servers.get(url)?;
-        let rl = if st.rate_limited_until > now_ms {
-            Some(st.rate_limited_until - now_ms)
+        let mono_now = self.mono.ms();
+        let rl = if st.rate_limited_until > mono_now {
+            Some(st.rate_limited_until - mono_now)
         } else {
             None
         };
         let open = match st.breaker {
-            Breaker::Open { probe_at, .. } if probe_at > now_ms => Some(probe_at - now_ms),
+            Breaker::Open { probe_at, .. } if probe_at > mono_now => Some(probe_at - mono_now),
             Breaker::HalfOpen { .. } => Some(1_000),
             _ => None,
         };
@@ -332,9 +346,9 @@ impl ServerRegistry {
         url: &str,
         store_epoch: Option<String>,
         token: GenToken,
-        now_ms: u64,
     ) -> SuccessOutcome {
         let mut servers = self.servers.lock().unwrap();
+        let mono_now = self.mono.ms();
         let st = servers.entry(url.to_owned()).or_default();
         let recovered = matches!(st.breaker, Breaker::Open { .. } | Breaker::HalfOpen { .. });
         if recovered {
@@ -381,7 +395,7 @@ impl ServerRegistry {
                         StoreEpochAction::HydrationPending
                     }
                     StoreEpochState::Known(cur) if cur.as_str() != new_ep.as_str() => {
-                        StoreEpochAction::ResetClaimed(st.claim_reset(new_ep, now_ms))
+                        StoreEpochAction::ResetClaimed(st.claim_reset(new_ep, mono_now))
                     }
                     StoreEpochState::Known(_) => StoreEpochAction::Unchanged,
                 },
@@ -399,9 +413,9 @@ impl ServerRegistry {
         mut guard: HydrationGuard,
         persisted: Option<String>,
         token: GenToken,
-        now_ms: u64,
     ) -> HydrationResult {
         let mut servers = self.servers.lock().unwrap();
+        let mono_now = self.mono.ms();
         let st = servers.entry(guard.url.clone()).or_default();
         let (observed_ep, conflict_ep) = match &mut st.store_epoch {
             StoreEpochState::Hydrating { claim_id, observed_ep, conflict_ep }
@@ -423,12 +437,12 @@ impl ServerRegistry {
             st.store_epoch = StoreEpochState::Known(prev.clone());
             guard.resolved = true;
             if prev != observed_ep {
-                HydrationResult::ResetClaimed(st.claim_reset(observed_ep, now_ms))
+                HydrationResult::ResetClaimed(st.claim_reset(observed_ep, mono_now))
             } else if let Some(next_ep) = conflict_ep {
                 // Neon M1 / Astra R5 Med #2: a competing different epoch arrived while hydrating `prev`:
                 // immediately claim a wipe reset to `next_ep` (raising `ResetInFlight` and invalidating `token`
                 // for PUT 1, concurrent PUT 2, `EvictPull`, and delayed `507 Tag` with zero window!).
-                HydrationResult::ResetClaimed(st.claim_reset(next_ep, now_ms))
+                HydrationResult::ResetClaimed(st.claim_reset(next_ep, mono_now))
             } else {
                 HydrationResult::Unchanged
             }
@@ -436,7 +450,7 @@ impl ServerRegistry {
             // First contact (`persisted = None`), but a competing epoch already arrived during SQLite read:
             // claim wipe reset to `next_ep` immediately so no second pre-wipe RPC can persist `observed_ep`.
             guard.resolved = true;
-            HydrationResult::ResetClaimed(st.claim_reset(next_ep, now_ms))
+            HydrationResult::ResetClaimed(st.claim_reset(next_ep, mono_now))
         } else {
             HydrationResult::PersistFirst(guard)
         }
@@ -444,16 +458,17 @@ impl ServerRegistry {
 
     /// Updates circuit-breaker / rate-limit state for `url` on error. Returns `true` iff the breaker transitioned
     /// into `Breaker::Open`.
-    pub(super) fn record_error(&self, url: &str, err: &CarrierError, now_ms: u64) -> bool {
+    pub(super) fn record_error(&self, url: &str, err: &CarrierError) -> bool {
         let mut transitioned_open = false;
         let trips_breaker = err.is_breaker_trip();
         let mut servers = self.servers.lock().unwrap();
+        let mono_now = self.mono.ms();
         let st = servers.entry(url.to_owned()).or_default();
         if let CarrierError::RateLimited { retry_after } | CarrierError::Overloaded { retry_after } = err {
             let ms = retry_after
                 .map(|d| d.as_millis().min(600_000) as u64)
                 .unwrap_or(30_000);
-            st.rate_limited_until = st.rate_limited_until.max(now_ms.saturating_add(ms.max(1_000)));
+            st.rate_limited_until = st.rate_limited_until.max(mono_now.saturating_add(ms.max(1_000)));
             if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
                 st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until };
                 transitioned_open = true;
@@ -463,18 +478,18 @@ impl ServerRegistry {
             // Never set URL-wide `rate_limited_until` and never trip or escalate the circuit breaker so
             // `/sf/1/watch`, `/sf/1/pull`, and `EvictPull` keep running uninterrupted on full tags/sources.
             if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
-                st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until.max(now_ms) };
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until.max(mono_now) };
             }
         } else if let Some(retry_after) = err.retry_after() {
             let ms = retry_after.as_millis().min(600_000) as u64;
-            st.rate_limited_until = st.rate_limited_until.max(now_ms.saturating_add(ms.max(1_000)));
+            st.rate_limited_until = st.rate_limited_until.max(mono_now.saturating_add(ms.max(1_000)));
             if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
                 st.breaker = Breaker::Open { trips, opened_at, probe_at: st.rate_limited_until };
                 transitioned_open = true;
             }
         } else if !trips_breaker {
             if let Breaker::HalfOpen { trips, opened_at, .. } = st.breaker {
-                st.breaker = Breaker::Open { trips, opened_at, probe_at: now_ms.saturating_add(5_000) };
+                st.breaker = Breaker::Open { trips, opened_at, probe_at: mono_now.saturating_add(5_000) };
                 transitioned_open = true;
             }
         } else {
@@ -482,21 +497,23 @@ impl ServerRegistry {
                 Breaker::Closed { failures } => {
                     let next_f = failures + 1;
                     if next_f >= CB_FAILURE_THRESHOLD {
-                        let backoff = jitter_ms(CB_BACKOFF_MS[0], now_ms ^ url_seed(url));
-                        st.breaker = Breaker::Open { trips: 1, opened_at: now_ms, probe_at: now_ms.saturating_add(backoff) };
+                        let backoff = jitter_ms(CB_BACKOFF_MS[0], mono_now ^ url_seed(url));
+                        st.breaker =
+                            Breaker::Open { trips: 1, opened_at: mono_now, probe_at: mono_now.saturating_add(backoff) };
                         transitioned_open = true;
                     } else {
                         st.breaker = Breaker::Closed { failures: next_f };
                     }
                 }
-                Breaker::Open { probe_at, .. } if now_ms < probe_at => {
+                Breaker::Open { probe_at, .. } if mono_now < probe_at => {
                     // Already Open and before probe_at: do not compound trips on concurrent in-flight errors.
                 }
                 Breaker::HalfOpen { trips, opened_at, .. } | Breaker::Open { trips, opened_at, .. } => {
                     let next_trips = trips.saturating_add(1);
                     let idx = (next_trips.saturating_sub(1) as usize).min(CB_BACKOFF_MS.len() - 1);
-                    let backoff = jitter_ms(CB_BACKOFF_MS[idx], now_ms ^ url_seed(url));
-                    st.breaker = Breaker::Open { trips: next_trips, opened_at, probe_at: now_ms.saturating_add(backoff) };
+                    let backoff = jitter_ms(CB_BACKOFF_MS[idx], mono_now ^ url_seed(url));
+                    st.breaker =
+                        Breaker::Open { trips: next_trips, opened_at, probe_at: mono_now.saturating_add(backoff) };
                     transitioned_open = true;
                 }
             }
@@ -512,14 +529,14 @@ impl ServerRegistry {
         &self,
         url: &str,
         new_epoch: &str,
-        now_ms: u64,
     ) -> Option<ClaimedReset> {
         let mut servers = self.servers.lock().unwrap();
+        let mono_now = self.mono.ms();
         let st = servers.entry(url.to_owned()).or_default();
         if st.store_epoch.as_known() == Some(new_epoch) {
             return None;
         }
-        Some(st.claim_reset(new_epoch.to_owned(), now_ms))
+        Some(st.claim_reset(new_epoch.to_owned(), mono_now))
     }
 
     /// Reverts `store_epoch` and `last_store_epoch_reenqueue_at` if persisting the store-epoch reset savepoint
@@ -572,17 +589,108 @@ mod tests {
         let u2 = "https://carrier-two.example";
         assert_ne!(url_seed(u1), url_seed(u2));
 
-        let reg = ServerRegistry::default();
-        let now_ms = 1_700_000_000_000;
+        let mono = MonoClock::new();
+        let reg = ServerRegistry::new(mono);
         let err = CarrierError::Transport("boom".into());
         for _ in 0..CB_FAILURE_THRESHOLD {
-            reg.record_error(u1, &err, now_ms);
-            reg.record_error(u2, &err, now_ms);
+            reg.record_error(u1, &err);
+            reg.record_error(u2, &err);
         }
         assert_ne!(
-            reg.next_open_wait(u1, now_ms),
-            reg.next_open_wait(u2, now_ms),
+            reg.next_open_wait(u1),
+            reg.next_open_wait(u2),
             "distinct https:// carrier URLs must receive decorrelated Open backoff jitter"
         );
+    }
+
+    #[test]
+    fn server_registry_breaker_probe_rate_limit_and_open_since_use_mono_clock() {
+        let mono = MonoClock::new();
+        let reg = Arc::new(ServerRegistry::new(mono.clone()));
+        let url = "https://mono-breaker.example";
+        let err = CarrierError::Transport("down".into());
+
+        // 1. Trip breaker onto MonoClock (never wall-clock crate::now()).
+        let t0 = mono.ms();
+        for i in 0..CB_FAILURE_THRESHOLD {
+            let opened = reg.record_error(url, &err);
+            assert_eq!(opened, i + 1 == CB_FAILURE_THRESHOLD);
+        }
+        assert!(reg.is_open(url));
+        assert!(reg.is_backed_off(url));
+        let opened_at = reg.open_since(url).expect("Open breaker must expose mono opened_at");
+        assert!(
+            opened_at >= t0 && opened_at < t0 + 10_000 && opened_at < 1_000_000_000,
+            "open_since must be in MonoClock domain, got {opened_at}"
+        );
+        assert!(reg.try_acquire_attempt(url).is_none(), "Open breaker must reject before probe_at");
+        let wait1 = reg.next_open_wait(url).expect("Open breaker must report relative wait");
+        assert!(
+            (25_000..=35_000).contains(&wait1),
+            "trip 1 backoff must be 30s ± 15% on MonoClock, got {wait1} ms"
+        );
+
+        // 2. Advance MonoClock past probe_at: ONE HalfOpen probe acquires; concurrent caller blocked;
+        //    open_since preserved; dropping guard reverts to Open with MonoClock probe_at (NOT wall-clock!).
+        mono.advance(wait1 + 10);
+        let probe = reg.try_acquire_attempt(url).expect("HalfOpen probe must be granted after MonoClock advance");
+        assert!(probe.probe_id.is_some());
+        assert_eq!(reg.open_since(url), Some(opened_at), "open_since must survive Open -> HalfOpen");
+        assert!(reg.try_acquire_attempt(url).is_none(), "concurrent caller blocked while HalfOpen probe runs");
+        assert_eq!(reg.next_open_wait(url), Some(1_000));
+        drop(probe);
+        assert!(reg.is_open(url), "dropped HalfOpen guard must revert to Open");
+        assert_eq!(reg.open_since(url), Some(opened_at));
+        assert!(
+            reg.next_open_wait(url).is_none(),
+            "AttemptGuard::drop must set probe_at = rate_limited_until.max(mono.ms()), not wall-clock"
+        );
+
+        // 3. Re-acquire HalfOpen probe and fail it -> escalates to trip 2 (60s ± 15%) preserving opened_at.
+        let probe2 = reg.try_acquire_attempt(url).expect("reverted Open breaker must be immediately probeable");
+        assert!(probe2.probe_id.is_some());
+        assert!(reg.record_error(url, &err));
+        drop(probe2);
+        assert_eq!(reg.open_since(url), Some(opened_at), "escalated Open breaker must preserve original opened_at");
+        let wait2 = reg.next_open_wait(url).expect("trip 2 must report backoff wait");
+        assert!(
+            (50_000..=70_000).contains(&wait2),
+            "trip 2 backoff must be 60s ± 15% on MonoClock, got {wait2} ms"
+        );
+
+        // 4. Success closes breaker cleanly.
+        let tok = reg.store_epoch_gen(url).token().unwrap();
+        let out = reg.record_success(url, None, tok);
+        assert!(out.recovered);
+        assert!(!reg.is_open(url));
+        assert!(!reg.is_backed_off(url));
+        assert_eq!(reg.open_since(url), None);
+        assert_eq!(reg.next_open_wait(url), None);
+
+        // 5. Rate-limit Retry-After advances strictly via MonoClock.
+        assert!(!reg.record_error(
+            url,
+            &CarrierError::RateLimited { retry_after: Some(std::time::Duration::from_secs(12)) },
+        ));
+        assert!(!reg.is_open(url));
+        assert!(reg.is_backed_off(url));
+        assert!(reg.try_acquire_attempt(url).is_none());
+        let rl_wait = reg.next_open_wait(url).expect("429 must report relative wait");
+        assert!((11_000..=12_000).contains(&rl_wait), "expected ~12s Retry-After, got {rl_wait} ms");
+        mono.advance(12_500);
+        assert!(!reg.is_backed_off(url), "Retry-After must expire on MonoClock advance");
+        assert!(reg.try_acquire_attempt(url).is_some());
+
+        // 6. Store-epoch expensive re-enqueue cooldown advances strictly via MonoClock.
+        let c1 = reg.try_begin_store_epoch_reset(url, "ep-1").unwrap();
+        assert!(c1.allow_expensive_reenqueue);
+        drop(c1.reset_guard);
+        let c2 = reg.try_begin_store_epoch_reset(url, "ep-2").unwrap();
+        assert!(!c2.allow_expensive_reenqueue, "immediate second wipe must be cooldown-limited");
+        drop(c2.reset_guard);
+        mono.advance(STORE_EPOCH_REENQUEUE_COOLDOWN_MS);
+        let c3 = reg.try_begin_store_epoch_reset(url, "ep-3").unwrap();
+        assert!(c3.allow_expensive_reenqueue, "cooldown must expire on MonoClock advance");
+        drop(c3.reset_guard);
     }
 }

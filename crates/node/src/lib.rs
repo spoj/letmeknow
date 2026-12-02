@@ -421,7 +421,7 @@ pub(crate) struct G {
     pub(crate) intro: carrier::IntroLane,
     /// Pending `EpochMoved` hint outbox lane.
     pub(crate) epoch_moved: carrier::OutboxLane,
-    /// Next scheduled unbatched `/heads` safety check timestamp (ms).
+    /// Next scheduled unbatched `/heads` safety check timestamp (monotonic ms, `MonoClock`; `0` means unset / due now).
     pub(crate) next_heads_check_at: u64,
     /// Last epoch in which this node proposed an automatic carrier-adoption commit (at most once per epoch).
     pub(crate) last_carrier_proposal_epoch: Option<u64>,

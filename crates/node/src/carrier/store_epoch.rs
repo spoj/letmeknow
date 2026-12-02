@@ -11,7 +11,7 @@ use super::downlink::TagRole;
 use super::keys::{cursor_key, store_epoch_key};
 use super::uplink::CarrierOp;
 use super::CarrierManager;
-use crate::{Inner, State, Step, Work, get, now, put, rec_key, resolve_savepoint};
+use crate::{Inner, State, Step, Work, get, put, rec_key, resolve_savepoint};
 
 /// High 32 bits of `StoreEpochGen`: count of store-epoch cursor resets currently in-flight between claiming the
 /// reset under `servers.lock()` and completing the cursor reset inside `inner.lock()`.
@@ -244,10 +244,11 @@ impl State {
 
         match why {
             Rearm::StoreEpochWipe => {
+                let mono_now = self.mono_ms();
                 if let Ok(g) = self.group_mut(gid) {
                     // Force prompt unbatched `/heads` check in case an `EpochMoved` hint was wiped,
                     // and invalidate pre-wipe drain and sweep evidence for `url`.
-                    g.next_heads_check_at = crate::now();
+                    g.next_heads_check_at = mono_now;
                     g.evict.invalidate_url(url);
                     let wipe_epochs: Vec<u64> = g
                         .epochs
@@ -312,7 +313,7 @@ impl CarrierManager {
         if self.is_shutdown() {
             return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
         }
-        let outcome = self.registry.record_success(url, store_epoch, token, now());
+        let outcome = self.registry.record_success(url, store_epoch, token);
         let mut hydration_failed = false;
         let claimed = match outcome.epoch_action {
             StoreEpochAction::Unchanged => None,
@@ -343,7 +344,7 @@ impl CarrierManager {
                         hydration_failed = true;
                         None
                     }
-                    Some(persisted) => match self.registry.finish_hydration(guard, persisted, token, now()) {
+                    Some(persisted) => match self.registry.finish_hydration(guard, persisted, token) {
                         HydrationResult::Unchanged => None,
                         HydrationResult::Superseded => {
                             hydration_failed = true;
@@ -430,7 +431,7 @@ impl CarrierManager {
         // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote `Hydrating -> Known(ep)`
         // (or immediately claim a wipe reset if a competing epoch arrived during persistence).
         match write_res {
-            FirstWrite::Persisted => match guard.commit(now()) {
+            FirstWrite::Persisted => match guard.commit() {
                 HydrationCommit::Committed => PersistFirstOutcome::Committed,
                 HydrationCommit::ConflictReset(c) => PersistFirstOutcome::ConflictReset(c),
                 HydrationCommit::Superseded => PersistFirstOutcome::Failed,
@@ -449,7 +450,7 @@ impl CarrierManager {
         if self.is_shutdown() {
             return false;
         }
-        let Some(claimed) = self.registry.try_begin_store_epoch_reset(url, new_epoch, now()) else {
+        let Some(claimed) = self.registry.try_begin_store_epoch_reset(url, new_epoch) else {
             return false;
         };
         self.execute_store_epoch_reset(inner, url, claimed)

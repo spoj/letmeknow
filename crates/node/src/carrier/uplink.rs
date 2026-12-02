@@ -726,10 +726,9 @@ impl CarrierManager {
             }
 
             let epoch_gen = self.store_epoch_gen(&carrier_url);
-            let wall_now = now();
             let dead_old_carrier = self
                 .open_since(&carrier_url)
-                .is_some_and(|opened| wall_now.saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
+                .is_some_and(|opened| self.mono_ms().saturating_sub(opened) >= EVICT_WAIT_FAST_MS);
 
             let next_step = {
                 let st = inner.read_state();
@@ -1365,7 +1364,7 @@ impl CarrierManager {
                 } else {
                     0
                 };
-                let url_wait = self.next_open_wait(&meta.carrier_url, now_ms).unwrap_or(0);
+                let url_wait = self.next_open_wait(&meta.carrier_url).unwrap_or(0);
                 let ready_at = meta.next_attempt_at.max(now_ms.saturating_add(url_wait));
                 let effective_reserve_at = if meta.leave_reserve_at > 0 {
                     meta.leave_reserve_at
@@ -1664,9 +1663,9 @@ impl CarrierManager {
     /// Computes bounded decorrelated retry sleep (`[250 ms, 60 s]`) for an outbox upload: honors `next_open_wait(url)`
     /// with positive jitter when `url` is backed off, or bounded exponential backoff (`250 ms * 2^attempt ± 15%`).
     fn outbox_retry_wait_ms(&self, url: &str, epoch: u64, seq: u64, attempt: u32) -> u64 {
-        let now_ms = now();
-        let seed = now_ms ^ epoch ^ seq ^ u64::from(attempt);
-        if let Some(wait) = self.next_open_wait(url, now_ms) {
+        let mono_now = self.mono_ms();
+        let seed = mono_now ^ epoch ^ seq ^ u64::from(attempt);
+        if let Some(wait) = self.next_open_wait(url) {
             let mix = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (seed >> 30);
             let extra = mix % (wait / 10).max(50);
             wait.saturating_add(extra).clamp(OUTBOX_RETRY_MIN_MS, OUTBOX_RETRY_MAX_MS)
@@ -1694,8 +1693,7 @@ impl CarrierManager {
         let Some(token) = epoch_gen.token() else {
             return PutOutcome::AdmissionWait;
         };
-        let now_ms = now();
-        let Some(_attempt) = self.try_acquire_attempt(url, now_ms) else {
+        let Some(_attempt) = self.try_acquire_attempt(url) else {
             return PutOutcome::AdmissionWait;
         };
         let carrier = match self.get_carrier(url) {
