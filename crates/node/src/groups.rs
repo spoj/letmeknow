@@ -52,7 +52,7 @@ impl State {
     pub(crate) fn parent_ready(&self, parent_gid: &[u8]) -> Option<&G> {
         self.groups
             .get(parent_gid)
-            .filter(|p| p.mls.active() && p.initial_head_checked && p.at_log_head)
+            .filter(|p| p.mls.active() && p.head_ready())
             .filter(|p| {
                 self.at_head(parent_gid)
                     && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())

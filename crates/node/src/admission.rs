@@ -1196,9 +1196,7 @@ impl Inner {
                 carrier: admitted.carrier,
                 sig: admitted.sig.0,
             };
-            let saved_events_len = st.events.len();
-            let saved_carrier_out_len = st.carrier_out.len();
-            let saved_scrub = st.scrub;
+            let mark = st.mark();
             let mut inserted_gid: Option<Vec<u8>> = None;
             let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
 
@@ -1252,9 +1250,7 @@ impl Inner {
             let gid = match sp_res {
                 Ok(gid) => gid,
                 Err(err) => {
-                    st.events.truncate(saved_events_len);
-                    st.carrier_out.truncate(saved_carrier_out_len);
-                    st.scrub = saved_scrub;
+                    st.rollback_mark(mark);
                     if let Some(gid) = inserted_gid {
                         st.groups.remove(&gid);
                     }
