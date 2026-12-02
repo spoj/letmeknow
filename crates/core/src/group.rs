@@ -894,14 +894,20 @@ impl Group {
         provider.put(&state_key(self.id()), &serde_json::to_vec(&StateRecord::from(&self.state))?)
     }
 
-    /// Deletes the group's state, once this session has left it. openmls keeps the key pairs of the epoch a removing
-    /// commit ends, so the previous epoch's go too.
-    pub fn delete(mut self, provider: &SqliteProvider) -> Result<()> {
+    /// Deletes the group's persisted state in place, once this session has left it. openmls keeps the key pairs of
+    /// the epoch a removing commit ends, so the previous epoch's go too.
+    pub fn delete_stored(&mut self, provider: &SqliteProvider) -> Result<()> {
         let storage = provider.storage();
         self.mls.delete(storage)?;
         let previous = GroupEpoch::from(self.epoch().saturating_sub(1));
         storage.delete_encryption_epoch_key_pairs(self.mls.group_id(), &previous, self.own_index())?;
         provider.delete(&state_key(self.id()))
+    }
+
+    /// Deletes the group's state, once this session has left it. openmls keeps the key pairs of the epoch a removing
+    /// commit ends, so the previous epoch's go too.
+    pub fn delete(mut self, provider: &SqliteProvider) -> Result<()> {
+        self.delete_stored(provider)
     }
 
     pub fn id(&self) -> &[u8] {

@@ -52,6 +52,11 @@ pub(crate) const TERMINAL_LEAVE_RESERVE_MS: u64 = 5 * 60 * 1000;
 
 static TERMINAL_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SEND_SAVEPOINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Group-scoped failed non-control chat record persisted at `node/send_failed/<gid>/<id>` until `H` expiry or
 /// `forget()` so `Event::Removed { not_kept }` still reports failed messages across restarts even after their
 /// durable `node/notify/*` notification has been acknowledged.
@@ -743,22 +748,39 @@ impl Inner {
             .into());
         }
 
-        // 2. Snapshot `(g.rec, g.sending)` and output queue lengths BEFORE taking rate bucket or entering savepoint.
+        // 2. Snapshot `(g.rec, g.sending)` and step output state BEFORE entering savepoint.
         let saved_rec = st.group(gid)?.rec.clone();
         let saved_sending = st.group(gid)?.sending.clone();
-        let saved_events_len = st.events.len();
-        let saved_carrier_out_len = st.carrier_out.len();
+        let mark = st.mark();
 
-        if !st.group_mut(gid)?.sending.take(plaintext.len(), 1.0, mono_now) {
-            return Err(SendError::Rate.into());
-        }
-
-        // 3. Savepoint-atomic seal + Record + outbox_meta/outbox_wire + own_last/own_epoch_state + Rec save.
+        // 3. Savepoint-atomic rate check + seal + Record + outbox_meta/outbox_wire + own_last/own_epoch_state + Rec save.
         let id = Bytes(held::id(&plaintext).to_vec());
         let what = type_of(payload).to_owned();
         let savepoint_res = {
             let State { provider, session, groups, events, .. } = st;
+            #[cfg(test)]
+            let sp = {
+                if FAIL_NEXT_SEND_SAVEPOINT.with(|f| f.replace(false)) {
+                    return Err(anyhow::anyhow!("injected begin_savepoint failure"));
+                }
+                provider.begin_savepoint()?
+            };
+            #[cfg(not(test))]
             let sp = provider.begin_savepoint()?;
+            if !groups
+                .get_mut(gid)
+                .context("this session is not in that group")?
+                .sending
+                .take(plaintext.len(), 1.0, mono_now)
+            {
+                if let Err(rb_err) = sp.rollback() {
+                    crate::fail_stop(
+                        "sending a held message",
+                        &format!("rate limit savepoint rollback failed ({rb_err:#})"),
+                    );
+                }
+                return Err(SendError::Rate.into());
+            }
             let body_res = (|| -> Result<(String, bool, bool, bool)> {
                 if let Some(target) = &reply_target {
                     let g = groups.get_mut(gid).context("this session is not in that group")?;
@@ -836,8 +858,7 @@ impl Inner {
         let (carrier_url, scrubbed, wake_duties, needs_rotate) = match savepoint_res {
             Ok(tuple) => tuple,
             Err(err) => {
-                st.events.truncate(saved_events_len);
-                st.carrier_out.truncate(saved_carrier_out_len);
+                st.rollback_mark(mark);
                 reload_or_abort(
                     "reloading group state after send rollback",
                     (|| -> Result<()> {
@@ -866,5 +887,112 @@ impl Inner {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Node, test_support::TestNet};
+    use lmk_core::provider::SqliteProvider;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn begin_savepoint_failure_does_not_consume_sending_bucket_and_step_mark_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node.db");
+        let net = TestNet::new();
+        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let gid = node.create(net.settings()).unwrap();
+
+        // Stop background tasks so `polling` cannot mutate `st.events` / `st.carrier_out` or drain outbox.
+        node.inner.carrier.shutdown_and_wait().await;
+        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+
+        // Leave exactly 1 message token in `g.sending` (using a future monotonic timestamp so wall time during
+        // the test does not refill the bucket).
+        {
+            let mut st = node.inner.lock();
+            let future_mono = st.mono_ms().saturating_add(10_000);
+            let g = st.group_mut(&gid.0).unwrap();
+            for _ in 0..99 {
+                assert!(g.sending.take(0, 1.0, future_mono));
+            }
+            // Seed pre-call step outputs so StepMark rollback preserves existing entries without truncating past them.
+            st.warn(None, "pre-existing-warning".into());
+            st.carrier_out.push(CarrierOp::SyncSubscriptions);
+            st.scrub = true;
+
+            FAIL_NEXT_SEND_SAVEPOINT.with(|f| f.set(true));
+            let err = node
+                .inner
+                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "sp-fail" }), None, None)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("injected begin_savepoint failure"), "got: {err:#}");
+            assert_eq!(st.events.len(), 1);
+            assert_eq!(st.carrier_out.len(), 1);
+            assert!(st.scrub);
+
+            // The 1 remaining token must NOT have been consumed by the failed `begin_savepoint()`, so sending now
+            // succeeds once and only the subsequent send hits `SendError::Rate`.
+            let sent = node
+                .inner
+                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "sp-recovered" }), None, None)
+                .unwrap();
+            assert!(st.record(&gid.0, &sent.0).unwrap().is_some());
+
+            let rate_err = node
+                .inner
+                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "rate-limited" }), None, None)
+                .unwrap_err();
+            assert!(
+                matches!(rate_err.downcast_ref::<SendError>(), Some(SendError::Rate)),
+                "expected SendError::Rate after consuming the single remaining token, got: {rate_err:#}"
+            );
+        }
+
+        // Also verify mid-savepoint failure restores `g.sending` AND `StepMark`.
+        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+        trigger_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_send_outbox_meta
+                 BEFORE INSERT ON lmk
+                 WHEN substr(NEW.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected send outbox failure');
+                 END;",
+            )
+            .unwrap();
+        {
+            let mut st = node.inner.lock();
+            let future_mono = st.mono_ms().saturating_add(200_000);
+            let g = st.group_mut(&gid.0).unwrap();
+            for _ in 0..99 {
+                assert!(g.sending.take(0, 1.0, future_mono));
+            }
+            st.warn(None, "before-mid-sp-fail".into());
+            let err = node
+                .inner
+                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "mid-sp-fail" }), None, None)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("injected send outbox failure"), "got: {err:#}");
+            assert_eq!(st.events.len(), 1, "StepMark must truncate deliver_in_parts events on rollback");
+        }
+        trigger_conn.execute_batch("DROP TRIGGER fail_send_outbox_meta;").unwrap();
+        drop(trigger_conn);
+        {
+            let mut st = node.inner.lock();
+            node.inner
+                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "after-mid-sp-fail" }), None, None)
+                .unwrap();
+        }
+
+        node.shutdown().await.unwrap();
     }
 }

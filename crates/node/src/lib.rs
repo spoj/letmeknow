@@ -508,69 +508,13 @@ impl G {
         self.initial_heads_retry_step = 0;
         self.catchup_fence_at = Some(tokio::time::Instant::now());
     }
+}
 
-    /// Detaches `mls` while preserving every other runtime field (`rec`, `epochs`, `buckets`, `evict`, outbox lanes,
-    /// etc.) so a savepoint rollback can reattach a reloaded `Group` without losing any in-memory state.
-    pub(crate) fn take_mls(self) -> (Group, impl FnOnce(Group) -> G) {
-        let G {
-            mls,
-            rec,
-            epochs,
-            intro_verify_times,
-            unopened_meta,
-            epoch_quotas,
-            buckets,
-            sending,
-            seen,
-            evict,
-            carrier_healthy,
-            last_pull_started_mono,
-            opened_mono,
-            initial_head_checked,
-            at_log_head,
-            initial_heads_retry_step,
-            intro,
-            epoch_moved,
-            next_heads_check_at,
-            last_carrier_proposal_epoch,
-            self_rotate,
-            apply_retry_at,
-            apply_retry_step,
-            leave_reject_streak,
-            leave_retry_after,
-            deliver_retry_needed,
-            catchup_fence_at,
-        } = self;
-        (mls, move |mls| G {
-            mls,
-            rec,
-            epochs,
-            intro_verify_times,
-            unopened_meta,
-            epoch_quotas,
-            buckets,
-            sending,
-            seen,
-            evict,
-            carrier_healthy,
-            last_pull_started_mono,
-            opened_mono,
-            initial_head_checked,
-            at_log_head,
-            initial_heads_retry_step,
-            intro,
-            epoch_moved,
-            next_heads_check_at,
-            last_carrier_proposal_epoch,
-            self_rotate,
-            apply_retry_at,
-            apply_retry_step,
-            leave_reject_streak,
-            leave_retry_after,
-            deliver_retry_needed,
-            catchup_fence_at,
-        })
-    }
+/// Snapshot of step-scoped output queues (`events`, `carrier_out`, `scrub`) for rolling back failed savepoints.
+pub(crate) struct StepMark {
+    events_len: usize,
+    carrier_out_len: usize,
+    scrub: bool,
 }
 
 pub(crate) struct State {
@@ -807,6 +751,20 @@ impl State {
         Ok(self.group(gid)?.mls.members().iter().map(Member::from).collect())
     }
 
+    pub(crate) fn mark(&self) -> StepMark {
+        StepMark {
+            events_len: self.events.len(),
+            carrier_out_len: self.carrier_out.len(),
+            scrub: self.scrub,
+        }
+    }
+
+    pub(crate) fn rollback_mark(&mut self, mark: StepMark) {
+        self.events.truncate(mark.events_len);
+        self.carrier_out.truncate(mark.carrier_out_len);
+        self.scrub = mark.scrub;
+    }
+
     /// Atomically creates and registers a new group (MLS state, epoch carrier keys, first log + `Rec`, and
     /// `node/groups`) inside ONE SQLite savepoint so any write failure rolls back both SQLite and in-memory
     /// `groups`/`logs` cleanly (Astra H1 / Opus L13b).
@@ -818,9 +776,7 @@ impl State {
         mut rec: Rec,
     ) -> Result<Vec<u8>> {
         let base = rec.position;
-        let saved_events_len = self.events.len();
-        let saved_carrier_out_len = self.carrier_out.len();
-        let saved_scrub = self.scrub;
+        let mark = self.mark();
         let mut inserted_gid: Option<Vec<u8>> = None;
         let mut added_log: Option<(Vec<u8>, Option<logs::Log>)> = None;
 
@@ -859,9 +815,7 @@ impl State {
         let gid = match sp_res {
             Ok(gid) => gid,
             Err(err) => {
-                self.events.truncate(saved_events_len);
-                self.carrier_out.truncate(saved_carrier_out_len);
-                self.scrub = saved_scrub;
+                self.rollback_mark(mark);
                 if let Some(gid) = inserted_gid {
                     self.groups.remove(&gid);
                 }
