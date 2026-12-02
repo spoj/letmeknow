@@ -53,7 +53,24 @@ for required in [
     assert required in prod_service, f"missing {required!r} in deploy/letmeknow.service"
 for forbidden in ["--iroh-relay", "iroh_relay", "--qad-port", "--web"]:
     assert forbidden not in prod_service, f"unexpected {forbidden!r} in deploy/letmeknow.service"
-print("ok - deploy/backend.json and deploy/letmeknow.service match 0.28 dual-plane config")
+
+# Static checks on GitHub Actions release/CI least-privilege and SHA pinning (C-M2).
+for wf_name in ("ci.yml", "release.yml"):
+    wf_text = (ROOT / ".github/workflows" / wf_name).read_text()
+    top = wf_text.split("\njobs:\n", 1)[0]
+    assert re.search(r"(?m)^permissions:\n  contents: read\n", top), f"{wf_name}: missing top-level contents: read"
+    assert "write" not in top, f"{wf_name}: top-level permissions must not grant write"
+    for uses in re.findall(r"(?m)^\s+-?\s*uses:\s*([^\s#]+)", wf_text):
+        if uses.startswith("./"):
+            continue
+        assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"{wf_name}: unpinned action {uses!r}"
+    for checkout_block in re.findall(r"(?m)^([ \t]*)- uses: actions/checkout@[0-9a-f]{40}.*\n((?:\1  .*\n)*)", wf_text):
+        assert "persist-credentials: false" in checkout_block[1], f"{wf_name}: checkout missing persist-credentials: false"
+release_wf = (ROOT / ".github/workflows/release.yml").read_text()
+id_token_jobs = re.findall(r"(?m)^  ([a-z0-9_-]+):\n(?:    .*\n)*?    permissions:\n(?:      .*\n)*?      id-token: write\n", release_wf)
+assert id_token_jobs == ["publish"], f"release.yml: id-token: write must belong only to publish, got {id_token_jobs}"
+
+print("ok - deploy/backend.json, deploy/letmeknow.service, and workflows match 0.28 config")
 
 MOCK = r'''
 import json, os, pathlib, shutil, subprocess, sys
