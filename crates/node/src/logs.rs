@@ -220,14 +220,26 @@ impl crate::G {
 }
 
 impl State {
-    /// Marks `gid` as needing membership-log catch-up and durably persists `catchup_fenced = true`.
-    /// Mutates in-memory state first so a failed SQLite write leaves `catchup_fenced = true` sticky in memory
-    /// and sets `catchup_fence_dirty = true` (failing closed and retrying persistence on subsequent `/heads`).
-    pub(crate) fn fence_log_catchup(&mut self, gid: &[u8]) -> Result<()> {
+    /// Marks `gid` fenced in memory immediately (without touching SQLite yet) and flags `catchup_fence_dirty`
+    /// unless `rec.catchup_fenced = true` is already durably persisted.
+    pub(crate) fn mark_catchup_in_memory(&mut self, gid: &[u8]) -> Result<bool> {
         let g = self.group_mut(gid)?;
+        let already_persisted = g.rec.catchup_fenced && !g.catchup_fence_dirty;
         g.mark_log_catchup();
         g.rec.catchup_fenced = true;
-        g.catchup_fence_dirty = true;
+        if !already_persisted {
+            g.catchup_fence_dirty = true;
+        }
+        Ok(already_persisted)
+    }
+
+    /// Marks `gid` as needing membership-log catch-up and durably persists `catchup_fenced = true` (skipping a
+    /// redundant SQLite write when the fence is already persisted). Mutates in-memory state first so a failed
+    /// SQLite write leaves `catchup_fenced = true` sticky in memory and sets `catchup_fence_dirty = true`.
+    pub(crate) fn fence_log_catchup(&mut self, gid: &[u8]) -> Result<()> {
+        if self.mark_catchup_in_memory(gid)? {
+            return Ok(());
+        }
         self.save(gid)?;
         if let Some(g) = self.groups.get_mut(gid) {
             g.catchup_fence_dirty = false;
@@ -862,7 +874,20 @@ impl Inner {
     /// the new ones, if they chain on to this session's copy; a head that contradicts it is reported.
     /// Hands the new ones to the group, while it is the group's current log.
     pub(crate) fn take_entries(&self, st: &mut State, id: &[u8], after: u64, entries: Vec<Bytes>, head: Head) -> Result<()> {
-        let length = st.log(id)?.length();
+        let (length, group) = {
+            let log = st.log(id)?;
+            (log.length(), log.group.0.clone())
+        };
+        let is_current = st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id);
+        let fresh = head.length > length;
+        // Astra R5 High #1 + Neon R11 M1 + Astra R2 H2: `head` was already authenticated by the membership client;
+        // fence the current group in memory BEFORE any fallible `hash_at` read or entry/log write so a local
+        // SQLite error never leaves delivery enabled on an obsolete head. Persist the newer entries + log frontier
+        // BEFORE `rec.catchup_fenced` so a fault confined to the group record still leaves durable evidence of the
+        // advance across restart (Astra R2 H1).
+        if is_current && fresh {
+            let _ = st.mark_catchup_in_memory(&group);
+        }
         if after > length {
             return Ok(());
         }
@@ -898,15 +923,6 @@ impl Inner {
                 return Err(contradiction.into());
             }
         }
-        let fresh = head.length > length;
-        let group = st.log(id)?.group.0.clone();
-        let is_current = st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id);
-        if is_current && fresh {
-            // Astra R5 High #1 + Neon R11 M1 + Astra Wave 1 High #1: fence the current group AFTER validating
-            // the newer page and BEFORE the first fallible entry/log write so a SQLite error mid-write never
-            // leaves a previously ready group reporting `head_ready()` while newer entries exist.
-            st.fence_log_catchup(&group)?;
-        }
         for position in length + 1..=head.length {
             let index = (position - after) as usize;
             st.provider.put(&entry_key(id, position), &[hashes[index].as_slice(), &entries[index - 1].0].concat())?;
@@ -924,7 +940,9 @@ impl Inner {
             && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
             && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
         if is_current && (fresh || unapplied_idle) {
-            if !fresh {
+            if fresh {
+                st.persist_dirty_catchup_fence(&group)?;
+            } else {
                 st.fence_log_catchup(&group)?;
             }
             self.advance(st, &group)?;

@@ -7316,6 +7316,18 @@ async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propag
     alice.join(&bob.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.caught_up(&gid.0).await.unwrap();
     bob.caught_up(&gid.0).await.unwrap();
+    // Append one non-advancing entry to the current epoch's log so Alice holds a nonzero frontier (`length == 1`)
+    // on the same epoch log before Bob appends the next commit (`page.after == 1 > 0`).
+    {
+        let (cap0, svc0) = {
+            let st = alice.inner.read_state();
+            let log_id0 = st.group(&gid.0).unwrap().rec.log.0.clone();
+            (st.capability(&log_id0).unwrap(), st.log(&log_id0).unwrap().service.clone())
+        };
+        alice.inner.clients.client(&svc0).unwrap().append(&cap0, &[b"non-winning-entry".to_vec()]).await.unwrap();
+    }
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
 
     // Stop Alice's background tasks so fault injection is deterministic.
     alice.inner.carrier.shutdown();
@@ -7370,10 +7382,12 @@ async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propag
         assert_eq!(st.mark_verified(&log_id, tokio::time::Instant::now()).unwrap(), Some(gid.0.clone()));
     }
 
-    // Bob advances the group by 1 commit so a real signed page + head ahead of Alice exist on Plane 1.
-    bob.change_settings(&gid.0, |s| s.admins.push(alice.key())).await.unwrap();
+    // Bob advances the group by 1 commit so a real signed page + head ahead of Alice exist on Plane 1 (with `after > 0`).
+    let alice_key = alice.key();
+    bob.change_settings(&gid.0, |s| s.admins.push(alice_key.clone())).await.unwrap();
     let page = alice.inner.clients.client(&service).unwrap().read(&cap, &frontier).await.unwrap();
     assert!(!page.entries.is_empty());
+    assert!(page.after > 0, "frontier must be nonzero so hash_at(after) reads SQLite");
     let ahead_head = page.head.clone();
 
     // --- Part H2: failed fence save on `/heads` sets `catchup_fence_dirty`; repeating SAME head persists it
@@ -7461,11 +7475,86 @@ async fn astra_r1_h1_h2_m1_take_entries_dirty_fence_retry_and_clear_error_propag
         assert!(format!("{err:#}").contains("injected h1 entry write failure"));
         let g = st.group(&gid.0).unwrap();
         assert!(!g.head_ready(), "H1: take_entries must fence head_ready() BEFORE entry write");
-        assert!(g.rec.catchup_fenced, "H1: take_entries must persist catchup_fenced BEFORE entry write");
+        assert!(g.rec.catchup_fenced, "H1: take_entries must set catchup_fenced in memory BEFORE entry write");
+        assert!(g.catchup_fence_dirty, "H1: fence stays dirty until group rec persists");
     }
     conn.execute_batch("DROP TRIGGER fail_entry_h1;").unwrap();
+
+    // --- Part R2-H2: local `hash_at` read failure on authenticated newer page STILL fences in memory! ---
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.catchup_fence_at = None;
+        g.rec.catchup_fenced = false;
+        g.catchup_fence_dirty = false;
+        st.save(&gid.0).unwrap();
+        // Temporarily remove held entry at `page.after` (nonzero) to make `hash_at` fail before validation completes.
+        let saved_entry = st.provider.get(&crate::logs::entry_key(&log_id, page.after)).unwrap().unwrap();
+        st.provider.delete(&crate::logs::entry_key(&log_id, page.after)).unwrap();
+        let err = alice
+            .inner
+            .take_entries(&mut st, &log_id, page.after, page.entries.clone(), page.head.clone())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("a held entry is missing"));
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.head_ready(), "R2-H2: take_entries must fence in memory BEFORE hash_at read");
+        assert!(g.rec.catchup_fenced);
+        assert!(g.catchup_fence_dirty);
+        // Restore held entry for R2-H1 below.
+        st.provider.put(&crate::logs::entry_key(&log_id, page.after), &saved_entry).unwrap();
+    }
+
+    // --- Part R2-H1: fault confined ONLY to group record during `take_entries` still persists newer entries +
+    // log frontier on disk so an immediate restart WITHOUT any intervening save still sees `!at_head`! ---
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.catchup_fence_at = None;
+        g.rec.catchup_fenced = false;
+        g.catchup_fence_dirty = false;
+        st.save(&gid.0).unwrap();
+    }
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_rec_r2_h1
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{rec_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected r2-h1 rec-only failure');
+         END;"
+    ))
+    .unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .take_entries(&mut st, &log_id, page.after, page.entries.clone(), page.head.clone())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected r2-h1 rec-only failure"));
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.head_ready(), "R2-H1: group must be fenced in memory when rec save fails");
+        assert!(g.catchup_fence_dirty);
+        assert_eq!(st.log(&log_id).unwrap().length(), page.head.length, "R2-H1: newer log frontier must be persisted");
+    }
+    conn.execute_batch("DROP TRIGGER fail_rec_r2_h1;").unwrap();
     drop(conn);
 
+    // Immediate restart WITHOUT any intervening successful `save(gid)`: reloaded state must see stored entries
+    // ahead of `rec.position` (`!at_head`), preserving durable evidence of the advance!
     alice.shutdown().await.unwrap();
+    {
+        let provider = SqliteProvider::open(&db_path).unwrap();
+        let logs = crate::State::load_logs(&provider).unwrap();
+        let rec: crate::Rec = crate::get(&provider, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        let held_to = rec.base + logs[&log_id].length();
+        assert!(
+            held_to > rec.position,
+            "R2-H1: immediate restart after rec-only save fault must still see newer log frontier ahead of rec.position (held_to={held_to}, position={})",
+            rec.position
+        );
+    }
     bob.shutdown().await.unwrap();
 }
