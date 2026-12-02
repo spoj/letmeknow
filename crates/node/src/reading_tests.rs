@@ -6435,6 +6435,7 @@ async fn r11_neon_m1_astra_m6_delayed_welcome_restart_fences_send_and_intro() {
     timeout(Duration::from_secs(15), async {
         while carol.epoch(&gid.0).unwrap() < e_after
             || !carol.inner.read_state().group(&gid.0).unwrap().at_log_head
+            || carol.inner.read_state().group(&gid.0).unwrap().rec.intro_pending
             || alice.intros(&gid.0).unwrap().get(&carol_key).map(String::as_str) != Some("r11-m6-secret-intro")
         {
             sleep(Duration::from_millis(25)).await;

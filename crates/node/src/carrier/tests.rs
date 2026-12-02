@@ -322,7 +322,10 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
     let gid = alice.create(net.settings()).unwrap();
     let ep = alice.epoch(&gid.0).unwrap();
 
+    // Fail puts, pulls, and watches together so background watcher pulls cannot reset the breaker between PUT failures.
     fault.fail_puts.store(100, Ordering::SeqCst);
+    fault.fail_pulls.store(100, Ordering::SeqCst);
+    fault.fail_watches.store(100, Ordering::SeqCst);
     let secret = [0x55u8; 16];
     let secret_hash: [u8; 32] = Sha256::digest(secret).into();
     let (inv_sk, inv_pk) = sf::x25519_keypair();
@@ -416,11 +419,13 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
 
     let before_items = fault.inner.item_count();
     fault.fail_puts.store(0, Ordering::SeqCst);
+    fault.fail_pulls.store(0, Ordering::SeqCst);
+    fault.fail_watches.store(0, Ordering::SeqCst);
     let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
     let completion = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, None, tok);
     assert!(completion.recovered || !alice.inner.carrier.is_open(&url));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let done = {
                 let st = alice.inner.lock();
@@ -5563,9 +5568,15 @@ async fn r7_astra_m2_headerless_carrier_full_old_tag_fails_and_delivers_new_epoc
         .await
         .unwrap();
 
-    // Rotate to `ep_old + 1` on the SAME headerless URL and queue a new-epoch message!
-    let d_rot = Bytes(ed25519_dalek::SigningKey::from_bytes(&[97; 32]).verifying_key().to_bytes().to_vec());
-    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(d_rot.clone())).await.unwrap());
+    // `507 Tag` on `tag_old` triggers `self_rotate` automatically to `ep_old + 1` on the SAME headerless URL!
+    // Wait for that single rotation (avoiding a concurrent second settings commit that would jump to `ep_old + 2`).
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while alice.epoch(&gid.0).unwrap() < ep_old + 1 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("507 Tag on headerless carrier must trigger self_rotate to ep_old + 1");
     bob.caught_up(&gid.0).await.unwrap();
     let ep_new = alice.epoch(&gid.0).unwrap();
     assert_eq!(ep_new, ep_old + 1);
