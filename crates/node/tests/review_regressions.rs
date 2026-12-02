@@ -249,11 +249,14 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
         .unwrap();
     let gid = alice.create(settings).unwrap();
 
-    // Short invite lifetime: 1.5 s.
-    let invite = alice.invite(&gid.0, 1_500, None).await.unwrap();
+    // Start Bob BEFORE creating the short-lived invite so Windows NTFS SQLite schema initialization cannot consume
+    // the invite window before Bob uploads his join request.
+    let (bob, mut bob_events) = Node::start(SqliteProvider::open(&bob_db).unwrap(), bob_cfg()).await.unwrap();
+
+    // Short invite lifetime: 4 s (plenty for Bob's immediate join on loaded CI runners, fast to expire after crash).
+    let invite = alice.invite(&gid.0, 4_000, None).await.unwrap();
 
     // Bob starts joining while Alice is online; Alice appends Add commit, then "crashes" before `apply()`!
-    let (bob, mut bob_events) = Node::start(SqliteProvider::open(&bob_db).unwrap(), bob_cfg()).await.unwrap();
     let bob_join = {
         let bob = bob.clone();
         let invite = invite.clone();
@@ -271,8 +274,8 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
         assert_eq!(rows.len(), 1, "uncommitted PendingAdmission must be persisted pre-append");
     }
 
-    // Wait PAST `rule.expires` (1.5 s -> sleep 2 s)!
-    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    // Wait PAST `rule.expires` (4 s -> sleep 4.5 s)!
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
 
     // Restart Alice with normal membership reads restored!
     block_alice_read.store(false, Ordering::SeqCst);
