@@ -2191,7 +2191,6 @@ dependencies = [
  "lmk-proto",
  "n0-future",
  "rcgen",
- "reqwest",
  "rusqlite",
  "rustls",
  "serde",

@@ -199,15 +199,40 @@ async fn serves_membership_and_carrier_without_frontend_or_relay() {
     );
 
     let tls = client_tls_config(&cert, &[b"h2", b"http/1.1"]);
-    let https_post = lmk_membership::client::https(
-        reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .no_proxy()
-            .build()
-            .unwrap(),
-    );
-    let post: lmk_membership::client::Post =
-        Arc::new(move |_: String, route, body| https_post(format!("localhost:{https}"), route, body));
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .build()
+        .unwrap();
+    let post: lmk_membership::client::Post = Arc::new(move |_: String, route, body| {
+        let http = http.clone();
+        Box::pin(async move {
+            let domain = format!("localhost:{https}");
+            let mut response = http
+                .post(format!("https://{domain}{route}"))
+                .body(body)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return lmk_membership::client::answered(&domain, status, Vec::new());
+            }
+            if let Some(cl) = response.content_length()
+                && cl > lmk_proto::membership::MAX_BODY as u64
+            {
+                anyhow::bail!("the membership service at {domain} sent more than a reply may be");
+            }
+            let mut reply = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if reply.len().saturating_add(chunk.len()) > lmk_proto::membership::MAX_BODY {
+                    anyhow::bail!("the membership service at {domain} sent more than a reply may be");
+                }
+                reply.extend_from_slice(&chunk);
+            }
+            lmk_membership::client::answered(&domain, status, reply)
+        })
+    });
     let client = ServeClient::for_service(post, &service, false).unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),

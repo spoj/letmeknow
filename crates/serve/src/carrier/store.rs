@@ -17,8 +17,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
-use lmk_proto::sf::{SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, is_valid_bucket};
+use anyhow::{Context, Result, bail, ensure};
+use lmk_proto::sf::{
+    SF_PULL_MAX_BYTES, SF_PULL_MAX_LIMIT, SF_TTL_SECS, decode_pull_response, is_valid_bucket,
+};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +32,16 @@ pub const RO_POOL_SIZE: usize = 4;
 pub const SF_DISK_DEFAULT: u64 = 16 << 30;
 /// Default in-memory logical cap when `--sf-ram-only` is set (`512 MiB`).
 pub const SF_RAM_DISK_DEFAULT: u64 = 512 << 20;
+
+/// Resolves the effective logical storage cap in bytes, substituting [`SF_RAM_DISK_DEFAULT`] when
+/// `ram_only` is enabled and `disk` was left at [`SF_DISK_DEFAULT`].
+pub fn effective_disk(ram_only: bool, disk: u64) -> u64 {
+    if ram_only && disk == SF_DISK_DEFAULT {
+        SF_RAM_DISK_DEFAULT
+    } else {
+        disk
+    }
+}
 
 const DAY_MS: u64 = 86_400_000;
 const IDLE_TAG_MIN_MS: u64 = 30 * DAY_MS;
@@ -1082,9 +1094,7 @@ impl MailboxStore {
             config.sf_ttl >= min_ttl && config.sf_ttl <= max_ttl,
             "sf_ttl must be within 1h..=30d"
         );
-        if config.ram_only && config.sf_disk == SF_DISK_DEFAULT {
-            config.sf_disk = SF_RAM_DISK_DEFAULT;
-        }
+        config.sf_disk = effective_disk(config.ram_only, config.sf_disk);
         ensure!(config.sf_disk > 0, "sf_disk must be positive");
         ensure!(config.tag_items > 0, "tag_items must be positive");
         ensure!(config.tag_bytes > 0, "tag_bytes must be positive");
@@ -1626,7 +1636,18 @@ impl MailboxStore {
     /// Drops the RO connection before returning.
     pub fn pull(&self, tag: &[u8; 32], after: u64, limit: u32) -> Result<PullPage> {
         let limit = limit.clamp(1, SF_PULL_MAX_LIMIT) as usize;
-        self.with_read_conn(|conn| pull_with_conn(conn, tag, after, limit))
+        let encoded = self.with_read_conn(|conn| {
+            pull_encoded_with_conn(conn, tag, after, limit, usize::MAX)
+        })?;
+        let PullEncoded::Ready(buf) = encoded else {
+            bail!("pull_encoded_with_conn returned NoHeadroom without headroom cap");
+        };
+        let (next_seq, has_more, items) = decode_pull_response(&buf)?;
+        Ok(PullPage {
+            next_seq,
+            has_more,
+            items,
+        })
     }
 
     /// Bounded read-only pull encoded directly into a single binary `/sf/1/pull` response buffer.
@@ -1759,63 +1780,6 @@ fn run_incremental_vacuum(conn: &Connection, pages: i64) -> Result<()> {
     let mut rows = stmt.query([])?;
     while rows.next()?.is_some() {}
     Ok(())
-}
-
-fn pull_with_conn(
-    conn: &mut Connection,
-    tag: &[u8; 32],
-    after: u64,
-    limit: usize,
-) -> Result<PullPage> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let tag_head: u64 = tx
-        .prepare_cached(SQL_TAG_HEAD)?
-        .query_row([tag.as_slice()], |r| r.get::<_, i64>(0))
-        .optional()?
-        .map_or(0, |v| v.max(0) as u64);
-
-    let Ok(after_i64) = i64::try_from(after) else {
-        return Ok(PullPage {
-            next_seq: after.max(tag_head),
-            has_more: false,
-            items: Vec::new(),
-        });
-    };
-
-    let mut stmt = tx.prepare_cached(SQL_PULL_ITEMS)?;
-    let mut rows = stmt.query(params![tag.as_slice(), after_i64, (limit + 1) as i64])?;
-
-    let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut encoded_bytes: usize = 9; // next_seq (8B) + has_more (1B)
-    let mut has_more = false;
-
-    while let Some(row) = rows.next()? {
-        if items.len() == limit {
-            has_more = true;
-            break;
-        }
-        let seq = row.get::<_, i64>(0)? as u64;
-        let size = row.get::<_, i64>(1)? as usize;
-        let item_frame = size.saturating_add(12);
-        if !items.is_empty() && encoded_bytes.saturating_add(item_frame) > SF_PULL_MAX_BYTES {
-            has_more = true;
-            break;
-        }
-        let wire: Vec<u8> = row.get(2)?;
-        encoded_bytes = encoded_bytes.saturating_add(12 + wire.len());
-        items.push((seq, wire));
-    }
-
-    let next_seq = items
-        .last()
-        .map(|(seq, _)| *seq)
-        .unwrap_or_else(|| after.max(tag_head));
-
-    Ok(PullPage {
-        next_seq,
-        has_more,
-        items,
-    })
 }
 
 fn pull_encoded_with_conn(
@@ -2071,5 +2035,55 @@ mod tests {
             "expected Disk-scoped StorageFull (507), got {err:?}"
         );
         assert_eq!(store.logical_bytes(), 0);
+    }
+
+    #[test]
+    fn pull_uses_pull_encoded_validation_for_bucket_and_length_mismatch() {
+        let store = MailboxStore::open(
+            None,
+            StoreConfig {
+                ram_only: true,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        let bad_bucket_tag = [0x11u8; 32];
+        let mismatch_tag = [0x22u8; 32];
+        {
+            let guard = store.writer.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "INSERT INTO items (tag, sha256, size, wire, created_at) VALUES (?1, ?2, ?3, ?4, 1000)",
+                    params![bad_bucket_tag.as_slice(), [0xAAu8; 32].as_slice(), 100i64, vec![0u8; 100]],
+                )
+                .unwrap();
+            guard
+                .conn
+                .execute(
+                    "INSERT INTO items (tag, sha256, size, wire, created_at) VALUES (?1, ?2, ?3, ?4, 1000)",
+                    params![mismatch_tag.as_slice(), [0xBBu8; 32].as_slice(), 4096i64, vec![0u8; 100]],
+                )
+                .unwrap();
+        }
+
+        let err_bucket = store
+            .pull(&bad_bucket_tag, 0, 10)
+            .expect_err("pull must reject non-bucket stored size");
+        assert!(err_bucket.to_string().contains("not a valid S&F bucket"), "{err_bucket:#}");
+
+        let err_mismatch = store
+            .pull(&mismatch_tag, 0, 10)
+            .expect_err("pull must reject wire.len() != size");
+        assert!(err_mismatch.to_string().contains("length mismatch"), "{err_mismatch:#}");
+    }
+
+    #[test]
+    fn effective_disk_resolves_ram_only_and_explicit_caps() {
+        assert_eq!(effective_disk(false, SF_DISK_DEFAULT), SF_DISK_DEFAULT);
+        assert_eq!(effective_disk(true, SF_DISK_DEFAULT), SF_RAM_DISK_DEFAULT);
+        assert_eq!(effective_disk(true, 128 << 20), 128 << 20);
+        assert_eq!(effective_disk(false, 128 << 20), 128 << 20);
     }
 }

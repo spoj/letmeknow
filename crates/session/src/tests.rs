@@ -4377,8 +4377,8 @@ async fn r8_astra_m6_fetch_stamps_started_at_before_delayed_http_response() {
     });
 
     let tls = lmk_carrier::build_tls_config(Some(certified.cert.pem().as_bytes())).unwrap();
-    let client = lmk_carrier::build_http_client(tls, lmk_carrier::EgressPolicy::AllowLoopback, None).unwrap();
-    let fetcher = crate::fetch(client, Duration::from_secs(5), lmk_carrier::EgressPolicy::AllowLoopback);
+    let transport = lmk_carrier::HttpTransport::new(tls, lmk_carrier::EgressPolicy::AllowLoopback, None).unwrap();
+    let fetcher = crate::fetch(transport, Duration::from_secs(5));
 
     let domain = format!("localhost:{port}");
     let fetch_task = tokio::spawn(async move { fetcher(domain).await });
@@ -5732,5 +5732,121 @@ fn c_l4_pre_removal_attachments_deleted_on_departure_while_final_attachments_sur
         assert!(!final_path.exists(), "C-L4: final-message attachment must be deleted after KEEP (7 days)");
         bob3.stop().await;
     });
+}
+
+#[tokio::test]
+async fn plane1_https_post_and_fetch_enforce_bounds_before_extending_and_preserve_404_unsupported() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{Read, Write};
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = certified.cert.pem();
+    let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()));
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server_tls = Arc::new(server_tls);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Serve scripted responses for the 5 requests below.
+    let responses: Vec<Vec<u8>> = vec![
+        // 1. POST Content-Length > MAX_BODY (server closes without even sending full body).
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            lmk_proto::membership::MAX_BODY + 1
+        )
+        .into_bytes(),
+        // 2. POST chunked body > MAX_BODY (no Content-Length).
+        {
+            let size = lmk_proto::membership::MAX_BODY + 1;
+            let mut resp = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{size:x}\r\n")
+                .into_bytes();
+            resp.resize(resp.len() + size, b'a');
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            resp
+        },
+        // 3. POST 404 -> Unsupported.
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        // 4. GET directory Content-Length > MAX_BYTES.
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            lmk_proto::directory::MAX_BYTES + 1
+        )
+        .into_bytes(),
+        // 5. GET directory chunked body > MAX_BYTES.
+        {
+            let size = lmk_proto::directory::MAX_BYTES + 1;
+            let mut resp = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{size:x}\r\n")
+                .into_bytes();
+            resp.resize(resp.len() + size, b'b');
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            resp
+        },
+    ];
+
+    let server_thread = std::thread::spawn(move || {
+        for raw_resp in responses {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(server_tls.clone()).unwrap();
+            let mut tls_stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut req_buf = [0u8; 1024];
+            let _ = tls_stream.read(&mut req_buf);
+            let _ = tls_stream.write_all(&raw_resp);
+            let _ = tls_stream.flush();
+            conn.send_close_notify();
+            let _ = conn.write_tls(&mut tcp);
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let roots = lmk_carrier::root_store_from_pem(Some(cert_pem.as_bytes())).unwrap();
+    let network = crate::Network::with_roots(home.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
+    let domain = format!("localhost:{port}");
+
+    // 1. POST Content-Length > MAX_BODY.
+    let err1 = (network.post)(domain.clone(), "/membership/6/heads", b"{}".to_vec())
+        .await
+        .expect_err("oversized Content-Length reply must fail");
+    assert!(err1.to_string().contains("sent more than a reply may be"), "{err1:#}");
+
+    // 2. POST chunked > MAX_BODY.
+    let err2 = (network.post)(domain.clone(), "/membership/6/heads", b"{}".to_vec())
+        .await
+        .expect_err("oversized chunked reply must fail");
+    assert!(err2.to_string().contains("sent more than a reply may be"), "{err2:#}");
+
+    // 3. POST 404 -> Unsupported.
+    let err3 = (network.post)(domain.clone(), "/membership/6/heads", b"{}".to_vec())
+        .await
+        .expect_err("404 must yield Unsupported");
+    assert!(err3.is::<lmk_membership::Unsupported>(), "{err3:#}");
+
+    // 4. GET directory Content-Length > MAX_BYTES (cached() returns Err when no fallback exists).
+    let err4 = (network.resolve)(domain.clone())
+        .await
+        .expect_err("oversized Content-Length directory must fail");
+    assert!(err4.to_string().contains("at most 64 KB"), "{err4:#}");
+
+    // Wait past RETRY? No, `cached()` has a 60s RETRY cooldown on failure for the same domain,
+    // so test case 5 directly via `crate::fetch` with `HttpTransport`!
+    let p1_roots = lmk_carrier::root_store_from_pem(Some(cert_pem.as_bytes())).unwrap();
+    let p1_tls = lmk_carrier::build_tls_config_from_roots(p1_roots).unwrap();
+    let p1 = lmk_carrier::HttpTransport::new(p1_tls, EgressPolicy::AllowLoopback, None).unwrap();
+    let direct_fetch = crate::fetch(p1, Duration::from_secs(5));
+    let err5 = direct_fetch(domain)
+        .await
+        .expect_err("oversized chunked directory must fail");
+    assert!(err5.to_string().contains("at most 64 KB"), "{err5:#}");
+
+    server_thread.join().unwrap();
 }
 

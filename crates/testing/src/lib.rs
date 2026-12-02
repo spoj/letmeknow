@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use lmk_carrier::{EgressPolicy, HttpMailboxCarrier, build_http_client, build_tls_config};
 use lmk_membership::{
-    client::{Post, Resolve, ResolvedDirectory, https},
+    client::{Post, Resolve, ResolvedDirectory, answered},
     service::Policy,
     store::{DAY_MS, Store},
 };
@@ -163,6 +163,37 @@ pub fn tls_config_trusting(backends: &[&TestBackend]) -> rustls::ClientConfig {
 pub fn http_client_trusting(backends: &[&TestBackend]) -> reqwest::Client {
     build_http_client(tls_config_trusting(backends), EgressPolicy::AllowLoopback, None)
         .expect("building test HTTP client")
+}
+
+fn https(http: reqwest::Client) -> Post {
+    Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> {
+        let http = http.clone();
+        Box::pin(async move {
+            let mut response = http
+                .post(format!("https://{domain}{route}"))
+                .body(body)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return answered(&domain, status, Vec::new());
+            }
+            if let Some(cl) = response.content_length()
+                && cl > lmk_proto::membership::MAX_BODY as u64
+            {
+                bail!("the membership service at {domain} sent more than a reply may be");
+            }
+            let mut reply = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if reply.len().saturating_add(chunk.len()) > lmk_proto::membership::MAX_BODY {
+                    bail!("the membership service at {domain} sent more than a reply may be");
+                }
+                reply.extend_from_slice(&chunk);
+            }
+            answered(&domain, status, reply)
+        })
+    })
 }
 
 /// Builds an [`lmk_membership::client::Post`] trusting all `backends`' CA certificates.

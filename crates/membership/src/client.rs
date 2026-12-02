@@ -89,31 +89,6 @@ pub const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default per-request timeout for proxied Plane 1 HTTPS membership requests.
 pub const PROXIED_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Posts over https, for at most 30 s a request, on a client that trusts what its roots say.
-pub fn https(http: reqwest::Client) -> Post {
-    https_with_timeout(http, Duration::from_secs(30))
-}
-
-/// Posts over https with an explicit per-request `timeout`, on a client that trusts what its roots say.
-pub fn https_with_timeout(http: reqwest::Client, timeout: Duration) -> Post {
-    Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> BoxFuture<Result<Vec<u8>>> {
-        let http = http.clone();
-        Box::pin(async move {
-            let mut response = http.post(format!("https://{domain}{route}")).body(body)
-                .timeout(timeout).send().await?;
-            let status = response.status().as_u16();
-            let mut reply = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                reply.extend_from_slice(&chunk);
-                if reply.len() > membership::MAX_BODY {
-                    break;
-                }
-            }
-            answered(&domain, status, reply)
-        })
-    })
-}
-
 /// The directory of a service: what its domain publishes, which must name the service's key.
 pub async fn directory(resolve: &Resolve, service: &Service) -> Result<Directory> {
     let Service::Serve { key, domain, .. } = service else { bail!("unsupported membership service") };

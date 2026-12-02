@@ -17,7 +17,7 @@ use lmk_carrier::{
     parse_proxy_url, resolve_proxy_from_env, root_store_from_pem_path,
 };
 use lmk_core::provider::SqliteProvider;
-use lmk_membership::client::{DIRECT_TIMEOUT, PROXIED_TIMEOUT, Post, Resolve, ResolvedDirectory, https_with_timeout};
+use lmk_membership::client::{DIRECT_TIMEOUT, PROXIED_TIMEOUT, Post, Resolve, ResolvedDirectory, answered};
 use lmk_node::Node;
 use lmk_proto::Bytes;
 use lmk_proto::directory::{Directory, MAX_BYTES, carrier_url, check_domain};
@@ -133,11 +133,10 @@ impl Network {
         let p1 = HttpTransport::new(p1_tls, egress, p1_proxy.as_ref())?;
         let p2 = HttpTransport::new(p2_tls, egress, p2_proxy.as_ref())?;
         let p1_timeout = if p1.is_proxied() { PROXIED_TIMEOUT } else { DIRECT_TIMEOUT };
-        let p1_egress = p1.egress();
         Ok(Network {
-            resolve: cached(home.join("directories"), fetch(p1.client().clone(), p1_timeout, p1_egress)),
-            post: guarded_post(https_with_timeout(p1.client().clone(), p1_timeout), p1_egress),
-            carriers: lmk_node::http_carriers(p2.client().clone(), p2.egress()),
+            resolve: cached(home.join("directories"), fetch(p1.clone(), p1_timeout)),
+            post: https_post(p1, p1_timeout),
+            carriers: lmk_node::http_carriers(p2),
         })
     }
 }
@@ -176,13 +175,50 @@ pub(crate) fn plane_proxies(proxy: Option<&ProxyConfig>) -> Result<(Option<Proxy
     Ok((Some(with_user("p1")?), Some(with_user("p2")?)))
 }
 
-/// Enforces Layer 1 + Layer 2 egress checks on Plane 1 `Post` domains before any HTTP/proxy egress.
-fn guarded_post(post: Post, egress: EgressPolicy) -> Post {
+/// Reads an HTTP response body bounded by `limit`, rejecting oversized `Content-Length` upfront
+/// and checking `reply.len() + chunk.len() <= limit` before extending.
+async fn read_bounded_reply(
+    response: &mut reqwest::Response,
+    limit: usize,
+    oversize_msg: impl FnOnce() -> String,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = response.content_length()
+        && cl > limit as u64
+    {
+        bail!("{}", oversize_msg());
+    }
+    let mut reply = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if reply.len().saturating_add(chunk.len()) > limit {
+            bail!("{}", oversize_msg());
+        }
+        reply.extend_from_slice(&chunk);
+    }
+    Ok(reply)
+}
+
+/// Posts a Plane 1 membership request over HTTPS with an explicit per-request `timeout` and egress guard.
+fn https_post(transport: HttpTransport, timeout: Duration) -> Post {
     Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> BoxFuture<Result<Vec<u8>>> {
-        let post = post.clone();
+        let transport = transport.clone();
         Box::pin(async move {
-            check_carrier_url_egress(&carrier_url(&domain), egress)?;
-            post(domain, route, body).await
+            check_carrier_url_egress(&carrier_url(&domain), transport.egress())?;
+            let mut response = transport
+                .client()
+                .post(format!("https://{domain}{route}"))
+                .body(body)
+                .timeout(timeout)
+                .send()
+                .await?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return answered(&domain, status, Vec::new());
+            }
+            let reply = read_bounded_reply(&mut response, lmk_proto::membership::MAX_BODY, || {
+                format!("the membership service at {domain} sent more than a reply may be")
+            })
+            .await?;
+            answered(&domain, status, reply)
         })
     })
 }
@@ -190,20 +226,23 @@ fn guarded_post(post: Post, egress: EgressPolicy) -> Post {
 /// Fetches a domain's directory over https with an explicit per-request timeout and egress guard,
 /// reading no more than a directory may be. Captures `started_at` BEFORE sending the GET so a delayed HTTP response
 /// generated while an old carrier was current can never postdate its retirement (Astra R8 M6).
-fn fetch(http: reqwest::Client, timeout: Duration, egress: EgressPolicy) -> Resolve {
+fn fetch(transport: HttpTransport, timeout: Duration) -> Resolve {
     Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
-        let http = http.clone();
+        let transport = transport.clone();
         Box::pin(async move {
-            check_carrier_url_egress(&carrier_url(&domain), egress)?;
+            check_carrier_url_egress(&carrier_url(&domain), transport.egress())?;
             let started_at = lmk_proto::clock::now();
-            let mut response = http.get(Directory::url(&domain)).timeout(timeout).send().await?.error_for_status()?;
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                body.extend_from_slice(&chunk);
-                if body.len() > MAX_BYTES {
-                    break;
-                }
-            }
+            let mut response = transport
+                .client()
+                .get(Directory::url(&domain))
+                .timeout(timeout)
+                .send()
+                .await?
+                .error_for_status()?;
+            let body = read_bounded_reply(&mut response, MAX_BYTES, || {
+                "a directory is at most 64 KB".to_owned()
+            })
+            .await?;
             Directory::parse(&body).map(|dir| ResolvedDirectory::live_at(dir, started_at))
         })
     })

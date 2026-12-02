@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer, SigningKey};
-use lmk_carrier::{BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
+use lmk_carrier::{BoxFuture, CarrierError, Cursor, EgressPolicy, EnvelopeCarrier, HttpTransport, MemoryCarrier, PullPage, WatchResult};
 use lmk_core::provider::SqliteProvider;
 use lmk_membership::Refused;
 use lmk_membership::client::{Post, Resolve, ResolvedDirectory};
@@ -21,7 +21,7 @@ use lmk_proto::directory::Directory;
 use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, UPDATE};
 use lmk_proto::links::Invite;
 use lmk_proto::membership::{Answer as MembershipAnswer, Refusal, refusal_message};
-use lmk_testing::{TestBackend, http_client_trusting, post_trusting, resolve as testing_resolve};
+use lmk_testing::{TestBackend, post_trusting, resolve as testing_resolve, tls_config_trusting};
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -75,10 +75,15 @@ async fn f14_split_host_directory_full_node_lifecycle() {
     let carrier = TestBackend::start_carrier_only().await;
     let hub = TestBackend::start_membership_only(Some(carrier.carrier_url().to_owned())).await;
 
-    let http = http_client_trusting(&[&hub, &carrier]);
+    let transport = HttpTransport::new(
+        tls_config_trusting(&[&hub, &carrier]),
+        EgressPolicy::AllowLoopback,
+        None,
+    )
+    .unwrap();
     let post = post_trusting(&[&hub, &carrier]);
     let resolve = testing_resolve();
-    let factory = http_carriers(http, EgressPolicy::AllowLoopback);
+    let factory = http_carriers(transport);
 
     let cfg = |seed: u8| Config {
         home: hub.domain().to_owned(),

@@ -335,8 +335,7 @@ fn finish_aside(home: &Path, sessions: &Path, warnings: &mut Vec<String>) -> Res
                 crate::keep_leave(&home.join("leaves"), &leave)?;
             }
             drop(provider);
-            drop(lock);
-            std::fs::remove_dir_all(&dir)?;
+            lock.remove_dir(&dir)?;
             Ok(())
         };
         if let Err(error) = finished() {
@@ -1078,5 +1077,71 @@ mod tests {
                 "abandoned legacy PendingJoin older than MAX_OFFSET + 1h must expire cleanly"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn finish_aside_keeps_lock_ordered_during_dir_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let own = sessions.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+
+        let aside_dir = sessions.join(".gone-lock-order");
+        std::fs::create_dir_all(&aside_dir).unwrap();
+        {
+            let provider = SqliteProvider::open(&aside_dir.join("session.db")).unwrap();
+            lmk_node::create(&provider).unwrap();
+        }
+
+        // While another process holds `session.lock`, `finish_aside` must skip `.gone-*`.
+        let held = SessionLock::try_acquire(&aside_dir).unwrap();
+        let warnings = delete_stopped(home.path().to_owned(), own.clone()).await.unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(aside_dir.exists(), "finish_aside must skip locked .gone-* dir");
+        drop(held);
+
+        #[cfg(unix)]
+        let (stop_monitor, monitor) = {
+            let probe = std::fs::OpenOptions::new()
+                .write(true)
+                .open(aside_dir.join("session.lock"))
+                .unwrap();
+            let stop_monitor = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop_monitor.clone();
+            let dir_clone = aside_dir.clone();
+            let monitor = std::thread::spawn(move || {
+                let mut seen_locked = false;
+                let mut saw_unlocked_while_existing = false;
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    match probe.try_lock() {
+                        Ok(()) => {
+                            let exists = dir_clone.exists();
+                            let _ = probe.unlock();
+                            if seen_locked && exists {
+                                saw_unlocked_while_existing = true;
+                                break;
+                            }
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            seen_locked = true;
+                        }
+                        Err(_) => break,
+                    }
+                    std::thread::yield_now();
+                }
+                saw_unlocked_while_existing
+            });
+            (stop_monitor, monitor)
+        };
+
+        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        #[cfg(unix)]
+        {
+            stop_monitor.store(true, std::sync::atomic::Ordering::Relaxed);
+            let raced = monitor.join().unwrap();
+            assert!(!raced, "finish_aside released session.lock before remove_dir_all completed");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!aside_dir.exists(), "finish_aside must remove .gone-* dir");
     }
 }

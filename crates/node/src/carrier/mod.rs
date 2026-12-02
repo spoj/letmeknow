@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use lmk_carrier::{CarrierError, EgressPolicy, EnvelopeCarrier, HttpMailboxCarrier};
+use lmk_carrier::{CarrierError, EnvelopeCarrier, HttpMailboxCarrier, HttpTransport};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -97,9 +97,9 @@ pub(super) const PULL_PAGE_LIMIT: usize = 256;
 /// Factory that resolves a canonical carrier base URL (`https://<domain>`) to an `EnvelopeCarrier`.
 pub type CarrierFactory = Arc<dyn Fn(&str) -> Result<Arc<dyn EnvelopeCarrier>> + Send + Sync>;
 
-/// Production factory building `HttpMailboxCarrier` instances sharing `http` and `egress`.
-pub fn http_carriers(http: reqwest::Client, egress: EgressPolicy) -> CarrierFactory {
-    Arc::new(move |url: &str| Ok(Arc::new(HttpMailboxCarrier::new(http.clone(), url, egress)?)))
+/// Production factory building `HttpMailboxCarrier` instances from `transport`.
+pub fn http_carriers(transport: HttpTransport) -> CarrierFactory {
+    Arc::new(move |url: &str| Ok(Arc::new(HttpMailboxCarrier::from_transport(&transport, url)?)))
 }
 
 // ── Deterministic jitter helpers ────────────────────────────────────────────────────────────────────────────

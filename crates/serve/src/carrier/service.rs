@@ -41,7 +41,7 @@ use crate::{
     carrier::{
         store::{
             FullScope, MailboxStore, PullEncoded, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT,
-            SpaceProbe, StoreConfig,
+            SpaceProbe, StoreConfig, effective_disk,
         },
         watch::{WatchGuard, WatchHub},
     },
@@ -214,14 +214,15 @@ impl CarrierPolicy {
         }
     }
 
+    /// Effective logical storage cap in bytes (`SF_RAM_DISK_DEFAULT` when `ram_only` uses `SF_DISK_DEFAULT`).
+    pub fn effective_disk(&self) -> u64 {
+        effective_disk(self.ram_only, self.disk)
+    }
+
     /// Resolves the effective per-source live-byte cap:
     /// `None` => `Some(max(1, disk / 16))`, `Some(0)` => `None` (disabled), `Some(n)` => `Some(n)`.
     pub fn resolved_max_source_bytes(&self) -> Option<u64> {
-        let disk = if self.ram_only && self.disk == SF_DISK_DEFAULT {
-            SF_RAM_DISK_DEFAULT
-        } else {
-            self.disk
-        };
+        let disk = self.effective_disk();
         match self.max_source_bytes {
             None => Some((disk / SF_SOURCE_DISK_DIVISOR).max(1)),
             Some(0) => None,
@@ -231,13 +232,8 @@ impl CarrierPolicy {
 
     /// Builds a [`StoreConfig`] from this policy.
     pub fn store_config(&self) -> StoreConfig {
-        let disk = if self.ram_only && self.disk == SF_DISK_DEFAULT {
-            SF_RAM_DISK_DEFAULT
-        } else {
-            self.disk
-        };
         StoreConfig {
-            sf_disk: disk,
+            sf_disk: self.effective_disk(),
             sf_min_free: self.min_free,
             sf_ttl: self.ttl,
             ram_only: self.ram_only,
@@ -1122,8 +1118,17 @@ mod tests {
         assert_eq!(vps_2g.store_config().max_source_bytes, Some(128 << 20));
 
         let ram = CarrierPolicy::ram_only_default();
+        assert_eq!(ram.effective_disk(), SF_RAM_DISK_DEFAULT);
         assert_eq!(ram.resolved_max_source_bytes(), Some(32 << 20));
         assert_eq!(ram.store_config().max_source_bytes, Some(32 << 20));
+
+        let ram_from_flag = CarrierPolicy {
+            ram_only: true,
+            ..CarrierPolicy::default()
+        };
+        assert_eq!(ram_from_flag.effective_disk(), SF_RAM_DISK_DEFAULT);
+        assert_eq!(ram_from_flag.store_config().sf_disk, SF_RAM_DISK_DEFAULT);
+        assert_eq!(ram_from_flag.resolved_max_source_bytes(), Some(32 << 20));
 
         let custom = CarrierPolicy {
             max_source_bytes: Some(256 << 20),
