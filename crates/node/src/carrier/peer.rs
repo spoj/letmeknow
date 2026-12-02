@@ -422,8 +422,7 @@ impl State {
     pub(crate) fn intro_upload_allowed(&self, gid: &[u8]) -> bool {
         let Some(g) = self.groups.get(gid) else { return false };
         g.mls.active()
-            && g.initial_head_checked
-            && g.at_log_head
+            && g.head_ready()
             && g.catchup_fence_at.is_none()
             && self.at_head(gid)
             && self.logs.get(&g.rec.log.0).is_some_and(|l| !l.stale() && !l.behind_seen() && l.lapsed.is_none())

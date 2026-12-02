@@ -1586,7 +1586,7 @@ impl Inner {
     /// (message or `Control::Lost`) that a subsequent removal commit excludes via `final_seq` (Astra R4-1 / R5 High #1).
     pub(crate) fn deliver_ready(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         let g = st.group(gid)?;
-        if !g.initial_head_checked || !g.at_log_head {
+        if !g.head_ready() {
             return Ok(());
         }
         self.deliver_ready_unconditional(st, gid)

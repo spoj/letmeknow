@@ -580,7 +580,7 @@ impl Inner {
                 }
                 st.carrier_out.push(CarrierOp::SyncSubscriptions);
                 let g = st.group(gid)?;
-                if g.initial_head_checked && g.at_log_head {
+                if g.head_ready() {
                     self.work.send(Work::Duties(gid.to_vec())).ok();
                 }
             }

@@ -909,11 +909,7 @@ impl CarrierManager {
                 log.seen_heads.entry(head.length).or_insert((head, Instant::now()));
                 log.verified = None;
             }
-            if let Some(g) = st.groups.get_mut(&gid) {
-                g.mark_log_catchup();
-                g.rec.catchup_fenced = true;
-            }
-            if let Err(err) = st.save(&gid) {
+            if let Err(err) = st.fence_log_catchup(&gid) {
                 tracing::warn!("persisting catchup_fenced for {}: {err:#}", hex(&gid));
                 storage_error = true;
                 backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
@@ -938,11 +934,7 @@ impl CarrierManager {
             if let Some(log) = st.logs.get_mut(&log_id) {
                 log.verified = None;
             }
-            if let Some(g) = st.groups.get_mut(&gid) {
-                g.mark_log_catchup();
-                g.rec.catchup_fenced = true;
-            }
-            if let Err(err) = st.save(&gid) {
+            if let Err(err) = st.fence_log_catchup(&gid) {
                 tracing::warn!("persisting catchup_fenced for {}: {err:#}", hex(&gid));
                 storage_error = true;
                 backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
@@ -1126,7 +1118,7 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         cursors: &mut WatchCursors,
-        epoch_gen: &StoreEpochGen,
+        _epoch_gen: &StoreEpochGen,
         token: GenToken,
     ) -> (IngestOutcome, OverflowMap) {
         if self.is_shutdown() {
@@ -1140,7 +1132,7 @@ impl CarrierManager {
                 return (IngestOutcome::Ok, HashMap::new());
             }
             let mut st = inner.lock();
-            if !epoch_gen.still(&token) || !self.registry.fence_still_settled(url, &token) {
+            if !self.registry.fence_still_settled(url, &token) {
                 st.quiet = true;
                 return (IngestOutcome::Wiped, HashMap::new());
             }

@@ -182,7 +182,7 @@ impl Inner {
         //    Only retry `deliver_ready()` on poll when a prior delivery attempt failed (`g.deliver_retry_needed`)
         //    so transient errors recover cleanly without per-second SQLite rewrites during normal gap waits
         //    (Astra R5 Med #7 / Neon L1 / Opus R6 L1).
-        let ready_at_head = st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head);
+        let ready_at_head = st.groups.get(gid).is_some_and(crate::G::head_ready);
         if ready_at_head && has_unopened {
             self.open_unopened(st, gid)?;
             self.deliver_ready(st, gid)?;
@@ -193,7 +193,7 @@ impl Inner {
 
         // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked && at_log_head` so startup and
         //    multi-epoch catch-up never skip gaps and open buffered ciphertext before verifying the final log head.
-        if st.groups.get(gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) && st.at_head(gid) {
+        if st.groups.get(gid).is_some_and(crate::G::head_ready) && st.at_head(gid) {
             let wall_now = now();
             let needs_sweep = {
                 let g = st.group(gid)?;
@@ -241,7 +241,7 @@ impl Inner {
                     if !g.mls.active() {
                         continue;
                     }
-                    if !g.initial_head_checked || !g.at_log_head {
+                    if !g.head_ready() {
                         let due = g.next_heads_check_at == 0 || now_ms >= g.next_heads_check_at;
                         if due {
                             let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);

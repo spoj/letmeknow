@@ -7067,3 +7067,222 @@ async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b
     carol.shutdown().await.unwrap();
     dave.shutdown().await.unwrap();
 }
+
+/// Opus 5.5 fail-open catch: a SQLite failure while persisting `catchup_fenced = true` in `fence_log_catchup`
+/// (called from `evaluate_head_answer` and `take_entries`) MUST keep `rec.catchup_fenced = true` sticky in memory
+/// alongside `at_log_head = false` and `catchup_fence_at.is_some()`, so a subsequent `save(gid)` after recovery
+/// persists `catchup_fenced = true` across restarts instead of silently dropping the durable fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn opus_5_5_fence_save_failure_keeps_catchup_fenced_sticky_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+
+    let bob_key = bob.key();
+    let gid1 = alice.create(net.settings()).unwrap();
+    let gid2 = alice.create(net.settings()).unwrap();
+    for gid in [&gid1, &gid2] {
+        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.change_settings(&gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
+        alice.caught_up(&gid.0).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+    }
+
+    // Stop Alice's background tasks so she does not fetch Bob's commits before our controlled fault injection.
+    alice.inner.carrier.shutdown();
+    let alice_tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &alice_tasks {
+        t.abort();
+    }
+    for t in alice_tasks {
+        let _ = t.await;
+    }
+
+    let log_id1 = alice.log(&gid1.0).unwrap().0;
+    let log_id2 = alice.log(&gid2.0).unwrap().0;
+    let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
+    bob.change_settings(&gid1.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    bob.change_settings(&gid2.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+
+    let head1 = bob.inner.read_state().log(&log_id1).unwrap().head.clone().unwrap();
+    let head2 = bob.inner.read_state().log(&log_id2).unwrap().head.clone().unwrap();
+    let entry2 = bob.inner.read_state().entry(&log_id2, 1).unwrap().unwrap();
+    assert!(head1.length > alice.inner.read_state().log(&log_id1).unwrap().length());
+    assert!(head2.length > alice.inner.read_state().log(&log_id2).unwrap().length());
+
+    // Inject SQLite write failure on `node/rec/` for both groups.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let rec1_hex = crate::hex(&crate::rec_key(&gid1.0)).to_uppercase();
+    let rec2_hex = crate::hex(&crate::rec_key(&gid2.0)).to_uppercase();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_rec_fence_write
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) IN ('{rec1_hex}', '{rec2_hex}')
+         BEGIN
+             SELECT RAISE(ABORT, 'injected fence rec write failure');
+         END;"
+    ))
+    .unwrap();
+
+    // Path 1: `evaluate_head_answer` (`head.length > held`) fails to persist `rec`.
+    {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .evaluate_head_answer(&mut st, &log_id1, tokio::time::Instant::now(), Ok(head1), false)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected fence rec write failure"), "got: {err:#}");
+        let g1 = st.group(&gid1.0).unwrap();
+        assert!(!g1.at_log_head, "at_log_head must remain false when fence save fails");
+        assert!(g1.catchup_fence_at.is_some(), "catchup_fence_at must remain armed");
+        assert!(g1.rec.catchup_fenced, "Opus 5.5: rec.catchup_fenced MUST remain true in memory on save failure");
+    }
+
+    // Path 2: `take_entries` fencing fails to persist `rec`.
+    {
+        let mut st = alice.inner.lock();
+        let err = alice
+            .inner
+            .take_entries(&mut st, &log_id2, 0, vec![Bytes(entry2)], head2)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("injected fence rec write failure"), "got: {err:#}");
+        let g2 = st.group(&gid2.0).unwrap();
+        assert!(!g2.at_log_head, "at_log_head must remain false when take_entries fence save fails");
+        assert!(g2.catchup_fence_at.is_some(), "catchup_fence_at must remain armed");
+        assert!(g2.rec.catchup_fenced, "Opus 5.5: rec.catchup_fenced MUST remain true in memory on save failure");
+    }
+
+    // Drop the trigger and simulate an unrelated `save(gid)` on both groups; both MUST persist `catchup_fenced = true`.
+    conn.execute_batch("DROP TRIGGER fail_rec_fence_write;").unwrap();
+    drop(conn);
+    {
+        let st = alice.inner.lock();
+        st.save(&gid1.0).unwrap();
+        st.save(&gid2.0).unwrap();
+    }
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+
+    let mut cfg1_offline = net.config(1);
+    cfg1_offline.post = std::sync::Arc::new(|_, _, _| Box::pin(async { Err(anyhow::anyhow!("membership offline")) }));
+    let alice2 = Node::start(SqliteProvider::open(&db_path).unwrap(), cfg1_offline).await.unwrap().0;
+    {
+        let st = alice2.inner.read_state();
+        for gid in [&gid1, &gid2] {
+            let g = st.group(&gid.0).unwrap();
+            assert!(g.rec.catchup_fenced, "persisted catchup_fenced must survive restart after subsequent save");
+            assert!(g.catchup_fence_at.is_some(), "reloaded catchup_fenced group must arm catchup_fence_at");
+        }
+    }
+    alice2.shutdown().await.unwrap();
+}
+
+/// Astra 6.2 catch: a SQLite failure while clearing persisted `rec.catchup_fenced` in `mark_initial_head_checked_at`
+/// / `mark_verified` MUST fail closed BEFORE flipping `initial_head_checked` / `at_log_head`, stamping
+/// `log.verified`, clearing `catchup_fence_at`, releasing `pre_startup_outbox`, or queuing `SyncSubscriptions` /
+/// `NotifyOutboxWorkers`. Dropping the trigger recovers cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_6_2_clear_fence_save_failure_keeps_fence_and_holds_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+
+    alice.inner.carrier.shutdown();
+    let alice_tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &alice_tasks {
+        t.abort();
+    }
+    for t in alice_tasks {
+        let _ = t.await;
+    }
+
+    let (ep, log_id) = {
+        let mut st = alice.inner.lock();
+        st.fence_log_catchup(&gid.0).unwrap();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.initial_head_checked = false;
+        let ep = g.mls.epoch();
+        let log_id = g.rec.log.0.clone();
+        st.logs.get_mut(&log_id).unwrap().verified = None;
+        st.pre_startup_outbox.insert((gid.0.clone(), ep, 1));
+        st.carrier_out.clear();
+        (ep, log_id)
+    };
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let rec_hex = crate::hex(&crate::rec_key(&gid.0)).to_uppercase();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_rec_clear_fence
+         BEFORE INSERT ON lmk
+         WHEN hex(NEW.key) = '{rec_hex}'
+         BEGIN
+             SELECT RAISE(ABORT, 'injected clear fence rec failure');
+         END;"
+    ))
+    .unwrap();
+
+    // Both `mark_initial_head_checked_at` and `mark_verified` must fail closed when `save(gid)` fails.
+    {
+        let mut st = alice.inner.lock();
+        let asked = tokio::time::Instant::now();
+        assert!(!st.mark_initial_head_checked_at(&gid.0, Some(asked)));
+        assert!(st.mark_verified(&log_id, asked).is_none());
+
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.rec.catchup_fenced, "rec.catchup_fenced must stay true after failed clear save");
+        assert!(!g.initial_head_checked, "initial_head_checked must stay false");
+        assert!(!g.at_log_head, "at_log_head must stay false");
+        assert!(!g.head_ready(), "head_ready() must stay false");
+        assert!(g.catchup_fence_at.is_some(), "catchup_fence_at must stay armed");
+        assert!(st.logs.get(&log_id).unwrap().verified.is_none(), "log.verified MUST NOT be stamped");
+        assert!(
+            st.pre_startup_outbox.contains(&(gid.0.clone(), ep, 1)),
+            "pre_startup_outbox hold MUST NOT be released on failed clear save"
+        );
+        assert!(
+            st.carrier_out.is_empty(),
+            "NotifyOutboxWorkers / SyncSubscriptions MUST NOT be queued on failed clear save"
+        );
+    }
+
+    // Drop trigger -> recovery succeeds cleanly.
+    conn.execute_batch("DROP TRIGGER fail_rec_clear_fence;").unwrap();
+    drop(conn);
+    {
+        let mut st = alice.inner.lock();
+        let asked = tokio::time::Instant::now();
+        assert_eq!(st.mark_verified(&log_id, asked), Some(gid.0.clone()));
+
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.rec.catchup_fenced, "rec.catchup_fenced must clear after recovery save");
+        assert!(g.initial_head_checked);
+        assert!(g.at_log_head);
+        assert!(g.head_ready());
+        assert!(g.catchup_fence_at.is_none());
+        assert!(st.logs.get(&log_id).unwrap().verified.is_some(), "log.verified must stamp on recovery");
+        assert!(
+            !st.pre_startup_outbox.contains(&(gid.0.clone(), ep, 1)),
+            "pre_startup_outbox hold must release once clear save succeeds"
+        );
+        assert!(
+            st.carrier_out
+                .iter()
+                .any(|op| matches!(op, crate::carrier::CarrierOp::NotifyOutboxWorkers(g_id) if g_id == &gid.0)),
+            "NotifyOutboxWorkers must be queued on recovery"
+        );
+        assert!(
+            st.carrier_out.iter().any(|op| matches!(op, crate::carrier::CarrierOp::SyncSubscriptions)),
+            "SyncSubscriptions must be queued on recovery"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+
+    let alice2 = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+    assert!(!alice2.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
+    alice2.shutdown().await.unwrap();
+}

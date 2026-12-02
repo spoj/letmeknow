@@ -212,7 +212,24 @@ pub(crate) fn next_log_in(
     Ok((id, prev))
 }
 
+impl crate::G {
+    /// Whether this group has completed its initial `/heads` verification and its current log is verified at head.
+    pub(crate) fn head_ready(&self) -> bool {
+        self.initial_head_checked && self.at_log_head
+    }
+}
+
 impl State {
+    /// Marks `gid` as needing membership-log catch-up and durably persists `catchup_fenced = true`.
+    /// Mutates in-memory state first so a failed SQLite write leaves `catchup_fenced = true` sticky in memory
+    /// (failing closed rather than letting a subsequent unrelated `save()` drop the fence).
+    pub(crate) fn fence_log_catchup(&mut self, gid: &[u8]) -> Result<()> {
+        let g = self.group_mut(gid)?;
+        g.mark_log_catchup();
+        g.rec.catchup_fenced = true;
+        self.save(gid)
+    }
+
     /// Loads the logs this session follows.
     pub(crate) fn load_logs(provider: &SqliteProvider) -> Result<BTreeMap<Vec<u8>, Log>> {
         let ids = get::<Vec<Bytes>>(provider, b"node/logs")?.unwrap_or_default();
@@ -243,30 +260,46 @@ impl State {
     }
 
     pub(crate) fn mark_initial_head_checked_at(&mut self, gid: &[u8], asked: Option<Instant>) -> bool {
-        if self.at_head(gid)
-            && let Some(g) = self.groups.get_mut(gid)
-            && (!g.initial_head_checked || !g.at_log_head)
-        {
+        if !self.at_head(gid) {
+            return false;
+        }
+        let (was_initial, was_ready, was_fenced) = {
+            let Some(g) = self.groups.get(gid) else {
+                return false;
+            };
+            let was_ready = g.head_ready();
+            if was_ready && !g.rec.catchup_fenced {
+                return false;
+            }
             if let (Some(asked), Some(fence)) = (asked, g.catchup_fence_at)
                 && asked < fence
             {
                 return false;
             }
-            let was_initial = g.initial_head_checked;
-            let was_fenced = g.rec.catchup_fenced;
-            g.initial_head_checked = true;
-            g.at_log_head = true;
-            g.initial_heads_retry_step = 0;
-            g.catchup_fence_at = None;
-            g.rec.catchup_fenced = false;
-            if was_fenced
-                && let Err(err) = self.save(gid)
-            {
+            (g.initial_head_checked, was_ready, g.rec.catchup_fenced)
+        };
+        // Persist `catchup_fenced = false` BEFORE lifting in-memory head readiness, startup holds, or subscriptions
+        // so a failed SQLite write leaves the fence and holds intact (Astra 6.2 catch).
+        if was_fenced {
+            if let Some(g) = self.groups.get_mut(gid) {
+                g.rec.catchup_fenced = false;
+            }
+            if let Err(err) = self.save(gid) {
                 tracing::warn!("clearing persisted catchup_fenced for {}: {err:#}", hex(gid));
                 if let Some(g) = self.groups.get_mut(gid) {
                     g.rec.catchup_fenced = true;
                 }
+                return false;
             }
+        }
+        let Some(g) = self.groups.get_mut(gid) else {
+            return false;
+        };
+        g.initial_head_checked = true;
+        g.at_log_head = true;
+        g.initial_heads_retry_step = 0;
+        g.catchup_fence_at = None;
+        if !was_ready {
             if !was_initial {
                 self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
                 self.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
@@ -294,27 +327,40 @@ impl State {
         if fenced {
             return None;
         }
-        let group = if let Some(log) = self.logs.get_mut(id)
-            && !log.contradicted
-            && !log.behind_seen()
-            && log.lapsed.is_none()
-        {
-            log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
-            Some(log.group.0.clone())
-        } else {
-            None
-        };
-        if let Some(gid) = group
-            && self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id)
-        {
-            if self.mark_initial_head_checked_at(&gid, Some(asked)) {
+        let eligible_gid = self.logs.get(id).and_then(|log| {
+            (!log.contradicted && !log.behind_seen() && log.lapsed.is_none()).then(|| log.group.0.clone())
+        });
+        let gid = eligible_gid?;
+        if self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id) {
+            let needs_clear = self
+                .groups
+                .get(&gid)
+                .is_some_and(|g| !g.head_ready() || g.rec.catchup_fenced);
+            let newly_checked = if needs_clear {
+                let checked = self.mark_initial_head_checked_at(&gid, Some(asked));
+                if self.groups.get(&gid).is_some_and(|g| g.rec.catchup_fenced) {
+                    return None;
+                }
+                checked
+            } else {
+                false
+            };
+            if let Some(log) = self.logs.get_mut(id) {
+                log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
+            }
+            if newly_checked {
                 return Some(gid);
             }
-            if self.groups.get(&gid).is_some_and(|g| g.initial_head_checked && g.at_log_head) {
+            if self.groups.get(&gid).is_some_and(crate::G::head_ready) {
                 self.reset_heads_timer(&gid);
             }
+            None
+        } else {
+            if let Some(log) = self.logs.get_mut(id) {
+                log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
+            }
+            None
         }
-        None
     }
 
     fn save_logs(&self) -> Result<()> {
@@ -488,38 +534,22 @@ impl Inner {
                 log.verified = None;
             }
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
-                && let Some(g) = st.groups.get_mut(&gid)
-                && g.rec.log.0 == log_id
-                && (g.at_log_head || is_new_longer)
+                && st
+                    .groups
+                    .get(&gid)
+                    .is_some_and(|g| g.rec.log.0 == log_id && (g.at_log_head || is_new_longer))
             {
-                g.mark_log_catchup();
-                if !g.rec.catchup_fenced {
-                    g.rec.catchup_fenced = true;
-                    if let Err(err) = st.save(&gid) {
-                        if let Some(g) = st.groups.get_mut(&gid) {
-                            g.rec.catchup_fenced = false;
-                        }
-                        return Err(err);
-                    }
-                }
+                st.fence_log_catchup(&gid)?;
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
-                && let Some(g) = st.groups.get_mut(&gid)
-                && g.rec.log.0 == log_id
-                && g.at_log_head
+                && st
+                    .groups
+                    .get(&gid)
+                    .is_some_and(|g| g.rec.log.0 == log_id && g.at_log_head)
             {
-                g.mark_log_catchup();
-                if !g.rec.catchup_fenced {
-                    g.rec.catchup_fenced = true;
-                    if let Err(err) = st.save(&gid) {
-                        if let Some(g) = st.groups.get_mut(&gid) {
-                            g.rec.catchup_fenced = false;
-                        }
-                        return Err(err);
-                    }
-                }
+                st.fence_log_catchup(&gid)?;
             }
             Ok(HeadVerdict::CatchUp)
         } else if head.length == held {
@@ -867,23 +897,7 @@ impl Inner {
             // and persist `catchup_fenced = true` until the final log actually reaches verified head, preventing
             // intermediate commits from publishing sequences above a subsequent removal's `final_seq` or allowing
             // post-restart sends under stale epoch keys while Plane 1 is unreachable.
-            let need_save = if let Some(g) = st.groups.get_mut(&group) {
-                g.mark_log_catchup();
-                if !g.rec.catchup_fenced {
-                    g.rec.catchup_fenced = true;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if need_save && let Err(err) = st.save(&group) {
-                if let Some(g) = st.groups.get_mut(&group) {
-                    g.rec.catchup_fenced = false;
-                }
-                return Err(err);
-            }
+            st.fence_log_catchup(&group)?;
             self.advance(st, &group)?;
         }
         Ok(())
