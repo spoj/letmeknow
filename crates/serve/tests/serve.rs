@@ -1022,7 +1022,8 @@ async fn stalled_plane1_read_bodies_do_not_exhaust_global_budget_and_charge_quot
         );
     }
 
-    // The 4 aborted reads debited `127.0.0.1`'s `reads` quota (3/min), so the next read is refused.
+    // The 4 aborted reads debited `127.0.0.1`'s `reads` quota (3/min), so the next read is
+    // rejected up front with HTTP 429 before reading its body (A-H1 / L1).
     let read_body = serde_json::to_vec(&Read {
         capability: [5; 32],
         after: 0,
@@ -1035,17 +1036,45 @@ async fn stalled_plane1_read_bodies_do_not_exhaust_global_budget_and_charge_quot
         &post("/membership/6/read", None, &read_body),
     )
     .await;
-    assert!(read_resp.starts_with("HTTP/1.1 200"), "{read_resp}");
     assert!(
-        matches!(
-            answer::<Page>(&read_resp),
-            Answer::Refused {
-                refusal: Refusal::Rate,
-                ..
-            }
-        ),
-        "aborted stalled Plane 1 reads must debit reads quota: {read_resp}"
+        read_resp.starts_with("HTTP/1.1 429"),
+        "exhausted Plane 1 quota must be rejected up front with 429 before body read: {read_resp}"
     );
+
+    server.abort();
+}
+
+/// L2: A small `Route::Append` whose signed `Head` answer is larger than the request body keeps a
+/// 4 KiB floor on admission so it never fails with `503` after committing to SQLite.
+#[tokio::test(flavor = "multi_thread")]
+async fn append_never_returns_503_after_commit_when_answer_exceeds_small_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (mut config, cert) = configure(&state);
+    // Tight global cap equal to exactly one 4 KiB Append floor.
+    config.membership = Some(lmk_membership::service::Policy {
+        bytes_at_once: 4 << 10,
+        bytes_at_once_in_all: 4 << 10,
+        ..lmk_membership::service::Policy::default()
+    });
+    let https = config.https_port;
+    let server = tokio::spawn(serve(config));
+    wait_for_https(https).await;
+
+    let append_body = serde_json::to_vec(&Append {
+        capability: [77; 32],
+        entries: vec![Bytes(vec![1])],
+    })
+    .unwrap();
+    let resp = https_raw(
+        "127.0.0.1",
+        https,
+        &cert,
+        &post("/membership/6/append", None, &append_body),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "small Append must succeed: {resp}");
+    assert!(matches!(answer::<Appended>(&resp), Answer::Ok(_)));
 
     server.abort();
 }

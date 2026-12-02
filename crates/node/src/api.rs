@@ -36,7 +36,7 @@ impl Node {
             }
         }
         // Not a step (`lock`), which commits when it ends: after the close.
-        let mut st = self.inner.state.lock().unwrap();
+        let mut st = self.inner.lock_state();
         st.groups.clear();
         st.invite_sks.clear();
         st.pending_joins.clear();

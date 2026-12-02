@@ -288,7 +288,7 @@ impl Inner {
         self.spawn(self.clone().drive(work));
         self.spawn(self.clone().send_out(outbox));
         let (startup_workers, has_terminal, group_works) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             let workers = std::mem::take(&mut st.startup_outbox_workers);
             let terminal = std::mem::take(&mut st.has_startup_terminal_outbox);
             let works: Vec<Work> = st

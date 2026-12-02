@@ -6221,3 +6221,69 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }
+
+/// N-M1 regression: `terminal_outbox_loop` must track `next_io_retry_at` in the monotonic clock domain so a
+/// persistent SQLite error honors `sqlite_io_backoff_ms(0)` (1 s) instead of comparing `mono_ms` against wall
+/// `now()` and spinning without yielding.
+#[tokio::test(flavor = "multi_thread")]
+async fn n_m1_terminal_outbox_loop_honors_monotonic_sqlite_io_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("alice.db");
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap().0;
+
+    // Seed an expired terminal_outbox row so `terminal_outbox_loop` immediately attempts `delete_rows(&to_drop)`.
+    let row_id = vec![0u8, 0, 0, 0, 0, 0, 0, 1, 9, 9];
+    let key = terminal_outbox_key(&row_id);
+    let meta = TerminalOutboxMeta {
+        carrier_url: "https://carrier.example".to_owned(),
+        tag: [7u8; 32],
+        write_pk: [8u8; 32],
+        put_sig: [9u8; 64],
+        attempt: 0,
+        next_attempt_at: 0,
+        expires_at: 1,
+        batch: 1,
+        is_leave: true,
+        leave_reserve_at: 1,
+    };
+    {
+        let st = alice.inner.lock();
+        put(&st.provider, &key, &meta).unwrap();
+    }
+
+    // Inject a SQLite failure on DELETE of `lmk` so `delete_rows` fails on the first pass.
+    let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
+    trigger_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_terminal_delete
+             BEFORE DELETE ON lmk
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected terminal delete failure');
+             END;",
+        )
+        .unwrap();
+
+    alice.inner.carrier.drain_terminal_outbox(&alice.inner);
+
+    // Wait 200 ms so the worker hits the injected delete failure and enters its 1 s monotonic backoff sleep,
+    // then drop the trigger and verify the row is NOT deleted early (would happen immediately on a busy spin).
+    sleep(Duration::from_millis(200)).await;
+    trigger_conn.execute_batch("DROP TRIGGER fail_terminal_delete;").unwrap();
+    sleep(Duration::from_millis(250)).await;
+    assert!(
+        alice.inner.read_state().provider.get(&key).unwrap().is_some(),
+        "N-M1: terminal_outbox_loop must sleep through its 1 s monotonic backoff instead of busy-spinning"
+    );
+
+    // Once the 1 s backoff elapses, the worker wakes and deletes the expired row cleanly.
+    timeout(Duration::from_secs(3), async {
+        while alice.inner.read_state().provider.get(&key).unwrap().is_some() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("N-M1: terminal_outbox_loop must delete the expired row once backoff elapses");
+
+    alice.shutdown().await.unwrap();
+}

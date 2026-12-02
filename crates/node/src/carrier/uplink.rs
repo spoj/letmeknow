@@ -1258,6 +1258,7 @@ impl CarrierManager {
         let mut in_flight_urls: HashSet<String> = HashSet::new();
         let mut in_flight_rows: HashSet<Vec<u8>> = HashSet::new();
 
+        let mono = self.mono.clone();
         let apply_done = |done: TermTaskDone,
                           in_flight_urls: &mut HashSet<String>,
                           in_flight_rows: &mut HashSet<Vec<u8>>,
@@ -1268,7 +1269,7 @@ impl CarrierManager {
             if done.io_err {
                 let wait_ms = sqlite_io_backoff_ms(*io_err);
                 *io_err = io_err.saturating_add(1);
-                *next_io_retry_at = now().saturating_add(wait_ms);
+                *next_io_retry_at = mono.ms().saturating_add(wait_ms);
             } else if done.progressed {
                 *io_err = 0;
                 *next_io_retry_at = 0;
@@ -1286,10 +1287,10 @@ impl CarrierManager {
                     apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
                 }
             }
-            // Honor SQLite I/O backoff without shortening on ordinary notifications (Astra Low #1).
-            let now_ms = now();
-            if now_ms < next_io_retry_at {
-                let wait = Duration::from_millis(next_io_retry_at - now_ms);
+            // Honor SQLite I/O backoff without shortening on ordinary notifications (Astra Low #1, N-M1 monotonic).
+            let mono_now = self.mono_ms();
+            if mono_now < next_io_retry_at {
+                let wait = Duration::from_millis(next_io_retry_at - mono_now);
                 if in_flight.is_empty() {
                     sleep(wait).await;
                 } else {
@@ -1316,6 +1317,7 @@ impl CarrierManager {
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
                     next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    tokio::task::yield_now().await;
                     continue;
                 }
             };
@@ -1384,6 +1386,7 @@ impl CarrierManager {
                     let wait_ms = sqlite_io_backoff_ms(io_err);
                     io_err = io_err.saturating_add(1);
                     next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 io_err = 0;
@@ -1470,7 +1473,7 @@ impl CarrierManager {
                             tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
                             let wait_ms = sqlite_io_backoff_ms(io_err);
                             io_err = io_err.saturating_add(1);
-                            next_io_retry_at = now().saturating_add(wait_ms);
+                            next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
                             had_sqlite_err = true;
                             break;
                         }
@@ -1604,6 +1607,7 @@ impl CarrierManager {
             }
 
             if had_sqlite_err {
+                tokio::task::yield_now().await;
                 continue;
             }
 

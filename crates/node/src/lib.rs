@@ -949,7 +949,7 @@ impl Inner {
         self.fast_commits.lock().unwrap().get(gid).is_some_and(|&n| n > 0)
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|err| fail_stop("state mutex poisoned", &err))
     }
 

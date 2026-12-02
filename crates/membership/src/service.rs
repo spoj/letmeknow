@@ -170,6 +170,19 @@ impl Service {
         self.0.in_flight.admit(from, bytes as u64)
     }
 
+    /// Checks whether `from` still has Plane 1 rate budget available for `route` before reading a request body.
+    pub fn fits(&self, from: IpAddr, route: Route) -> bool {
+        let at = now();
+        let sources = sources(from);
+        let mut budgets = self.0.budgets.lock().unwrap();
+        match route {
+            Route::Append => budgets.appends.fits(at, &sources, 1),
+            Route::Read | Route::Heads => {
+                budgets.reads.fits(at, &sources, 1) && budgets.read_bytes.fits(at, &sources, 0)
+            }
+        }
+    }
+
     /// Charges one request against `from`'s Plane 1 rate quota when reading the request body
     /// fails (timeout, stall, oversized, or transport error) before reaching [`Self::post`].
     pub fn charge_aborted(&self, from: IpAddr, route: Route) {

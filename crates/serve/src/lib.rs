@@ -140,7 +140,7 @@ pub(crate) async fn read_limited_body<B>(
     chunk_stall: Duration,
     rate_grace: Duration,
     min_bytes_per_sec: u64,
-    mut admission: Option<&mut Admission>,
+    mut admission: Option<(&mut Admission, usize)>,
 ) -> std::result::Result<Bytes, ReadError>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -181,7 +181,7 @@ where
             if bytes_read > max_bytes {
                 return Err(ReadError::TooLarge);
             }
-            if let Some(adm) = admission.as_deref_mut()
+            if let Some((adm, _)) = admission.as_mut()
                 && (bytes_read as u64) > adm.bytes()
                 && adm.try_resize(bytes_read as u64).is_err()
             {
@@ -202,8 +202,8 @@ where
         }
     }
 
-    if let Some(adm) = admission {
-        adm.keep(bytes_read);
+    if let Some((adm, min_keep)) = admission {
+        adm.keep(bytes_read.max(min_keep));
     }
 
     Ok(match chunks.len() {
@@ -1078,16 +1078,24 @@ async fn answer_membership(
     match (req.method(), route) {
         (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body("not found", deadline_tx)),
         (&Method::POST, Some(route)) => {
+            if !service.fits(peer, route) {
+                return respond(StatusCode::TOO_MANY_REQUESTS).body(full_body(""));
+            }
             let hint = req.body().size_hint();
             if hint.lower() > MAX_BODY as u64 {
                 service.charge_aborted(peer, route);
                 return respond(StatusCode::PAYLOAD_TOO_LARGE).body(full_body(""));
             }
-            let initial = hint
-                .upper()
-                .map_or(MEMBERSHIP_INITIAL_ADMIT, |upper| {
-                    MEMBERSHIP_INITIAL_ADMIT.min(upper as usize)
-                });
+            let initial = if matches!(route, Route::Append) {
+                // Keep a 4 KiB floor on Append so a committed Append's small signed Head response
+                // can never fail post-commit resize with 503 (L2).
+                MEMBERSHIP_INITIAL_ADMIT
+            } else {
+                hint.upper()
+                    .map_or(MEMBERSHIP_INITIAL_ADMIT, |upper| {
+                        MEMBERSHIP_INITIAL_ADMIT.min(upper as usize)
+                    })
+            };
             let Some(mut admission) = service.admit(peer, route, initial) else {
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             };
@@ -1098,7 +1106,11 @@ async fn answer_membership(
                 BODY_CHUNK_STALL,
                 BODY_RATE_GRACE,
                 BODY_MIN_BYTES_PER_SEC,
-                Some(&mut admission),
+                if matches!(route, Route::Append) {
+                    Some((&mut admission, MEMBERSHIP_INITIAL_ADMIT))
+                } else {
+                    Some((&mut admission, 0))
+                },
             )
             .await
             {
@@ -1116,7 +1128,9 @@ async fn answer_membership(
                 Err(_) => return respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body("")),
             };
             drop(body);
-            if admission.try_resize(answer.len() as u64).is_err() {
+            if matches!(route, Route::Append) {
+                let _ = admission.try_resize(answer.len() as u64);
+            } else if admission.try_resize(answer.len() as u64).is_err() {
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             }
             respond(StatusCode::OK)

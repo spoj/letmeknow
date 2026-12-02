@@ -371,12 +371,24 @@ impl Session {
             // being written.
             for entry in std::fs::read_dir(&self.leaves).into_iter().flatten().flatten() {
                 let name = entry.file_name();
-                if !name.to_string_lossy().starts_with('.')
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with('.')
                     && let Ok(leave) = std::fs::read(entry.path())
                 {
                     match serde_json::from_slice(&leave) {
                         Ok(leave) => leaves.push(leave),
-                        Err(error) => warnings.push(format!("ignoring malformed leave file {}: {error:#}", name.to_string_lossy())),
+                        Err(error) => {
+                            let bad_name = format!(".{name_str}.bad");
+                            match std::fs::rename(entry.path(), self.leaves.join(&bad_name)) {
+                                Ok(()) => warnings.push(format!(
+                                    "quarantined malformed leave file {name_str} to {bad_name}: {error:#}"
+                                )),
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(err) => warnings.push(format!(
+                                    "ignoring malformed leave file {name_str} (quarantine failed: {err:#}): {error:#}"
+                                )),
+                            }
+                        }
                     }
                 }
             }
@@ -622,12 +634,12 @@ impl Session {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let stream_res = (|| -> Result<usize> {
+        let stream_res = (|| -> Result<Vec<Vec<u8>>> {
             let dst = opts.open(&tmp)?;
             let mut reader = BufReader::new(src);
             let mut writer = BufWriter::new(dst);
             let mut buf = Vec::new();
-            let mut malformed = 0usize;
+            let mut bad_lines: Vec<Vec<u8>> = Vec::new();
             loop {
                 buf.clear();
                 let n = reader.read_until(b'\n', &mut buf)?;
@@ -646,14 +658,13 @@ impl Session {
                     Ok(line) => match policy.keeps(line) {
                         Ok(keep) => keep,
                         Err(_) => {
-                            // Preserve malformed complete lines verbatim so one bad line never blocks startup or pruning.
-                            malformed += 1;
-                            true
+                            bad_lines.push(buf.clone());
+                            false
                         }
                     },
                     Err(_) => {
-                        malformed += 1;
-                        true
+                        bad_lines.push(buf.clone());
+                        false
                     }
                 };
                 if keep {
@@ -664,21 +675,27 @@ impl Session {
             writer.flush()?;
             let dst = writer.into_inner().map_err(|err| err.into_error())?;
             dst.sync_all()?;
-            Ok(malformed)
+            Ok(bad_lines)
         })();
-        let malformed = match stream_res {
-            Ok(malformed) => malformed,
+        let bad_lines = match stream_res {
+            Ok(bad_lines) => bad_lines,
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err);
             }
         };
+        if !bad_lines.is_empty()
+            && let Err(err) = append_quarantine(&path.with_file_name("log.jsonl.bad"), &bad_lines)
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
         }
         sync_parent_dir(&path)?;
-        Ok(malformed)
+        Ok(bad_lines.len())
     }
 
     fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<usize> {
@@ -692,6 +709,8 @@ impl Session {
                 .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let count = batch.len();
+            let mut bad_seqs: Vec<i64> = Vec::new();
+            let mut bad_lines: Vec<Vec<u8>> = Vec::new();
             for (seq, line) in batch {
                 cursor = seq;
                 match policy.keeps(&line) {
@@ -700,9 +719,17 @@ impl Session {
                         delete.execute([seq])?;
                     }
                     Err(_) => {
-                        malformed += 1;
+                        bad_seqs.push(seq);
+                        bad_lines.push(line.into_bytes());
                     }
                 }
+            }
+            if !bad_lines.is_empty() {
+                append_quarantine(&self.config.dir.join("held.bad"), &bad_lines)?;
+                for seq in bad_seqs {
+                    delete.execute([seq])?;
+                }
+                malformed += bad_lines.len();
             }
             if count < HELD_PRUNE_BATCH as usize {
                 break;
@@ -1385,10 +1412,10 @@ impl Session {
         self.retry_pending_forgets()?;
         let (bad_log, bad_held) = self.prune_counting_malformed(None)?;
         if bad_log > 0 {
-            self.warn(format!("preserving {bad_log} malformed line(s) in log.jsonl"));
+            self.warn(format!("quarantined {bad_log} malformed line(s) from log.jsonl to log.jsonl.bad"));
         }
         if bad_held > 0 {
-            self.warn(format!("preserving {bad_held} malformed line(s) in held backlog"));
+            self.warn(format!("quarantined {bad_held} malformed row(s) from held backlog to held.bad"));
         }
         let node = &self.node;
         let now_ms = lmk_proto::clock::now();
@@ -1888,6 +1915,18 @@ fn append(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = options.open(path)?;
     file.write_all(bytes)?;
     Ok(file.sync_data()?)
+}
+
+/// Appends malformed raw lines (one per newline) to a private quarantine file (`0600`) and syncs parent dir.
+fn append_quarantine(path: &Path, lines: &[Vec<u8>]) -> Result<()> {
+    let mut buf = Vec::new();
+    for line in lines {
+        buf.extend_from_slice(line);
+        buf.push(b'\n');
+    }
+    append(path, &buf)?;
+    sync_parent_dir(path)?;
+    Ok(())
 }
 
 /// Runs a session until `shutdown` or a line it prints that cannot be written: prints `ready`, then handles what arrives,

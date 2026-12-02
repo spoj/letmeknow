@@ -225,16 +225,18 @@ impl LockedCandidate {
 
 /// Pure eligibility predicate for whether a locked stopped-session candidate may be renamed aside.
 fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, covering_others: &[OtherSession]) -> bool {
+    let is_behind = newest_other.is_some_and(|other| candidate.actual_ran + BEHIND <= other);
     if candidate.has_pending_outbox
         || candidate.has_pending_notifications
         || candidate.has_pending_joins
-        || candidate.has_held_lines
+        // Unprinted `held` lines protect a stopped session within the 7-day `BEHIND`/`KEEP` window;
+        // once a stopped session is past `BEHIND`, its held rows have already aged past `KEEP`.
+        || (candidate.has_held_lines && !is_behind)
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
         || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
         return false;
     }
-    let is_behind = newest_other.is_some_and(|other| candidate.actual_ran + BEHIND <= other);
     if candidate.actual_groups.is_empty() {
         match candidate.groups_meta {
             MetadataRead::Present(_) => true,
@@ -410,9 +412,11 @@ mod tests {
         assert!(is_eligible(&c, None, &[]));
         assert!(is_eligible(&c, Some(ts(BASE)), &[]));
 
-        // Held lines waiting for a detached reader => never eligible, even with empty groups.
+        // Held lines waiting for a detached reader => protected within BEHIND (7d), eligible once aged past BEHIND.
         let with_held = CandidateEvidence { has_held_lines: true, ..candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]) };
-        assert!(!is_eligible(&with_held, Some(ts(BASE + 10 * DAY)), &[]));
+        assert!(!is_eligible(&with_held, None, &[]));
+        assert!(!is_eligible(&with_held, Some(ts(BASE + 7 * DAY - 1)), &[]));
+        assert!(is_eligible(&with_held, Some(ts(BASE + 7 * DAY)), &[]));
 
         // Missing groups.json => eligible iff at least BEHIND behind newest_other.
         let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &[]);

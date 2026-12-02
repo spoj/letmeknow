@@ -5607,7 +5607,8 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
         let invite = alice.cmd(&["invite", "--group", &group]).await.unwrap()["link"].as_str().unwrap().to_owned();
         carol.cmd(&["join", &invite]).await.unwrap();
 
-        // Part A: malformed + non-UTF8 lines in `log.jsonl` must not block startup or pruning.
+        // Part A: malformed + non-UTF8 lines in `log.jsonl` and malformed `held` rows must not block startup or
+        // pruning, and are quarantined once to `.bad` files instead of repeating warnings hourly (C-L3 / L7).
         bob.stop().await;
         let bob_dir = session_dir(&bob.home, "bob").unwrap();
         let log_path = bob_dir.join("log.jsonl");
@@ -5623,17 +5624,31 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
                 raw.push(b'\n');
             }
             std::fs::write(&log_path, &raw).unwrap();
+            let db = crate::store::open(&bob_dir.join("session.db")).unwrap();
+            db.execute("INSERT INTO held (seq, line) VALUES (999, '{not-valid-held')", []).unwrap();
         }
         let mut bob = world.start_in("bob", "bob").await;
-        let warn = bob.expect("warning").await;
-        assert!(warn["text"].as_str().unwrap_or_default().contains("malformed line"), "{warn}");
+        let warn1 = bob.expect("warning").await;
+        let warn2 = bob.expect("warning").await;
+        let texts = [
+            warn1["text"].as_str().unwrap_or_default(),
+            warn2["text"].as_str().unwrap_or_default(),
+        ];
+        assert!(texts.iter().any(|t| t.contains("log.jsonl.bad")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("held.bad")), "{texts:?}");
         let rewritten = std::fs::read(&log_path).unwrap();
         assert!(!rewritten.windows(b"drop-expired".len()).any(|w| w == b"drop-expired"), "valid expired line must still be pruned");
         assert!(rewritten.windows(b"keep-fresh".len()).any(|w| w == b"keep-fresh"), "valid fresh line must remain");
-        assert!(rewritten.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON line must be preserved verbatim");
-        assert!(rewritten.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 line must be preserved verbatim");
+        assert!(!rewritten.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON line must be removed from log.jsonl");
+        assert!(!rewritten.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 line must be removed from log.jsonl");
+        let bad_log = std::fs::read(bob_dir.join("log.jsonl.bad")).unwrap();
+        assert!(bad_log.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON must be quarantined to log.jsonl.bad");
+        assert!(bad_log.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 must be quarantined to log.jsonl.bad");
+        let bad_held = std::fs::read_to_string(bob_dir.join("held.bad")).unwrap();
+        assert!(bad_held.contains("{not-valid-held"), "malformed held row must be quarantined to held.bad");
+        assert!(!crate::store::has_held_lines(&bob_dir.join("session.db")).unwrap(), "quarantined malformed held row must be deleted from held");
 
-        // Part B: malformed file in `<home>/leaves` must not prevent valid leaves from being delivered.
+        // Part B: malformed file in `<home>/leaves` must be quarantined once to `.<name>.bad` and not block valid leaves.
         bob.cmd(&["leave"]).await.unwrap();
         bob.stop().await;
         let leaves_dir = bob.home.join("leaves");
@@ -5651,7 +5666,7 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
         // Carol joins a new group to trigger `publish_strict()` -> `deliver()`.
         carol.cmd(&["invite"]).await.unwrap();
         let warn = carol.expect("warning").await;
-        assert!(warn["text"].as_str().unwrap_or_default().contains("corrupt-leave"), "{warn}");
+        assert!(warn["text"].as_str().unwrap_or_default().contains(".corrupt-leave.bad"), "{warn}");
         // Carol received Bob's valid leave and removed Bob (or queued removal) via `take_leaves`; verify Bob is
         // removed from `group` (meaning `take_leaves` consumed Bob's valid leave despite `corrupt-leave`).
         until(
@@ -5662,7 +5677,8 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
             |gone| gone.as_bool() == Some(true),
         )
         .await;
-        assert!(corrupt_leave.exists(), "malformed leave file is skipped, not silently deleted");
+        assert!(!corrupt_leave.exists(), "malformed leave file must be quarantined aside");
+        assert!(leaves_dir.join(".corrupt-leave.bad").exists(), "quarantined malformed leave must exist as dotfile");
     });
 }
 
