@@ -169,9 +169,10 @@ impl State {
 }
 
 /// Members of a subgroup (other than this session) that are no longer in its parent group, by leaf index.
+/// Defers (returns empty) while an active parent has not yet reached a verified log head.
 fn subgroup_departed(st: &State, g: &G) -> Vec<u32> {
     let Some(sub) = g.mls.settings().subgroup else { return Vec::new() };
-    let Some(parent) = st.groups.get(&sub.parent.0).filter(|p| p.mls.active()) else { return Vec::new() };
+    let Some(parent) = st.parent_ready(&sub.parent.0) else { return Vec::new() };
     let parent_keys: Vec<Vec<u8>> = parent.mls.members().into_iter().map(|m| m.key).collect();
     let me = st.me();
     g.mls.members().into_iter().filter(|m| m.key != me && !parent_keys.contains(&m.key)).map(|m| m.index).collect()
@@ -332,10 +333,19 @@ impl Inner {
                 return Ok(());
             }
             if let Some(sub) = g.mls.settings().subgroup {
-                let parent_ok = st.groups.get(&sub.parent.0).is_some_and(|p| p.mls.active());
-                let departed = subgroup_departed(&st, g);
-                let members_len = g.mls.members().len();
-                let local_exit = !parent_ok || (!departed.is_empty() && members_len.saturating_sub(departed.len()) <= 1);
+                let local_exit = match st.groups.get(&sub.parent.0) {
+                    None => true,
+                    Some(p) if !p.mls.active() => true,
+                    Some(_) => match st.parent_ready(&sub.parent.0) {
+                        // Parent is active locally but not yet verified at head: defer exit & removals.
+                        None => false,
+                        Some(_) => {
+                            let departed = subgroup_departed(&st, g);
+                            let members_len = g.mls.members().len();
+                            !departed.is_empty() && members_len.saturating_sub(departed.len()) <= 1
+                        }
+                    },
+                };
                 if local_exit {
                     self.terminal_exit(&mut st, gid)?;
                     return Ok(());
@@ -1080,5 +1090,171 @@ mod tests {
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
+    }
+
+    /// B-M2 regression: When parent P is active locally (`initial_head_checked == false` or `!at_log_head`) at a stale
+    /// epoch lacking co-member Carol, `duties::pass()` on child subgroups MUST defer both `terminal_exit` (2-member DM)
+    /// and admin `Remove` commits (3-member subgroup) until P catches up to a verified head. Once P catches up with
+    /// Carol present, subgroups stay intact; once Carol genuinely leaves P and P reaches verified head, subgroups exit /
+    /// remove Carol cleanly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b_m2_subgroup_defers_exit_and_removal_while_parent_not_ready() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use crate::{Config, INVITE_VALID, Node};
+        use lmk_core::provider::SqliteProvider;
+        use lmk_proto::group::{Settings, Subgroup};
+        use lmk_proto::membership::{Heads, Read as MemRead};
+
+        let net = TestNet::new();
+        let blocked_caps: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
+        let mut alice_cfg: Config = net.config(1);
+        {
+            let base_post = net.post();
+            let caps_cl = blocked_caps.clone();
+            alice_cfg.post = Arc::new(move |domain, route, body| {
+                let base = base_post.clone();
+                let is_blocked = {
+                    let caps = caps_cl.lock().unwrap();
+                    if caps.is_empty() {
+                        false
+                    } else if route.ends_with("/read") {
+                        serde_json::from_slice::<MemRead>(&body).is_ok_and(|r| caps.contains(&r.capability))
+                    } else if route.ends_with("/heads") {
+                        serde_json::from_slice::<Heads>(&body).is_ok_and(|h| h.logs.iter().any(|k| caps.contains(&k.0)))
+                    } else {
+                        false
+                    }
+                };
+                Box::pin(async move {
+                    if is_blocked {
+                        anyhow::bail!("simulated transient Plane 1 error on parent log");
+                    }
+                    base(domain, route, body).await
+                })
+            });
+        }
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+        let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+
+        let alice_key = alice.key();
+        let bob_key = bob.key();
+        let carol_key = carol.key();
+
+        // Bob creates parent P; Alice joins P (`{Alice, Bob}`).
+        let parent_gid = bob.create(net.settings()).unwrap();
+        alice.join(&bob.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        bob.caught_up(&parent_gid.0).await.unwrap();
+        alice.caught_up(&parent_gid.0).await.unwrap();
+
+        // Alice creates 3-member subgroup S3 (`[Alice, Bob, Carol]`, promotes Bob to admin) and
+        // 2-member DM subgroup S2 (`[Alice, Carol]`).
+        let mut m3 = vec![alice_key.clone(), bob_key.clone(), carol_key.clone()];
+        m3.sort();
+        let s3_gid = alice
+            .create(Settings {
+                carrier: None,
+                subgroup: Some(Subgroup { parent: parent_gid.clone(), members: m3 }),
+                ..net.settings()
+            })
+            .unwrap();
+        bob.join(&alice.invite(&s3_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        alice.change_settings(&s3_gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
+        alice.caught_up(&s3_gid.0).await.unwrap();
+        bob.caught_up(&s3_gid.0).await.unwrap();
+
+        let mut m2 = vec![alice_key.clone(), carol_key.clone()];
+        m2.sort();
+        let s2_gid = alice
+            .create(Settings {
+                carrier: None,
+                subgroup: Some(Subgroup { parent: parent_gid.clone(), members: m2 }),
+                ..net.settings()
+            })
+            .unwrap();
+
+        // Block Alice's Plane 1 ONLY for parent P's current log capability and reset P's `initial_head_checked`
+        // (simulating a startup where P's `/heads` failed transiently while S2 and S3 succeeded).
+        let parent_cap = {
+            let mut st = alice.inner.lock();
+            let log_id = {
+                let g = st.group_mut(&parent_gid.0).unwrap();
+                g.initial_head_checked = false;
+                g.at_log_head = false;
+                g.rec.log.0.clone()
+            };
+            st.capability(&log_id).unwrap()
+        };
+        blocked_caps.lock().unwrap().insert(parent_cap);
+
+        // Bob admits Carol to parent P and S3; Alice admits Carol to S2. Alice catches up S2 and S3 (NOT P!).
+        carol.join(&bob.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        carol.join(&bob.invite(&s3_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        carol.join(&alice.invite(&s2_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        bob.caught_up(&parent_gid.0).await.unwrap();
+        bob.caught_up(&s3_gid.0).await.unwrap();
+        alice.caught_up(&s3_gid.0).await.unwrap();
+        alice.caught_up(&s2_gid.0).await.unwrap();
+
+        // Alice's local P still lacks Carol and is `!initial_head_checked && !at_log_head`, while S2 = {Alice, Carol}
+        // and S3 = {Alice, Bob, Carol} (Alice is admin).
+        assert!(
+            !alice.members(&parent_gid.0).unwrap().iter().any(|m| m.key == carol_key),
+            "Alice's stale P view must not yet include Carol"
+        );
+        assert!(alice.members(&s2_gid.0).unwrap().iter().any(|m| m.key == carol_key));
+        assert!(alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key));
+
+        // 1. With `!initial_head_checked` on P: `pass(S2)` and `pass(S3)` MUST defer!
+        alice.inner.pass(&s2_gid.0).await.unwrap();
+        alice.inner.pass(&s3_gid.0).await.unwrap();
+        assert!(alice.groups().contains(&s2_gid), "B-M2: S2 must NOT terminal_exit while P !initial_head_checked");
+        assert!(
+            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
+            "B-M2: S3 admin must NOT remove Carol while P !initial_head_checked"
+        );
+
+        // 2. Even with `initial_head_checked = true` and `at_log_head = false` on P: `pass(S2)` and `pass(S3)` MUST defer!
+        {
+            let mut st = alice.inner.lock();
+            st.group_mut(&parent_gid.0).unwrap().initial_head_checked = true;
+        }
+        alice.inner.pass(&s2_gid.0).await.unwrap();
+        alice.inner.pass(&s3_gid.0).await.unwrap();
+        assert!(alice.groups().contains(&s2_gid), "B-M2: S2 must NOT terminal_exit while P !at_log_head");
+        assert!(
+            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
+            "B-M2: S3 admin must NOT remove Carol while P !at_log_head"
+        );
+
+        // 3. Unblock P and let P catch up (`on_initial_head_checked` wakes S2 and S3): Carol is now in P, so both stay intact!
+        blocked_caps.lock().unwrap().clear();
+        alice.caught_up(&parent_gid.0).await.unwrap();
+        assert!(alice.members(&parent_gid.0).unwrap().iter().any(|m| m.key == carol_key));
+        alice.inner.pass(&s2_gid.0).await.unwrap();
+        alice.inner.pass(&s3_gid.0).await.unwrap();
+        assert!(alice.groups().contains(&s2_gid), "S2 must stay active once P catches up with Carol");
+        assert!(
+            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
+            "S3 must keep Carol once P catches up with Carol"
+        );
+
+        // 4. Genuine departure: Bob removes Carol from P -> Alice catches up P -> S2 exits, S3 removes Carol!
+        assert!(bob.remove(&parent_gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
+        alice.caught_up(&parent_gid.0).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while alice.groups().contains(&s2_gid)
+                || alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key)
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("S2 must terminal_exit and S3 must remove Carol once Carol genuinely leaves ready parent P");
+
+        alice.shutdown().await.unwrap();
+        bob.shutdown().await.unwrap();
+        carol.shutdown().await.unwrap();
     }
 }

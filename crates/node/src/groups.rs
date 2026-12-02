@@ -48,6 +48,17 @@ impl std::error::Error for CommitRejected {
 }
 
 impl State {
+    /// Returns the parent group iff it is active locally and verified at its current log head.
+    pub(crate) fn parent_ready(&self, parent_gid: &[u8]) -> Option<&G> {
+        self.groups
+            .get(parent_gid)
+            .filter(|p| p.mls.active() && p.initial_head_checked && p.at_log_head)
+            .filter(|p| {
+                self.at_head(parent_gid)
+                    && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())
+            })
+    }
+
     /// Desired consensus-bound single carrier URL for automatic adoption commits on `gid`:
     /// - Non-admins never move the carrier (returns `g.mls.carrier()`).
     /// - Subgroup: requires active parent at head with initial head verified (prevents lagging-parent reversion).
@@ -61,15 +72,8 @@ impl State {
         }
         let settings = g.mls.settings();
         if let Some(sub) = &settings.subgroup {
-            let parent_ready = self
-                .groups
-                .get(&sub.parent.0)
-                .filter(|p| p.mls.active() && p.initial_head_checked && p.at_log_head)
-                .filter(|p| {
-                    self.at_head(&sub.parent.0)
-                        && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())
-                });
-            return Ok(parent_ready
+            return Ok(self
+                .parent_ready(&sub.parent.0)
                 .map(|p| p.mls.carrier().to_owned())
                 .unwrap_or_else(|| g.mls.carrier().to_owned()));
         }
