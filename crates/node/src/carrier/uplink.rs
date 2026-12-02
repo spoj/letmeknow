@@ -39,8 +39,28 @@ const TERMINAL_MAX_CONCURRENT_TOTAL: usize = 8;
 
 static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
-fn sqlite_io_backoff_ms(err_count: u32) -> u64 {
-    1_000u64.saturating_mul(1u64 << err_count.min(2)).min(5_000)
+/// Monotonic exponential backoff state (`1 s -> 2 s -> 4 s`, capped at `5 s`) for transient SQLite I/O failures.
+#[derive(Clone, Copy, Debug, Default)]
+struct IoBackoff {
+    err_count: u32,
+    retry_at_mono: u64,
+}
+
+impl IoBackoff {
+    fn wait_ms(&self, mono_now: u64) -> Option<u64> {
+        (mono_now < self.retry_at_mono).then(|| self.retry_at_mono - mono_now)
+    }
+
+    fn record_error(&mut self, mono_now: u64) {
+        let wait_ms = 1_000u64.saturating_mul(1u64 << self.err_count.min(2)).min(5_000);
+        self.err_count = self.err_count.saturating_add(1);
+        self.retry_at_mono = mono_now.saturating_add(wait_ms);
+    }
+
+    fn reset(&mut self) {
+        self.err_count = 0;
+        self.retry_at_mono = 0;
+    }
 }
 
 /// Outcome of a single-URL carrier PUT (`put_signed_once`).
@@ -649,8 +669,7 @@ impl CarrierManager {
         }
         let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
         let mut attempt: u32 = 0;
-        let mut io_err: u32 = 0;
-        let mut next_io_retry_at: u64 = 0;
+        let mut io_backoff = IoBackoff::default();
         let mut last_row_id: Option<(u64, u64)> = None;
         // Per-row `Tag`-scoped `507 StorageFull` backoff + store generation (`(epoch, seq) -> (retry_at_ms, token)`).
         // Scoped per attempted row AND store generation (never epoch-wide!) so one oversized 16 MiB refusal never
@@ -666,8 +685,8 @@ impl CarrierManager {
             }
             // Honor SQLite I/O error backoff without shortening on ordinary notifications (Astra Low #1).
             let mono_now = self.mono_ms();
-            if mono_now < next_io_retry_at {
-                sleep(Duration::from_millis(next_io_retry_at - mono_now)).await;
+            if let Some(wait_ms) = io_backoff.wait_ms(mono_now) {
+                sleep(Duration::from_millis(wait_ms)).await;
                 continue;
             }
 
@@ -844,31 +863,15 @@ impl CarrierManager {
                 }
             };
 
-            let trigger_self_rotate = |rotate_epoch: u64| {
-                let mut st = inner.lock();
-                if let Some(g) = st.groups.get_mut(&gid)
-                    && g.mls.epoch() == rotate_epoch
-                    && !g.self_rotate
-                {
-                    g.self_rotate = true;
-                    inner.work.send(Work::Duties(gid.clone())).ok();
-                } else {
-                    st.quiet = true;
-                }
-            };
-
             let (meta, applied_epoch, action) = match next_step {
                 PeekOutcome::Exit => return,
                 PeekOutcome::IoErr(err) => {
                     tracing::warn!("reading outbox_meta for {} failed: {err:#}", hex(&gid));
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    io_backoff.record_error(self.mono_ms());
                     continue;
                 }
                 PeekOutcome::Empty => {
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     // No more rows for `(gid, carrier_url)`: exit unless concurrently marked dirty.
                     let mut workers = self.outbox_workers.lock().unwrap();
                     if let Some(w) = workers.get_mut(&key)
@@ -884,7 +887,7 @@ impl CarrierManager {
                 }
                 PeekOutcome::Deferred { wake_at, wait_for_head, request_self_rotate, applied_epoch } => {
                     if request_self_rotate {
-                        trigger_self_rotate(applied_epoch);
+                        trigger_self_rotate_fenced(&inner, &gid, applied_epoch, None);
                     }
                     let sleep_ms = match (wake_at, wait_for_head) {
                         (Some(at), true) => at.saturating_sub(self.mono_ms()).clamp(10, 500),
@@ -902,7 +905,7 @@ impl CarrierManager {
                 }
                 PeekOutcome::Row { meta, applied_epoch, action, request_self_rotate } => {
                     if request_self_rotate {
-                        trigger_self_rotate(applied_epoch);
+                        trigger_self_rotate_fenced(&inner, &gid, applied_epoch, None);
                     }
                     (meta, applied_epoch, action)
                 }
@@ -913,9 +916,7 @@ impl CarrierManager {
                 attempt = 0;
             }
 
-            let fail_row_and_wake = |reason: &str,
-                                     apply_leave_backoff: bool,
-                                     fence: Option<(&super::store_epoch::StoreEpochGen, GenToken)>|
+            let fail_row_and_wake = |reason: &str, apply_leave_backoff: bool, fence: Option<GenToken>|
              -> anyhow::Result<bool> {
                 fail_outbox_row_fenced(&inner, &gid, &meta, reason, apply_leave_backoff, fence)
             };
@@ -925,42 +926,33 @@ impl CarrierManager {
                 RowAction::FailStale => {
                     if let Err(err) = fail_row_and_wake("upload unconfirmed before epoch closed", false, None) {
                         tracing::warn!("failing stale outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                     continue;
                 }
                 RowAction::FailPastTagFull(tag_full_tok) => {
                     if let Err(err) =
-                        fail_row_and_wake("carrier tag full in past epoch", false, Some((&epoch_gen, tag_full_tok)))
+                        fail_row_and_wake("carrier tag full in past epoch", false, Some(tag_full_tok))
                     {
                         tracing::warn!("failing tag-full past-epoch outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
                     row_tag_full_until.remove(&(meta.epoch, meta.seq));
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                     continue;
                 }
                 RowAction::FailDeadOldCarrier => {
                     if let Err(err) = fail_row_and_wake("old carrier unreachable after failover", false, None) {
                         tracing::warn!("failing dead-carrier outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                     continue;
                 }
@@ -978,21 +970,16 @@ impl CarrierManager {
                     // Truly missing wire blob: clean up dangling meta row.
                     if let Err(err) = fail_row_and_wake("outbox wire payload missing", false, None) {
                         tracing::warn!("failing dangling outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                     continue;
                 }
                 Err(err) => {
                     tracing::warn!("reading outbox_wire for {} failed: {err:#}", hex(&gid));
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    io_backoff.record_error(self.mono_ms());
                     continue;
                 }
             };
@@ -1033,9 +1020,7 @@ impl CarrierManager {
                     };
                     if let Err(err) = retire_res {
                         tracing::warn!("retiring outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
                     if fenced {
@@ -1052,8 +1037,7 @@ impl CarrierManager {
                         }
                         continue;
                     }
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                     row_tag_full_until.remove(&(meta.epoch, meta.seq));
                     other_full_until = 0;
@@ -1063,13 +1047,10 @@ impl CarrierManager {
                         fail_row_and_wake(&format!("carrier rejected upload: {reason}"), true, None)
                     {
                         tracing::warn!("failing rejected outbox row for {} failed: {err:#}", hex(&gid));
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        io_backoff.record_error(self.mono_ms());
                         continue;
                     }
-                    io_err = 0;
-                    next_io_retry_at = 0;
+                    io_backoff.reset();
                     attempt = 0;
                 }
                 PutOutcome::AdmissionWait => {
@@ -1104,22 +1085,20 @@ impl CarrierManager {
                                 .get(&gid)
                                 .map_or(applied_epoch, |g| g.mls.epoch());
                             if meta.epoch < live_epoch {
-                                // Only fail THIS attempted row in the past epoch — verifying `epoch_gen.still(&token)`
+                                // Only fail THIS attempted row in the past epoch — verifying `fence_still_settled`
                                 // strictly INSIDE `inner.lock()` before deleting the row (Astra R4-4), while smaller
                                 // queued rows in `meta.epoch` still get their own PUT attempt (Astra H5 + Opus L1).
                                 match fail_row_and_wake(
                                     "carrier tag full in past epoch",
                                     false,
-                                    Some((&epoch_gen, token)),
+                                    Some(token),
                                 ) {
                                     Err(err) => {
                                         tracing::warn!(
                                             "failing past-epoch tag-full row for {} failed: {err:#}",
                                             hex(&gid)
                                         );
-                                        let io_wait = sqlite_io_backoff_ms(io_err);
-                                        io_err = io_err.saturating_add(1);
-                                        next_io_retry_at = self.mono_ms().saturating_add(io_wait);
+                                        io_backoff.record_error(self.mono_ms());
                                         continue;
                                     }
                                     Ok(false) => {
@@ -1138,19 +1117,38 @@ impl CarrierManager {
                                     }
                                     Ok(true) => {
                                         row_tag_full_until.remove(&(meta.epoch, meta.seq));
-                                        io_err = 0;
-                                        next_io_retry_at = 0;
+                                        io_backoff.reset();
                                         attempt = 0;
                                     }
                                 }
-                            } else {
-                                // Current epoch tag rejected THIS row: back off ONLY `(meta.epoch, meta.seq)` fenced
-                                // by `token` so smaller rows in the same epoch and post-rotation `e+1` rows upload
+                            } else if trigger_self_rotate_fenced(
+                                &inner,
+                                &gid,
+                                meta.epoch,
+                                Some((&carrier_url, &token)),
+                            ) {
+                                // Current epoch tag rejected THIS row on a settled store: back off ONLY `(meta.epoch, meta.seq)`
+                                // fenced by `token` so smaller rows in the same epoch and post-rotation `e+1` rows upload
                                 // immediately, and trigger self-rotation!
                                 row_tag_full_until
                                     .insert((meta.epoch, meta.seq), (self.mono_ms().saturating_add(wait_ms), token));
-                                trigger_self_rotate(meta.epoch);
                                 attempt = attempt.saturating_add(1);
+                            } else {
+                                // Store is hydrating or wiped before self-rotation could be armed: never set
+                                // `self_rotate` or cache `row_tag_full_until`. Keep normal backoff while hydrating,
+                                // or retry cleanly if wiped.
+                                row_tag_full_until.remove(&(meta.epoch, meta.seq));
+                                if epoch_gen.still(&token) {
+                                    let notified = notify.notified();
+                                    tokio::select! {
+                                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                                        _ = notified => {}
+                                    }
+                                    attempt = attempt.saturating_add(1);
+                                } else {
+                                    attempt = 0;
+                                }
+                                continue;
                             }
                         }
                         StorageFullScope::Other => {
@@ -1204,6 +1202,12 @@ impl CarrierManager {
         }));
     }
 
+    fn record_terminal_io_err(&self, io_backoff: &mut IoBackoff) {
+        #[cfg(test)]
+        self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
+        io_backoff.record_error(self.mono_ms());
+    }
+
     async fn terminal_outbox_loop(self: Arc<Self>, inner: Arc<Inner>, worker_id: u64, notify: Arc<Notify>) {
         struct TermGuard {
             mgr: Arc<CarrierManager>,
@@ -1252,29 +1256,21 @@ impl CarrierManager {
         };
 
         let _guard = TermGuard { mgr: self.clone(), worker_id };
-        let mut io_err: u32 = 0;
-        let mut next_io_retry_at: u64 = 0;
+        let mut io_backoff = IoBackoff::default();
         let mut in_flight: JoinSet<TermTaskDone> = JoinSet::new();
         let mut in_flight_urls: HashSet<String> = HashSet::new();
         let mut in_flight_rows: HashSet<Vec<u8>> = HashSet::new();
 
-        let mono = self.mono.clone();
         let apply_done = |done: TermTaskDone,
                           in_flight_urls: &mut HashSet<String>,
                           in_flight_rows: &mut HashSet<Vec<u8>>,
-                          io_err: &mut u32,
-                          next_io_retry_at: &mut u64| {
+                          io_backoff: &mut IoBackoff| {
             in_flight_urls.remove(&done.url);
             in_flight_rows.remove(&done.row_id);
             if done.io_err {
-                #[cfg(test)]
-                self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-                let wait_ms = sqlite_io_backoff_ms(*io_err);
-                *io_err = io_err.saturating_add(1);
-                *next_io_retry_at = mono.ms().saturating_add(wait_ms);
+                self.record_terminal_io_err(io_backoff);
             } else if done.progressed {
-                *io_err = 0;
-                *next_io_retry_at = 0;
+                io_backoff.reset();
             }
         };
 
@@ -1286,20 +1282,20 @@ impl CarrierManager {
             // Drain any already-completed destination tasks without blocking.
             while let Some(res) = in_flight.try_join_next() {
                 if let Ok(done) = res {
-                    apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                    apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_backoff);
                 }
             }
             // Honor SQLite I/O backoff without shortening on ordinary notifications (Astra Low #1, N-M1 monotonic).
             let mono_now = self.mono_ms();
-            if mono_now < next_io_retry_at {
-                let wait = Duration::from_millis(next_io_retry_at - mono_now);
+            if let Some(wait_ms) = io_backoff.wait_ms(mono_now) {
+                let wait = Duration::from_millis(wait_ms);
                 if in_flight.is_empty() {
                     sleep(wait).await;
                 } else {
                     tokio::select! {
                         Some(res) = in_flight.join_next() => {
                             if let Ok(done) = res {
-                                apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                                apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_backoff);
                             }
                         }
                         _ = sleep(wait) => {}
@@ -1316,11 +1312,7 @@ impl CarrierManager {
                 Ok(rows) => rows,
                 Err(err) => {
                     tracing::warn!("reading terminal_outbox failed: {err:#}");
-                    #[cfg(test)]
-                    self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    self.record_terminal_io_err(&mut io_backoff);
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -1328,12 +1320,11 @@ impl CarrierManager {
             if rows.is_empty() {
                 if !in_flight.is_empty() {
                     if let Some(Ok(done)) = in_flight.join_next().await {
-                        apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                        apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_backoff);
                     }
                     continue;
                 }
-                io_err = 0;
-                next_io_retry_at = 0;
+                io_backoff.reset();
                 let mut term = self.terminal_outbox.lock().unwrap();
                 if term.worker_id == Some(worker_id) {
                     if term.dirty {
@@ -1387,16 +1378,11 @@ impl CarrierManager {
             if !to_drop.is_empty() {
                 if let Err(err) = delete_rows(&to_drop) {
                     tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
-                    #[cfg(test)]
-                    self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-                    let wait_ms = sqlite_io_backoff_ms(io_err);
-                    io_err = io_err.saturating_add(1);
-                    next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                    self.record_terminal_io_err(&mut io_backoff);
                     tokio::task::yield_now().await;
                     continue;
                 }
-                io_err = 0;
-                next_io_retry_at = 0;
+                io_backoff.reset();
             }
 
             // Spawn bounded concurrent per-destination tasks (at most 1 in-flight per destination URL to preserve
@@ -1477,25 +1463,16 @@ impl CarrierManager {
                     Ok(None) => {
                         if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
                             tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
-                            #[cfg(test)]
-                            self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-                            let wait_ms = sqlite_io_backoff_ms(io_err);
-                            io_err = io_err.saturating_add(1);
-                            next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                            self.record_terminal_io_err(&mut io_backoff);
                             had_sqlite_err = true;
                             break;
                         }
-                        io_err = 0;
-                        next_io_retry_at = 0;
+                        io_backoff.reset();
                         continue;
                     }
                     Err(err) => {
                         tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
-                        #[cfg(test)]
-                        self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-                        let wait_ms = sqlite_io_backoff_ms(io_err);
-                        io_err = io_err.saturating_add(1);
-                        next_io_retry_at = self.mono_ms().saturating_add(wait_ms);
+                        self.record_terminal_io_err(&mut io_backoff);
                         had_sqlite_err = true;
                         break;
                     }
@@ -1665,7 +1642,7 @@ impl CarrierManager {
                 tokio::select! {
                     Some(res) = in_flight.join_next() => {
                         if let Ok(done) = res {
-                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_backoff);
                         }
                     }
                     _ = sleep(Duration::from_millis(sleep_ms)) => {}
@@ -1675,7 +1652,7 @@ impl CarrierManager {
                 tokio::select! {
                     Some(res) = in_flight.join_next() => {
                         if let Ok(done) = res {
-                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_err, &mut next_io_retry_at);
+                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_backoff);
                         }
                     }
                     _ = notified => {}
@@ -1755,20 +1732,48 @@ impl CarrierManager {
 
 const LEAVE_REJECT_LADDER_MS: [u64; 6] = [0, 1_000, 2_000, 5_000, 15_000, 60_000];
 
-/// Fails an outbox row under `inner.lock()`, checking an optional store-epoch generation fence
-/// `(&epoch_gen, token)` strictly INSIDE `inner.lock()` before deleting the row (Astra R4-4) so a concurrent
-/// wipe preserves the row for clean retry onto the replacement store. Returns `Ok(true)` iff the row was failed.
+/// Arms `g.self_rotate = true` and wakes `Work::Duties` under `inner.lock()` iff `g.mls.epoch() == rotate_epoch`
+/// and any optional store-epoch generation fence `(&carrier_url, &token)` is still settled (`fence_still_settled`
+/// checked strictly INSIDE `inner.lock()`). Returns `false` iff the fence was rejected (hydrating or wiped).
+pub(super) fn trigger_self_rotate_fenced(
+    inner: &Arc<Inner>,
+    gid: &[u8],
+    rotate_epoch: u64,
+    fence: Option<(&str, &GenToken)>,
+) -> bool {
+    let mut st = inner.lock();
+    if let Some((url, tok)) = fence
+        && !inner.carrier.registry.fence_still_settled(url, tok)
+    {
+        st.quiet = true;
+        return false;
+    }
+    if let Some(g) = st.groups.get_mut(gid)
+        && g.mls.epoch() == rotate_epoch
+        && !g.self_rotate
+    {
+        g.self_rotate = true;
+        inner.work.send(Work::Duties(gid.to_vec())).ok();
+    } else {
+        st.quiet = true;
+    }
+    true
+}
+
+/// Fails an outbox row under `inner.lock()`, checking an optional store-epoch generation fence `token` strictly
+/// INSIDE `inner.lock()` before deleting the row (Astra R4-4) so a concurrent wipe preserves the row for clean
+/// retry onto the replacement store. Returns `Ok(true)` iff the row was failed.
 pub(super) fn fail_outbox_row_fenced(
     inner: &Arc<Inner>,
     gid: &[u8],
     meta: &OutboxMeta,
     reason: &str,
     apply_leave_backoff: bool,
-    fence: Option<(&super::store_epoch::StoreEpochGen, GenToken)>,
+    fence: Option<GenToken>,
 ) -> anyhow::Result<bool> {
     let mut st = inner.lock();
-    if let Some((epoch_gen, tok)) = fence
-        && (!epoch_gen.still(&tok) || !inner.carrier.registry.fence_still_settled(&meta.carrier_url, &tok))
+    if let Some(tok) = fence
+        && !inner.carrier.registry.fence_still_settled(&meta.carrier_url, &tok)
     {
         st.quiet = true;
         return Ok(false);

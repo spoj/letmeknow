@@ -4537,7 +4537,7 @@ async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
         &meta,
         "carrier tag full in past epoch",
         false,
-        Some((&epoch_gen, tok_before_wipe)),
+        Some(tok_before_wipe),
     )
     .unwrap();
     assert!(!failed_stale, "Astra R4-4: stale 507 Tag token must be rejected inside inner.lock()");
@@ -4560,7 +4560,7 @@ async fn r4_astra_r4_4_stale_507_tag_token_fenced_under_lock() {
         &meta,
         "carrier tag full in past epoch",
         false,
-        Some((&epoch_gen, tok_after_wipe)),
+        Some(tok_after_wipe),
     )
     .unwrap();
     assert!(failed_current, "current-generation 507 Tag token must fail the row cleanly");
@@ -4659,7 +4659,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         &meta_a,
         "carrier tag full in past epoch",
         false,
-        Some((&gen_a, tok_a)),
+        Some(tok_a),
     )
     .unwrap();
     assert!(
@@ -4703,7 +4703,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
             &meta_b,
             "carrier tag full in past epoch",
             false,
-            Some((&gen_b, tok_b)),
+            Some(tok_b),
         )
         .unwrap(),
         "Astra R5 Med #2(b): delayed 507 Tag must be fenced during conflicted hydration"
@@ -4728,7 +4728,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
             &meta_b,
             "carrier tag full in past epoch",
             false,
-            Some((&gen_b, tok_b)),
+            Some(tok_b),
         )
         .unwrap(),
         "Astra R5 Med #2(b): delayed 507 Tag carrying tok_b must remain fenced after immediate reset"
@@ -4772,7 +4772,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
             &meta_c,
             "carrier tag full in past epoch",
             false,
-            Some((&gen_c, tok_c)),
+            Some(tok_c),
         )
         .unwrap(),
         "Astra R5 Med #2(c): delayed 507 Tag from ep-A cannot fail row after PersistFirst conflict"
@@ -4810,7 +4810,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
             &meta_d,
             "carrier tag full in past epoch",
             false,
-            Some((&gen_d, tok_d)),
+            Some(tok_d),
         )
         .unwrap()
     );
@@ -5142,7 +5142,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         "Astra R6+R7 M1: fence_still_settled must reject while Hydrating is in flight"
     );
     assert!(
-        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "507 tag during hydration", false, Some((&epoch_gen, tok_a)))
+        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "507 tag during hydration", false, Some(tok_a))
             .unwrap(),
         "Astra R6+R7 M1: delayed 507 Tag must NOT delete outbox row while Hydrating is in flight"
     );
@@ -5170,7 +5170,7 @@ async fn r6_astra_m1_aborted_hydration_and_headerless_ack_fencing() {
         "Astra R6 M1: pre-abort token must fail fence_still_settled after HydrationGuard drop"
     );
     assert!(
-        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "delayed 507 after aborted B", false, Some((&epoch_gen, tok_a)))
+        !fail_outbox_row_fenced(&alice.inner, &gid.0, &meta, "delayed 507 after aborted B", false, Some(tok_a))
             .unwrap(),
         "Astra R6 M1: delayed 507 Tag after aborted hydration must remain fenced"
     );
@@ -6310,6 +6310,297 @@ async fn n_m1_terminal_outbox_loop_honors_monotonic_sqlite_io_backoff() {
     })
     .await
     .expect("N-M1: terminal_outbox_loop must delete the expired row once backoff elapses");
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Wave 1C: Current-epoch `507 Tag` self-rotation MUST check `fence_still_settled(&carrier_url, &token)`
+/// strictly INSIDE `inner.lock()` before setting `g.self_rotate = true` and waking `Work::Duties`:
+/// - While `Hydrating` (even though `epoch_gen.still(&tok_a)` is still `true`), `trigger_self_rotate_fenced`
+///   returns `false` and leaves `g.self_rotate = false`.
+/// - After aborted hydration (`HydrationGuard::drop`) or replacement-store wipe, `tok_a` still returns `false`
+///   and leaves `g.self_rotate = false`.
+/// - A genuinely settled token on the current epoch returns `true` and sets `g.self_rotate = true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn w1c_507_tag_current_epoch_requires_settlement_under_lock() {
+    use super::breaker::StoreEpochAction;
+    use super::keys::store_epoch_key;
+    use super::uplink::trigger_self_rotate_fenced;
+
+    let net = TestNet::new();
+    let url = "https://w1c-507-fence.example".to_owned();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+
+    let ep = alice.epoch(&gid.0).unwrap();
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(&url), &"ep-A".to_owned()).unwrap();
+        st.quiet = true;
+    }
+
+    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
+    let tok_a = epoch_gen.token().unwrap();
+
+    // 1. Concurrent hydration in flight (`Hydrating("ep-B")`): `epoch_gen.still(&tok_a)` is STILL true,
+    //    yet `trigger_self_rotate_fenced` MUST reject `tok_a` and keep `g.self_rotate = false`!
+    let tok_b = epoch_gen.token().unwrap();
+    let guard_b = match alice
+        .inner
+        .carrier
+        .registry
+        .record_success(&url, Some("ep-B".into()), tok_b, now())
+        .epoch_action
+    {
+        StoreEpochAction::NeedsHydration(g) => g,
+        _ => panic!("expected NeedsHydration for ep-B"),
+    };
+    assert!(epoch_gen.still(&tok_a), "pre-condition: raw epoch_gen.still(&tok_a) is still true while Hydrating");
+    assert!(
+        !trigger_self_rotate_fenced(&alice.inner, &gid.0, ep, Some((&url, &tok_a))),
+        "Wave 1C: delayed 507 Tag while Hydrating must not trigger self_rotate"
+    );
+    assert!(
+        !alice.inner.read_state().group(&gid.0).unwrap().self_rotate,
+        "Wave 1C: g.self_rotate must remain false while Hydrating"
+    );
+
+    // 2. Aborted hydration (`drop(guard_b)`): `tok_a` remains fenced and MUST NOT set `g.self_rotate`.
+    drop(guard_b);
+    assert!(!epoch_gen.still(&tok_a));
+    assert!(
+        !trigger_self_rotate_fenced(&alice.inner, &gid.0, ep, Some((&url, &tok_a))),
+        "Wave 1C: delayed 507 Tag after aborted hydration must not trigger self_rotate"
+    );
+    assert!(!alice.inner.read_state().group(&gid.0).unwrap().self_rotate);
+
+    // 3. Replacement store wipe (`on_store_epoch_changed`): pre-wipe `tok_before_wipe` MUST NOT set `g.self_rotate`.
+    let tok_before_wipe = epoch_gen.token().unwrap();
+    assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-B"));
+    assert!(
+        !trigger_self_rotate_fenced(&alice.inner, &gid.0, ep, Some((&url, &tok_before_wipe))),
+        "Wave 1C: pre-wipe 507 Tag after replacement store must not trigger self_rotate"
+    );
+    assert!(!alice.inner.read_state().group(&gid.0).unwrap().self_rotate);
+
+    // 4. Genuinely settled token on the current epoch DOES set `g.self_rotate = true`!
+    let tok_settled = epoch_gen.token().unwrap();
+    assert!(
+        trigger_self_rotate_fenced(&alice.inner, &gid.0, ep, Some((&url, &tok_settled))),
+        "Wave 1C: settled 507 Tag token must be accepted"
+    );
+    assert!(
+        alice.inner.read_state().group(&gid.0).unwrap().self_rotate,
+        "Wave 1C: settled 507 Tag on current epoch must set g.self_rotate = true"
+    );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Wave 1C end-to-end `outbox_worker_loop` regression: when a current-epoch `507 Tag` response arrives right as
+/// `Hydrating` begins (between `put_signed_once` and `trigger_self_rotate_fenced`'s `inner.lock()`), the worker
+/// MUST NOT set `g.self_rotate = true`; once the store settles and receives a genuine `507 Tag`, the worker
+/// sets `g.self_rotate = true` and rotates cleanly to `ep + 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w1c_outbox_507_tag_current_epoch_while_hydrating_does_not_self_rotate() {
+    use super::breaker::{HydrationResult, StoreEpochAction};
+    use super::keys::store_epoch_key;
+    use lmk_carrier::StorageFullScope;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct TagFullDuringHydrationCarrier {
+        inner: Arc<MemoryCarrier>,
+        put_calls: Arc<AtomicUsize>,
+        first_put_entered: Arc<Notify>,
+        allow_first_put_return: Arc<Notify>,
+        reject_tag: Arc<AtomicBool>,
+        blocked_tag: Arc<std::sync::Mutex<[u8; 32]>>,
+    }
+
+    impl EnvelopeCarrier for TagFullDuringHydrationCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let inner = self.inner.clone();
+            let call = self.put_calls.fetch_add(1, Ordering::SeqCst);
+            let entered = self.first_put_entered.clone();
+            let allow = self.allow_first_put_return.clone();
+            let reject_tag = self.reject_tag.clone();
+            let blocked = *self.blocked_tag.lock().unwrap();
+            Box::pin(async move {
+                if call == 0 {
+                    entered.notify_one();
+                    allow.notified().await;
+                    return Err(CarrierError::StorageFull {
+                        scope: StorageFullScope::Tag,
+                        retry_after: Some(Duration::from_millis(20)),
+                    });
+                }
+                if reject_tag.load(Ordering::SeqCst) && *tag == blocked {
+                    return Err(CarrierError::StorageFull {
+                        scope: StorageFullScope::Tag,
+                        retry_after: Some(Duration::from_millis(20)),
+                    });
+                }
+                inner.put_signed(tag, write_pk, put_sig, wire).await
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            self.inner.pull(tag, cursor, limit)
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            self.inner.watch(tags, timeout)
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://w1c-outbox-507-hydrating.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let allow = Arc::new(Notify::new());
+    let reject_tag = Arc::new(AtomicBool::new(true));
+    let blocked_tag = Arc::new(std::sync::Mutex::new([0u8; 32]));
+
+    let carrier = Arc::new(TagFullDuringHydrationCarrier {
+        inner: mem,
+        put_calls: put_calls.clone(),
+        first_put_entered: entered.clone(),
+        allow_first_put_return: allow.clone(),
+        reject_tag: reject_tag.clone(),
+        blocked_tag: blocked_tag.clone(),
+    });
+    let mut cfg = net.config(1);
+    let base_carriers = cfg.carriers.clone();
+    let url_cl = url.clone();
+    let carrier_cl = carrier.clone();
+    cfg.carriers = Arc::new(move |u: &str| {
+        if u == url_cl {
+            Ok(carrier_cl.clone())
+        } else {
+            (base_carriers)(u)
+        }
+    });
+
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    let ep = alice.epoch(&gid.0).unwrap();
+    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+    *blocked_tag.lock().unwrap() = ec.keys.tag;
+
+    let wire = lmk_proto::sf::seal_v1(
+        &ec.keys.tag,
+        &ec.keys.outer_aead_key,
+        &ec.keys.nonce_key,
+        1,
+        b"w1c-507-wire",
+    )
+    .unwrap();
+    let (write_pk, put_sig) = lmk_proto::sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
+    let meta = OutboxMeta {
+        id: Bytes(vec![0x82; 16]),
+        epoch: ep,
+        seq: 1,
+        tag: ec.keys.tag,
+        carrier_url: url.clone(),
+        write_pk,
+        put_sig,
+        wire_len: wire.len(),
+        created_at: now() + 1,
+        is_control: false,
+        what: "message".into(),
+    };
+    {
+        let mut st = alice.inner.lock();
+        put(&st.provider, &store_epoch_key(&url), &"ep-A".to_owned()).unwrap();
+        put(&st.provider, &outbox_meta_key(&gid.0, ep, 1), &meta).unwrap();
+        st.provider.put(&outbox_wire_key(&gid.0, ep, 1), &wire).unwrap();
+        st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+            gid: gid.0.clone(),
+            carrier_url: url.clone(),
+        });
+    }
+
+    // Wait until the worker's first PUT is paused in flight with pre-hydration `tok_a`.
+    timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+
+    // Hold `inner.lock()` BEFORE releasing the `507 Tag` response so the worker blocks right at
+    // `trigger_self_rotate_fenced`'s `inner.lock()` while `Hydrating("ep-B")` is raised.
+    let guard_b = {
+        let _hold_inner = alice.inner.lock();
+        allow.notify_one();
+        std::thread::sleep(Duration::from_millis(50));
+        let tok_b = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+        match alice
+            .inner
+            .carrier
+            .registry
+            .record_success(&url, Some("ep-B".into()), tok_b, now())
+            .epoch_action
+        {
+            StoreEpochAction::NeedsHydration(g) => g,
+            _ => panic!("expected NeedsHydration for ep-B"),
+        }
+    };
+
+    sleep(Duration::from_millis(80)).await;
+    {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(
+            !g.self_rotate,
+            "Wave 1C: current-epoch 507 Tag arriving during Hydrating must NOT set g.self_rotate"
+        );
+        assert_eq!(g.mls.epoch(), ep, "Wave 1C: epoch must not rotate during Hydrating 507 Tag");
+    }
+
+    // Finish hydration (`ep-A -> ep-B`), settling the store on `ep-B`. The next retry of `(ep, 1)` receives
+    // a settled `507 Tag` for current epoch `ep`, which MUST arm `g.self_rotate = true` and advance to `ep + 1`!
+    let tok_finish = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let persisted: Option<String> = get(&alice.inner.read_state().provider, &store_epoch_key(&url)).unwrap();
+    match alice
+        .inner
+        .carrier
+        .registry
+        .finish_hydration(guard_b, persisted, tok_finish, now())
+    {
+        HydrationResult::ResetClaimed(claimed) => {
+            alice.inner.carrier.execute_store_epoch_reset(&alice.inner, &url, claimed);
+        }
+        _ => panic!("expected ResetClaimed for A -> B"),
+    }
+    alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
+
+    timeout(Duration::from_secs(5), async {
+        while alice.epoch(&gid.0).unwrap() == ep {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Wave 1C: genuinely settled 507 Tag on current epoch must trigger self_rotate and advance epoch");
+    assert!(put_calls.load(Ordering::SeqCst) >= 2);
 
     alice.shutdown().await.unwrap();
 }
