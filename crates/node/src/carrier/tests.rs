@@ -3359,6 +3359,22 @@ async fn r2_opus_n2_n3_astra_m1_scoped_507_and_eligible_row_selection() {
         let ep0 = alice.epoch(&gid.0).unwrap();
         let tag_e0 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep0].keys.tag;
 
+        // Wait for first-contact store-epoch settlement (`Unknown -> Known`) before injecting 507 Tag,
+        // because `trigger_self_rotate_fenced` intentionally refuses self-rotation on an unsettled store
+        // and backs off for `retry_after` (60 s).
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(tok) = alice.inner.carrier.store_epoch_gen(&url).token()
+                    && alice.inner.carrier.registry.fence_still_settled(&url, &tok)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial contact must settle store_epoch before 507 Tag injection");
+
         fault.set_put_hook(Some(Arc::new(move |tag, _| {
             if *tag == tag_e0 {
                 Some(CarrierError::StorageFull {
