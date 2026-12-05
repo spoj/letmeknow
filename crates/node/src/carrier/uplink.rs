@@ -279,10 +279,14 @@ pub(crate) enum UploadCompletion {
 impl UploadCompletion {
     fn scope(&self) -> UploadScope {
         match self {
-            UploadCompletion::JoinRequest { .. } => UploadScope::Node,
-            UploadCompletion::Intro { gid }
-            | UploadCompletion::EpochMoved { gid, .. }
-            | UploadCompletion::JoinResponse { gid, .. } => UploadScope::Group(gid.clone()),
+            // `EpochMoved` stays node-scoped so `leave --end` (`remove_others()` immediately followed by
+            // `leave()` -> `ForgetGroup(gid)`) does not abort the already-committed wakeup hint before it
+            // reaches the carrier; `finish_epoch_moved_upload` is a no-op once `gid` is forgotten, and
+            // `Node::shutdown` still aborts all node-scoped tasks.
+            UploadCompletion::JoinRequest { .. } | UploadCompletion::EpochMoved { .. } => UploadScope::Node,
+            UploadCompletion::Intro { gid } | UploadCompletion::JoinResponse { gid, .. } => {
+                UploadScope::Group(gid.clone())
+            }
         }
     }
 

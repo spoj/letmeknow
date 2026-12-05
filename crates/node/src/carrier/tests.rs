@@ -7416,19 +7416,41 @@ async fn v0285_fast_commit_drop_between_cancel_and_finalization_rearms_evict_pul
     assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire + 1);
     assert!(bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting());
 
-    // Advance 25 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot`: both `polling()` and
-    // `wait_for_gate_end` wake, see 5 s remaining under the fast cap, and park on their 5 s timers.
-    // Then advance another 15 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake `advanced` so
-    // `wait_for_gate_end` deterministically cancels Call 1 and drops `FastCommitGuard` BEFORE finalization
-    // (and before `polling()` sees the drop poke).
-    bob.inner.mono.advance(25_000);
+    // Wait until `polling()` has parked on the uncapped 5 m gate delay so startup work cannot race below.
+    let mut uncapped_parked = false;
+    for _ in 0..500 {
+        let (_, delay) = *bob.inner.poll_last_park.lock().unwrap();
+        if delay.is_some_and(|d| d > Duration::from_secs(200)) {
+            uncapped_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(uncapped_parked, "polling() must park on uncapped delay before arming FastCommitGuard");
+
+    // Advance 10 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot`, then wait until `polling()`
+    // explicitly records its capped <= 21 s park so it cannot still be running an older wake when we advance
+    // past +30 s (prevents loaded-CI races where polling() observes +40 s before Call 1 drops the guard).
+    // Then advance another 30 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake `advanced` so
+    // `wait_for_gate_end` deterministically cancels Call 1 and drops `FastCommitGuard` BEFORE finalization.
+    let seq_before_fast = bob.inner.poll_last_park.lock().unwrap().0;
+    bob.inner.mono.advance(10_000);
     {
         let _st_hold = bob.inner.state.lock().unwrap();
         let fast = bob.inner.begin_fast_commit(&gid.0);
         *fast_slot.lock().unwrap() = Some(fast);
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    bob.inner.mono.advance(15_000);
+    let mut capped_parked = false;
+    for _ in 0..500 {
+        let (seq, delay) = *bob.inner.poll_last_park.lock().unwrap();
+        if seq > seq_before_fast && delay.is_some_and(|d| d <= Duration::from_secs(21)) {
+            capped_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(capped_parked, "polling() must park on capped <= 20 s delay before advancing past +30 s");
+    bob.inner.mono.advance(30_000);
     bob.inner.advanced.notify_waiters();
 
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
@@ -10351,6 +10373,171 @@ async fn v0285_evict_pull_persist_first_settlement_credits_health_atomically_aga
         }
         st.quiet = true;
     }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// Regression for `leave --end` (`remove_others` immediately followed by `leave` -> `ForgetGroup`):
+/// `UploadCompletion::EpochMoved` must survive `ForgetGroup(gid)` (node-scoped, still aborted on shutdown)
+/// so the already-committed wakeup hint lands on the carrier and wakes removed peers promptly instead of
+/// stranding them until `HEADS_WATCHING_MS` (15 m).
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end() {
+    struct AbortGuard(Arc<AtomicBool>, Arc<AtomicBool>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            if !self.0.load(Ordering::SeqCst) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct HoldEpochMovedCarrier {
+        mem: Arc<MemoryCarrier>,
+        hold_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        release: Arc<tokio::sync::watch::Receiver<bool>>,
+        completed: Arc<AtomicBool>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for HoldEpochMovedCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            let should_hold = self.hold_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let started = self.started.clone();
+            let mut release = (*self.release).clone();
+            let completed = self.completed.clone();
+            let aborted = self.aborted.clone();
+            Box::pin(async move {
+                if should_hold {
+                    let _abort_guard = AbortGuard(completed.clone(), aborted);
+                    if let Some(tx) = started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release.wait_for(|v| *v).await;
+                    let res = mem.put_signed(tag, write_pk, sig, body).await;
+                    completed.store(true, Ordering::SeqCst);
+                    return res;
+                }
+                mem.put_signed(tag, write_pk, sig, body).await
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.pull(tag, cursor, limit).await })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-leave-end-epoch-moved.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let hold_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let completed = Arc::new(AtomicBool::new(false));
+    let aborted = Arc::new(AtomicBool::new(false));
+
+    let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(HoldEpochMovedCarrier {
+        mem: mem.clone(),
+        hold_tag: hold_tag.clone(),
+        started: Arc::new(Mutex::new(Some(started_tx))),
+        release: Arc::new(release_rx),
+        completed: completed.clone(),
+        aborted: aborted.clone(),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let (alice, _) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(1, alice_carrier)).await.unwrap();
+    let (bob, mut bob_events) =
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(2, mem.clone())).await.unwrap();
+
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Wait until Bob's watcher is healthy and subscribed on the current epoch tag (so `/heads` safety timer is 15 m).
+    let ending_epoch = alice.epoch(&gid.0).unwrap();
+    let ending_tag = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ending_epoch].keys.tag;
+    let mut bob_watching = false;
+    for _ in 0..200 {
+        let st = bob.inner.read_state();
+        if st.group(&gid.0).is_ok_and(|g| g.carrier_healthy && g.initial_head_checked) {
+            bob_watching = true;
+            break;
+        }
+        drop(st);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(bob_watching, "Bob must be watching healthy carrier before leave --end");
+
+    // Hold Alice's `EpochMoved` PUT on `ending_tag`, run `remove_others` + immediate `leave` (`ForgetGroup`).
+    *hold_tag.lock().unwrap() = Some(ending_tag);
+    alice.remove_others(&gid.0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("remove_others must spawn EpochMoved PUT on ending_tag")
+        .unwrap();
+
+    // Immediately forget the 1-member group while `EpochMoved` PUT is still in flight.
+    assert!(alice.leave(&gid.0).unwrap().is_none(), "sole remaining admin leave must forget immediately");
+    assert!(alice.epoch(&gid.0).is_err(), "Alice must have forgotten gid");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !aborted.load(Ordering::SeqCst),
+        "ForgetGroup(gid) must NOT abort in-flight EpochMoved upload"
+    );
+
+    // Release the held PUT and verify it lands on the carrier and wakes Bob to Event::Removed promptly.
+    let _ = release_tx.send(true);
+    let mut saw_removed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, bob_events.recv()).await {
+            Ok(Some(crate::Event::Removed { group, .. })) if group == gid => {
+                saw_removed = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(completed.load(Ordering::SeqCst), "EpochMoved PUT must finish uploading after ForgetGroup");
+    assert!(saw_removed, "Bob must receive Event::Removed promptly via surviving EpochMoved wakeup");
 
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();

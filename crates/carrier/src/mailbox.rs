@@ -1532,6 +1532,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mode = Arc::new(Mutex::new("paced_max"));
         let mode_srv = mode.clone();
+        let stalled_body_headers_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalled_body_headers_sent_srv = stalled_body_headers_sent.clone();
         let max_page_srv = max_page.clone();
         let small_page_srv = small_page.clone();
 
@@ -1542,6 +1544,7 @@ mod tests {
                 };
                 let acceptor = acceptor.clone();
                 let mode_conn = mode_srv.clone();
+                let stalled_conn = stalled_body_headers_sent_srv.clone();
                 let max_page_conn = max_page_srv.clone();
                 let small_page_conn = small_page_srv.clone();
                 tokio::spawn(async move {
@@ -1551,6 +1554,7 @@ mod tests {
                     let io = TokioIo::new(tls_stream);
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let mode_req = mode_conn.clone();
+                        let stalled_req = stalled_conn.clone();
                         let max_page_req = max_page_conn.clone();
                         let small_page_req = small_page_conn.clone();
                         async move {
@@ -1560,28 +1564,30 @@ mod tests {
                             match current {
                                 "paced_max" => {
                                     // Stream a full 16 MiB + 64 KiB encoded page across 6 paced chunks
-                                    // (~300 ms total > 120 ms idle timeout, with 50 ms gaps < 120 ms).
+                                    // (~1500 ms total > 1000 ms idle timeout, with 300 ms gaps < 1000 ms,
+                                    // leaving generous headroom for cold debug TLS 1.3 PQ handshakes on CI).
                                     let chunk_size = max_page_req.len().div_ceil(6);
                                     for (idx, slice) in max_page_req.chunks(chunk_size).enumerate() {
-                                        let delay = if idx == 0 { Duration::ZERO } else { Duration::from_millis(50) };
+                                        let delay = if idx == 0 { Duration::ZERO } else { Duration::from_millis(300) };
                                         steps.push_back((delay, HyperBytes::copy_from_slice(slice)));
                                     }
                                 }
                                 "no_headers" => {
-                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    tokio::time::sleep(Duration::from_millis(2_000)).await;
                                     steps.push_back((Duration::ZERO, HyperBytes::copy_from_slice(&small_page_req)));
                                 }
                                 "stalled_body" => {
                                     // Transport stall: initial 8 bytes followed by silence > idle timeout.
+                                    stalled_req.store(true, std::sync::atomic::Ordering::SeqCst);
                                     steps.push_back((Duration::ZERO, HyperBytes::copy_from_slice(&small_page_req[..8])));
-                                    steps.push_back((Duration::from_millis(400), HyperBytes::copy_from_slice(&small_page_req[8..])));
+                                    steps.push_back((Duration::from_millis(2_000), HyperBytes::copy_from_slice(&small_page_req[8..])));
                                 }
                                 "exceed_total" => {
-                                    // Steady nonempty chunks every 40 ms (< 150 ms idle) past 220 ms total timeout.
+                                    // Steady nonempty chunks every 120 ms (< 700 ms idle) past 1000 ms total timeout.
                                     for byte in small_page_req.iter().take(15) {
-                                        steps.push_back((Duration::from_millis(40), HyperBytes::copy_from_slice(&[*byte])));
+                                        steps.push_back((Duration::from_millis(120), HyperBytes::copy_from_slice(&[*byte])));
                                     }
-                                    steps.push_back((Duration::from_millis(40), HyperBytes::copy_from_slice(&small_page_req[15..])));
+                                    steps.push_back((Duration::from_millis(120), HyperBytes::copy_from_slice(&small_page_req[15..])));
                                 }
                                 _ => {}
                             }
@@ -1610,7 +1616,7 @@ mod tests {
         let carrier = HttpMailboxCarrier::from_transport(&transport, &base_url)
             .unwrap()
             .with_timeouts(PUT_TIMEOUT, Duration::from_secs(10), WATCH_EXTRA)
-            .with_pull_idle_timeout(Duration::from_millis(150));
+            .with_pull_idle_timeout(Duration::from_millis(1_000));
         let page = carrier.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].wire.len(), max_bucket_len);
@@ -1621,21 +1627,29 @@ mod tests {
         let carrier_hdr = HttpMailboxCarrier::from_transport(&transport, &base_url)
             .unwrap()
             .with_timeouts(PUT_TIMEOUT, Duration::from_secs(10), WATCH_EXTRA)
-            .with_pull_idle_timeout(Duration::from_millis(120));
+            .with_pull_idle_timeout(Duration::from_millis(500));
         let err = carrier_hdr.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
         assert!(matches!(err, CarrierError::Timeout), "expected Timeout for stalled headers, got {err:?}");
 
         // 3. Headers then transport body stall > idle timeout -> CarrierError::Timeout.
         *mode.lock().unwrap() = "stalled_body";
-        let err = carrier_hdr.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        let carrier_body = HttpMailboxCarrier::from_transport(&transport, &base_url)
+            .unwrap()
+            .with_timeouts(PUT_TIMEOUT, Duration::from_secs(10), WATCH_EXTRA)
+            .with_pull_idle_timeout(Duration::from_millis(700));
+        let err = carrier_body.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        assert!(
+            stalled_body_headers_sent.load(std::sync::atomic::Ordering::SeqCst),
+            "server must have sent headers before body idle timeout fired"
+        );
         assert!(matches!(err, CarrierError::Timeout), "expected Timeout for stalled body, got {err:?}");
 
         // 4. Steady nonempty chunks exceeding total pull_timeout -> CarrierError::Timeout.
         *mode.lock().unwrap() = "exceed_total";
         let carrier_tot = HttpMailboxCarrier::from_transport(&transport, &base_url)
             .unwrap()
-            .with_timeouts(PUT_TIMEOUT, Duration::from_millis(240), WATCH_EXTRA)
-            .with_pull_idle_timeout(Duration::from_millis(150));
+            .with_timeouts(PUT_TIMEOUT, Duration::from_millis(1_000), WATCH_EXTRA)
+            .with_pull_idle_timeout(Duration::from_millis(700));
         let err = carrier_tot.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
         assert!(matches!(err, CarrierError::Timeout), "expected Timeout when exceeding total timeout, got {err:?}");
 
