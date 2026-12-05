@@ -935,10 +935,24 @@ mod tests {
         alice.caught_up(&gid.0).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
 
-        // Pause background periodic tasks so only our `duties()` call runs.
-        for task in alice.inner.tasks.lock().unwrap().drain(..) {
+        // Pause background periodic tasks and carrier watchers so only our explicit `duties()` call runs.
+        let bob_key = bob.key();
+        bob.shutdown().await.unwrap();
+        let mut bg: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
+        bg.extend(alice.inner.carrier.abort_all());
+        for task in &bg {
             task.abort();
         }
+        for task in bg {
+            let _ = task.await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while alice.inner.passing.lock().unwrap().contains_key(&gid.0) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pre-test duties pass must finish before injecting Plane 1 outage");
         while events.try_recv().is_ok() {}
         alice.inner.timers.lock().unwrap().clear();
 
@@ -949,7 +963,7 @@ mod tests {
             let mut st = alice.inner.lock();
             let g = st.group_mut(&gid.0).unwrap();
             g.rec.own_epoch_state = (ep, max_total, 0, 0);
-            g.rec.lost.push(Seqs { key: bob.key(), joined: 1, seqs: Ranges::range(1, 1) });
+            g.rec.lost.push(Seqs { key: bob_key, joined: 1, seqs: Ranges::range(1, 1) });
             st.save(&gid.0).unwrap();
         }
         fail_post.store(true, Ordering::SeqCst);
@@ -996,7 +1010,6 @@ mod tests {
         );
 
         alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
     }
 
     /// Round 3 Astra M5:

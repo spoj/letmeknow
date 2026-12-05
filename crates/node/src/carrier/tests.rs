@@ -10393,9 +10393,15 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct HoldTagKey {
+        tag: [u8; 32],
+        aead_key: [u8; 32],
+    }
+
     struct HoldEpochMovedCarrier {
         mem: Arc<MemoryCarrier>,
-        hold_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        hold_key: Arc<Mutex<Option<HoldTagKey>>>,
         started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         release: Arc<tokio::sync::watch::Receiver<bool>>,
         completed: Arc<AtomicBool>,
@@ -10411,7 +10417,11 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
             body: Vec<u8>,
         ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
             let mem = self.mem.clone();
-            let should_hold = self.hold_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let should_hold = self.hold_key.lock().unwrap().is_some_and(|hk| {
+                hk.tag == *tag
+                    && sf::open_v1(tag, &hk.aead_key, &body)
+                        .is_ok_and(|(kind, _)| kind == sf::SF_KIND_EPOCH_MOVED)
+            });
             let started = self.started.clone();
             let mut release = (*self.release).clone();
             let completed = self.completed.clone();
@@ -10452,7 +10462,7 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
     let net = TestNet::new();
     let url = "https://v0285-leave-end-epoch-moved.example".to_owned();
     let mem = Arc::new(MemoryCarrier::new());
-    let hold_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let hold_key: Arc<Mutex<Option<HoldTagKey>>> = Arc::new(Mutex::new(None));
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     let completed = Arc::new(AtomicBool::new(false));
@@ -10460,7 +10470,7 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
 
     let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(HoldEpochMovedCarrier {
         mem: mem.clone(),
-        hold_tag: hold_tag.clone(),
+        hold_key: hold_key.clone(),
         started: Arc::new(Mutex::new(Some(started_tx))),
         release: Arc::new(release_rx),
         completed: completed.clone(),
@@ -10492,7 +10502,11 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
 
     // Wait until Bob's watcher is healthy and subscribed on the current epoch tag (so `/heads` safety timer is 15 m).
     let ending_epoch = alice.epoch(&gid.0).unwrap();
-    let ending_tag = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ending_epoch].keys.tag;
+    let (ending_tag, ending_aead_key) = {
+        let st = alice.inner.read_state();
+        let keys = &st.group(&gid.0).unwrap().epochs[&ending_epoch].keys;
+        (keys.tag, keys.outer_aead_key)
+    };
     let mut bob_watching = false;
     for _ in 0..200 {
         let st = bob.inner.read_state();
@@ -10505,8 +10519,9 @@ async fn v0285_epoch_moved_upload_survives_immediate_forget_group_on_leave_end()
     }
     assert!(bob_watching, "Bob must be watching healthy carrier before leave --end");
 
-    // Hold Alice's `EpochMoved` PUT on `ending_tag`, run `remove_others` + immediate `leave` (`ForgetGroup`).
-    *hold_tag.lock().unwrap() = Some(ending_tag);
+    // Hold ONLY Alice's `SF_KIND_EPOCH_MOVED` PUT on `ending_tag` (not any group-scoped `Intro` PUT),
+    // then run `remove_others` + immediate `leave` (`ForgetGroup`).
+    *hold_key.lock().unwrap() = Some(HoldTagKey { tag: ending_tag, aead_key: ending_aead_key });
     alice.remove_others(&gid.0).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), started_rx)
         .await

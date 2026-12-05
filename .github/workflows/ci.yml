@@ -29,10 +29,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - uses: taiki-e/install-action@6e06ae492485e6fb46d19b2658b80975e90a0b9e # nextest
-      - run: cargo nextest run --workspace --no-fail-fast
-      - run: cargo test --workspace --doc
+      - run: cargo nextest run --locked --workspace --no-fail-fast
+      - run: cargo test --locked --workspace --doc
       # The binary released for Termux builds for Android, with the runner's NDK.
       - if: runner.os == 'Linux'
         run: |
