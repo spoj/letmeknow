@@ -9468,18 +9468,41 @@ async fn v0285_cancelled_gate_transient_advance_error_arms_bounded_retry_and_rec
         .since()
         .expect("gate must record original since");
 
-    // Advance 25 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot` so `polling()` parks on its
-    // 5 s timer; then advance another 15 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake
+    // Wait until `polling()` has parked on the uncapped 5 m gate delay so startup work cannot race below.
+    let mut uncapped_parked = false;
+    for _ in 0..500 {
+        let (_, delay) = *bob.inner.poll_last_park.lock().unwrap();
+        if delay.is_some_and(|d| d > Duration::from_secs(200)) {
+            uncapped_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(uncapped_parked, "polling() must park on uncapped delay before arming FastCommitGuard");
+
+    // Advance 10 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot`, then wait until `polling()`
+    // explicitly records its capped <= 21 s park so it cannot still be running an older wake when we advance
+    // past +30 s. Then advance another 30 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake
     // `advanced` so `wait_for_gate_end` deterministically cancels Call 1, drops the guard, and injects one
     // transient `advance()` error strictly before finalization runs.
-    bob.inner.mono.advance(25_000);
+    let seq_before_fast = bob.inner.poll_last_park.lock().unwrap().0;
+    bob.inner.mono.advance(10_000);
     {
         let _st_hold = bob.inner.state.lock().unwrap();
         let fast = bob.inner.begin_fast_commit(&gid.0);
         *fast_slot.lock().unwrap() = Some(fast);
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    bob.inner.mono.advance(15_000);
+    let mut capped_parked = false;
+    for _ in 0..500 {
+        let (seq, delay) = *bob.inner.poll_last_park.lock().unwrap();
+        if seq > seq_before_fast && delay.is_some_and(|d| d <= Duration::from_secs(21)) {
+            capped_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(capped_parked, "polling() must park on capped <= 20 s delay before advancing past +30 s");
+    bob.inner.mono.advance(30_000);
     bob.inner.advanced.notify_waiters();
 
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
