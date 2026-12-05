@@ -20,6 +20,8 @@ use crate::{
 pub const PUT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default per-request timeout for `POST /sf/1/pull` (covers up to `16 MiB + 128 KiB` downloads).
 pub const PULL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default idle timeout for `POST /sf/1/pull` (waiting for response headers, then between nonempty body chunks).
+pub const PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Extra margin added on top of `WatchRequest.timeout_ms` for `POST /sf/1/watch`.
 pub const WATCH_EXTRA: Duration = Duration::from_secs(30);
 
@@ -39,6 +41,7 @@ pub struct HttpMailboxCarrier {
     base_url: String,
     put_timeout: Duration,
     pull_timeout: Duration,
+    pull_idle_timeout: Duration,
     watch_extra: Duration,
 }
 
@@ -63,6 +66,7 @@ impl HttpMailboxCarrier {
             base_url,
             put_timeout: PUT_TIMEOUT,
             pull_timeout: PULL_TIMEOUT,
+            pull_idle_timeout: PULL_IDLE_TIMEOUT,
             watch_extra: WATCH_EXTRA,
         })
     }
@@ -78,11 +82,17 @@ impl HttpMailboxCarrier {
         &self.base_url
     }
 
-    /// Overrides per-request timeouts (e.g., for bounded `EvictPull` or fast unit tests).
+    /// Overrides per-request timeouts (e.g., for fast unit tests).
     pub fn with_timeouts(mut self, put: Duration, pull: Duration, watch_extra: Duration) -> Self {
         self.put_timeout = put;
         self.pull_timeout = pull;
         self.watch_extra = watch_extra;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_pull_idle_timeout(mut self, idle: Duration) -> Self {
+        self.pull_idle_timeout = idle;
         self
     }
 
@@ -129,7 +139,7 @@ impl HttpMailboxCarrier {
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
-        let body = read_bounded(&mut resp, PUT_RESP_MAX_BYTES).await?;
+        let body = read_bounded(&mut resp, PUT_RESP_MAX_BYTES, None).await?;
         let parsed: sf::PutResponse = serde_json::from_slice(&body)
             .map_err(|e| CarrierError::Protocol(format!("invalid put response JSON: {e}")))?;
 
@@ -165,15 +175,19 @@ impl HttpMailboxCarrier {
             .map_err(|e| CarrierError::Protocol(format!("encoding pull request: {e}")))?;
 
         let url = format!("{}/sf/1/pull", self.base_url);
-        let mut resp = self
-            .client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(req_bytes)
-            .timeout(self.pull_timeout)
-            .send()
-            .await
-            .map_err(map_reqwest_err)?;
+        let idle_timeout = self.pull_idle_timeout.min(self.pull_timeout);
+        let mut resp = tokio::time::timeout(
+            idle_timeout,
+            self.client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(req_bytes)
+                .timeout(self.pull_timeout)
+                .send(),
+        )
+        .await
+        .map_err(|_| CarrierError::Timeout)?
+        .map_err(map_reqwest_err)?;
 
         let status = resp.status();
         if status != StatusCode::OK {
@@ -182,7 +196,7 @@ impl HttpMailboxCarrier {
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
-        let body = read_bounded(&mut resp, sf::SF_PULL_MAX_BYTES).await?;
+        let body = read_bounded(&mut resp, sf::SF_PULL_MAX_BYTES, Some(idle_timeout)).await?;
         let (next_seq, has_more, raw_items) = sf::decode_pull_response(&body)
             .map_err(|e| CarrierError::Protocol(format!("invalid pull response: {e}")))?;
 
@@ -286,7 +300,7 @@ impl HttpMailboxCarrier {
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
-        let body = read_bounded(&mut resp, WATCH_RESP_MAX_BYTES).await?;
+        let body = read_bounded(&mut resp, WATCH_RESP_MAX_BYTES, None).await?;
         let parsed: sf::WatchResponse = serde_json::from_slice(&body)
             .map_err(|e| CarrierError::Protocol(format!("invalid watch response JSON: {e}")))?;
 
@@ -365,7 +379,57 @@ fn extract_store_epoch(headers: &HeaderMap) -> Result<Option<String>, CarrierErr
     Ok(Some(s.to_owned()))
 }
 
-async fn read_bounded(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, CarrierError> {
+trait ChunkSource {
+    fn next_chunk(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Option<impl AsRef<[u8]>>, CarrierError>>;
+}
+
+impl ChunkSource for reqwest::Response {
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, CarrierError> {
+        self.chunk().await.map_err(map_reqwest_err)
+    }
+}
+
+async fn read_chunks_bounded<S: ChunkSource>(
+    source: &mut S,
+    max_bytes: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<Vec<u8>, CarrierError> {
+    let mut buf = Vec::new();
+    let mut idle_deadline = idle_timeout.map(|d| tokio::time::Instant::now() + d);
+    loop {
+        let next = match idle_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, source.next_chunk())
+                .await
+                .map_err(|_| CarrierError::Timeout)?,
+            None => source.next_chunk().await,
+        };
+        let Some(chunk) = next? else {
+            break;
+        };
+        let bytes = chunk.as_ref();
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(d) = idle_timeout {
+            idle_deadline = Some(tokio::time::Instant::now() + d);
+        }
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(CarrierError::Protocol(format!(
+                "response body exceeded limit {max_bytes}"
+            )));
+        }
+        buf.extend_from_slice(bytes);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<Vec<u8>, CarrierError> {
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {
@@ -373,16 +437,7 @@ async fn read_bounded(resp: &mut reqwest::Response, max_bytes: usize) -> Result<
             "response Content-Length {cl} exceeds limit {max_bytes}"
         )));
     }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_err)? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(CarrierError::Protocol(format!(
-                "response body exceeded limit {max_bytes}"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    read_chunks_bounded(resp, max_bytes, idle_timeout).await
 }
 
 async fn read_error_snippet(resp: &mut reqwest::Response) -> Vec<u8> {
@@ -1413,5 +1468,230 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    struct PacedBody {
+        steps: std::collections::VecDeque<(Duration, HyperBytes)>,
+        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl hyper::body::Body for PacedBody {
+        type Data = HyperBytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if let Some(sleep) = self.sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => self.sleep = None,
+                }
+            }
+            let Some((delay, chunk)) = self.steps.pop_front() else {
+                return std::task::Poll::Ready(None);
+            };
+            if !delay.is_zero() {
+                let mut timer = Box::pin(tokio::time::sleep(delay));
+                if timer.as_mut().poll(cx).is_pending() {
+                    self.steps.push_front((Duration::ZERO, chunk));
+                    self.sleep = Some(timer);
+                    return std::task::Poll::Pending;
+                }
+            }
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+        }
+    }
+
+    #[tokio::test]
+    async fn http_mailbox_pull_idle_vs_total_timeouts_and_paced_max_bucket() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let max_bucket_len = *sf::SF_BUCKETS.last().unwrap();
+        let max_wire = vec![0xABu8; max_bucket_len];
+        let max_page = Arc::new(sf::encode_pull_response(1, false, &[(1, max_wire.as_slice())]).unwrap());
+        let small_wire = vec![0xCDu8; sf::SF_BUCKETS[0]];
+        let small_page = Arc::new(sf::encode_pull_response(1, false, &[(1, small_wire.as_slice())]).unwrap());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mode = Arc::new(Mutex::new("paced_max"));
+        let mode_srv = mode.clone();
+        let max_page_srv = max_page.clone();
+        let small_page_srv = small_page.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let mode_conn = mode_srv.clone();
+                let max_page_conn = max_page_srv.clone();
+                let small_page_conn = small_page_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let mode_req = mode_conn.clone();
+                        let max_page_req = max_page_conn.clone();
+                        let small_page_req = small_page_conn.clone();
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            let current = *mode_req.lock().unwrap();
+                            let mut steps = std::collections::VecDeque::new();
+                            match current {
+                                "paced_max" => {
+                                    // Stream a full 16 MiB + 64 KiB encoded page across 6 paced chunks
+                                    // (~300 ms total > 120 ms idle timeout, with 50 ms gaps < 120 ms).
+                                    let chunk_size = max_page_req.len().div_ceil(6);
+                                    for (idx, slice) in max_page_req.chunks(chunk_size).enumerate() {
+                                        let delay = if idx == 0 { Duration::ZERO } else { Duration::from_millis(50) };
+                                        steps.push_back((delay, HyperBytes::copy_from_slice(slice)));
+                                    }
+                                }
+                                "no_headers" => {
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                    steps.push_back((Duration::ZERO, HyperBytes::copy_from_slice(&small_page_req)));
+                                }
+                                "stalled_body" => {
+                                    // Transport stall: initial 8 bytes followed by silence > idle timeout.
+                                    steps.push_back((Duration::ZERO, HyperBytes::copy_from_slice(&small_page_req[..8])));
+                                    steps.push_back((Duration::from_millis(400), HyperBytes::copy_from_slice(&small_page_req[8..])));
+                                }
+                                "exceed_total" => {
+                                    // Steady nonempty chunks every 40 ms (< 150 ms idle) past 220 ms total timeout.
+                                    for byte in small_page_req.iter().take(15) {
+                                        steps.push_back((Duration::from_millis(40), HyperBytes::copy_from_slice(&[*byte])));
+                                    }
+                                    steps.push_back((Duration::from_millis(40), HyperBytes::copy_from_slice(&small_page_req[15..])));
+                                }
+                                _ => {}
+                            }
+                            let resp = Response::builder()
+                                .status(200)
+                                .header(sf::HEADER_STORE_EPOCH, "0123456789abcdef")
+                                .body(PacedBody { steps, sleep: None })
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = AutoBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let base_url = format!("https://localhost:{port}");
+        let tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
+        let transport = HttpTransport::new(tls, EgressPolicy::AllowLoopback, None).unwrap();
+        let keys = sf::CarrierKeys::from_ikm(&[0x77; 32]);
+
+        // 1. Paced max-bucket page (> idle timeout total, each gap < idle timeout) decodes cleanly.
+        *mode.lock().unwrap() = "paced_max";
+        let carrier = HttpMailboxCarrier::from_transport(&transport, &base_url)
+            .unwrap()
+            .with_timeouts(PUT_TIMEOUT, Duration::from_secs(10), WATCH_EXTRA)
+            .with_pull_idle_timeout(Duration::from_millis(150));
+        let page = carrier.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].wire.len(), max_bucket_len);
+        assert_eq!(page.items[0].wire, max_wire);
+
+        // 2. No headers within idle timeout -> CarrierError::Timeout (fast, well under 10s total).
+        *mode.lock().unwrap() = "no_headers";
+        let carrier_hdr = HttpMailboxCarrier::from_transport(&transport, &base_url)
+            .unwrap()
+            .with_timeouts(PUT_TIMEOUT, Duration::from_secs(10), WATCH_EXTRA)
+            .with_pull_idle_timeout(Duration::from_millis(120));
+        let err = carrier_hdr.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        assert!(matches!(err, CarrierError::Timeout), "expected Timeout for stalled headers, got {err:?}");
+
+        // 3. Headers then transport body stall > idle timeout -> CarrierError::Timeout.
+        *mode.lock().unwrap() = "stalled_body";
+        let err = carrier_hdr.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        assert!(matches!(err, CarrierError::Timeout), "expected Timeout for stalled body, got {err:?}");
+
+        // 4. Steady nonempty chunks exceeding total pull_timeout -> CarrierError::Timeout.
+        *mode.lock().unwrap() = "exceed_total";
+        let carrier_tot = HttpMailboxCarrier::from_transport(&transport, &base_url)
+            .unwrap()
+            .with_timeouts(PUT_TIMEOUT, Duration::from_millis(240), WATCH_EXTRA)
+            .with_pull_idle_timeout(Duration::from_millis(150));
+        let err = carrier_tot.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err();
+        assert!(matches!(err, CarrierError::Timeout), "expected Timeout when exceeding total timeout, got {err:?}");
+
+        server.abort();
+    }
+
+    struct ScriptedChunks(std::collections::VecDeque<(Duration, Vec<u8>)>);
+
+    impl ChunkSource for ScriptedChunks {
+        async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, CarrierError> {
+            let Some((delay, bytes)) = self.0.pop_front() else {
+                return Ok(None);
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(Some(bytes))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_chunks_bounded_empty_chunks_do_not_reset_idle_deadline() {
+        // Every individual gap is 40 ms (< 100 ms idle), so if empty chunks reset the idle deadline
+        // this stream would succeed; because only nonempty chunks reset the deadline, it must time out.
+        let mut empty_stream = ScriptedChunks(std::collections::VecDeque::from(vec![
+            (Duration::ZERO, b"head".to_vec()),
+            (Duration::from_millis(40), Vec::new()),
+            (Duration::from_millis(40), Vec::new()),
+            (Duration::from_millis(40), Vec::new()),
+            (Duration::from_millis(40), b"tail".to_vec()),
+        ]));
+        let err = read_chunks_bounded(&mut empty_stream, 1024, Some(Duration::from_millis(100)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CarrierError::Timeout), "expected Timeout on empty-chunk stall, got {err:?}");
+
+        // Nonempty chunks every 60 ms (< 100 ms idle) spanning 240 ms (> 100 ms idle) must succeed.
+        let mut progress_stream = ScriptedChunks(std::collections::VecDeque::from(vec![
+            (Duration::from_millis(60), b"aa".to_vec()),
+            (Duration::from_millis(60), b"bb".to_vec()),
+            (Duration::from_millis(60), b"cc".to_vec()),
+            (Duration::from_millis(60), b"dd".to_vec()),
+        ]));
+        let body = read_chunks_bounded(&mut progress_stream, 1024, Some(Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert_eq!(body, b"aabbccdd");
+
+        // Exceeding max_bytes fails with Protocol error.
+        let mut oversized = ScriptedChunks(std::collections::VecDeque::from(vec![
+            (Duration::ZERO, vec![1u8; 8]),
+            (Duration::ZERO, vec![2u8; 8]),
+        ]));
+        let err = read_chunks_bounded(&mut oversized, 10, Some(Duration::from_millis(100)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CarrierError::Protocol(_)), "expected Protocol on oversized body, got {err:?}");
     }
 }

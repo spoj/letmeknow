@@ -207,6 +207,8 @@ pub(super) enum StoreEpochAction {
 
 pub(super) struct SuccessOutcome {
     pub(super) recovered: bool,
+    /// `true` iff `token` still matched, store epoch was not `Hydrating`, and no hydration/wipe was needed.
+    pub(super) settled: bool,
     pub(super) epoch_action: StoreEpochAction,
 }
 
@@ -401,7 +403,10 @@ impl ServerRegistry {
                 },
             }
         };
-        SuccessOutcome { recovered, epoch_action }
+        let settled = matches!(epoch_action, StoreEpochAction::Unchanged)
+            && st.store_epoch_gen.still(&token)
+            && !matches!(st.store_epoch, StoreEpochState::Hydrating { .. });
+        SuccessOutcome { recovered, settled, epoch_action }
     }
 
     /// Re-validates `guard` and `token` after hydrating `persisted` from SQLite outside `servers.lock()`,
@@ -459,10 +464,28 @@ impl ServerRegistry {
     /// Updates circuit-breaker / rate-limit state for `url` on error. Returns `true` iff the breaker transitioned
     /// into `Breaker::Open`.
     pub(super) fn record_error(&self, url: &str, err: &CarrierError) -> bool {
+        self.record_error_before_deadline(url, err, None).unwrap_or(false)
+    }
+
+    /// Conditionally updates circuit-breaker / rate-limit state for `url` on error only if `self.mono.ms()`
+    /// sampled strictly inside `self.servers` is still before `deadline_ms`.
+    /// Returns `None` iff `deadline_ms` has elapsed (leaving the breaker untouched); otherwise returns
+    /// `Some(transitioned_open)`.
+    pub(super) fn record_error_before_deadline(
+        &self,
+        url: &str,
+        err: &CarrierError,
+        deadline_ms: Option<u64>,
+    ) -> Option<bool> {
         let mut transitioned_open = false;
         let trips_breaker = err.is_breaker_trip();
         let mut servers = self.servers.lock().unwrap();
         let mono_now = self.mono.ms();
+        if let Some(deadline) = deadline_ms
+            && mono_now >= deadline
+        {
+            return None;
+        }
         let st = servers.entry(url.to_owned()).or_default();
         if let CarrierError::RateLimited { retry_after } | CarrierError::Overloaded { retry_after } = err {
             let ms = retry_after
@@ -518,7 +541,7 @@ impl ServerRegistry {
                 }
             }
         }
-        transitioned_open
+        Some(transitioned_open)
     }
 
     /// Claims a store-epoch cursor reset under `servers.lock()`, raising the in-flight bit on `store_epoch_gen`
@@ -576,6 +599,23 @@ impl ServerRegistry {
     #[cfg(test)]
     pub(super) fn clear_rate_limit_for_test(&self, url: &str) {
         self.servers.lock().unwrap().entry(url.to_owned()).or_default().rate_limited_until = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn breaker_failures_for_test(&self, url: &str) -> Option<u32> {
+        match self.servers.lock().unwrap().get(url).map(|s| &s.breaker) {
+            None => Some(0),
+            Some(Breaker::Closed { failures }) => Some(*failures),
+            Some(Breaker::Open { .. } | Breaker::HalfOpen { .. }) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn breaker_trips_for_test(&self, url: &str) -> Option<u32> {
+        match self.servers.lock().unwrap().get(url).map(|s| &s.breaker) {
+            Some(Breaker::Open { trips, .. } | Breaker::HalfOpen { trips, .. }) => Some(*trips),
+            None | Some(Breaker::Closed { .. }) => None,
+        }
     }
 }
 

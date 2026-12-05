@@ -310,10 +310,52 @@ impl CarrierManager {
         store_epoch: Option<String>,
         token: GenToken,
     ) -> CallCompletion {
+        self.complete_carrier_success_with_evict(inner, url, store_epoch, token, None)
+    }
+
+    /// Variant of [`Self::complete_carrier_success`] for `EvictPull`: records the settled healthy response on
+    /// the matching active eviction position strictly BEFORE `on_url_recovered` can advance that position and
+    /// apply a timed-out commit (Astra R2 Med #1).
+    pub(super) fn complete_carrier_success_with_evict(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        store_epoch: Option<String>,
+        token: GenToken,
+        evict_health: Option<(&[u8], u64)>,
+    ) -> CallCompletion {
         if self.is_shutdown() {
             return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
         }
-        let outcome = self.registry.record_success(url, store_epoch, token);
+        // For already-settled eviction responses, publish registry success and credit `record_healthy_url` on the
+        // matching gate inside ONE `Inner::state -> ServerRegistry::servers` critical section so a concurrent
+        // poller cannot apply the timed-out commit in between and charge a healthy carrier (Astra R3 H1).
+        // Hydration I/O, store-epoch resets, and recovery callbacks all run strictly outside these locks.
+        let (outcome, mut credited_settled) = if let Some((evict_gid, evict_pos)) = evict_health {
+            #[cfg(test)]
+            let success_hook = self.evict_success_fence_hook.lock().unwrap().clone();
+            let mut st = inner.lock_state();
+            let outcome = self.registry.record_success(url, store_epoch, token);
+            let credited = if outcome.settled {
+                #[cfg(test)]
+                if let Some(hook) = success_hook {
+                    hook();
+                }
+                if let Some(g) = st
+                    .groups
+                    .get_mut(evict_gid)
+                    .filter(|g| g.mls.active() && g.evict.is_waiting_at(evict_pos))
+                {
+                    g.evict.record_healthy_url(evict_pos, url);
+                }
+                true
+            } else {
+                false
+            };
+            (outcome, credited)
+        } else {
+            (self.registry.record_success(url, store_epoch, token), false)
+        };
         let mut hydration_failed = false;
         let claimed = match outcome.epoch_action {
             StoreEpochAction::Unchanged => None,
@@ -344,28 +386,53 @@ impl CarrierManager {
                         hydration_failed = true;
                         None
                     }
-                    Some(persisted) => match self.registry.finish_hydration(guard, persisted, token) {
-                        HydrationResult::Unchanged => None,
-                        HydrationResult::Superseded => {
-                            hydration_failed = true;
-                            None
-                        }
-                        HydrationResult::ResetClaimed(c) => Some(c),
-                        HydrationResult::PersistFirst(guard) => {
-                            if self.is_shutdown() {
-                                drop(guard);
-                                return CallCompletion { recovered: false, wiped: false, hydration_failed: false };
+                    Some(persisted) => {
+                        let hyd_res = if let Some((evict_gid, evict_pos)) = evict_health {
+                            let mut st = inner.lock_state();
+                            let res = self.registry.finish_hydration(guard, persisted, token);
+                            if matches!(res, HydrationResult::Unchanged)
+                                && let Some(g) = st
+                                    .groups
+                                    .get_mut(evict_gid)
+                                    .filter(|g| g.mls.active() && g.evict.is_waiting_at(evict_pos))
+                            {
+                                g.evict.record_healthy_url(evict_pos, url);
+                                credited_settled = true;
                             }
-                            match self.persist_first_store_epoch(inner, url, guard, token) {
-                                PersistFirstOutcome::Committed => None,
-                                PersistFirstOutcome::ConflictReset(c) => Some(c),
-                                PersistFirstOutcome::Failed => {
-                                    hydration_failed = true;
-                                    None
+                            res
+                        } else {
+                            self.registry.finish_hydration(guard, persisted, token)
+                        };
+                        match hyd_res {
+                            HydrationResult::Unchanged => None,
+                            HydrationResult::Superseded => {
+                                hydration_failed = true;
+                                None
+                            }
+                            HydrationResult::ResetClaimed(c) => Some(c),
+                            HydrationResult::PersistFirst(guard) => {
+                                if self.is_shutdown() {
+                                    drop(guard);
+                                    return CallCompletion {
+                                        recovered: false,
+                                        wiped: false,
+                                        hydration_failed: false,
+                                    };
+                                }
+                                match self.persist_first_store_epoch(inner, url, guard, token, evict_health) {
+                                    PersistFirstOutcome::Committed => {
+                                        credited_settled = evict_health.is_some();
+                                        None
+                                    }
+                                    PersistFirstOutcome::ConflictReset(c) => Some(c),
+                                    PersistFirstOutcome::Failed => {
+                                        hydration_failed = true;
+                                        None
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                 }
             }
         };
@@ -374,6 +441,21 @@ impl CarrierManager {
             Some(c) => self.execute_store_epoch_reset(inner, url, c),
             None => false,
         };
+        if !credited_settled
+            && !hydration_failed
+            && !wiped
+            && let Some((evict_gid, evict_pos)) = evict_health
+        {
+            let mut st = inner.lock_state();
+            if self.registry.fence_still_settled(url, &token)
+                && let Some(g) = st
+                    .groups
+                    .get_mut(evict_gid)
+                    .filter(|g| g.mls.active() && g.evict.is_waiting_at(evict_pos))
+            {
+                g.evict.record_healthy_url(evict_pos, url);
+            }
+        }
         if outcome.recovered {
             self.on_url_recovered(inner, url);
         }
@@ -391,6 +473,7 @@ impl CarrierManager {
         url: &str,
         guard: HydrationGuard,
         token: GenToken,
+        evict_health: Option<(&[u8], u64)>,
     ) -> PersistFirstOutcome {
         let ep = guard.epoch().to_owned();
         let epoch_gen = self.store_epoch_gen(url);
@@ -430,12 +513,41 @@ impl CarrierManager {
         };
         // `Step` has now committed `store_epoch_key(url)` to SQLite; only NOW promote `Hydrating -> Known(ep)`
         // (or immediately claim a wipe reset if a competing epoch arrived during persistence).
+        // For eviction pulls, acquire `Inner::state` before `guard.commit()` and credit `record_healthy_url`
+        // on `Committed` before releasing `state` so a concurrent poller cannot apply the timed-out commit
+        // between settlement and health credit (Astra R4 H1).
         match write_res {
-            FirstWrite::Persisted => match guard.commit() {
-                HydrationCommit::Committed => PersistFirstOutcome::Committed,
-                HydrationCommit::ConflictReset(c) => PersistFirstOutcome::ConflictReset(c),
-                HydrationCommit::Superseded => PersistFirstOutcome::Failed,
-            },
+            FirstWrite::Persisted => {
+                if let Some((evict_gid, evict_pos)) = evict_health {
+                    #[cfg(test)]
+                    let success_hook = self.evict_success_fence_hook.lock().unwrap().clone();
+                    let mut st = inner.lock_state();
+                    match guard.commit() {
+                        HydrationCommit::Committed => {
+                            #[cfg(test)]
+                            if let Some(hook) = success_hook {
+                                hook();
+                            }
+                            if let Some(g) = st
+                                .groups
+                                .get_mut(evict_gid)
+                                .filter(|g| g.mls.active() && g.evict.is_waiting_at(evict_pos))
+                            {
+                                g.evict.record_healthy_url(evict_pos, url);
+                            }
+                            PersistFirstOutcome::Committed
+                        }
+                        HydrationCommit::ConflictReset(c) => PersistFirstOutcome::ConflictReset(c),
+                        HydrationCommit::Superseded => PersistFirstOutcome::Failed,
+                    }
+                } else {
+                    match guard.commit() {
+                        HydrationCommit::Committed => PersistFirstOutcome::Committed,
+                        HydrationCommit::ConflictReset(c) => PersistFirstOutcome::ConflictReset(c),
+                        HydrationCommit::Superseded => PersistFirstOutcome::Failed,
+                    }
+                }
+            }
             FirstWrite::Superseded | FirstWrite::Failed => {
                 drop(guard);
                 PersistFirstOutcome::Failed

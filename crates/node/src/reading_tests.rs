@@ -265,6 +265,10 @@ async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_regardless_of_
     st.advance_mono_ms(60_000);
     let pos = st.group(&gid.0).unwrap().rec.position + 1;
     assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
+    // Carrier tasks are shut down in this unit test; record the dispatched worker's pull attempt explicitly.
+    let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
+    let attempt_ts = st.mono_ms();
+    st.group_mut(&gid.0).unwrap().evict.record_attempted_url(pos, &url, attempt_ts);
     st.advance_mono_ms(EVICT_WAIT_NORMAL_MS);
     assert!(
         alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
@@ -389,15 +393,32 @@ async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
         st.advance_mono_ms(60_000);
         let pos = st.group(&gid.0).unwrap().rec.position + 1;
 
-        // Trigger 1 & 2: `has_removals`, `self_removed`, `carrier_changed` clear at 30 s while normal waits past 60 s.
+        // Triggers 1-3: `has_removals`, `self_removed`, `carrier_changed` each clear at 30 s while normal waits past 30 s.
+        for (label, has_removals, self_removed, carrier_changed) in [
+            ("has_removals fast 30s", true, false, false),
+            ("self_removed fast 30s", false, true, false),
+            ("carrier_changed fast 30s", false, false, true),
+        ] {
+            st.group_mut(&gid.0).unwrap().evict.clear_gate();
+            st.group_mut(&gid.0).unwrap().evict.clear_catchup();
+            assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
+            st.advance_mono_ms(EVICT_WAIT_FAST_MS);
+            assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
+            assert!(
+                alice
+                    .inner
+                    .cleared(&mut st, &gid.0, pos, has_removals, self_removed, carrier_changed, &[])
+                    .unwrap(),
+                "{label}"
+            );
+        }
+
+        // Trigger 4: `fast_commit_pending` via `FastCommitGuard` clears at 30 s!
+        st.group_mut(&gid.0).unwrap().evict.clear_gate();
+        st.group_mut(&gid.0).unwrap().evict.clear_catchup();
         assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
         st.advance_mono_ms(EVICT_WAIT_FAST_MS);
         assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        assert!(alice.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(), "has_removals fast 30s");
-        assert!(alice.inner.cleared(&mut st, &gid.0, pos, false, true, false, &[]).unwrap(), "self_removed fast 30s");
-        assert!(alice.inner.cleared(&mut st, &gid.0, pos, false, false, true, &[]).unwrap(), "carrier_changed fast 30s");
-
-        // Trigger 4: `fast_commit_pending` via `FastCommitGuard` clears at 30 s!
         let _guard = alice.inner.begin_fast_commit(&gid.0);
         assert!(
             alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),

@@ -82,7 +82,7 @@ impl State {
     }
 
     /// Computes how long `polling` should wait before waking next if no step pokes it sooner.
-    pub(crate) fn next_poll_delay(&self) -> Option<Duration> {
+    pub(crate) fn next_poll_delay(&self, evict_wait: impl Fn(&[u8], &crate::reading::Evict) -> Option<u64>) -> Option<Duration> {
         let wall_now = now();
         let now_corrected = correct_if_synced(wall_now);
         let mono_now = self.mono_ms();
@@ -106,8 +106,8 @@ impl State {
             if pending || g.deliver_retry_needed || !g.unopened_meta.is_empty() || has_overflow {
                 bump_wait(1_000);
             }
-            if let Some(at) = g.evict.next_wakeup() {
-                bump_wait(at.saturating_sub(mono_now));
+            if let Some(wait_ms) = evict_wait(gid, &g.evict) {
+                bump_wait(wait_ms);
             } else if self.held_to(gid).is_ok_and(|h| g.rec.position < h) {
                 bump_wait(g.apply_retry_at.unwrap_or(mono_now).saturating_sub(mono_now));
             }
@@ -155,8 +155,14 @@ impl Inner {
                     st.warn(None, format!("{error:#}"));
                 }
                 st.quiet = true;
-                st.next_poll_delay()
+                self.next_poll_delay(&st)
             };
+            #[cfg(test)]
+            {
+                let mut last = self.poll_last_park.lock().unwrap();
+                last.0 += 1;
+                last.1 = next;
+            }
             match next {
                 Some(delay) => drop(timeout(delay, poked).await),
                 None => poked.await,
@@ -196,6 +202,14 @@ impl Inner {
         Ok(())
     }
 
+    pub(crate) fn next_poll_delay(&self, st: &State) -> Option<Duration> {
+        st.next_poll_delay(|gid, evict| {
+            self.with_fast_cap_read(st, gid, |_, mono_now, fast_cap| {
+                evict.next_wakeup_capped(fast_cap).map(|at| at.saturating_sub(mono_now))
+            })
+        })
+    }
+
     pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], mono_now: u64) -> Result<()> {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         if !g.mls.active() {
@@ -205,8 +219,11 @@ impl Inner {
             self.gone_checked(st, gid, by)?;
             return Ok(());
         }
-        let (evict_due, apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
-            g.evict.should_poll_advance(mono_now),
+        let evict_due = self.with_fast_cap_read(st, gid, |st, now_ms, fast_cap| {
+            st.groups.get(gid).is_some_and(|g| g.evict.should_poll_advance_capped(now_ms, fast_cap))
+        });
+        let g = st.groups.get(gid).unwrap();
+        let (apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
             !g.evict.is_waiting()
                 && st.held_to(gid).is_ok_and(|h| g.rec.position < h)
                 && g.apply_retry_at.is_none_or(|at| mono_now >= at),
@@ -225,8 +242,16 @@ impl Inner {
 
         // 2. Re-check waiting EvictPull ONLY when backoff elapsed or deadline expired (no 1 Hz polling storm),
         //    and retry durable unapplied log entries after a clean `apply()` rollback (Astra H2).
-        if evict_due || apply_due {
-            self.advance_and_follow(st, gid)?;
+        if (evict_due || apply_due)
+            && let Err(err) = self.advance_and_follow(st, gid)
+        {
+            if let Some(g) = st.groups.get_mut(gid)
+                && g.mls.active()
+                && g.evict.is_waiting()
+            {
+                g.evict.arm_local_retry_backoff(mono_now);
+            }
+            return Err(err);
         }
         if !st.groups.contains_key(gid) {
             return Ok(());

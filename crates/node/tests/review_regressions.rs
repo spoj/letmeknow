@@ -737,3 +737,295 @@ async fn f23_refused_commit_appended_later_merges_and_admits_without_copied_warn
     alice.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
 }
+
+
+/// Regression for v0.28.4 live `EVICT_PULL_TIMEOUT = 10s` incident:
+/// An offline reader catching up across queued commits whose retiring epoch requires a slow (> 10s)
+/// multi-page `EvictPull` MUST complete Page 1, paginate Page 2 from Page 1's cursor, deliver every
+/// message exactly once, advance through all queued commits, and emit ZERO `Event::Lost`.
+#[tokio::test(flavor = "multi_thread")]
+async fn f32_slow_multipage_evict_pull_exceeding_10s_delivers_all_with_zero_lost() {
+    #[derive(Clone)]
+    struct SlowPagedCarrier {
+        inner: MemoryCarrier,
+        gated_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        gate_enabled: Arc<AtomicBool>,
+        recorded_cursors: Arc<Mutex<Vec<u64>>>,
+        page1_delayed: Arc<AtomicBool>,
+        retiring_drained: Arc<AtomicBool>,
+        in_flight_gated_pulls: Arc<std::sync::atomic::AtomicUsize>,
+        last_put_tag: Arc<Mutex<Option<[u8; 32]>>>,
+    }
+
+    impl EnvelopeCarrier for SlowPagedCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            *self.last_put_tag.lock().unwrap() = Some(*tag);
+            Box::pin(async move { self.inner.put_signed(tag, write_pk, put_sig, wire).await })
+        }
+
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+            let gated = self.gate_enabled.load(Ordering::SeqCst)
+                && self.gated_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let inner = self.inner.clone();
+            let recorded = self.recorded_cursors.clone();
+            let delayed = self.page1_delayed.clone();
+            let drained = self.retiring_drained.clone();
+            let in_flight = self.in_flight_gated_pulls.clone();
+            let cur_u64 = cursor.as_u64().unwrap_or(0);
+            Box::pin(async move {
+                if !gated {
+                    return inner.pull(tag, cursor, limit).await;
+                }
+                struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for InFlightGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                in_flight.fetch_add(1, Ordering::SeqCst);
+                let _guard = InFlightGuard(in_flight);
+                recorded.lock().unwrap().push(cur_u64);
+                if !delayed.swap(true, Ordering::SeqCst) {
+                    // Exceed the old 10 s `EVICT_PULL_TIMEOUT` on page 1 and return only 1 item with `has_more = true`.
+                    tokio::time::sleep(Duration::from_millis(10_500)).await;
+                    let page = inner.pull(tag, cursor, 1).await?;
+                    assert_eq!(page.items.len(), 1, "expected page 1 to return first item");
+                    assert!(page.has_more, "expected more items on page 2");
+                    return Ok(page);
+                }
+                let page = inner.pull(tag, cursor, limit).await?;
+                if !page.has_more {
+                    drained.store(true, Ordering::SeqCst);
+                }
+                Ok(page)
+            })
+        }
+
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+            let gated_tag = if self.gate_enabled.load(Ordering::SeqCst) {
+                *self.gated_tag.lock().unwrap()
+            } else {
+                None
+            };
+            let filtered: Vec<([u8; 32], Cursor)> = tags
+                .iter()
+                .filter(|(t, _)| gated_tag.is_none_or(|gt| gt != *t))
+                .cloned()
+                .collect();
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                if filtered.is_empty() {
+                    tokio::time::sleep(timeout.min(Duration::from_millis(100))).await;
+                    return Ok(WatchResult { ready: Vec::new(), store_epoch: None });
+                }
+                inner.watch(&filtered, timeout).await
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct PutRecorder {
+        inner: MemoryCarrier,
+        last_put_tag: Arc<Mutex<Option<[u8; 32]>>>,
+    }
+
+    impl EnvelopeCarrier for PutRecorder {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            put_sig: &'a [u8; 64],
+            wire: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+            *self.last_put_tag.lock().unwrap() = Some(*tag);
+            Box::pin(async move { self.inner.put_signed(tag, write_pk, put_sig, wire).await })
+        }
+
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.pull(tag, cursor, limit).await })
+        }
+
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.watch(tags, timeout).await })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::initialize(&dir.path().join("membership")).unwrap();
+    let public = store.key().verifying_key().to_bytes();
+    let membership = Membership::new(store, unlimited());
+    let domain = "relay.f32.example".to_owned();
+    let url1 = "https://sf1.f32.example".to_owned();
+    let shared_mem = MemoryCarrier::new();
+    let last_put_tag = Arc::new(Mutex::new(None));
+    let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(PutRecorder {
+        inner: shared_mem.clone(),
+        last_put_tag: last_put_tag.clone(),
+    });
+    let bob_slow = SlowPagedCarrier {
+        inner: shared_mem.clone(),
+        gated_tag: Arc::new(Mutex::new(None)),
+        gate_enabled: Arc::new(AtomicBool::new(false)),
+        recorded_cursors: Arc::new(Mutex::new(Vec::new())),
+        page1_delayed: Arc::new(AtomicBool::new(false)),
+        retiring_drained: Arc::new(AtomicBool::new(false)),
+        in_flight_gated_pulls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        last_put_tag: Arc::new(Mutex::new(None)),
+    };
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(bob_slow.clone());
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let membership = membership.clone();
+        let dom = domain.clone();
+        let u1 = url1.clone();
+        let dir_entry = Directory { key: public, carriers: vec![url1.clone()] };
+        Config {
+            home: domain.clone(),
+            post: Arc::new(move |_, route, body| {
+                let membership = membership.clone();
+                Box::pin(async move {
+                    let parsed = Route::parse(route).unwrap();
+                    let admission = membership.admit(IpAddr::V4(Ipv4Addr::LOCALHOST), parsed, body.len()).unwrap();
+                    membership.post(parsed, &admission, &body).await
+                })
+            }),
+            resolve: Arc::new(move |d| {
+                let ok = d == dom;
+                let entry = dir_entry.clone();
+                Box::pin(async move {
+                    if ok {
+                        Ok(ResolvedDirectory::live(entry))
+                    } else {
+                        anyhow::bail!("unknown")
+                    }
+                })
+            }),
+            carriers: Arc::new(move |url: &str| {
+                if url == u1 {
+                    Ok(carrier.clone())
+                } else {
+                    anyhow::bail!("unknown {url}")
+                }
+            }),
+            device: SigningKey::from_bytes(&[seed; 32]),
+        }
+    };
+
+    let alice_db = dir.path().join("alice.db");
+    let bob_db = dir.path().join("bob.db");
+    let (alice, _) = Node::start(SqliteProvider::open(&alice_db).unwrap(), make_cfg(1, alice_carrier.clone())).await.unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, bob_carrier.clone())).await.unwrap();
+    let service = Service::Serve { key: Bytes(public.to_vec()), domain: domain.clone(), rest: Default::default() };
+    let settings = Settings {
+        protocol: PROTOCOL,
+        carry: 7,
+        update: UPDATE,
+        membership: service,
+        carrier: Some(Carrier::Mailbox { url: url1.clone(), rest: Default::default() }),
+        admins: vec![],
+        admitted: vec![],
+        subgroup: None,
+    };
+    let gid = alice.create(settings).unwrap();
+    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Bob goes offline while Alice sends two messages in epoch `e` and then advances two epochs.
+    bob.shutdown().await.unwrap();
+
+    let count_before = shared_mem.item_count();
+    let id1 = alice.send(&gid.0, &json!({ "type": "message", "content": "slow-evict-page-1" }), None).await.unwrap();
+    eventually("first message landed on carrier", || shared_mem.item_count() > count_before).await;
+    let retiring_tag = last_put_tag.lock().unwrap().expect("retiring tag recorded");
+
+    let count_mid = shared_mem.item_count();
+    let id2 = alice.send(&gid.0, &json!({ "type": "message", "content": "slow-evict-page-2" }), None).await.unwrap();
+    eventually("second message landed on carrier", || shared_mem.item_count() > count_mid).await;
+
+    // Advance two epochs so Bob must evict `retiring_tag` and then advance through queued commits.
+    let extra1 = Bytes(SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+    let count_after = shared_mem.item_count();
+    let id3 = alice.send(&gid.0, &json!({ "type": "message", "content": "post-evict-head-msg" }), None).await.unwrap();
+    eventually("head message landed on carrier", || shared_mem.item_count() > count_after).await;
+
+    // Enable >10s paged gate strictly on Bob's carrier for `retiring_tag` before Bob wakes.
+    *bob_slow.gated_tag.lock().unwrap() = Some(retiring_tag);
+    bob_slow.gate_enabled.store(true, Ordering::SeqCst);
+
+    let (bob, mut bob_events) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, bob_carrier.clone())).await.unwrap();
+    let target_ids = [id1.clone(), id2.clone(), id3.clone()];
+    let mut delivered_ids: Vec<Bytes> = Vec::new();
+    let mut lost_count: usize = 0;
+
+    // Wait for Bob's >10s scripted EvictPull to finish draining `retiring_tag` and catch up to head.
+    tokio::time::timeout(Duration::from_secs(30), bob.caught_up(&gid.0))
+        .await
+        .expect("Bob must complete >10s multi-page EvictPull and catch up to head")
+        .unwrap();
+    eventually("bob scripted retiring pulls finished", || {
+        bob_slow.retiring_drained.load(Ordering::SeqCst)
+            && bob_slow.in_flight_gated_pulls.load(Ordering::SeqCst) == 0
+    })
+    .await;
+
+    // Send an acknowledged barrier marker through the ordered event-forwarding queue (`send_out`) so every
+    // duplicate or `Event::Lost` committed before or during catch-up is guaranteed to arrive before the marker.
+    let id_marker = alice
+        .send(&gid.0, &json!({ "type": "message", "content": "evict-delivery-barrier" }), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match bob_events.recv().await.unwrap() {
+                Event::Message(m) if m.id == id_marker => break,
+                Event::Message(m) if target_ids.contains(&m.id) => delivered_ids.push(m.id),
+                Event::Lost(_) => lost_count += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Bob must receive ordered delivery-barrier marker after catch-up");
+
+    assert_eq!(lost_count, 0, "slow (>10s) multi-page EvictPull must NOT emit Event::Lost");
+    assert_eq!(delivered_ids, vec![id1, id2, id3], "every message must arrive exactly once in order");
+    let cursors = bob_slow.recorded_cursors.lock().unwrap().clone();
+    assert!(cursors.len() >= 2, "expected paginated pull on retiring tag, got cursors {cursors:?}");
+    assert!(
+        cursors[1] > cursors[0],
+        "page 2 must advance from page 1's cursor, got {cursors:?}"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}

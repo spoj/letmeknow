@@ -16,7 +16,6 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::Result;
 use lmk_carrier::{CarrierError, EnvelopeCarrier, HttpMailboxCarrier, HttpTransport};
@@ -87,8 +86,6 @@ pub(super) const WAKEUP_COOLDOWN_MS: [u64; 5] = [5_000, 15_000, 45_000, 120_000,
 pub(crate) const HEADS_WATCHING_MS: u64 = 15 * 60 * 1000;
 pub(crate) const HEADS_OFFLINE_MS: u64 = 60_000;
 
-/// Per-request timeout for `EvictPull` `/pull` calls (`10 s`).
-pub(super) const EVICT_PULL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default page size for `/sf/1/pull`.
 pub(super) const PULL_PAGE_LIMIT: usize = 256;
 
@@ -145,8 +142,11 @@ pub(crate) fn url_seed(url: &str) -> u64 {
 ///    terminal_outbox, wakeup, pull_current, epoch_moved_verify_times, group_tasks, tasks}`.
 ///
 /// Rules:
-/// - `Inner::state` may acquire a leaf lock (e.g., `servers`, `outbox_workers`, `pull_current`).
-/// - Leaf locks NEVER nest with each other.
+/// - `Inner::state` may acquire a leaf lock (e.g., `servers`, `outbox_workers`, `pull_current`, `fast_commits`).
+/// - Strict lock order when serializing fast-commit cap checks with breaker updates:
+///   `Inner::state -> Inner::fast_commits -> ServerRegistry::servers` (`fast_commits` never acquires `state`,
+///   and `servers` never acquires `state` or `fast_commits`).
+/// - Other leaf locks never nest with each other.
 /// - NEVER acquire `Inner::state` while holding any leaf lock.
 ///   (`breaker::ServerRegistry` enforces `servers` structurally: `breaker.rs` cannot access `Inner` or `State`.)
 pub(crate) struct CarrierManager {
@@ -184,6 +184,21 @@ pub(crate) struct CarrierManager {
     /// Counts SQLite I/O error backoff entries in `terminal_outbox_loop` for deterministic backoff tests.
     #[cfg(test)]
     pub(crate) terminal_io_errors: std::sync::atomic::AtomicUsize,
+    /// Optional barrier hook invoked inside `record_evict_error_fenced` AFTER validating the active gate
+    /// and BEFORE mutating `ServerRegistry`, while still holding `Inner::state` and `Inner::fast_commits`.
+    #[cfg(test)]
+    pub(crate) evict_error_fence_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Optional barrier hook invoked inside `complete_carrier_success_with_evict` AFTER publishing settled
+    /// registry success and BEFORE crediting `record_healthy_url`, while still holding `Inner::state`.
+    #[cfg(test)]
+    pub(crate) evict_success_fence_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only spawn fence: prevents any new carrier background tasks/watchers/outbox workers from spawning.
+    #[cfg(test)]
+    pub(crate) block_spawns: AtomicBool,
+    /// Optional test hook invoked in `pull_tag_from_inner` AFTER cursor resolution and BEFORE final
+    /// `state -> fast_commits` gate validation & attempt stamp (Astra R5 Med #1).
+    #[cfg(test)]
+    pub(crate) evict_pre_dispatch_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CarrierManager {
@@ -210,6 +225,14 @@ impl CarrierManager {
             tasks: Mutex::default(),
             #[cfg(test)]
             terminal_io_errors: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            evict_error_fence_hook: Mutex::default(),
+            #[cfg(test)]
+            evict_success_fence_hook: Mutex::default(),
+            #[cfg(test)]
+            block_spawns: AtomicBool::new(false),
+            #[cfg(test)]
+            evict_pre_dispatch_hook: Mutex::default(),
         }
     }
 
@@ -219,6 +242,17 @@ impl CarrierManager {
 
     pub(crate) fn is_shutdown(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn spawns_blocked(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.block_spawns.load(Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     #[cfg(test)]
@@ -273,7 +307,7 @@ impl CarrierManager {
 
     fn spawn_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap();
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.spawns_blocked() {
             return;
         }
         tasks.retain(|h| !h.is_finished());
@@ -282,7 +316,7 @@ impl CarrierManager {
 
     fn spawn_group_task(&self, gid: Vec<u8>, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut map = self.group_tasks.lock().unwrap();
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.spawns_blocked() {
             return;
         }
         let tasks = map.entry(gid).or_default();
@@ -325,6 +359,16 @@ impl CarrierManager {
         self.registry.is_open(url)
     }
 
+    #[cfg(test)]
+    pub(crate) fn breaker_failures(&self, url: &str) -> Option<u32> {
+        self.registry.breaker_failures_for_test(url)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn breaker_trips(&self, url: &str) -> Option<u32> {
+        self.registry.breaker_trips_for_test(url)
+    }
+
     pub(crate) fn open_since(&self, url: &str) -> Option<u64> {
         self.registry.open_since(url)
     }
@@ -341,5 +385,61 @@ impl CarrierManager {
         if transitioned_open {
             self.update_group_health_from_breakers(inner);
         }
+    }
+
+    /// Atomically validates an active eviction gate (including the live fast-commit cap) and records a breaker
+    /// error in one critical section (`Inner::state -> Inner::fast_commits -> ServerRegistry::servers`),
+    /// preventing a stale eviction failure from mutating the breaker after the gate expires, tightens via
+    /// `begin_fast_commit`, or advances. Releases locks before updating group health.
+    ///
+    /// Returns `true` iff the gate was still active (and the error was recorded); `false` iff the gate had
+    /// already expired or advanced (leaving both `attempted_urls` and the breaker untouched).
+    pub(super) fn record_evict_error_fenced(
+        &self,
+        inner: &Arc<Inner>,
+        evict_gid: &[u8],
+        evict_pos: u64,
+        url: &str,
+        err: &CarrierError,
+        stamp_attempt: bool,
+    ) -> bool {
+        if self.is_shutdown() {
+            return false;
+        }
+        #[cfg(test)]
+        let fence_hook = self.evict_error_fence_hook.lock().unwrap().clone();
+        let transitioned_open = {
+            let mut st = inner.lock_state();
+            let fast_commits = inner.fast_commits.lock().unwrap();
+            let mono_now = st.mono_ms();
+            let fast_cap = fast_commits
+                .get(evict_gid)
+                .is_some_and(|&n| n > 0)
+                .then_some(crate::reading::EVICT_WAIT_FAST_MS);
+            let Some((g, deadline)) = st.groups.get_mut(evict_gid).and_then(|g| {
+                (g.mls.active() && g.evict.is_waiting_at(evict_pos))
+                    .then(|| g.evict.deadline_capped(fast_cap))
+                    .flatten()
+                    .filter(|&d| mono_now < d)
+                    .map(|d| (g, d))
+            }) else {
+                return false;
+            };
+            #[cfg(test)]
+            if let Some(hook) = fence_hook {
+                hook();
+            }
+            let Some(transitioned_open) = self.registry.record_error_before_deadline(url, err, Some(deadline)) else {
+                return false;
+            };
+            if stamp_attempt {
+                g.evict.record_attempted_url(evict_pos, url, self.mono_ms());
+            }
+            transitioned_open
+        };
+        if transitioned_open {
+            self.update_group_health_from_breakers(inner);
+        }
+        true
     }
 }

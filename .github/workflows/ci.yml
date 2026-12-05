@@ -38,8 +38,12 @@ jobs:
         run: |
           rustup target add aarch64-linux-android
           ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-          CC_aarch64_linux_android=$ndk/aarch64-linux-android24-clang AR_aarch64_linux_android=$ndk/llvm-ar \
-            cargo check -p letmeknow --target aarch64-linux-android
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android24-clang \
+            CC_aarch64_linux_android=$ndk/aarch64-linux-android24-clang \
+            CXX_aarch64_linux_android=$ndk/aarch64-linux-android24-clang++ \
+            AR_aarch64_linux_android=$ndk/llvm-ar \
+            ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME \
+            cargo build --locked --release -p letmeknow --target aarch64-linux-android
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"

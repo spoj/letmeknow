@@ -473,7 +473,7 @@ impl CarrierManager {
                         }
                     }
                     let guard = PullCurrentGuard { mgr: mgr.clone(), gid: gid_task.clone() };
-                    let swept = mgr.pull_current(&inner, &gid_task, Duration::from_secs(10)).await;
+                    let swept = mgr.pull_current(&inner, &gid_task, lmk_carrier::PULL_TIMEOUT).await;
                     if !mgr.is_shutdown() {
                         let mut pc = mgr.pull_current.lock().unwrap();
                         if swept {
@@ -620,7 +620,7 @@ impl CarrierManager {
         }
         let key = (gid.clone(), carrier_url.clone());
         let mut workers = self.outbox_workers.lock().unwrap();
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.spawns_blocked() {
             return;
         }
         if let Some(existing) = workers.get_mut(&key) {
@@ -1188,7 +1188,7 @@ impl CarrierManager {
             return;
         }
         let mut term = self.terminal_outbox.lock().unwrap();
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.spawns_blocked() {
             return;
         }
         if term.worker_id.is_some() && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {

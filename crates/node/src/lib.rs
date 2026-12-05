@@ -685,6 +685,12 @@ pub(crate) struct Inner {
     pub(crate) shutdown: AtomicBool,
     #[cfg(test)]
     pub(crate) resumed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_advance: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) block_spawns: AtomicBool,
+    #[cfg(test)]
+    pub(crate) poll_last_park: Mutex<(u64, Option<std::time::Duration>)>,
     pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The contradictions reported, each once.
     pub(crate) contradictions: Mutex<HashSet<Contradicted>>,
@@ -708,6 +714,8 @@ impl Drop for FastCommitGuard {
                 map.remove(&self.gid);
             }
         }
+        self.inner.advanced.notify_waiters();
+        self.inner.poke.notify_one();
     }
 }
 
@@ -891,6 +899,10 @@ impl Inner {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
+        #[cfg(test)]
+        if self.block_spawns.load(Ordering::SeqCst) {
+            return;
+        }
         tasks.retain(|task| !task.is_finished());
         tasks.push(tokio::spawn(task));
     }
@@ -901,11 +913,48 @@ impl Inner {
 
     pub(crate) fn begin_fast_commit(self: &Arc<Self>, gid: &[u8]) -> FastCommitGuard {
         *self.fast_commits.lock().unwrap().entry(gid.to_vec()).or_insert(0) += 1;
+        self.advanced.notify_waiters();
+        self.poke.notify_one();
         FastCommitGuard { inner: self.clone(), gid: gid.to_vec() }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_fast_commit_pending(&self, gid: &[u8]) -> bool {
         self.fast_commits.lock().unwrap().get(gid).is_some_and(|&n| n > 0)
+    }
+
+    /// Evaluates `f(st, mono_now, fast_cap)` while holding `self.fast_commits` continuously across the
+    /// monotonic clock sample and deadline decision (`Inner::state -> Inner::fast_commits`), preventing a stale
+    /// fast-commit cap from being paired with a later clock sample after the last guard drops (Astra R6 Med #1).
+    pub(crate) fn with_fast_cap<R>(
+        &self,
+        st: &mut State,
+        gid: &[u8],
+        f: impl FnOnce(&mut State, u64, Option<u64>) -> R,
+    ) -> R {
+        let fast_commits = self.fast_commits.lock().unwrap();
+        let mono_now = st.mono_ms();
+        let fast_cap = fast_commits
+            .get(gid)
+            .is_some_and(|&n| n > 0)
+            .then_some(crate::reading::EVICT_WAIT_FAST_MS);
+        f(st, mono_now, fast_cap)
+    }
+
+    /// Read-only counterpart to [`Self::with_fast_cap`].
+    pub(crate) fn with_fast_cap_read<R>(
+        &self,
+        st: &State,
+        gid: &[u8],
+        f: impl FnOnce(&State, u64, Option<u64>) -> R,
+    ) -> R {
+        let fast_commits = self.fast_commits.lock().unwrap();
+        let mono_now = st.mono_ms();
+        let fast_cap = fast_commits
+            .get(gid)
+            .is_some_and(|&n| n > 0)
+            .then_some(crate::reading::EVICT_WAIT_FAST_MS);
+        f(st, mono_now, fast_cap)
     }
 
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {

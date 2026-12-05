@@ -406,11 +406,12 @@ pub fn root_store_from_pem_path(extra_ca_path: Option<&Path>) -> Result<Arc<rust
     }
 }
 
-/// Builds a `rustls::ClientConfig` from a caller-provided [`rustls::RootCertStore`] using the `ring`
-/// crypto provider and `["h2", "http/1.1"]` ALPN.
+/// Builds a `rustls::ClientConfig` from a caller-provided [`rustls::RootCertStore`] using the `aws-lc-rs`
+/// crypto provider (preferring hybrid post-quantum `X25519MLKEM768` with classical fallback) and
+/// `["h2", "http/1.1"]` ALPN.
 pub fn build_tls_config_from_roots(roots: Arc<rustls::RootCertStore>) -> Result<rustls::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .context("configuring TLS protocol versions")?
@@ -421,7 +422,7 @@ pub fn build_tls_config_from_roots(roots: Arc<rustls::RootCertStore>) -> Result<
 }
 
 /// Builds a `rustls::ClientConfig` using `webpki-roots`, optional extra PEM CA certificates,
-/// `rustls::crypto::ring::default_provider()`, and `["h2", "http/1.1"]` ALPN.
+/// `rustls::crypto::aws_lc_rs::default_provider()` (preferring `X25519MLKEM768`), and `["h2", "http/1.1"]` ALPN.
 pub fn build_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<rustls::ClientConfig> {
     let roots = root_store_from_pem(extra_ca_pem)?;
     build_tls_config_from_roots(roots)

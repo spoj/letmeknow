@@ -72,6 +72,7 @@ pub(super) enum IngestOutcome {
     Ok,
     Wiped,
     Backpressure,
+    GateExpired,
 }
 
 struct DecodedJoinReq {
@@ -130,10 +131,17 @@ pub(super) type OverflowMap = HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64
 
 pub(super) struct PullResult {
     pub(super) backpressure: bool,
+    pub(super) gate_expired: bool,
     pub(super) sweep_started: u64,
     pub(super) token: Option<GenToken>,
     /// Minimum overflow cursor recorded per `(gid, epoch, author_key, joined)` during this pull pass.
     pub(super) overflows: OverflowMap,
+}
+
+impl PullResult {
+    pub(super) fn gate_expired(sweep_started: u64, overflows: OverflowMap) -> Self {
+        Self { backpressure: false, gate_expired: true, sweep_started, token: None, overflows }
+    }
 }
 
 struct CommittedPage {
@@ -216,7 +224,7 @@ impl CarrierManager {
         *self.subscriptions.lock().unwrap() = new_subs;
 
         let mut watchers = self.watchers.lock().unwrap();
-        if self.is_shutdown() {
+        if self.is_shutdown() || self.spawns_blocked() {
             return;
         }
         watchers.retain(|url, handle| {
@@ -570,7 +578,21 @@ impl CarrierManager {
         let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         loop {
             if self.is_shutdown() {
-                return Ok(PullResult { backpressure: false, sweep_started, token: None, overflows });
+                return Ok(PullResult {
+                    backpressure: false,
+                    gate_expired: false,
+                    sweep_started,
+                    token: None,
+                    overflows,
+                });
+            }
+            if let Some((evict_gid, evict_pos)) = evict_health
+                && !matches!(
+                    super::sweep::check_evict_gate(inner, evict_gid, evict_pos),
+                    super::sweep::EvictGateState::Remaining(_)
+                )
+            {
+                return Ok(PullResult::gate_expired(sweep_started, overflows));
             }
             before_sample();
             let Some(token) = epoch_gen.token() else {
@@ -612,6 +634,33 @@ impl CarrierManager {
                 }
             };
             let cursor = Cursor::from_u64(cur_seq);
+            if let Some((evict_gid, evict_pos)) = evict_health {
+                #[cfg(test)]
+                {
+                    let hook = self.evict_pre_dispatch_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                let mut st = inner.lock_state();
+                let fast_commits = inner.fast_commits.lock().unwrap();
+                let mono_now = st.mono_ms();
+                let fast_cap = fast_commits
+                    .get(evict_gid)
+                    .is_some_and(|&n| n > 0)
+                    .then_some(crate::reading::EVICT_WAIT_FAST_MS);
+                let Some(g) = st.groups.get_mut(evict_gid).filter(|g| {
+                    g.mls.active()
+                        && g.evict.is_waiting_at(evict_pos)
+                        && !g.evict.timed_out_capped(mono_now, fast_cap)
+                }) else {
+                    return Ok(PullResult::gate_expired(sweep_started, overflows));
+                };
+                // Stamp URL attempt ONLY after cursor resolution, under `state -> fast_commits`, using the
+                // fresh post-lookup time sample right before releasing locks and calling `carrier.pull`
+                // (Astra R2 H2 / R5 Med #1).
+                g.evict.record_attempted_url(evict_pos, url, mono_now);
+            }
             let page: PullPage = match per_page_timeout {
                 Some(limit) => match timeout(limit, carrier.pull(&tag, &cursor, PULL_PAGE_LIMIT)).await {
                     Ok(res) => res?,
@@ -629,9 +678,21 @@ impl CarrierManager {
                 overflows.clear();
                 continue;
             }
-            let completion = self.complete_carrier_success(inner, url, page.store_epoch.clone(), token);
+            let completion = self.complete_carrier_success_with_evict(
+                inner,
+                url,
+                page.store_epoch.clone(),
+                token,
+                evict_health,
+            );
             if completion.hydration_failed {
-                return Ok(PullResult { backpressure: true, sweep_started, token: None, overflows });
+                return Ok(PullResult {
+                    backpressure: true,
+                    gate_expired: false,
+                    sweep_started,
+                    token: None,
+                    overflows,
+                });
             }
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
@@ -644,13 +705,17 @@ impl CarrierManager {
                 continue;
             }
             if let Some((evict_gid, evict_pos)) = evict_health {
-                let mut st = inner.lock();
-                if self.registry.fence_still_settled(url, &token)
-                    && let Some(g) = st.groups.get_mut(evict_gid)
-                {
-                    g.evict.record_healthy_url(evict_pos, url);
+                let st = inner.read_state();
+                let live_gate = inner.with_fast_cap_read(&st, evict_gid, |st, mono_now, fast_cap| {
+                    st.groups.get(evict_gid).is_some_and(|g| {
+                        g.mls.active()
+                            && g.evict.is_waiting_at(evict_pos)
+                            && !g.evict.timed_out_capped(mono_now, fast_cap)
+                    })
+                });
+                if !live_gate {
+                    return Ok(PullResult::gate_expired(sweep_started, overflows));
                 }
-                st.quiet = true;
             }
             if explicit_cursor.is_none()
                 && completion.recovered
@@ -661,8 +726,18 @@ impl CarrierManager {
                 continue;
             }
             let next_seq = page.next_cursor.as_u64().unwrap_or(cur_seq);
-            let (outcome, page_overflows) =
-                self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, &epoch_gen, token);
+            let (outcome, page_overflows) = self.ingest_pull_page_with_evict(
+                inner,
+                url,
+                tag,
+                roles,
+                &page,
+                next_seq,
+                cursors,
+                &epoch_gen,
+                token,
+                evict_health,
+            );
             match outcome {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
@@ -674,11 +749,20 @@ impl CarrierManager {
                     overflows.clear();
                     continue;
                 }
+                IngestOutcome::GateExpired => {
+                    return Ok(PullResult::gate_expired(sweep_started, overflows));
+                }
                 IngestOutcome::Backpressure => {
                     for (k, c) in page_overflows {
                         overflows.entry(k).and_modify(|prev| *prev = (*prev).min(c)).or_insert(c);
                     }
-                    return Ok(PullResult { backpressure: true, sweep_started, token: None, overflows });
+                    return Ok(PullResult {
+                        backpressure: true,
+                        gate_expired: false,
+                        sweep_started,
+                        token: None,
+                        overflows,
+                    });
                 }
                 IngestOutcome::Ok => {
                     for (k, c) in page_overflows {
@@ -687,7 +771,13 @@ impl CarrierManager {
                 }
             }
             if !page.has_more || next_seq <= cur_seq {
-                return Ok(PullResult { backpressure: false, sweep_started, token: Some(token), overflows });
+                return Ok(PullResult {
+                    backpressure: false,
+                    gate_expired: false,
+                    sweep_started,
+                    token: Some(token),
+                    overflows,
+                });
             }
             if let Some((ref mut c, _)) = explicit_cursor {
                 *c = next_seq;
@@ -1107,6 +1197,7 @@ impl CarrierManager {
 
     /// Ingests one `/pull` page atomically inside ONE `Step` transaction (for group boxes) and spawns async handlers
     /// for verified `EpochMoved` wakeups, `SfJoinRequest`s, and `SfJoinResponse`s.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ingest_pull_page(
         self: &Arc<Self>,
@@ -1117,8 +1208,25 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         cursors: &mut WatchCursors,
+        epoch_gen: &StoreEpochGen,
+        token: GenToken,
+    ) -> (IngestOutcome, OverflowMap) {
+        self.ingest_pull_page_with_evict(inner, url, tag, roles, page, next_seq, cursors, epoch_gen, token, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ingest_pull_page_with_evict(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        tag: [u8; 32],
+        roles: &[TagRole],
+        page: &PullPage,
+        next_seq: u64,
+        cursors: &mut WatchCursors,
         _epoch_gen: &StoreEpochGen,
         token: GenToken,
+        evict_health: Option<(&[u8], u64)>,
     ) -> (IngestOutcome, OverflowMap) {
         if self.is_shutdown() {
             return (IngestOutcome::Ok, HashMap::new());
@@ -1134,6 +1242,19 @@ impl CarrierManager {
             if !self.registry.fence_still_settled(url, &token) {
                 st.quiet = true;
                 return (IngestOutcome::Wiped, HashMap::new());
+            }
+            if let Some((evict_gid, evict_pos)) = evict_health {
+                let live_gate = inner.with_fast_cap_read(&st, evict_gid, |st, mono_now, fast_cap| {
+                    st.groups.get(evict_gid).is_some_and(|g| {
+                        g.mls.active()
+                            && g.evict.is_waiting_at(evict_pos)
+                            && !g.evict.timed_out_capped(mono_now, fast_cap)
+                    })
+                });
+                if !live_gate {
+                    st.quiet = true;
+                    return (IngestOutcome::GateExpired, HashMap::new());
+                }
             }
             self.commit_items(
                 inner,

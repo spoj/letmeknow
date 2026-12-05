@@ -5,17 +5,55 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lmk_carrier::CarrierError;
+use lmk_carrier::{CarrierError, PULL_TIMEOUT};
 use lmk_proto::Bytes;
 use zeroize::Zeroize;
 
 use super::downlink::{PullResult, TagRole};
 use super::store_epoch::{GenToken, WatchCursors};
 use super::uplink::advance_backoff;
-use super::{CarrierManager, EVICT_PULL_TIMEOUT, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
+use super::{CarrierManager, HEADS_OFFLINE_MS, PULL_CURRENT_COOLDOWN_MS, epoch_seed, jitter_pct};
 use crate::held::OverflowTarget;
-use crate::reading::EvictOutcome;
+use crate::reading::{EVICT_WAIT_FAST_MS, EvictOutcome};
 use crate::{Inner, hex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EvictGateState {
+    Inactive,
+    Expired,
+    Remaining(u64),
+}
+
+pub(super) fn check_evict_gate(inner: &Inner, gid: &[u8], position: u64) -> EvictGateState {
+    let st = inner.read_state();
+    inner.with_fast_cap_read(&st, gid, |st, now_ms, fast_cap| {
+        let Some(g) = st.groups.get(gid).filter(|g| g.mls.active() && g.evict.is_waiting_at(position)) else {
+            return EvictGateState::Inactive;
+        };
+        match g.evict.deadline_capped(fast_cap) {
+            None => EvictGateState::Inactive,
+            Some(deadline) if now_ms >= deadline => EvictGateState::Expired,
+            Some(deadline) => EvictGateState::Remaining(deadline.saturating_sub(now_ms)),
+        }
+    })
+}
+
+async fn wait_for_gate_end(inner: &Inner, gid: &[u8], position: u64) {
+    loop {
+        let notified = inner.advanced.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match check_evict_gate(inner, gid, position) {
+            EvictGateState::Inactive | EvictGateState::Expired => return,
+            EvictGateState::Remaining(rem_ms) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(rem_ms)) => {}
+                    _ = &mut notified => {}
+                }
+            }
+        }
+    }
+}
 
 /// Maximum quiescence + re-pull rounds inside a single `run_evict_pull` target when `CapFull` overflow recurs
 /// after freeing `SavedUnopened` space (Astra H3 + Opus L5).
@@ -218,12 +256,42 @@ impl CarrierManager {
         evict_health: Option<(&[u8], u64)>,
         context: &str,
     ) -> Option<PullResult> {
-        let _attempt = self.try_acquire_attempt(url)?;
+        let _attempt = match self.try_acquire_attempt(url) {
+            Some(a) => a,
+            None => {
+                if let Some((evict_gid, evict_pos)) = evict_health {
+                    let mut st = inner.lock_state();
+                    let active = inner.with_fast_cap(&mut st, evict_gid, |st, mono_now, fast_cap| {
+                        let Some(g) = st.groups.get_mut(evict_gid).filter(|g| {
+                            g.mls.active()
+                                && g.evict.is_waiting_at(evict_pos)
+                                && !g.evict.timed_out_capped(mono_now, fast_cap)
+                        }) else {
+                            return false;
+                        };
+                        // Explicit breaker refusal while the gate is live counts as an attempted URL.
+                        g.evict.record_attempted_url(evict_pos, url, mono_now);
+                        true
+                    });
+                    if !active {
+                        return Some(PullResult::gate_expired(self.mono_ms(), HashMap::new()));
+                    }
+                }
+                return None;
+            }
+        };
         let carrier = match self.get_carrier(url) {
             Ok(c) => c,
             Err(err) => {
+                let cerr = CarrierError::Transport(format!("{err:#}"));
+                if let Some((evict_gid, evict_pos)) = evict_health {
+                    if !self.record_evict_error_fenced(inner, evict_gid, evict_pos, url, &cerr, true) {
+                        return Some(PullResult::gate_expired(self.mono_ms(), HashMap::new()));
+                    }
+                } else {
+                    self.record_error(inner, url, &cerr);
+                }
                 tracing::debug!("{context} handle for {url} failed: {err:#}");
-                self.record_error(inner, url, &CarrierError::Transport(format!("{err:#}")));
                 return None;
             }
         };
@@ -242,11 +310,18 @@ impl CarrierManager {
             )
             .await
         {
+            Ok(res) if res.gate_expired => Some(res),
             Ok(res) if !res.backpressure && res.token.is_some() => Some(res),
             Ok(_) => None,
             Err(err) => {
+                if let Some((evict_gid, evict_pos)) = evict_health {
+                    if !self.record_evict_error_fenced(inner, evict_gid, evict_pos, url, &err, false) {
+                        return Some(PullResult::gate_expired(self.mono_ms(), HashMap::new()));
+                    }
+                } else {
+                    self.record_error(inner, url, &err);
+                }
                 tracing::debug!("{context} on {url} failed: {err}");
-                self.record_error(inner, url, &err);
                 None
             }
         }
@@ -298,7 +373,7 @@ impl CarrierManager {
                     tag,
                     &roles,
                     &mut cursors,
-                    EVICT_PULL_TIMEOUT,
+                    PULL_TIMEOUT,
                     Some((from_cursor, gen_token)),
                     None,
                     "TargetedPull",
@@ -434,11 +509,11 @@ impl CarrierManager {
         all_valid && applied_any
     }
 
-    /// Executes async `EvictPull` outside `Step`: pulls each target `(epoch, tag, carrier_url)` with `10 s` timeout,
-    /// ingests atomically in `Step`s, marks drained epochs, reconciles durable `overflow_retry_cursor` only on
-    /// generation-valid completion without re-hitting `CapFull` (breaking Neon H2's 0 ms spin loop), arms backoff via
-    /// `next_open_wait(url)` on failure (no 1 Hz polling), advances the log on drain or timeout, and continues
-    /// `read_group` if the epoch moved forward.
+    /// Executes async `EvictPull` outside `Step`: pulls each target `(epoch, tag, carrier_url)` bounded by the live
+    /// eviction gate deadline (and per-page `PULL_TIMEOUT` / HTTP idle timeout), ingests atomically in `Step`s, marks
+    /// drained epochs, reconciles durable `overflow_retry_cursor` only on generation-valid completion without
+    /// re-hitting `CapFull` (breaking Neon H2's 0 ms spin loop), arms backoff via `next_open_wait(url)` on failure (no
+    /// 1 Hz polling), advances the log on drain or timeout, and continues `read_group` if the epoch moved forward.
     pub(super) async fn run_evict_pull(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
@@ -483,20 +558,20 @@ impl CarrierManager {
             /// rows) or a local quiescence/storage error occurred: keep `ok = false` so `EvictPull` retries with
             /// backoff instead of marking the epoch drained (Astra R4-2).
             Unresolved,
+            /// The eviction gate expired or advanced before starting a new quiescence transaction: cancel cleanly
+            /// into finalization without mutating local state (Astra R3 Med #4).
+            GateExpired,
         }
 
         let mut raw_outcomes: Vec<RawEvictOutcome> = Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
         let mut cursors = WatchCursors::default();
+        let mut gate_cancelled = false;
 
-        for target in &targets {
-            {
-                let mut st = inner.lock();
-                let ts = st.mono_ms();
-                if let Some(g) = st.groups.get_mut(&gid) {
-                    g.evict.record_attempted_url(position, &target.carrier_url, ts);
-                }
-                st.quiet = true;
+        'targets: for target in &targets {
+            if !matches!(check_evict_gate(inner, &gid, position), EvictGateState::Remaining(_)) {
+                gate_cancelled = true;
+                break 'targets;
             }
             let epoch_gen = self.store_epoch_gen(&target.carrier_url);
             let roles = vec![TagRole::GroupEpoch {
@@ -516,19 +591,32 @@ impl CarrierManager {
             let mut final_overflow_authors = cur_overflow_authors.clone();
 
             for round in 0..MAX_EVICT_OVERFLOW_ROUNDS {
-                let pull_res = self
-                    .pull_single_tag(
+                if !matches!(check_evict_gate(inner, &gid, position), EvictGateState::Remaining(_)) {
+                    gate_cancelled = true;
+                    break 'targets;
+                }
+                let pull_res = tokio::select! {
+                    biased;
+                    _ = wait_for_gate_end(inner, &gid, position) => {
+                        gate_cancelled = true;
+                        break 'targets;
+                    }
+                    res = self.pull_single_tag(
                         inner,
                         &target.carrier_url,
                         target.tag,
                         &roles,
                         &mut cursors,
-                        EVICT_PULL_TIMEOUT,
+                        PULL_TIMEOUT,
                         cur_from_cursor.map(|c| (c, cur_from_token)),
                         Some((&gid, position)),
                         "EvictPull",
-                    )
-                    .await;
+                    ) => res,
+                };
+                if pull_res.as_ref().is_some_and(|r| r.gate_expired) {
+                    gate_cancelled = true;
+                    break 'targets;
+                }
                 let Some(res) = pull_res.filter(|r| {
                     r.token
                         .as_ref()
@@ -577,13 +665,19 @@ impl CarrierManager {
                 // `ok = false` (retryable backoff) if a quiescence error occurs or unresolved overflow still remains.
                 let next_step = {
                     let mut st = inner.lock();
-                    if !token
+                    let live_gate = inner.with_fast_cap_read(&st, &gid, |st, mono_now, fast_cap| {
+                        st.groups.get(&gid).is_some_and(|g| {
+                            g.mls.active()
+                                && g.evict.is_waiting_at(position)
+                                && !g.evict.timed_out_capped(mono_now, fast_cap)
+                        })
+                    });
+                    if !live_gate {
+                        st.quiet = true;
+                        EvictOverflowStep::GateExpired
+                    } else if !token
                         .as_ref()
                         .is_some_and(|t| self.registry.fence_still_settled(&target.carrier_url, t))
-                        || !st
-                            .groups
-                            .get(&gid)
-                            .is_some_and(|g| g.mls.active() && g.evict.is_waiting_at(position))
                     {
                         st.quiet = true;
                         EvictOverflowStep::Unresolved
@@ -759,6 +853,10 @@ impl CarrierManager {
                         ok = false;
                         break;
                     }
+                    EvictOverflowStep::GateExpired => {
+                        gate_cancelled = true;
+                        break 'targets;
+                    }
                 }
             }
 
@@ -791,7 +889,7 @@ impl CarrierManager {
             let mono_now = st.mono_ms();
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let mut rec_dirty = false;
-            let (any_epoch_drained, timed_out) = if let Some(g) = st.groups.get_mut(&gid) {
+            let (any_epoch_drained, timed_out, reevaluate_gate, deferred_local_retry) = if let Some(g) = st.groups.get_mut(&gid) {
                 let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
                 // Re-verify store-epoch settlement (`fence_still_settled`, rejecting both wipes and in-flight
@@ -862,7 +960,12 @@ impl CarrierManager {
                         g.evict.record_overflow_pulled(position, ep, pulled_cursor, url);
                     }
                 }
-                let timed_out = is_active && g.evict.timed_out(mono_now);
+                let timed_out = is_active && {
+                    let fast_commits = inner.fast_commits.lock().unwrap();
+                    let now_ms = self.mono_ms();
+                    let fast_cap = fast_commits.get(&gid).is_some_and(|&n| n > 0).then_some(EVICT_WAIT_FAST_MS);
+                    g.evict.timed_out_capped(now_ms, fast_cap)
+                };
                 // Arm retry backoff ONLY for the active commit when ANY target failed (including partial multi-target
                 // success) so a late completion from an older timed-out commit never delays a newer commit (Astra M2).
                 if is_active && !failed_urls.is_empty() && !timed_out {
@@ -872,7 +975,8 @@ impl CarrierManager {
                         .min();
                     g.evict.arm_retry_backoff(mono_now, breaker_wait);
                 }
-                (any_epoch_drained, timed_out)
+                let deferred_local_retry = is_active && g.evict.has_future_local_retry(mono_now);
+                (any_epoch_drained, timed_out, is_active && gate_cancelled, deferred_local_retry)
             } else {
                 st.quiet = true;
                 return;
@@ -880,9 +984,16 @@ impl CarrierManager {
             if rec_dirty {
                 let _ = st.save(&gid);
             }
-            if any_epoch_drained || timed_out {
+            if (any_epoch_drained || timed_out || reevaluate_gate) && !deferred_local_retry {
                 if let Err(err) = inner.advance(&mut st, &gid) {
                     tracing::debug!("advance after EvictPull for {}: {err:#}", hex(&gid));
+                    if let Some(g) = st.groups.get_mut(&gid)
+                        && g.mls.active()
+                        && g.evict.is_waiting_at(position)
+                        && !g.evict.is_in_flight()
+                    {
+                        g.evict.arm_local_retry_backoff(mono_now);
+                    }
                 }
                 let after_epoch = st.groups.get(&gid).filter(|g| g.mls.active()).map(|g| g.mls.epoch());
                 after_epoch.is_some() && after_epoch != before_epoch

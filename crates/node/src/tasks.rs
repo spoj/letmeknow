@@ -58,6 +58,12 @@ impl Node {
             shutdown: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             resumed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_advance: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            block_spawns: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            poll_last_park: Mutex::new((0, None)),
             tasks: Mutex::default(),
             contradictions: Mutex::default(),
             warned: Mutex::default(),

@@ -31,7 +31,7 @@ use crate::{G, Inner, SendError, State, Work, days, get, hex, now};
 
 /// How soon a pass runs again after it failed, as while the service is down.
 const RETRY: u64 = 10 * 60 * 1000;
-/// Bounded retained-epoch dropbox pull before a scheduled update commit (`5 s`).
+/// Total budget for the optional retained-epoch dropbox pull before a scheduled update commit (`5 s`).
 const UPDATE_PULL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// T, in milliseconds, for a group of `members` whose settings name `update` seconds: that, times the members past 24
@@ -473,9 +473,13 @@ impl Inner {
         let fast = removing || carrier_update;
         // Before a scheduled update commit (not a removal or carrier change, and only after initial startup `/heads`
         // verification so a restarted node never pulls a tag before learning about pending removal `final_seqs`),
-        // run 1 bounded retained-epoch pull (<= 5 s).
+        // run 1 optional retained-epoch pull bounded by `UPDATE_PULL_TIMEOUT` total (without tripping the URL breaker).
         if !fast && self.read_state().groups.get(gid).is_some_and(|g| g.initial_head_checked) {
-            self.carrier.pull_current(self, gid, UPDATE_PULL_TIMEOUT).await;
+            let _ = tokio::time::timeout(
+                UPDATE_PULL_TIMEOUT,
+                self.carrier.pull_current(self, gid, lmk_carrier::PULL_TIMEOUT),
+            )
+            .await;
         }
         let _fast = fast.then(|| self.begin_fast_commit(gid));
         self.commit(gid, due).await?;

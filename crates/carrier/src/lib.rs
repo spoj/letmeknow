@@ -18,7 +18,7 @@ pub use crate::{
         parse_proxy_url, resolve_proxy_from_env, resolve_proxy_with, root_store_from_pem,
         root_store_from_pem_path,
     },
-    mailbox::{HttpMailboxCarrier, PULL_TIMEOUT, PUT_TIMEOUT, WATCH_EXTRA},
+    mailbox::{HttpMailboxCarrier, PULL_IDLE_TIMEOUT, PULL_TIMEOUT, PUT_TIMEOUT, WATCH_EXTRA},
     memory::MemoryCarrier,
 };
 

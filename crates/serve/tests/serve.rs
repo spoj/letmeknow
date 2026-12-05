@@ -1161,3 +1161,126 @@ async fn concurrent_plane1_reads_succeed_under_tight_global_byte_cap() {
 
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_prefers_x25519mlkem768_and_falls_back_to_x25519() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let (config, cert_der) = configure(&state);
+    let cert_pem = std::fs::read(state.join("cert.pem")).unwrap();
+    let https = config.https_port;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve_with_shutdown(config, async move {
+        let _ = shutdown_rx.await;
+    }));
+    wait_for_https(https).await;
+
+    // 1. Production client (`lmk_carrier::build_tls_config`) <-> production server: must negotiate
+    //    TLS 1.3, h2 ALPN, and hybrid post-quantum `X25519MLKEM768`, and exchange application data.
+    let prod_tls = lmk_carrier::build_tls_config(Some(&cert_pem)).unwrap();
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let pq_stream = tokio_rustls::TlsConnector::from(Arc::new(prod_tls.clone()))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(pq_stream.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(pq_stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+    assert_eq!(
+        pq_stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+    );
+    drop(pq_stream);
+
+    // Confirm HTTP/1.1 app data over the same production provider too.
+    let mut prod_h1 = prod_tls;
+    prod_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let mut pq_h1 = tokio_rustls::TlsConnector::from(Arc::new(prod_h1))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(pq_h1.get_ref().1.protocol_version(), Some(rustls::ProtocolVersion::TLSv1_3));
+    assert_eq!(pq_h1.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
+    assert_eq!(
+        pq_h1.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+    );
+    pq_h1
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut body = String::new();
+    pq_h1.read_to_string(&mut body).await.unwrap();
+    assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+
+    // 2. Classical X25519-only ring client <-> production server: must fall back cleanly to X25519.
+    let mut ring_x25519 = rustls::crypto::ring::default_provider();
+    ring_x25519.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let mut classical_client = rustls::ClientConfig::builder_with_provider(Arc::new(ring_x25519.clone()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    classical_client.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https)).await.unwrap();
+    let mut classical_stream = tokio_rustls::TlsConnector::from(Arc::new(classical_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        classical_stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519),
+    );
+    classical_stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut body2 = String::new();
+    classical_stream.read_to_string(&mut body2).await.unwrap();
+    assert!(body2.starts_with("HTTP/1.1 200"), "{body2}");
+
+    let _ = shutdown_tx.send(());
+    server.await.unwrap().unwrap();
+
+    // 3. Production client <-> classical X25519-only ring server: must fall back cleanly to X25519.
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let srv_cert_pem = ck.cert.pem();
+    let srv_key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let mut srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(ring_x25519))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], srv_key)
+        .unwrap();
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut req = [0u8; 4];
+        tls.read_exact(&mut req).await.unwrap();
+        assert_eq!(&req, b"ping");
+        tls.write_all(b"pong").await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+
+    let prod_to_classical = lmk_carrier::build_tls_config(Some(srv_cert_pem.as_bytes())).unwrap();
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+    let mut stream = tokio_rustls::TlsConnector::from(Arc::new(prod_to_classical))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519),
+    );
+    stream.write_all(b"ping").await.unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"pong");
+    peer.await.unwrap();
+}

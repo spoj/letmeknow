@@ -5,6 +5,7 @@ use super::store_epoch::WatchCursors;
 use super::uplink::PutOutcome;
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 use crate::admission::{PendingAdmission, PendingJoin, admitting_key, joining_key};
 use crate::held::{AuthorEpochQuota, Bucket, MAX_UNOPENED_PER_AUTHOR_BYTES, PutUnopened};
@@ -3242,7 +3243,7 @@ async fn r2_astra_h4_h5_neon_m1_l4_atomic_store_epoch_gen_fencing() {
     }
     assert!(
         matches!(
-            mgr.persist_first_store_epoch(&alice.inner, url_race, race_guard, tok_race),
+            mgr.persist_first_store_epoch(&alice.inner, url_race, race_guard, tok_race, None),
             super::store_epoch::PersistFirstOutcome::Failed
         ),
         "Astra A-L1: production persist_first_store_epoch must reject Ok(Some(ep-newer)) conflict"
@@ -4787,7 +4788,7 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
     };
     let watcher_c = mgr.registry.record_success(url_c, Some("ep-B".to_owned()), tok_c);
     assert!(matches!(watcher_c.epoch_action, StoreEpochAction::HydrationPending));
-    let claimed_c = match mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c) {
+    let claimed_c = match mgr.persist_first_store_epoch(&alice.inner, url_c, persist_guard_c, tok_c, None) {
         PersistFirstOutcome::ConflictReset(c) => c,
         _ => panic!("Neon M1 / Astra Med #2(c): PersistFirst must immediately return ConflictReset(ep-B)"),
     };
@@ -6890,4 +6891,3467 @@ async fn astra_r1_m3_dead_old_carrier_revalidates_breaker_recovery_under_lock() 
     }
 
     alice.shutdown().await.unwrap();
+}
+
+
+/// v0.28.5 regression: when a partly spent fast eviction gate expires mid-Page-2 on Target 1:
+/// - Target 1's pending Page 2 pull future is dropped immediately;
+/// - Page 1's durable cursor survives in SQLite;
+/// - Target 1's URL records ZERO circuit-breaker failures;
+/// - Unattempted Target 2's URL is NOT marked attempted and retains its full `catchup_since` budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_gate_expiry_drops_pending_preserves_page1_and_other_url_budget() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DropSignal(Option<oneshot::Sender<()>>, Arc<AtomicBool>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct Page2HangsCarrier {
+        page1_item: PulledItem,
+        calls: Arc<AtomicUsize>,
+        page2_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        page2_dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        page2_was_dropped: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for Page2HangsCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(Some("eeee0000eeee0001".to_owned())) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let item = self.page1_item.clone();
+            let entered = self.page2_entered.clone();
+            let dropped = self.page2_dropped.clone();
+            let flag = self.page2_was_dropped.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    // Page 1 returns a settled non-empty page advancing durable cursor to 42 with has_more=true.
+                    return Ok(PullPage {
+                        items: vec![item],
+                        next_cursor: Cursor::from_u64(42),
+                        has_more: true,
+                        store_epoch: Some("eeee0000eeee0001".to_owned()),
+                    });
+                }
+                let _guard = DropSignal(dropped.lock().unwrap().take(), flag);
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url_1 = "https://v0285-target1.example".to_owned();
+    let url_2 = "https://v0285-target2.example".to_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (page2_entered_tx, page2_entered_rx) = oneshot::channel();
+    let (page2_dropped_tx, page2_dropped_rx) = oneshot::channel();
+    let page2_was_dropped = Arc::new(AtomicBool::new(false));
+    let url2_calls = Arc::new(AtomicUsize::new(0));
+    let page1_slot: Arc<Mutex<Option<Arc<dyn EnvelopeCarrier>>>> = Arc::new(Mutex::new(None));
+    let page1_slot_cfg = page1_slot.clone();
+    let c2_calls = url2_calls.clone();
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let u1 = url_1.clone();
+    let u2 = url_2.clone();
+    cfg.carriers = Arc::new(move |url: &str| {
+        if url == u1 {
+            Ok(page1_slot_cfg
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Arc::new(MemoryCarrier::new())))
+        } else if url == u2 {
+            c2_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(MemoryCarrier::new()))
+        } else {
+            (base)(url)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (ep, ec, pos) = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        let ec = g.epochs.get(&ep).unwrap().clone();
+        let pos = g.rec.position + 1;
+        // Simulate a partly spent 30 s fast gate (20 s already elapsed).
+        assert!(matches!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos, &[url_1.clone(), url_2.clone()], &[]),
+            crate::reading::ArmOutcome::Emit
+        ));
+        st.quiet = true;
+        (ep, ec, pos)
+    };
+    let wire = lmk_proto::sf::seal_v1(
+        &ec.keys.tag,
+        &ec.keys.outer_aead_key,
+        &ec.keys.nonce_key,
+        lmk_proto::sf::SF_KIND_HELD_INLINE,
+        b"dummy-ciphertext-advances-durable-cursor",
+    )
+    .unwrap();
+    *page1_slot.lock().unwrap() = Some(Arc::new(Page2HangsCarrier {
+        page1_item: PulledItem { cursor: Cursor::from_u64(42), wire },
+        calls: calls.clone(),
+        page2_entered: Arc::new(Mutex::new(Some(page2_entered_tx))),
+        page2_dropped: Arc::new(Mutex::new(Some(page2_dropped_tx))),
+        page2_was_dropped: page2_was_dropped.clone(),
+    }));
+    alice.inner.mono.advance(20_000);
+
+    let targets = vec![
+        EvictTarget {
+            epoch: ep,
+            tag: ec.keys.tag,
+            outer_aead_key: ec.keys.outer_aead_key,
+            carrier_url: url_1.clone(),
+            from_cursor: None,
+            from_cursor_token: None,
+            overflow_authors: Vec::new(),
+            only_authors: None,
+            extra_retiring: Vec::new(),
+        },
+        EvictTarget {
+            epoch: ep + 1,
+            tag: [0x99; 32],
+            outer_aead_key: [0x88; 32],
+            carrier_url: url_2.clone(),
+            from_cursor: None,
+            from_cursor_token: None,
+            overflow_authors: Vec::new(),
+            only_authors: None,
+            extra_retiring: Vec::new(),
+        },
+    ];
+
+    let mgr = alice.inner.carrier.clone();
+    let inner_cl = alice.inner.clone();
+    let gid_cl = gid.0.clone();
+    let task = tokio::spawn(async move {
+        mgr.run_evict_pull(&inner_cl, gid_cl, pos, targets).await;
+    });
+
+    // Wait until Page 1 finished and Page 2 is hanging.
+    tokio::time::timeout(Duration::from_secs(5), page2_entered_rx)
+        .await
+        .expect("Page 2 must start after Page 1 completes")
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Expire the remaining 10 s of the 30 s fast gate via MonoClock + advanced wakeup.
+    alice.inner.mono.advance(10_001);
+    alice.inner.advanced.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(5), page2_dropped_rx)
+        .await
+        .expect("expired gate must drop pending Page 2 pull future")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("run_evict_pull must finish promptly on gate expiry")
+        .unwrap();
+
+    assert!(page2_was_dropped.load(Ordering::SeqCst));
+    assert_eq!(url2_calls.load(Ordering::SeqCst), 0, "unattempted Target 2 must not be pulled after expiry");
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_1),
+        Some(0),
+        "gate expiry must record ZERO failures on url_1 breaker"
+    );
+    assert!(!alice.inner.carrier.is_open(&url_1));
+    assert!(alice.inner.carrier.next_open_wait(&url_1).is_none());
+    {
+        let st = alice.inner.read_state();
+        let saved_cursor = get::<u64>(&st.provider, &cursor_key(&gid.0, ep, &url_1)).unwrap();
+        assert_eq!(saved_cursor, Some(42), "Page 1's durable cursor must survive Page 2 cancellation");
+        let g = st.group(&gid.0).unwrap();
+        assert!(!g.evict.has_failed_url(&url_1), "healthy Page 1 URL must not be marked failed");
+        assert!(!g.evict.has_failed_url(&url_2), "unattempted Target 2 URL must retain its budget");
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression: tightening an in-flight normal (5 m) eviction gate to fast (30 s) via
+/// `begin_fast_commit` mid-request MUST cap the deadline at `original_start + 30 s` and drop
+/// the pending pull immediately with zero breaker failures.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_mid_request_fast_commit_tightening_cancels_without_breaker_trip() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DropSignal(Option<oneshot::Sender<()>>, Arc<AtomicBool>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct HangingCarrier {
+        entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        was_dropped: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for HangingCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let entered = self.entered.clone();
+            let dropped = self.dropped.clone();
+            let flag = self.was_dropped.clone();
+            Box::pin(async move {
+                let _guard = DropSignal(dropped.lock().unwrap().take(), flag);
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url = "https://v0285-tighten.example".to_owned();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+    let was_dropped = Arc::new(AtomicBool::new(false));
+    let hc: Arc<dyn EnvelopeCarrier> = Arc::new(HangingCarrier {
+        entered: Arc::new(Mutex::new(Some(entered_tx))),
+        dropped: Arc::new(Mutex::new(Some(dropped_tx))),
+        was_dropped: was_dropped.clone(),
+    });
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let u = url.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == u { Ok(hc.clone()) } else { (base)(target) }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (ep, ec, pos) = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        let ec = g.epochs.get(&ep).unwrap().clone();
+        let pos = g.rec.position + 1;
+        assert!(matches!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_NORMAL_MS, pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit
+        ));
+        st.quiet = true;
+        (ep, ec, pos)
+    };
+
+    let targets = vec![EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    }];
+    let mgr = alice.inner.carrier.clone();
+    let inner_cl = alice.inner.clone();
+    let gid_cl = gid.0.clone();
+    let task = tokio::spawn(async move {
+        mgr.run_evict_pull(&inner_cl, gid_cl, pos, targets).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("pull must enter HangingCarrier")
+        .unwrap();
+
+    // Advance 40 s (> 30 s fast limit, < 5 m normal limit): pull must still be alive under normal gate.
+    alice.inner.mono.advance(40_000);
+    alice.inner.advanced.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!was_dropped.load(Ordering::SeqCst), "normal 5m gate must NOT expire at 40s");
+
+    // Explicit fast commit arrives mid-request -> caps deadline at original start + 30s (<= 40s) -> cancels immediately!
+    let _fast = alice.inner.begin_fast_commit(&gid.0);
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("mid-request begin_fast_commit must cancel in-flight pull immediately")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("run_evict_pull must finish promptly after fast tightening")
+        .unwrap();
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url),
+        Some(0),
+        "fast gate tightening must record ZERO breaker failures"
+    );
+    assert!(!alice.inner.carrier.is_open(&url));
+    assert!(alice.inner.carrier.next_open_wait(&url).is_none());
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 H1): if a `FastCommitGuard` cancels a >30s-old normal eviction gate and
+/// drops strictly BETWEEN pull cancellation and `run_evict_pull` finalization, finalization MUST still
+/// re-evaluate `advance()` so the active waiting gate immediately re-emits `EvictPull` instead of stranding
+/// unread pages until the 5 m normal deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_fast_commit_drop_between_cancel_and_finalization_rearms_evict_pull() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DropReleasesFast {
+        slot: Arc<Mutex<Option<crate::FastCommitGuard>>>,
+        dropped_tx: Option<oneshot::Sender<()>>,
+    }
+    impl Drop for DropReleasesFast {
+        fn drop(&mut self) {
+            // Drops the last FastCommitGuard synchronously inside `select!` cancellation, strictly
+            // before `run_evict_pull` acquires `inner.lock()` for finalization.
+            let guard = self.slot.lock().unwrap().take();
+            drop(guard);
+            if let Some(tx) = self.dropped_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct CancelRaceCarrier {
+        mem: Arc<MemoryCarrier>,
+        retiring_tag: [u8; 32],
+        calls: Arc<AtomicUsize>,
+        call1_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        call1_dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        fast_slot: Arc<Mutex<Option<crate::FastCommitGuard>>>,
+    }
+
+    impl EnvelopeCarrier for CancelRaceCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let is_retiring = *tag == self.retiring_tag;
+            let call = if is_retiring { self.calls.fetch_add(1, Ordering::SeqCst) } else { usize::MAX };
+            let entered = self.call1_entered.clone();
+            let dropped = self.call1_dropped.clone();
+            let fast_slot = self.fast_slot.clone();
+            Box::pin(async move {
+                if is_retiring && call == 0 {
+                    let _guard = DropReleasesFast { slot: fast_slot, dropped_tx: dropped.lock().unwrap().take() };
+                    if let Some(tx) = entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                mem.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-fast-drop-race.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, mem.clone()))
+            .await
+            .unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, mem.clone())).await.unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_retire = bob.epoch(&gid.0).unwrap();
+    let retiring_tag = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep_retire].keys.tag;
+    bob.shutdown().await.unwrap();
+
+    // Alice sends a message on `retiring_tag`, then advances two normal epochs so Commit 2 evicts `ep_retire`.
+    let before = mem.item_count();
+    let id1 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "must-not-strand" }), None)
+        .await
+        .unwrap();
+    let mut uploaded = false;
+    for _ in 0..100 {
+        if mem.item_count() > before {
+            uploaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(uploaded, "Alice's message must land on carrier before advancing epochs");
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[81; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[82; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+    let target_epoch = alice.epoch(&gid.0).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+    let fast_slot: Arc<Mutex<Option<crate::FastCommitGuard>>> = Arc::new(Mutex::new(None));
+    let race_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(CancelRaceCarrier {
+        mem: mem.clone(),
+        retiring_tag,
+        calls: calls.clone(),
+        call1_entered: Arc::new(Mutex::new(Some(entered_tx))),
+        call1_dropped: Arc::new(Mutex::new(Some(dropped_tx))),
+        fast_slot: fast_slot.clone(),
+    });
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, race_carrier)).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("Bob's Commit 2 EvictPull must enter retiring_tag pull")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire + 1);
+    assert!(bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting());
+
+    // Advance 25 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot`: both `polling()` and
+    // `wait_for_gate_end` wake, see 5 s remaining under the fast cap, and park on their 5 s timers.
+    // Then advance another 15 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake `advanced` so
+    // `wait_for_gate_end` deterministically cancels Call 1 and drops `FastCommitGuard` BEFORE finalization
+    // (and before `polling()` sees the drop poke).
+    bob.inner.mono.advance(25_000);
+    {
+        let _st_hold = bob.inner.state.lock().unwrap();
+        let fast = bob.inner.begin_fast_commit(&gid.0);
+        *fast_slot.lock().unwrap() = Some(fast);
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    bob.inner.mono.advance(15_000);
+    bob.inner.advanced.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("FastCommitGuard must cancel Call 1 and drop before finalization")
+        .unwrap();
+
+    // Without re-evaluating `advance()` on gate_cancelled finalization, Bob would strand at ep_retire + 1 until 5 m.
+    tokio::time::timeout(Duration::from_secs(10), bob.caught_up(&gid.0))
+        .await
+        .expect("EvictPull must immediately re-arm after transient FastCommitGuard drop")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), target_epoch);
+    assert!(calls.load(Ordering::SeqCst) >= 2, "must have dispatched retry EvictPull on retiring_tag");
+    assert!(
+        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id1),
+        "retiring-epoch message must be delivered after re-armed EvictPull"
+    );
+    assert_eq!(bob.inner.carrier.breaker_failures(&url), Some(0));
+    {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.rec.lost.is_empty(), "rec.lost must remain empty, got {:?}", g.rec.lost);
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 H2):
+/// - Part A: if a settled pull response finishes just as the eviction gate deadline passes, `record_healthy_url`
+///   MUST still classify the URL healthy while ingestion remains fenced (`gate_expired`), so timeout accounting
+///   does not poison `catchup_since` for the next commit.
+/// - Part B: `Evict::arm` MUST NOT speculatively record `attempted_urls` for Target 1 before the worker dispatches.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_settled_response_past_deadline_marks_url_healthy_and_fences_ingest() {
+    struct TickPastDeadlineCarrier {
+        mono: crate::MonoClock,
+        advance_ms: u64,
+        item: PulledItem,
+    }
+
+    impl EnvelopeCarrier for TickPastDeadlineCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(Some("dddd0000dddd0001".to_owned())) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mono = self.mono.clone();
+            let advance_ms = self.advance_ms;
+            let item = self.item.clone();
+            Box::pin(async move {
+                // Deadline ticks past right as the settled HTTP 200 response completes (without waking
+                // `wait_for_gate_end`), forcing `downlink.rs`'s post-pull check to observe `timed_out_capped`.
+                mono.advance(advance_ms);
+                Ok(PullPage {
+                    items: vec![item],
+                    next_cursor: Cursor::from_u64(42),
+                    has_more: false,
+                    store_epoch: Some("dddd0000dddd0001".to_owned()),
+                })
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url = "https://v0285-late-healthy.example".to_owned();
+    let carrier_slot: Arc<Mutex<Option<Arc<dyn EnvelopeCarrier>>>> = Arc::new(Mutex::new(None));
+    let slot_cfg = carrier_slot.clone();
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let u = url.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == u {
+            Ok(slot_cfg.lock().unwrap().clone().unwrap_or_else(|| Arc::new(MemoryCarrier::new())))
+        } else {
+            (base)(target)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (t0, ep, ec, pos) = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        let ec = g.epochs.get(&ep).unwrap().clone();
+        let pos = g.rec.position + 1;
+        assert!(matches!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit
+        ));
+        st.quiet = true;
+        (t0, ep, ec, pos)
+    };
+    let wire = lmk_proto::sf::seal_v1(
+        &ec.keys.tag,
+        &ec.keys.outer_aead_key,
+        &ec.keys.nonce_key,
+        lmk_proto::sf::SF_KIND_HELD_INLINE,
+        b"settled-past-deadline-payload",
+    )
+    .unwrap();
+    *carrier_slot.lock().unwrap() = Some(Arc::new(TickPastDeadlineCarrier {
+        mono: alice.inner.mono.clone(),
+        advance_ms: crate::reading::EVICT_WAIT_FAST_MS + 1,
+        item: PulledItem { cursor: Cursor::from_u64(42), wire },
+    }));
+
+    let targets = vec![EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    }];
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos, targets).await;
+
+    assert_eq!(alice.inner.carrier.breaker_failures(&url), Some(0));
+    {
+        let mut st = alice.inner.lock();
+        // Ingestion was fenced past deadline: durable cursor must NOT be written.
+        let saved_cursor = get::<u64>(&st.provider, &cursor_key(&gid.0, ep, &url)).unwrap();
+        assert_eq!(saved_cursor, None, "page past eviction deadline must NOT be ingested");
+
+        // Timeout accounting + commit application must preserve URL's clean budget because it answered healthy!
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(now_ms, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::TimedOut
+        );
+        g.evict.on_epoch_applied();
+        assert!(
+            !g.evict.url_budget_exceeded(&url, t0 + crate::reading::EVICT_WAIT_FAST_MS + 10, crate::reading::EVICT_WAIT_FAST_MS),
+            "settled healthy response past deadline must NOT poison next commit's pull budget"
+        );
+        st.quiet = true;
+    }
+
+    // Part B: `Evict::arm` must NOT speculatively record `attempted_urls` before worker dispatch.
+    {
+        let mut evict = crate::reading::Evict::default();
+        let url_uncalled = "https://v0285-uncalled-first.example".to_owned();
+        let t_start = 50_000u64;
+        assert_eq!(
+            evict.arm(
+                t_start,
+                crate::reading::EVICT_WAIT_FAST_MS,
+                1,
+                std::slice::from_ref(&url_uncalled),
+                &[],
+            ),
+            crate::reading::ArmOutcome::Emit
+        );
+        assert_eq!(
+            evict.arm(
+                t_start + crate::reading::EVICT_WAIT_FAST_MS,
+                crate::reading::EVICT_WAIT_FAST_MS,
+                1,
+                std::slice::from_ref(&url_uncalled),
+                &[],
+            ),
+            crate::reading::ArmOutcome::TimedOut
+        );
+        evict.on_epoch_applied();
+        assert!(
+            !evict.url_budget_exceeded(
+                &url_uncalled,
+                t_start + crate::reading::EVICT_WAIT_FAST_MS + 10,
+                crate::reading::EVICT_WAIT_FAST_MS,
+            ),
+            "unattempted first URL must NOT be charged if worker expires before dispatch"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 M3): if an eviction pull or carrier factory returns an error after the
+/// eviction gate has already ended, `pull_single_tag` MUST classify it as `gate_expired` before calling
+/// `record_error`, leaving `Closed` failures at 0 and `HalfOpen` probes reverted without trip escalation.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_error_after_gate_end_leaves_breaker_clean() {
+    struct ExpireThenErrCarrier {
+        mono: crate::MonoClock,
+        advance_ms: u64,
+    }
+
+    impl EnvelopeCarrier for ExpireThenErrCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mono = self.mono.clone();
+            let advance_ms = self.advance_ms;
+            Box::pin(async move {
+                mono.advance(advance_ms);
+                Err(CarrierError::Transport("stale post-deadline error".into()))
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url_closed = "https://v0285-err-closed.example".to_owned();
+    let url_half_open = "https://v0285-err-halfopen.example".to_owned();
+    let url_factory = "https://v0285-err-factory.example".to_owned();
+    let mono_slot: Arc<Mutex<Option<crate::MonoClock>>> = Arc::new(Mutex::new(None));
+    let mono_cfg = mono_slot.clone();
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let uc = url_closed.clone();
+    let uh = url_half_open.clone();
+    let uf = url_factory.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == uc || target == uh {
+            let mono = mono_cfg.lock().unwrap().clone().expect("mono populated");
+            Ok(Arc::new(ExpireThenErrCarrier {
+                mono,
+                advance_ms: crate::reading::EVICT_WAIT_FAST_MS + 1,
+            }))
+        } else if target == uf {
+            let mono = mono_cfg.lock().unwrap().clone().expect("mono populated");
+            mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1);
+            anyhow::bail!("stale factory error after gate end")
+        } else {
+            (base)(target)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    *mono_slot.lock().unwrap() = Some(alice.inner.mono.clone());
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (ep, ec) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        (ep, g.epochs[&ep].clone())
+    };
+    let make_target = |url: &str| EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.to_owned(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+
+    // 1. Transport error after gate end on `Closed` breaker -> failures stay 0.
+    let pos1 = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let pos = g.rec.position + 1;
+        g.evict.clear_gate();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url_closed), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+        pos
+    };
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos1, vec![make_target(&url_closed)]).await;
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_closed),
+        Some(0),
+        "post-deadline transport error must not increment Closed breaker failure count"
+    );
+
+    // 2. Factory error after gate end on `Closed` breaker -> failures stay 0.
+    let pos2 = pos1 + 1;
+    {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.clear_gate();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos2, std::slice::from_ref(&url_factory), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+    }
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos2, vec![make_target(&url_factory)]).await;
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_factory),
+        Some(0),
+        "post-deadline factory error must not increment Closed breaker failure count"
+    );
+
+    // 3. Transport error after gate end on `HalfOpen` probe -> trips stay 1 and next probe can be acquired.
+    let pos3 = pos2 + 1;
+    {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        alice.inner.carrier.registry.set_breaker_for_test(
+            &url_half_open,
+            super::breaker::Breaker::Open { trips: 1, opened_at: t0, probe_at: t0 },
+        );
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.clear_gate();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos3, std::slice::from_ref(&url_half_open), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+    }
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos3, vec![make_target(&url_half_open)]).await;
+    assert_eq!(
+        alice.inner.carrier.breaker_trips(&url_half_open),
+        Some(1),
+        "post-deadline HalfOpen error must NOT escalate trips from 1 to 2"
+    );
+    assert!(
+        alice.inner.carrier.next_open_wait(&url_half_open).is_none(),
+        "reverted HalfOpen probe must remain immediately probeable"
+    );
+    assert!(
+        alice.inner.carrier.try_acquire_attempt(&url_half_open).is_some(),
+        "next HalfOpen probe must be acquirable immediately"
+    );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// Spawn-fenced test helper: blocks all future node and carrier background spawns (`block_spawns = true`),
+/// then aborts and joins every tracked node and carrier task (including `terminal_outbox.handle`).
+async fn stop_all_background_tasks(node: &Node) {
+    use std::sync::atomic::Ordering;
+    node.inner.block_spawns.store(true, Ordering::SeqCst);
+    node.inner.carrier.block_spawns.store(true, Ordering::SeqCst);
+    loop {
+        let mut bg = Vec::new();
+        bg.extend(node.inner.tasks.lock().unwrap().drain(..));
+        bg.extend(node.inner.carrier.watchers.lock().unwrap().drain().map(|(_, h)| h));
+        bg.extend(node.inner.carrier.outbox_workers.lock().unwrap().drain().map(|(_, w)| {
+            w.notify.notify_waiters();
+            w.handle
+        }));
+        {
+            let mut term = node.inner.carrier.terminal_outbox.lock().unwrap();
+            term.notify.notify_waiters();
+            if let Some(h) = term.handle.take() {
+                bg.push(h);
+            }
+            term.worker_id = None;
+        }
+        for (_, hs) in node.inner.carrier.group_tasks.lock().unwrap().drain() {
+            bg.extend(hs);
+        }
+        bg.extend(node.inner.carrier.tasks.lock().unwrap().drain(..));
+        if bg.is_empty() {
+            break;
+        }
+        for h in bg {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+}
+
+/// v0.28.5 regression: the optional scheduled-update pre-pull wrapped in an outer total budget
+/// (`timeout(UPDATE_PULL_TIMEOUT, pull_current(..., PULL_TIMEOUT))`) must stop cleanly across
+/// multiple pages without recording any URL circuit-breaker error — both when `Closed` (exact 0 failures)
+/// and when `HalfOpen` (probe reverted without trip escalation, next probe immediately acquirable).
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_scheduled_update_pre_pull_outer_timeout_leaves_breaker_clean() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const STABLE_EPOCH: &str = "aaaa1111bbbb2222";
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct SlowMultiPageCarrier {
+        mem: Arc<MemoryCarrier>,
+        scripted: Arc<AtomicBool>,
+        page1_item: Arc<Mutex<Option<PulledItem>>>,
+        recorded_cursors: Arc<Mutex<Vec<u64>>>,
+        hang_immediately: Arc<AtomicBool>,
+        was_dropped: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for SlowMultiPageCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let _ = mem.put_signed(tag, write_pk, sig, body).await?;
+                Ok(Some(STABLE_EPOCH.to_owned()))
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            if !self.scripted.load(Ordering::SeqCst) {
+                let mem = self.mem.clone();
+                return Box::pin(async move {
+                    let mut page = mem.pull(tag, cursor, limit).await?;
+                    page.store_epoch = Some(STABLE_EPOCH.to_owned());
+                    Ok(page)
+                });
+            }
+            let cur = cursor.as_u64().unwrap_or(0);
+            let call = {
+                let mut cursors = self.recorded_cursors.lock().unwrap();
+                let idx = cursors.len();
+                cursors.push(cur);
+                idx
+            };
+            let item = self.page1_item.lock().unwrap().clone().expect("page1_item populated");
+            let hang_immediately = self.hang_immediately.load(Ordering::SeqCst);
+            let flag = self.was_dropped.clone();
+            Box::pin(async move {
+                if !hang_immediately && call == 0 {
+                    return Ok(PullPage {
+                        items: vec![item],
+                        next_cursor: Cursor::from_u64(10),
+                        has_more: true,
+                        store_epoch: Some(STABLE_EPOCH.to_owned()),
+                    });
+                }
+                let _guard = DropFlag(flag);
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let mut res = mem.watch(tags, timeout.min(Duration::from_millis(50))).await?;
+                res.store_epoch = Some(STABLE_EPOCH.to_owned());
+                Ok(res)
+            })
+        }
+    }
+
+    let url = "https://v0285-update-prepull.example".to_owned();
+    let scripted = Arc::new(AtomicBool::new(false));
+    let page1_item: Arc<Mutex<Option<PulledItem>>> = Arc::new(Mutex::new(None));
+    let recorded_cursors: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let hang_immediately = Arc::new(AtomicBool::new(false));
+    let was_dropped = Arc::new(AtomicBool::new(false));
+    let carrier: Arc<dyn EnvelopeCarrier> = Arc::new(SlowMultiPageCarrier {
+        mem: Arc::new(MemoryCarrier::new()),
+        scripted: scripted.clone(),
+        page1_item: page1_item.clone(),
+        recorded_cursors: recorded_cursors.clone(),
+        hang_immediately: hang_immediately.clone(),
+        was_dropped: was_dropped.clone(),
+    });
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let u = url.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == u { Ok(carrier.clone()) } else { (base)(target) }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+    let gid = alice.create(settings).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    // Stop and join ALL node + carrier background tasks to a fixpoint so nothing else can touch `url` or its breaker.
+    stop_all_background_tasks(&alice).await;
+
+    // Reset cursor to 0 on the stable store_epoch so Page 1 starts cleanly at cursor 0 and commits cursor 10.
+    let ec = {
+        let mut st = alice.inner.lock();
+        let g = st.group(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        let ec = g.epochs[&ep].clone();
+        st.provider.delete(&cursor_key(&gid.0, ep, &url)).unwrap();
+        st.quiet = true;
+        ec
+    };
+    let wire = lmk_proto::sf::seal_v1(
+        &ec.keys.tag,
+        &ec.keys.outer_aead_key,
+        &ec.keys.nonce_key,
+        lmk_proto::sf::SF_KIND_HELD_INLINE,
+        b"valid-nonempty-page1-payload",
+    )
+    .unwrap();
+    *page1_item.lock().unwrap() = Some(PulledItem { cursor: Cursor::from_u64(10), wire });
+    scripted.store(true, Ordering::SeqCst);
+
+    // 1. Closed breaker: valid nonempty Page 1 commits cursor 10 without wiping; outer timeout cancels Page 2
+    //    at cursor 10 with 0 breaker failures.
+    let res = tokio::time::timeout(
+        Duration::from_millis(100),
+        alice.inner.carrier.pull_current(&alice.inner, &gid.0, lmk_carrier::PULL_TIMEOUT),
+    )
+    .await;
+    assert!(res.is_err(), "outer pre-pull budget should elapse during slow second page");
+    assert!(was_dropped.load(Ordering::SeqCst), "outer timeout must drop pending pre-pull future");
+    assert_eq!(
+        *recorded_cursors.lock().unwrap(),
+        vec![0, 10],
+        "Page 1 must commit cursor 10 and cancelled Page 2 must request cursor 10 (no wipe reset)"
+    );
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url),
+        Some(0),
+        "outer update pre-pull budget must record ZERO breaker failures"
+    );
+    assert!(!alice.inner.carrier.is_open(&url));
+    assert!(alice.inner.carrier.next_open_wait(&url).is_none());
+
+    // 2. HalfOpen probe: cancelling during a HalfOpen probe reverts to Open without escalating trips
+    //    and leaves the next probe immediately acquirable.
+    was_dropped.store(false, Ordering::SeqCst);
+    hang_immediately.store(true, Ordering::SeqCst);
+    let mono_now = alice.inner.mono.ms();
+    alice.inner.carrier.registry.set_breaker_for_test(
+        &url,
+        super::breaker::Breaker::Open { trips: 1, opened_at: mono_now, probe_at: mono_now },
+    );
+    let res_ho = tokio::time::timeout(
+        Duration::from_millis(100),
+        alice.inner.carrier.pull_current(&alice.inner, &gid.0, lmk_carrier::PULL_TIMEOUT),
+    )
+    .await;
+    assert!(res_ho.is_err(), "outer pre-pull budget should cancel hanging HalfOpen probe");
+    assert!(was_dropped.load(Ordering::SeqCst), "HalfOpen probe future must be dropped on outer timeout");
+    assert_eq!(
+        *recorded_cursors.lock().unwrap(),
+        vec![0, 10, 10],
+        "isolated HalfOpen probe must issue exactly one pull at committed cursor 10"
+    );
+    assert_eq!(
+        alice.inner.carrier.breaker_trips(&url),
+        Some(1),
+        "outer timeout during HalfOpen probe must NOT escalate trips from 1 to 2"
+    );
+    assert!(
+        alice.inner.carrier.next_open_wait(&url).is_none(),
+        "reverted HalfOpen probe must not impose fresh backoff"
+    );
+    assert!(
+        alice.inner.carrier.try_acquire_attempt(&url).is_some(),
+        "subsequent HalfOpen probe must be acquirable immediately"
+    );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (node-internal): after a paginated `EvictPull` drains a retiring epoch and
+/// advances commits, Bob actually receives both retiring-epoch messages across multiple pages and
+/// `g.rec.lost` / every author's `lost` ranges remain empty (no outgoing `Control::Lost`).
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_paginated_evict_pull_leaves_rec_lost_empty() {
+    let net = TestNet::new();
+    let url = "https://v0285-zero-rec-lost.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    struct OnePerPageCarrier {
+        mem: Arc<MemoryCarrier>,
+        retiring_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        retiring_cursors: Arc<Mutex<Vec<u64>>>,
+    }
+    impl EnvelopeCarrier for OnePerPageCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let m = self.mem.clone();
+            Box::pin(async move { m.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let m = self.mem.clone();
+            if self.retiring_tag.lock().unwrap().is_some_and(|t| t == *tag) {
+                self.retiring_cursors.lock().unwrap().push(cursor.as_u64().unwrap_or(0));
+            }
+            Box::pin(async move { m.pull(tag, cursor, 1).await })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let m = self.mem.clone();
+            Box::pin(async move { m.watch(tags, timeout).await })
+        }
+    }
+
+    let retiring_tag_slot: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let retiring_cursors: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let make_cfg = |seed: u8, paged: bool| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        let m = mem.clone();
+        let rt = retiring_tag_slot.clone();
+        let rc = retiring_cursors.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u {
+                if paged {
+                    Ok(Arc::new(OnePerPageCarrier {
+                        mem: m.clone(),
+                        retiring_tag: rt.clone(),
+                        retiring_cursors: rc.clone(),
+                    }))
+                } else {
+                    Ok(m.clone())
+                }
+            } else {
+                (base)(target)
+            }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, false)).await.unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, false)).await.unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_retire = bob.epoch(&gid.0).unwrap();
+    let retiring_tag = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep_retire].keys.tag;
+    *retiring_tag_slot.lock().unwrap() = Some(retiring_tag);
+    bob.shutdown().await.unwrap();
+
+    let before = mem.item_count();
+    let id1 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "m1" }), None).await.unwrap();
+    let id2 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "m2" }), None).await.unwrap();
+    let mut uploaded = false;
+    for _ in 0..100 {
+        if mem.item_count() >= before + 2 {
+            uploaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(uploaded, "both messages must upload to carrier before advancing epochs");
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[71; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[72; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, true)).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let bob_msgs: Vec<Bytes> = bob.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
+    assert!(bob_msgs.contains(&id1), "Bob must deliver retiring-epoch message m1");
+    assert!(bob_msgs.contains(&id2), "Bob must deliver retiring-epoch message m2");
+    let cursors = retiring_cursors.lock().unwrap().clone();
+    assert!(cursors.len() >= 2, "retiring tag must paginate across >= 2 pulls, got {cursors:?}");
+    assert!(
+        cursors[1] > cursors[0],
+        "second page on retiring tag must advance past first cursor, got {cursors:?}"
+    );
+    {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.rec.lost.is_empty(), "rec.lost must remain empty (no outgoing Control::Lost), got {:?}", g.rec.lost);
+        for a in &g.rec.authors {
+            assert!(a.lost.is_empty(), "author {} must have zero lost ranges, got {:?}", crate::hex(&a.key.0), a.lost);
+        }
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 H1): when a normal 5 m eviction gate has already drained its pull and is
+/// waiting solely on an own pending PUT (no in-flight pull / `wait_for_gate_end` listener), `begin_fast_commit`
+/// MUST wake the poller and cap BOTH `next_poll_delay` and `should_poll_advance` to 30 s so the waiting commit
+/// applies immediately once 30 s has elapsed even while the PUT stays held pending.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_fast_commit_tightens_outbox_waiting_gate_without_in_flight_pull() {
+    use tokio::sync::oneshot;
+
+    struct HoldPutCarrier {
+        mem: Arc<MemoryCarrier>,
+        hold_put_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        put_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        put_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl EnvelopeCarrier for HoldPutCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            let hold = self.hold_put_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let started = self.put_started.clone();
+            let release = self.put_release.clone();
+            Box::pin(async move {
+                if hold {
+                    if let Some(tx) = started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                mem.put_signed(tag, write_pk, sig, body).await
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.pull(tag, cursor, limit).await })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-outbox-fast-cap.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let hold_put_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let (put_started_tx, put_started_rx) = oneshot::channel();
+    let (put_release_tx, put_release_rx) = oneshot::channel();
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(HoldPutCarrier {
+        mem: mem.clone(),
+        hold_put_tag: hold_put_tag.clone(),
+        put_started: Arc::new(Mutex::new(Some(put_started_tx))),
+        put_release: Arc::new(Mutex::new(Some(put_release_rx))),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, mem.clone()))
+            .await
+            .unwrap();
+    let (bob, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("bob.db")).unwrap(), make_cfg(2, bob_carrier))
+            .await
+            .unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Ensure `initial_head_checked == true` on Bob so own pending outbox rows block eviction.
+    let mut checked = false;
+    for _ in 0..100 {
+        if bob.inner.read_state().group(&gid.0).unwrap().initial_head_checked {
+            checked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(checked, "Bob must finish initial head check before sending");
+
+    let ep_retire = bob.epoch(&gid.0).unwrap();
+    let retiring_tag = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep_retire].keys.tag;
+    *hold_put_tag.lock().unwrap() = Some(retiring_tag);
+
+    // Bob enqueues a message on `ep_retire` whose PUT stays held pending.
+    let _ = bob
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "held-outbox-put" }), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), put_started_rx)
+        .await
+        .expect("Bob's outbox PUT must be held in flight")
+        .unwrap();
+
+    // Alice advances two normal (non-removal) epochs so Commit 2 evicts `ep_retire` under a 5 m normal gate.
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[93; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[94; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+    let target_epoch = alice.epoch(&gid.0).unwrap();
+
+    bob.inner.read_group(&gid.0).await.unwrap();
+    // Wait until Bob's EvictPull finishes draining `ep_retire`'s pull, leaving the gate waiting SOLELY for the
+    // held pending PUT (`in_flight == None`, no `wait_for_gate_end` listener running).
+    let mut outbox_only_waiting = false;
+    for _ in 0..150 {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        if g.mls.epoch() == ep_retire + 1 && g.evict.is_waiting() && !g.evict.is_in_flight() {
+            outbox_only_waiting = true;
+            break;
+        }
+        drop(st);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        outbox_only_waiting,
+        "Bob must have drained the pull and be waiting solely on the held PUT at ep_retire + 1"
+    );
+
+    // Isolate the poller completely: stop & fence ALL other Bob background tasks (watchers, heads safety,
+    // directory refresh, send_out, outbox workers, original polling) so NOTHING else can ever poke polling(),
+    // while keeping the pending outbox row in SQLite. Drain any stored `poke` permit and snapshot `poll_last_park`
+    // strictly BEFORE spawning the standalone replacement poller so the old poller's record cannot satisfy the
+    // initial uncapped-park check (Astra R7 Low #1).
+    stop_all_background_tasks(&bob).await;
+    {
+        // Consume any stored single-permit `poke` left by stopped tasks before the replacement starts.
+        let drain = bob.inner.poke.notified();
+        tokio::pin!(drain);
+        drain.as_mut().enable();
+        let _ = tokio::time::timeout(Duration::from_millis(1), drain).await;
+    }
+    let seq_before_spawn = bob.inner.poll_last_park.lock().unwrap().0;
+    bob.inner.mono.advance(10_000);
+    let isolated_poller = tokio::spawn(bob.inner.clone().polling());
+
+    // 1. At +10 s, `next_poll_delay` must drop from ~290 s to <= 20 s while `FastCommitGuard` is held.
+    let uncapped_delay = bob.inner.next_poll_delay(&bob.inner.read_state()).unwrap();
+    assert!(
+        uncapped_delay > Duration::from_secs(200),
+        "uncapped normal gate delay should stay near 290 s, got {uncapped_delay:?}"
+    );
+    // Wait until the NEW standalone isolated poller (`seq > seq_before_spawn`) has parked on uncapped delay (`> 200 s`).
+    let mut initial_parked = false;
+    for _ in 0..100 {
+        let (seq, delay) = *bob.inner.poll_last_park.lock().unwrap();
+        if seq > seq_before_spawn && delay.is_some_and(|d| d > Duration::from_secs(200)) {
+            initial_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(initial_parked, "replacement isolated poller must park on uncapped delay before Phase 1");
+    {
+        let seq_before_entry = bob.inner.poll_last_park.lock().unwrap().0;
+        let fast = bob.inner.begin_fast_commit(&gid.0);
+        let capped_delay = bob.inner.next_poll_delay(&bob.inner.read_state()).unwrap();
+        assert!(
+            capped_delay <= Duration::from_secs(21),
+            "fast commit must cap poller next wakeup to <= 20 s, got {capped_delay:?}"
+        );
+        // Wait for the isolated poller to consume Phase 1's entry poke and record its capped delay (`<= 21 s`).
+        let mut observed_capped = false;
+        for _ in 0..100 {
+            let (seq, delay) = *bob.inner.poll_last_park.lock().unwrap();
+            if seq > seq_before_entry && delay.is_some_and(|d| d <= Duration::from_secs(21)) {
+                observed_capped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(observed_capped, "isolated poller must consume Phase 1 entry poke with capped delay <= 21 s");
+        let seq_before_drop = bob.inner.poll_last_park.lock().unwrap().0;
+        drop(fast);
+        // Wait for a post-drop iteration with `seq > seq_before_drop` AND actual uncapped delay `> 200 s`:
+        // proves BOTH Phase 1's entry poke AND drop poke were consumed and the isolated poller is parked
+        // on the ~290 s uncapped timer with zero other background tasks running.
+        let mut parked_uncapped = false;
+        for _ in 0..100 {
+            let (seq, delay) = *bob.inner.poll_last_park.lock().unwrap();
+            if seq > seq_before_drop && delay.is_some_and(|d| d > Duration::from_secs(200)) {
+                parked_uncapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(parked_uncapped, "isolated poller must consume Phase 1 drop-poke and park on uncapped delay > 200 s");
+    }
+    let restored_delay = bob.inner.next_poll_delay(&bob.inner.read_state()).unwrap();
+    assert!(
+        restored_delay > Duration::from_secs(200),
+        "dropping FastCommitGuard must restore uncapped normal gate delay, got {restored_delay:?}"
+    );
+    let seq_when_parked = bob.inner.poll_last_park.lock().unwrap().0;
+
+    // 2. At +40 s (> 30 s fast cap, < 5 m normal limit) with the pending outbox row still in SQLite, NO
+    //    running pull, and ONLY the isolated poller running, `begin_fast_commit` MUST wake the isolated poller
+    //    and apply the real waiting commit immediately. Wait for BOTH `target_epoch` and the newer park `seq`.
+    bob.inner.mono.advance(30_000);
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire + 1);
+    assert_eq!(bob.inner.poll_last_park.lock().unwrap().0, seq_when_parked);
+    let _fast = bob.inner.begin_fast_commit(&gid.0);
+    let mut applied_and_parked = false;
+    for _ in 0..250 {
+        if bob.epoch(&gid.0).unwrap() == target_epoch
+            && bob.inner.poll_last_park.lock().unwrap().0 > seq_when_parked
+        {
+            applied_and_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        applied_and_parked,
+        "begin_fast_commit's entry poke alone must wake isolated poller, apply commit past 30 s, and advance park seq"
+    );
+    isolated_poller.abort();
+    let _ = isolated_poller.await;
+    assert_eq!(bob.epoch(&gid.0).unwrap(), target_epoch);
+
+    let _ = put_release_tx.send(());
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 H2): an `EvictPull` worker that starts promptly but never obtains a
+/// `StoreEpochGen` token before the gate expires MUST issue zero `carrier.pull` calls and MUST NOT
+/// stamp `attempted_urls` or poison the URL's budget for the next commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_without_store_epoch_token_charges_zero_attempts_and_preserves_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct CountingCarrier {
+        pull_calls: Arc<AtomicUsize>,
+    }
+
+    impl EnvelopeCarrier for CountingCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            self.pull_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(PullPage { items: Vec::new(), next_cursor: Cursor::from_u64(0), has_more: false, store_epoch: None })
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url = "https://v0285-no-token-worker.example".to_owned();
+    let pull_calls = Arc::new(AtomicUsize::new(0));
+    let (factory_tx, factory_rx) = oneshot::channel();
+    let factory_tx_slot = Arc::new(Mutex::new(Some(factory_tx)));
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let u = url.clone();
+    let calls_cfg = pull_calls.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == u {
+            if let Some(tx) = factory_tx_slot.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(Arc::new(CountingCarrier { pull_calls: calls_cfg.clone() }))
+        } else {
+            (base)(target)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (t0, ep, ec, pos) = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        let ec = g.epochs[&ep].clone();
+        let pos = g.rec.position + 1;
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+        (t0, ep, ec, pos)
+    };
+
+    // Hold `ResetInFlight` on `url`'s `StoreEpochGen` so `epoch_gen.token()` stays `None` for the entire gate.
+    let _reset_guard = alice.inner.carrier.store_epoch_gen(&url).begin_reset();
+    let target = EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    let worker = tokio::spawn({
+        let carrier = alice.inner.carrier.clone();
+        let inner = alice.inner.clone();
+        let gid_v = gid.0.clone();
+        async move {
+            carrier.run_evict_pull(&inner, gid_v, pos, vec![target]).await;
+        }
+    });
+
+    // Wait until the worker has genuinely acquired the carrier handle and entered the token wait loop.
+    tokio::time::timeout(Duration::from_secs(5), factory_rx)
+        .await
+        .expect("worker must start promptly and fetch carrier handle")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Expire the gate while `token()` is still `None`.
+    alice.inner.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1);
+    alice.inner.advanced.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker must exit promptly on gate expiry")
+        .unwrap();
+
+    assert_eq!(pull_calls.load(Ordering::SeqCst), 0, "worker without token must make ZERO carrier.pull calls");
+    assert_eq!(alice.inner.carrier.breaker_failures(&url), Some(0));
+    {
+        let mut st = alice.inner.lock();
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(now_ms, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::TimedOut
+        );
+        g.evict.on_epoch_applied();
+        assert!(
+            !g.evict.has_failed_url(&url),
+            "unattempted URL without token must NOT be marked failed on deadline expiry"
+        );
+        assert!(
+            !g.evict.url_budget_exceeded(&url, t0 + crate::reading::EVICT_WAIT_FAST_MS + 10, crate::reading::EVICT_WAIT_FAST_MS),
+            "next commit must retain a fresh budget for URL that never obtained a token"
+        );
+        assert_eq!(
+            g.evict.arm(now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS, pos + 1, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit,
+            "next commit must emit a fresh EvictPull instead of skipping the URL"
+        );
+        st.quiet = true;
+    }
+
+    drop(_reset_guard);
+
+    // Part B (Astra R5 Med #1): expiry occurring strictly DURING cursor preparation (after `cursors.cursor`
+    // SQLite lookup, before final `state -> fast_commits` dispatch validation) MUST NOT stamp `attempted_urls`
+    // and MUST issue ZERO `carrier.pull` calls.
+    let pos_cursor_expire = pos + 2;
+    {
+        let mut st = alice.inner.lock();
+        let t_cur = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        g.evict.clear_gate();
+        assert_eq!(
+            g.evict.arm(t_cur, crate::reading::EVICT_WAIT_FAST_MS, pos_cursor_expire, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+    }
+    let mono_hook = alice.inner.mono.clone();
+    *alice.inner.carrier.evict_pre_dispatch_hook.lock().unwrap() = Some(Arc::new(move || {
+        mono_hook.advance(crate::reading::EVICT_WAIT_FAST_MS + 1);
+    }));
+    let target_b = EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    alice
+        .inner
+        .carrier
+        .run_evict_pull(&alice.inner, gid.0.clone(), pos_cursor_expire, vec![target_b])
+        .await;
+    *alice.inner.carrier.evict_pre_dispatch_hook.lock().unwrap() = None;
+    assert_eq!(
+        pull_calls.load(Ordering::SeqCst),
+        0,
+        "expiry during cursor preparation must issue ZERO carrier.pull calls"
+    );
+    assert!(
+        !alice.inner.read_state().group(&gid.0).unwrap().evict.has_attempted_url(&url),
+        "expiry during cursor preparation must NOT stamp attempted_urls"
+    );
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 Med #1): when a late `HalfOpen` recovery pull settles past the eviction
+/// deadline, `complete_carrier_success_with_evict` MUST record `record_healthy_url` BEFORE `on_url_recovered`
+/// advances and applies the real unapplied commit, so the applied commit leaves `url`'s next-commit budget clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_late_half_open_recovery_preserves_next_commit_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    const STABLE_EPOCH: &str = "cccc3333dddd4444";
+
+    struct LateHalfOpenCarrier {
+        mem: Arc<MemoryCarrier>,
+        intercept_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        armed: Arc<AtomicBool>,
+        mono: Arc<Mutex<Option<crate::MonoClock>>>,
+        entered_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        go_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl EnvelopeCarrier for LateHalfOpenCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let _ = mem.put_signed(tag, write_pk, sig, body).await?;
+                Ok(Some(STABLE_EPOCH.to_owned()))
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let intercept = self.armed.load(Ordering::SeqCst)
+                && self.intercept_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let mono_slot = self.mono.clone();
+            let entered_tx = self.entered_tx.clone();
+            let go_rx = self.go_rx.clone();
+            Box::pin(async move {
+                if intercept {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = go_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    // Cross the eviction deadline strictly BEFORE returning the settled HalfOpen recovery response.
+                    mono_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("mono set")
+                        .advance(crate::reading::EVICT_WAIT_NORMAL_MS + 1);
+                }
+                let mut page = mem.pull(tag, cursor, limit).await?;
+                page.store_epoch = Some(STABLE_EPOCH.to_owned());
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let mut res = mem.watch(tags, timeout).await?;
+                res.store_epoch = Some(STABLE_EPOCH.to_owned());
+                Ok(res)
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-late-halfopen.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let intercept_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let armed = Arc::new(AtomicBool::new(false));
+    let mono_slot: Arc<Mutex<Option<crate::MonoClock>>> = Arc::new(Mutex::new(None));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (go_tx, go_rx) = oneshot::channel();
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(LateHalfOpenCarrier {
+        mem: mem.clone(),
+        intercept_tag: intercept_tag.clone(),
+        armed: armed.clone(),
+        mono: mono_slot.clone(),
+        entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+        go_rx: Arc::new(Mutex::new(Some(go_rx))),
+    });
+    let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(LateHalfOpenCarrier {
+        mem: mem.clone(),
+        intercept_tag: Arc::new(Mutex::new(None)),
+        armed: Arc::new(AtomicBool::new(false)),
+        mono: Arc::new(Mutex::new(None)),
+        entered_tx: Arc::new(Mutex::new(None)),
+        go_rx: Arc::new(Mutex::new(None)),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, alice_carrier))
+            .await
+            .unwrap();
+    let (bob, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("bob.db")).unwrap(), make_cfg(2, bob_carrier))
+            .await
+            .unwrap();
+    *mono_slot.lock().unwrap() = Some(bob.inner.mono.clone());
+
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Stop and join ALL Bob background tasks and carrier workers to a fixpoint so NOTHING else can touch `url`
+    // or steal the HalfOpen probe.
+    stop_all_background_tasks(&bob).await;
+
+    let ep_before = bob.epoch(&gid.0).unwrap();
+
+    // Alice sends a message on `ep_before` and advances two epochs so Bob hits a real eviction gate.
+    let before = mem.item_count();
+    let _ = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "late-halfopen-msg" }), None)
+        .await
+        .unwrap();
+    let mut uploaded = false;
+    for _ in 0..100 {
+        if mem.item_count() > before {
+            uploaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(uploaded, "Alice's message must upload before advancing epochs");
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[96; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+
+    // Pull commits into Bob (without `send_out`, each `read_group` reads one epoch log) until a real
+    // unapplied commit arms the `EvictPull` gate.
+    for _ in 0..4 {
+        bob.inner.read_group(&gid.0).await.unwrap();
+        if bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting() {
+            break;
+        }
+    }
+    let (evict_pos, evict_epoch, ec_evict, expected_after_epoch) = {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.evict.is_waiting(), "queued commits must arm a real EvictPull gate");
+        let cur_ep = g.mls.epoch();
+        let evict_ep = cur_ep.checked_sub(1).expect("evicting commit must have a prior epoch");
+        let ec = g.epochs[&evict_ep].clone();
+        assert!(cur_ep >= ep_before);
+        (g.rec.position + 1, evict_ep, ec, cur_ep + 1)
+    };
+
+    // Put `url`'s breaker into probeable `Open` so our `EvictPull` acquires a `HalfOpen` probe.
+    let t0 = bob.inner.mono.ms();
+    bob.inner.carrier.registry.set_breaker_for_test(
+        &url,
+        super::breaker::Breaker::Open { trips: 1, opened_at: t0, probe_at: t0 },
+    );
+    *intercept_tag.lock().unwrap() = Some(ec_evict.keys.tag);
+    armed.store(true, Ordering::SeqCst);
+
+    let target = EvictTarget {
+        epoch: evict_epoch,
+        tag: ec_evict.keys.tag,
+        outer_aead_key: ec_evict.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    let worker = tokio::spawn({
+        let carrier = bob.inner.carrier.clone();
+        let inner = bob.inner.clone();
+        let gid_v = gid.0.clone();
+        async move { carrier.run_evict_pull(&inner, gid_v, evict_pos, vec![target]).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("Bob's EvictPull must acquire HalfOpen probe and enter carrier.pull")
+        .unwrap();
+    assert!(
+        bob.inner.carrier.try_acquire_attempt(&url).is_none(),
+        "EvictPull must hold the HalfOpen probe while inside carrier.pull"
+    );
+
+    // Release the late settled HalfOpen response: `complete_carrier_success_with_evict` must record
+    // `healthy_urls` BEFORE `on_url_recovered` advances and applies the real waiting commit!
+    let _ = go_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("EvictPull worker must finish after late HalfOpen recovery")
+        .unwrap();
+    assert_eq!(
+        bob.epoch(&gid.0).unwrap(),
+        expected_after_epoch,
+        "on_url_recovered must advance and apply the real timed-out waiting commit"
+    );
+    assert_eq!(bob.inner.carrier.breaker_failures(&url), Some(0));
+    assert!(!bob.inner.carrier.is_open(&url));
+
+    {
+        let mut st = bob.inner.lock();
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let next_pos = g.rec.position + 1;
+        assert!(
+            !g.evict.has_failed_url(&url),
+            "late HalfOpen recovery must record healthy_url before on_url_recovered applies commit"
+        );
+        assert!(
+            !g.evict.url_budget_exceeded(&url, now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS),
+            "late HalfOpen recovery must NOT poison next commit's pull budget"
+        );
+        assert_eq!(
+            g.evict.arm(now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS, next_pos, std::slice::from_ref(&url), &[]),
+            crate::reading::ArmOutcome::Emit,
+            "subsequent commit after late HalfOpen recovery must get a fresh pull budget"
+        );
+        st.quiet = true;
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 Med #2): `record_evict_error_fenced` validates the active eviction gate and
+/// mutates `ServerRegistry` in the SAME `Inner::state` critical section so another thread cannot apply the
+/// commit and record a newer success between gate check and breaker mutation. Verified with channel barriers.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_error_fence_atomic_under_barrier() {
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    struct BarrierErrCarrier {
+        err_ready_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        err_go_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    }
+
+    impl EnvelopeCarrier for BarrierErrCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _write_pk: &'a [u8; 32],
+            _sig: &'a [u8; 64],
+            _body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn pull<'a>(
+            &'a self,
+            _tag: &'a [u8; 32],
+            _cursor: &'a Cursor,
+            _limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let ready = self.err_ready_tx.clone();
+            let go = self.err_go_rx.clone();
+            Box::pin(async move {
+                if let Some(tx) = ready.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = go.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Err(CarrierError::Timeout)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            _tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            Box::pin(async move {
+                tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+                Ok(WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        }
+    }
+
+    let url_pre = "https://v0285-barrier-pre.example".to_owned();
+    let url_atomic = "https://v0285-barrier-atomic.example".to_owned();
+    let (pre_ready_tx, pre_ready_rx) = oneshot::channel();
+    let (pre_go_tx, pre_go_rx) = oneshot::channel();
+    let carrier_pre: Arc<dyn EnvelopeCarrier> = Arc::new(BarrierErrCarrier {
+        err_ready_tx: Arc::new(Mutex::new(Some(pre_ready_tx))),
+        err_go_rx: Arc::new(Mutex::new(Some(pre_go_rx))),
+    });
+    let carrier_atomic: Arc<dyn EnvelopeCarrier> = Arc::new(BarrierErrCarrier {
+        err_ready_tx: Arc::new(Mutex::new(None)),
+        err_go_rx: Arc::new(Mutex::new(None)),
+    });
+
+    let net = TestNet::new();
+    let mut cfg = net.config(1);
+    let base = cfg.carriers.clone();
+    let up = url_pre.clone();
+    let ua = url_atomic.clone();
+    cfg.carriers = Arc::new(move |target: &str| {
+        if target == up {
+            Ok(carrier_pre.clone())
+        } else if target == ua {
+            Ok(carrier_atomic.clone())
+        } else {
+            (base)(target)
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) = Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), cfg).await.unwrap();
+    let gid = alice.create(net.settings()).unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+
+    let (ep, ec) = {
+        let st = alice.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        let ep = g.mls.epoch();
+        (ep, g.epochs[&ep].clone())
+    };
+    let make_target = |url: &str| EvictTarget {
+        epoch: ep,
+        tag: ec.keys.tag,
+        outer_aead_key: ec.keys.outer_aead_key,
+        carrier_url: url.to_owned(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+
+    // Part A: Commit application + newer success happens right after pull returns Err (gated by barrier).
+    let pos_a = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let pos = g.rec.position + 1;
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos, std::slice::from_ref(&url_pre), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+        pos
+    };
+    let worker_a = tokio::spawn({
+        let carrier = alice.inner.carrier.clone();
+        let inner = alice.inner.clone();
+        let gid_v = gid.0.clone();
+        let target = make_target(&url_pre);
+        async move { carrier.run_evict_pull(&inner, gid_v, pos_a, vec![target]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), pre_ready_rx)
+        .await
+        .expect("worker A must reach pull")
+        .unwrap();
+    // Apply commit + record newer success while worker A is paused right before returning Err.
+    {
+        let mut st = alice.inner.lock();
+        st.group_mut(&gid.0).unwrap().evict.on_epoch_applied();
+        st.quiet = true;
+    }
+    let tok_pre = alice.inner.carrier.store_epoch_gen(&url_pre).token().unwrap();
+    alice.inner.carrier.registry.record_success(&url_pre, None, tok_pre);
+    let _ = pre_go_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), worker_a).await.unwrap().unwrap();
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_pre),
+        Some(0),
+        "stale error after commit application + newer success must not increment breaker failures"
+    );
+
+    // Part B: Barrier strictly BETWEEN gate validation and `ServerRegistry::record_error`.
+    // If `Inner::state` were released before `record_error`, the concurrent interleaver thread would acquire
+    // `state`, apply the commit, record a newer success, and let `record_error` overwrite failures back to 1.
+    let pos_b = pos_a + 1;
+    {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos_b, std::slice::from_ref(&url_atomic), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+    }
+    let (at_fence_tx, at_fence_rx) = mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let proceed_rx = Arc::new(Mutex::new(proceed_rx));
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = Some(Arc::new(move || {
+        let _ = at_fence_tx.send(());
+        let _ = proceed_rx.lock().unwrap().recv();
+    }));
+
+    let inner_b = alice.inner.clone();
+    let gid_b = gid.0.clone();
+    let url_b = url_atomic.clone();
+    let interleaver = std::thread::spawn(move || {
+        at_fence_rx.recv_timeout(Duration::from_secs(5)).expect("worker B must reach fenced critical section");
+        let state_was_held = match inner_b.state.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Ok(mut st) => {
+                // Broken unfenced implementation: apply commit + newer recovery BEFORE worker B mutates breaker!
+                st.group_mut(&gid_b).unwrap().evict.on_epoch_applied();
+                drop(st);
+                let tok = inner_b.carrier.store_epoch_gen(&url_b).token().unwrap();
+                inner_b.carrier.registry.record_success(&url_b, None, tok);
+                false
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("state mutex poisoned"),
+        };
+        let _ = proceed_tx.send(());
+        if state_was_held {
+            // Now acquire `state` strictly AFTER `record_evict_error_fenced` finished `record_error` and released
+            // `state`, apply the commit, and record a newer success.
+            let mut st = inner_b.lock_state();
+            st.group_mut(&gid_b).unwrap().evict.on_epoch_applied();
+            drop(st);
+            let tok = inner_b.carrier.store_epoch_gen(&url_b).token().unwrap();
+            inner_b.carrier.registry.record_success(&url_b, None, tok);
+        }
+        state_was_held
+    });
+
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos_b, vec![make_target(&url_atomic)]).await;
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = None;
+    let state_was_held = interleaver.join().unwrap();
+    assert!(
+        state_was_held,
+        "record_evict_error_fenced must hold Inner::state continuously across gate validation and record_error"
+    );
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_atomic),
+        Some(0),
+        "newer recovery after fenced critical section must not be overwritten by the older eviction error"
+    );
+
+    // Part C (Astra R3 Med #2): Barrier strictly BETWEEN cap validation and `ServerRegistry::record_error`
+    // against concurrent `begin_fast_commit` (which acquires `fast_commits` without `state`). At +40 s on a
+    // 5 m normal gate, if `fast_commits` were released before `record_error`, `begin_fast_commit` could tighten
+    // the gate past 30 s and a newer recovery could land before the stale error mutated the breaker.
+    let pos_c = pos_b + 1;
+    {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_NORMAL_MS, pos_c, std::slice::from_ref(&url_atomic), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+    }
+    alice.inner.mono.advance(40_000);
+    let (at_fast_tx, at_fast_rx) = mpsc::channel::<()>();
+    let (proceed_fast_tx, proceed_fast_rx) = mpsc::channel::<()>();
+    let proceed_fast_rx = Arc::new(Mutex::new(proceed_fast_rx));
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = Some(Arc::new(move || {
+        let _ = at_fast_tx.send(());
+        let _ = proceed_fast_rx.lock().unwrap().recv();
+    }));
+
+    let inner_c = alice.inner.clone();
+    let gid_c = gid.0.clone();
+    let url_c = url_atomic.clone();
+    let fast_interleaver = std::thread::spawn(move || {
+        at_fast_rx.recv_timeout(Duration::from_secs(5)).expect("worker C must reach fenced critical section");
+        let fast_lock_was_held = match inner_c.fast_commits.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Ok(mut map) => {
+                // Broken unfenced implementation: tighten past 30 s + record newer success BEFORE `record_error`!
+                *map.entry(gid_c.clone()).or_insert(0) += 1;
+                drop(map);
+                let tok = inner_c.carrier.store_epoch_gen(&url_c).token().unwrap();
+                inner_c.carrier.registry.record_success(&url_c, None, tok);
+                false
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("fast_commits mutex poisoned"),
+        };
+        let _ = proceed_fast_tx.send(());
+        if fast_lock_was_held {
+            let _fast = inner_c.begin_fast_commit(&gid_c);
+            let tok = inner_c.carrier.store_epoch_gen(&url_c).token().unwrap();
+            inner_c.carrier.registry.record_success(&url_c, None, tok);
+        }
+        fast_lock_was_held
+    });
+
+    alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos_c, vec![make_target(&url_atomic)]).await;
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = None;
+    let fast_lock_was_held = fast_interleaver.join().unwrap();
+    assert!(
+        fast_lock_was_held,
+        "record_evict_error_fenced must hold Inner::fast_commits continuously across cap validation and record_error"
+    );
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_atomic),
+        Some(0),
+        "post-fast-commit recovery after fenced critical section must not be overwritten by the older error"
+    );
+
+    // Part D (Astra R4 Med #1): Elapsed-time deadline check strictly INSIDE `ServerRegistry::servers`.
+    // At the barrier (after `mono_now < deadline` passed, before `servers` lock), advance `MonoClock` past
+    // the deadline and publish a non-eviction `record_success` WITHOUT modifying `state` or `fast_commits`.
+    // `record_error_before_deadline` must sample `mono_now >= deadline` under `servers`, reject the stale
+    // error, leave breaker failures at 0, and refuse to stamp a factory attempt.
+    let url_factory_late = "https://v0285-barrier-factory-late.example".to_owned();
+    let pos_d = pos_c + 1;
+    let t0_d = {
+        let mut st = alice.inner.lock();
+        let t0 = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(t0, crate::reading::EVICT_WAIT_FAST_MS, pos_d, std::slice::from_ref(&url_factory_late), &[]),
+            crate::reading::ArmOutcome::Emit
+        );
+        st.quiet = true;
+        t0
+    };
+    let (at_dl_tx, at_dl_rx) = mpsc::channel::<()>();
+    let (proceed_dl_tx, proceed_dl_rx) = mpsc::channel::<()>();
+    let proceed_dl_rx = Arc::new(Mutex::new(proceed_dl_rx));
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = Some(Arc::new(move || {
+        let _ = at_dl_tx.send(());
+        let _ = proceed_dl_rx.lock().unwrap().recv();
+    }));
+
+    let inner_d = alice.inner.clone();
+    let url_d = url_factory_late.clone();
+    let clock_advancer = std::thread::spawn(move || {
+        at_dl_rx.recv_timeout(Duration::from_secs(5)).expect("worker D must reach fenced critical section");
+        // Advance clock past deadline and publish a non-eviction success WITHOUT touching `state` or `fast_commits`.
+        inner_d.mono.advance(crate::reading::EVICT_WAIT_FAST_MS + 1);
+        let tok = inner_d.carrier.store_epoch_gen(&url_d).token().unwrap();
+        inner_d.carrier.registry.record_success(&url_d, None, tok);
+        let _ = proceed_dl_tx.send(());
+    });
+
+    // `url_factory_late` is unknown to `cfg.carriers`, so `get_carrier` returns a factory Err and calls
+    // `record_evict_error_fenced(..., stamp_attempt = true)`.
+    alice
+        .inner
+        .carrier
+        .run_evict_pull(&alice.inner, gid.0.clone(), pos_d, vec![make_target(&url_factory_late)])
+        .await;
+    *alice.inner.carrier.evict_error_fence_hook.lock().unwrap() = None;
+    clock_advancer.join().unwrap();
+    assert_eq!(
+        alice.inner.carrier.breaker_failures(&url_factory_late),
+        Some(0),
+        "error whose deadline elapsed before servers lock must NOT mutate breaker after non-eviction success"
+    );
+    // Inspect `attempted_urls` directly BEFORE `arm` or `on_epoch_applied` clears it (Astra R5 Low #1).
+    assert!(
+        !alice.inner.read_state().group(&gid.0).unwrap().evict.has_attempted_url(&url_factory_late),
+        "rejected factory error past deadline must NOT stamp attempted_urls"
+    );
+    {
+        let mut st = alice.inner.lock();
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        assert_eq!(
+            g.evict.arm(now_ms, crate::reading::EVICT_WAIT_FAST_MS, pos_d, std::slice::from_ref(&url_factory_late), &[]),
+            crate::reading::ArmOutcome::TimedOut
+        );
+        g.evict.on_epoch_applied();
+        assert!(
+            !g.evict.has_failed_url(&url_factory_late),
+            "rejected factory error past deadline must NOT stamp attempted_urls or poison next-commit budget"
+        );
+        assert!(
+            !g.evict.url_budget_exceeded(
+                &url_factory_late,
+                t0_d + crate::reading::EVICT_WAIT_FAST_MS + 10,
+                crate::reading::EVICT_WAIT_FAST_MS,
+            ),
+            "next commit must retain a clean budget after rejected late factory error"
+        );
+        st.quiet = true;
+    }
+
+    alice.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R2 Med #3): if `inner.advance()` in `run_evict_pull` finalization fails
+/// transiently after a fast-commit cancellation (leaving the gate waiting with `in_flight = None`),
+/// finalization MUST arm a bounded retry while preserving the original `since`, so `polling()` retries and
+/// drains the retiring epoch promptly instead of stranding until the 5 m normal deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_cancelled_gate_transient_advance_error_arms_bounded_retry_and_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DropReleasesFastAndFaultsAdvance {
+        inner: Arc<crate::Inner>,
+        slot: Arc<Mutex<Option<crate::FastCommitGuard>>>,
+        dropped_tx: Option<oneshot::Sender<()>>,
+    }
+    impl Drop for DropReleasesFastAndFaultsAdvance {
+        fn drop(&mut self) {
+            // Drop the last FastCommitGuard AND inject one transient `advance()` error synchronously inside
+            // `select!` cancellation, strictly before `run_evict_pull` finalization runs.
+            self.inner.fail_next_advance.store(1, Ordering::SeqCst);
+            let guard = self.slot.lock().unwrap().take();
+            drop(guard);
+            if let Some(tx) = self.dropped_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct FaultRetryCarrier {
+        mem: Arc<MemoryCarrier>,
+        retiring_tag: [u8; 32],
+        calls: Arc<AtomicUsize>,
+        call1_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        call1_dropped: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        call2_since: Arc<Mutex<Option<oneshot::Sender<Option<u64>>>>>,
+        bob_inner: Arc<Mutex<Option<Arc<crate::Inner>>>>,
+        gid: Vec<u8>,
+        fast_slot: Arc<Mutex<Option<crate::FastCommitGuard>>>,
+    }
+
+    impl EnvelopeCarrier for FaultRetryCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let is_retiring = *tag == self.retiring_tag;
+            let call = if is_retiring { self.calls.fetch_add(1, Ordering::SeqCst) } else { usize::MAX };
+            let entered = self.call1_entered.clone();
+            let dropped = self.call1_dropped.clone();
+            let call2_since = self.call2_since.clone();
+            let bob_inner = self.bob_inner.clone();
+            let gid = self.gid.clone();
+            let fast_slot = self.fast_slot.clone();
+            Box::pin(async move {
+                if is_retiring && call == 0 {
+                    let inner = bob_inner.lock().unwrap().clone().expect("bob inner populated");
+                    let _guard = DropReleasesFastAndFaultsAdvance {
+                        inner,
+                        slot: fast_slot,
+                        dropped_tx: dropped.lock().unwrap().take(),
+                    };
+                    if let Some(tx) = entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                if is_retiring && call == 1
+                    && let Some(tx) = call2_since.lock().unwrap().take()
+                {
+                    let inner = bob_inner.lock().unwrap().clone().expect("bob inner populated");
+                    let since = inner.read_state().group(&gid).ok().and_then(|g| g.evict.since());
+                    let _ = tx.send(since);
+                }
+                mem.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-transient-advance-err.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, mem.clone()))
+            .await
+            .unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, mem.clone())).await.unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_retire = bob.epoch(&gid.0).unwrap();
+    let retiring_tag = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep_retire].keys.tag;
+    bob.shutdown().await.unwrap();
+
+    let before = mem.item_count();
+    let id1 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "survives-transient-advance-err" }), None)
+        .await
+        .unwrap();
+    let mut uploaded = false;
+    for _ in 0..100 {
+        if mem.item_count() > before {
+            uploaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(uploaded, "Alice's message must land on carrier before advancing epochs");
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[97; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[98; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+    let target_epoch = alice.epoch(&gid.0).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+    let (call2_since_tx, call2_since_rx) = oneshot::channel();
+    let bob_inner_slot: Arc<Mutex<Option<Arc<crate::Inner>>>> = Arc::new(Mutex::new(None));
+    let fast_slot: Arc<Mutex<Option<crate::FastCommitGuard>>> = Arc::new(Mutex::new(None));
+    let race_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(FaultRetryCarrier {
+        mem: mem.clone(),
+        retiring_tag,
+        calls: calls.clone(),
+        call1_entered: Arc::new(Mutex::new(Some(entered_tx))),
+        call1_dropped: Arc::new(Mutex::new(Some(dropped_tx))),
+        call2_since: Arc::new(Mutex::new(Some(call2_since_tx))),
+        bob_inner: bob_inner_slot.clone(),
+        gid: gid.0.clone(),
+        fast_slot: fast_slot.clone(),
+    });
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, race_carrier)).await.unwrap();
+    *bob_inner_slot.lock().unwrap() = Some(bob.inner.clone());
+
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("Bob's Commit 2 EvictPull must enter retiring_tag pull")
+        .unwrap();
+    let orig_since = bob
+        .inner
+        .read_state()
+        .group(&gid.0)
+        .unwrap()
+        .evict
+        .since()
+        .expect("gate must record original since");
+
+    // Advance 25 s (< 30 s fast cap) and arm `FastCommitGuard` in `fast_slot` so `polling()` parks on its
+    // 5 s timer; then advance another 15 s (40 s total: > 30 s fast cap, < 5 m normal limit) and wake
+    // `advanced` so `wait_for_gate_end` deterministically cancels Call 1, drops the guard, and injects one
+    // transient `advance()` error strictly before finalization runs.
+    bob.inner.mono.advance(25_000);
+    {
+        let _st_hold = bob.inner.state.lock().unwrap();
+        let fast = bob.inner.begin_fast_commit(&gid.0);
+        *fast_slot.lock().unwrap() = Some(fast);
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    bob.inner.mono.advance(15_000);
+    bob.inner.advanced.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        .await
+        .expect("FastCommitGuard must cancel Call 1 and inject transient advance error")
+        .unwrap();
+
+    // Finalization's `advance()` fails once, arms bounded retry (~250 ms), and preserves `orig_since`;
+    // `polling()` wakes promptly (well below 5 m), re-dispatches Call 2, drains, and delivers `id1`.
+    let observed_call2_since = tokio::time::timeout(Duration::from_secs(5), call2_since_rx)
+        .await
+        .expect("bounded retry after transient advance error must re-dispatch Call 2 promptly")
+        .unwrap();
+    assert_eq!(
+        observed_call2_since,
+        Some(orig_since),
+        "bounded retry after transient advance error must preserve original gate `since`"
+    );
+    tokio::time::timeout(Duration::from_secs(10), bob.caught_up(&gid.0))
+        .await
+        .expect("Bob must catch up after bounded retry recovers from transient advance error")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), target_epoch);
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert!(
+        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id1),
+        "retiring-epoch message must be delivered after transient advance error recovery"
+    );
+    assert!(bob.inner.read_state().group(&gid.0).unwrap().rec.lost.is_empty());
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R3 H1): for an already-settled eviction pull on a `Closed` breaker,
+/// `complete_carrier_success_with_evict` MUST publish registry success AND credit `record_healthy_url` on the
+/// matching gate in ONE `Inner::state -> ServerRegistry::servers` critical section so a concurrent deadline
+/// poller cannot interleave, apply the timed-out commit, and poison the URL's next-commit budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_settled_success_credits_health_atomically_against_poller() {
+    use std::sync::mpsc;
+
+    const STABLE_EPOCH: &str = "eeee5555ffff6666";
+
+    struct StableTickCarrier {
+        mem: Arc<MemoryCarrier>,
+        intercept_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        mono: Arc<Mutex<Option<crate::MonoClock>>>,
+    }
+
+    impl EnvelopeCarrier for StableTickCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let _ = mem.put_signed(tag, write_pk, sig, body).await?;
+                Ok(Some(STABLE_EPOCH.to_owned()))
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let intercept = self.intercept_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let mono_slot = self.mono.clone();
+            Box::pin(async move {
+                if intercept {
+                    // Cross the eviction deadline strictly BEFORE returning a settled Closed-breaker success.
+                    mono_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("mono set")
+                        .advance(crate::reading::EVICT_WAIT_NORMAL_MS + 1);
+                }
+                let mut page = mem.pull(tag, cursor, limit).await?;
+                page.store_epoch = Some(STABLE_EPOCH.to_owned());
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let mut res = mem.watch(tags, timeout).await?;
+                res.store_epoch = Some(STABLE_EPOCH.to_owned());
+                Ok(res)
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-settled-poller-race.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let intercept_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let mono_slot: Arc<Mutex<Option<crate::MonoClock>>> = Arc::new(Mutex::new(None));
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(StableTickCarrier {
+        mem: mem.clone(),
+        intercept_tag: intercept_tag.clone(),
+        mono: mono_slot.clone(),
+    });
+    let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(StableTickCarrier {
+        mem: mem.clone(),
+        intercept_tag: Arc::new(Mutex::new(None)),
+        mono: Arc::new(Mutex::new(None)),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, alice_carrier))
+            .await
+            .unwrap();
+    let (bob, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("bob.db")).unwrap(), make_cfg(2, bob_carrier))
+            .await
+            .unwrap();
+    *mono_slot.lock().unwrap() = Some(bob.inner.mono.clone());
+
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    // Stop all background tasks on Bob so ONLY our barrier-synchronized poller thread contends at settlement.
+    stop_all_background_tasks(&bob).await;
+    // Ensure `STABLE_EPOCH` is already `Known` and breaker is `Closed`.
+    assert!(!bob.inner.carrier.is_open(&url));
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[101; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[102; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+
+    for _ in 0..4 {
+        bob.inner.read_group(&gid.0).await.unwrap();
+        if bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting() {
+            break;
+        }
+    }
+    let (evict_pos, evict_epoch, ec_evict, expected_after_epoch) = {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.evict.is_waiting());
+        let cur_ep = g.mls.epoch();
+        let evict_ep = cur_ep.checked_sub(1).unwrap();
+        (g.rec.position + 1, evict_ep, g.epochs[&evict_ep].clone(), cur_ep + 1)
+    };
+    *intercept_tag.lock().unwrap() = Some(ec_evict.keys.tag);
+
+    // Barrier strictly AFTER `record_success` and BEFORE `record_healthy_url`: if `Inner::state` were NOT held
+    // across both, the concurrent poller would acquire `state`, apply the timed-out commit with `healthy_urls`
+    // empty, and poison `url`'s budget for the next commit.
+    let (at_settle_tx, at_settle_rx) = mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let proceed_rx = Arc::new(Mutex::new(proceed_rx));
+    *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = Some(Arc::new(move || {
+        let _ = at_settle_tx.send(());
+        let _ = proceed_rx.lock().unwrap().recv();
+    }));
+
+    let inner_p = bob.inner.clone();
+    let gid_p = gid.0.clone();
+    let poller = std::thread::spawn(move || {
+        at_settle_rx.recv_timeout(Duration::from_secs(5)).expect("worker must hit settled success fence");
+        let state_was_held = match inner_p.state.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Ok(mut st) => {
+                // Broken unfenced code: run poller advance right between `record_success` and `record_healthy_url`!
+                let mono_now = st.mono_ms();
+                let _ = inner_p.poll_group(&mut st, &gid_p, mono_now);
+                false
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("state mutex poisoned"),
+        };
+        let _ = proceed_tx.send(());
+        if state_was_held {
+            // Contend immediately after `complete_carrier_success_with_evict` releases `state` (with health credited!).
+            let mut st = inner_p.lock();
+            let mono_now = st.mono_ms();
+            inner_p.poll_group(&mut st, &gid_p, mono_now).unwrap();
+        }
+        state_was_held
+    });
+
+    let target = EvictTarget {
+        epoch: evict_epoch,
+        tag: ec_evict.keys.tag,
+        outer_aead_key: ec_evict.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    bob.inner.carrier.run_evict_pull(&bob.inner, gid.0.clone(), evict_pos, vec![target]).await;
+    *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = None;
+    let state_was_held = poller.join().unwrap();
+
+    assert!(
+        state_was_held,
+        "complete_carrier_success_with_evict must hold Inner::state continuously across record_success and record_healthy_url"
+    );
+    assert_eq!(bob.epoch(&gid.0).unwrap(), expected_after_epoch, "poller must apply timed-out commit");
+    {
+        let mut st = bob.inner.lock();
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let next_pos = g.rec.position + 1;
+        assert!(!g.evict.has_failed_url(&url), "poller contending at settlement must NOT poison healthy url");
+        assert!(!g.evict.url_budget_exceeded(&url, now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS));
+        if g.evict.is_waiting_at(next_pos) {
+            // `run_evict_pull`'s `continue_reading` already fetched the next commit and emitted a fresh
+            // `EvictPull` rather than skipping `url` as budget-exceeded.
+            assert!(g.evict.is_in_flight());
+        } else {
+            assert_eq!(
+                g.evict.arm(now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS, next_pos, std::slice::from_ref(&url), &[]),
+                crate::reading::ArmOutcome::Emit,
+                "next commit must get a fresh pull budget after settled Closed-breaker response"
+            );
+        }
+        st.quiet = true;
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R3 Med #1): arming a normal (5 m) eviction gate while a `FastCommitGuard` is
+/// temporarily held MUST store the commit's intrinsic 5 m limit separately from the guard's 30 s cap, so
+/// dropping the last guard at +10 s restores the 5 m deadline and the SAME pending RPC survives past +30 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_fast_guard_drop_restores_normal_deadline_for_same_pending_rpc() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::oneshot;
+
+    struct DropTracker(Arc<AtomicBool>);
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HoldOnceCarrier {
+        mem: Arc<MemoryCarrier>,
+        retiring_tag: [u8; 32],
+        calls: Arc<AtomicUsize>,
+        entered_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        release_rx: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+        cancelled_before_release: Arc<AtomicBool>,
+    }
+
+    impl EnvelopeCarrier for HoldOnceCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let is_retiring = *tag == self.retiring_tag;
+            let call = if is_retiring { self.calls.fetch_add(1, Ordering::SeqCst) } else { usize::MAX };
+            let entered = self.entered_tx.clone();
+            let release = self.release_rx.clone();
+            let cancelled = self.cancelled_before_release.clone();
+            Box::pin(async move {
+                if is_retiring && call == 0 {
+                    let drop_flag = Arc::new(AtomicBool::new(false));
+                    let _tracker = DropTracker(drop_flag.clone());
+                    if let Some(tx) = entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        // If this future is dropped before `release_tx` fires, `_tracker` won't be defused.
+                        let _ = rx.await;
+                    }
+                    // Defuse cancellation flag by returning normally after `release_tx`.
+                    let page = mem.pull(tag, cursor, limit).await;
+                    cancelled.store(false, Ordering::SeqCst);
+                    return page;
+                }
+                mem.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-restore-normal-deadline.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bob_db = tmp.path().join("bob.db");
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, mem.clone()))
+            .await
+            .unwrap();
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), make_cfg(2, mem.clone())).await.unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    let ep_retire = bob.epoch(&gid.0).unwrap();
+    let retiring_tag = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep_retire].keys.tag;
+    bob.shutdown().await.unwrap();
+
+    let before = mem.item_count();
+    let id1 = alice
+        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "same-rpc-survives-past-30s" }), None)
+        .await
+        .unwrap();
+    let mut uploaded = false;
+    for _ in 0..100 {
+        if mem.item_count() > before {
+            uploaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(uploaded);
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[103; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[104; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+    let target_epoch = alice.epoch(&gid.0).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let cancelled_before_release = Arc::new(AtomicBool::new(true));
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(HoldOnceCarrier {
+        mem: mem.clone(),
+        retiring_tag,
+        calls: calls.clone(),
+        entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+        release_rx: Arc::new(Mutex::new(Some(release_rx))),
+        cancelled_before_release: cancelled_before_release.clone(),
+    });
+    // Gate ALL of Bob's membership fetches behind a shared `watch` release latch BEFORE starting Bob so
+    // NO membership POST can proceed until AFTER `fast_guard` is installed and `!evict.is_waiting()` is
+    // verified with the latch still closed (Astra R4 Low #1 / R5 Low #2).
+    let (membership_latch_tx, membership_latch_rx) = tokio::sync::watch::channel(false);
+    let mut bob_restart_cfg = make_cfg(2, bob_carrier);
+    let base_post = bob_restart_cfg.post.clone();
+    bob_restart_cfg.post = Arc::new(move |service, route, body| {
+        let base_post = base_post.clone();
+        let mut rx = membership_latch_rx.clone();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&open| open).await;
+            (base_post)(service, route, body).await
+        })
+    });
+    let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), bob_restart_cfg).await.unwrap();
+
+    // Install `fast_guard` FIRST while the shared latch is closed, then assert `!is_waiting()` and
+    // `bob.epoch == ep_retire` strictly AFTER guard installation (so Commit 2 cannot arm without the guard),
+    // and ONLY THEN open the latch!
+    let fast_guard = bob.inner.begin_fast_commit(&gid.0);
+    assert!(bob.inner.has_fast_commit_pending(&gid.0));
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire);
+    assert!(!bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting());
+    let _ = membership_latch_tx.send(true);
+
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("Bob's Commit 2 EvictPull must enter retiring_tag pull while FastCommitGuard is held")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // At +10 s, drop the temporary fast guard: intrinsic 5 m deadline must be restored!
+    bob.inner.mono.advance(10_000);
+    drop(fast_guard);
+
+    // Advance to +40 s (> 30 s fast cap, < 5 m intrinsic limit) and wake both `advanced` and `poke`.
+    bob.inner.mono.advance(30_000);
+    bob.inner.advanced.notify_waiters();
+    bob.inner.poke.notify_one();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // The SAME pending RPC must still be alive (NOT cancelled at +30 s, NOT prematurely applied!).
+    assert_eq!(bob.epoch(&gid.0).unwrap(), ep_retire + 1, "commit must not prematurely expire at +30 s after guard drop");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "same pending RPC must stay in flight without cancellation/re-dispatch");
+    assert!(!release_tx.is_closed(), "same pending RPC receiver must still be alive past +30 s");
+
+    // Release the SAME pending RPC at +40 s -> must complete cleanly and deliver `id1`!
+    release_tx.send(()).expect("same pending RPC must still accept release signal");
+    tokio::time::timeout(Duration::from_secs(10), bob.caught_up(&gid.0))
+        .await
+        .expect("Bob must finish catch-up once same pending RPC completes at +40 s")
+        .unwrap();
+    assert_eq!(bob.epoch(&gid.0).unwrap(), target_epoch);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "same single RPC must have completed without cancellation");
+    assert!(!cancelled_before_release.load(Ordering::SeqCst));
+    assert!(bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id1));
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R3 Med #3 + R4 Med #2): once an eviction gate's deadline has passed (e.g. fast
+/// guard still held past 30 s), repeated local `advance()` failures MUST honor `local_retry_at` exponential
+/// backoff instead of spinning at the poller's 10 ms floor; AND if the poller records failure 1 while a pull
+/// worker is still in flight, the cancelled worker's finalization MUST finalize pull bookkeeping (`pull_done`)
+/// while deferring `advance()` to polling instead of burning failure 2 immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_expired_gate_repeated_local_advance_errors_honor_local_backoff() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    struct HoldPullCarrier {
+        mem: Arc<MemoryCarrier>,
+        hold_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        armed: Arc<AtomicBool>,
+        entered_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    }
+
+    impl EnvelopeCarrier for HoldPullCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.put_signed(tag, write_pk, sig, body).await })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let hold = self.armed.load(Ordering::SeqCst)
+                && self.hold_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let entered = self.entered_tx.clone();
+            Box::pin(async move {
+                if hold {
+                    if let Some(tx) = entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                mem.pull(tag, cursor, limit).await
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move { mem.watch(tags, timeout).await })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-expired-local-backoff.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let hold_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(HoldPullCarrier {
+        mem: mem.clone(),
+        hold_tag: hold_tag.clone(),
+        armed: armed.clone(),
+        entered_tx: Arc::new(Mutex::new(Some(entered_tx))),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, mem.clone()))
+            .await
+            .unwrap();
+    let (bob, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("bob.db")).unwrap(), make_cfg(2, bob_carrier))
+            .await
+            .unwrap();
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    stop_all_background_tasks(&bob).await;
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[105; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[106; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+
+    for _ in 0..4 {
+        bob.inner.read_group(&gid.0).await.unwrap();
+        if bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting() {
+            break;
+        }
+    }
+    let (evict_pos, evict_epoch, ec_evict, orig_since, expected_after_epoch) = {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.evict.is_waiting() && g.evict.is_in_flight());
+        let cur_ep = g.mls.epoch();
+        let evict_ep = cur_ep.checked_sub(1).unwrap();
+        (
+            g.rec.position + 1,
+            evict_ep,
+            g.epochs[&evict_ep].clone(),
+            g.evict.since().unwrap(),
+            cur_ep + 1,
+        )
+    };
+    *hold_tag.lock().unwrap() = Some(ec_evict.keys.tag);
+    armed.store(true, Ordering::SeqCst);
+
+    // Spawn a real `run_evict_pull` worker so the pull is genuinely in flight when the poller records Failure 1!
+    let target = EvictTarget {
+        epoch: evict_epoch,
+        tag: ec_evict.keys.tag,
+        outer_aead_key: ec_evict.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    let worker = tokio::spawn({
+        let carrier = bob.inner.carrier.clone();
+        let inner = bob.inner.clone();
+        let gid_v = gid.0.clone();
+        async move { carrier.run_evict_pull(&inner, gid_v, evict_pos, vec![target]).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("worker must enter carrier.pull while in_flight is set")
+        .unwrap();
+
+    // Hold `Inner::state` while recording Failure 1 in `poll_group` and cancelling the in-flight worker via
+    // `begin_fast_commit` at +40 s: the worker is held at finalization strictly until Failure 1 has armed
+    // `local_retry_at = now1 + 1000 ms`, then finalization runs and MUST defer `advance()` to polling!
+    bob.inner.mono.advance(40_000);
+    bob.inner.fail_next_advance.store(2, Ordering::SeqCst);
+    let _fast = {
+        let mut st = bob.inner.lock();
+        let fast = bob.inner.begin_fast_commit(&gid.0);
+        let now1 = st.mono_ms();
+        assert!(bob.inner.poll_group(&mut st, &gid.0, now1).is_err());
+        st.quiet = true;
+        fast
+    };
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("cancelled worker must finish finalization cleanly")
+        .unwrap();
+
+    // Worker finalized `pull_done` WITHOUT burning Failure 2 or escalating backoff from 1000 ms to 2000 ms!
+    assert_eq!(
+        bob.inner.fail_next_advance.load(Ordering::SeqCst),
+        1,
+        "worker finalization must defer advance() while future local_retry_at is armed (must NOT burn Failure 2)"
+    );
+    assert!(
+        !bob.inner.read_state().group(&gid.0).unwrap().evict.is_in_flight(),
+        "worker finalization must still clear in_flight pull bookkeeping"
+    );
+    let delay1 = bob.inner.next_poll_delay(&bob.inner.read_state()).unwrap();
+    assert!(
+        delay1 >= Duration::from_millis(800) && delay1 <= Duration::from_millis(1_100),
+        "after 1st expired local failure + worker finalization, next_poll_delay must honor 1000 ms backoff, got {delay1:?}"
+    );
+    {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.evict.since(), Some(orig_since), "local backoff must preserve original since");
+        assert!(
+            !g.evict.should_poll_advance_capped(st.mono_ms() + 100, Some(crate::reading::EVICT_WAIT_FAST_MS)),
+            "must NOT be immediately due at +100 ms during 1000 ms local backoff"
+        );
+    }
+
+    // Failure 2 at +41 s: must escalate to local backoff #1 (2000 ms), still preserving `orig_since`!
+    bob.inner.mono.advance(1_000);
+    {
+        let mut st = bob.inner.lock();
+        let now2 = st.mono_ms();
+        assert!(st.group(&gid.0).unwrap().evict.should_poll_advance_capped(now2, Some(crate::reading::EVICT_WAIT_FAST_MS)));
+        assert!(bob.inner.poll_group(&mut st, &gid.0, now2).is_err());
+        st.quiet = true;
+    }
+    assert_eq!(bob.inner.fail_next_advance.load(Ordering::SeqCst), 0);
+    let delay2 = bob.inner.next_poll_delay(&bob.inner.read_state()).unwrap();
+    assert!(
+        delay2 >= Duration::from_millis(1_800) && delay2 <= Duration::from_millis(2_100),
+        "after 2nd expired local failure, next_poll_delay must escalate to 2000 ms backoff, got {delay2:?}"
+    );
+    {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert_eq!(g.evict.since(), Some(orig_since), "2nd local backoff must still preserve original since");
+        assert!(
+            !g.evict.should_poll_advance_capped(st.mono_ms() + 1_000, Some(crate::reading::EVICT_WAIT_FAST_MS)),
+            "must NOT be due at +1000 ms during 2000 ms local backoff"
+        );
+    }
+
+    // Attempt 3 at +43 s: succeeds and applies the real waiting commit cleanly!
+    bob.inner.mono.advance(2_000);
+    {
+        let mut st = bob.inner.lock();
+        let now3 = st.mono_ms();
+        assert!(st.group(&gid.0).unwrap().evict.should_poll_advance_capped(now3, Some(crate::reading::EVICT_WAIT_FAST_MS)));
+        bob.inner.poll_group(&mut st, &gid.0, now3).unwrap();
+        st.quiet = true;
+    }
+    assert_eq!(bob.epoch(&gid.0).unwrap(), expected_after_epoch, "3rd attempt must apply real commit");
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+}
+
+/// v0.28.5 regression (Astra R4 H1): first-contact `PersistFirst` store-epoch persistence (no prior persisted
+/// `store_epoch_key(url)` in SQLite) MUST promote `Hydrating -> Known` via `guard.commit()` AND credit
+/// `record_healthy_url` on the matching gate inside ONE `Inner::state` critical section so a concurrent poller
+/// cannot interleave between settlement and credit and poison the URL's next-commit budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn v0285_evict_pull_persist_first_settlement_credits_health_atomically_against_poller() {
+    use std::sync::mpsc;
+
+    const FIRST_CONTACT_EPOCH: &str = "1122334455667788";
+
+    struct FirstContactTickCarrier {
+        mem: Arc<MemoryCarrier>,
+        intercept_tag: Arc<Mutex<Option<[u8; 32]>>>,
+        mono: Arc<Mutex<Option<crate::MonoClock>>>,
+    }
+
+    impl EnvelopeCarrier for FirstContactTickCarrier {
+        fn put_signed<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            write_pk: &'a [u8; 32],
+            sig: &'a [u8; 64],
+            body: Vec<u8>,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let _ = mem.put_signed(tag, write_pk, sig, body).await?;
+                Ok(None)
+            })
+        }
+        fn pull<'a>(
+            &'a self,
+            tag: &'a [u8; 32],
+            cursor: &'a Cursor,
+            limit: usize,
+        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
+            let mem = self.mem.clone();
+            let intercept = self.intercept_tag.lock().unwrap().is_some_and(|t| t == *tag);
+            let mono_slot = self.mono.clone();
+            Box::pin(async move {
+                let mut page = mem.pull(tag, cursor, limit).await?;
+                if intercept {
+                    // Advance past eviction deadline and return the VERY FIRST store_epoch ever observed for
+                    // this URL (triggering `NeedsHydration -> PersistFirst -> guard.commit()`).
+                    mono_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("mono set")
+                        .advance(crate::reading::EVICT_WAIT_NORMAL_MS + 1);
+                    page.store_epoch = Some(FIRST_CONTACT_EPOCH.to_owned());
+                } else {
+                    page.store_epoch = None;
+                }
+                Ok(page)
+            })
+        }
+        fn watch<'a>(
+            &'a self,
+            tags: &'a [([u8; 32], Cursor)],
+            timeout: Duration,
+        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
+            let mem = self.mem.clone();
+            Box::pin(async move {
+                let mut res = mem.watch(tags, timeout).await?;
+                res.store_epoch = None;
+                Ok(res)
+            })
+        }
+    }
+
+    let net = TestNet::new();
+    let url = "https://v0285-persist-first-poller.example".to_owned();
+    let mem = Arc::new(MemoryCarrier::new());
+    let intercept_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let mono_slot: Arc<Mutex<Option<crate::MonoClock>>> = Arc::new(Mutex::new(None));
+    let bob_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(FirstContactTickCarrier {
+        mem: mem.clone(),
+        intercept_tag: intercept_tag.clone(),
+        mono: mono_slot.clone(),
+    });
+    let alice_carrier: Arc<dyn EnvelopeCarrier> = Arc::new(FirstContactTickCarrier {
+        mem: mem.clone(),
+        intercept_tag: Arc::new(Mutex::new(None)),
+        mono: Arc::new(Mutex::new(None)),
+    });
+    let mut settings = net.settings();
+    settings.carrier = Some(lmk_proto::group::Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+
+    let make_cfg = |seed: u8, carrier: Arc<dyn EnvelopeCarrier>| {
+        let mut cfg = net.config(seed);
+        let base = cfg.carriers.clone();
+        let u = url.clone();
+        cfg.carriers = Arc::new(move |target: &str| {
+            if target == u { Ok(carrier.clone()) } else { (base)(target) }
+        });
+        cfg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (alice, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("alice.db")).unwrap(), make_cfg(1, alice_carrier))
+            .await
+            .unwrap();
+    let (bob, _) =
+        Node::start(SqliteProvider::open(&tmp.path().join("bob.db")).unwrap(), make_cfg(2, bob_carrier))
+            .await
+            .unwrap();
+    *mono_slot.lock().unwrap() = Some(bob.inner.mono.clone());
+
+    let gid = alice.create(settings).unwrap();
+    let link = alice.invite(&gid.0, 60_000, None).await.unwrap();
+    bob.join(&link, None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+
+    stop_all_background_tasks(&bob).await;
+    // Confirm NO store_epoch has been persisted yet for `url` (guaranteed first-contact `PersistFirst` path!).
+    assert_eq!(
+        get::<String>(&bob.inner.read_state().provider, &super::keys::store_epoch_key(&url)).unwrap(),
+        None,
+        "precondition: no persisted store_epoch before first-contact eviction pull"
+    );
+
+    let extra1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[107; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra1.clone())).await.unwrap();
+    let extra2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[108; 32]).verifying_key().to_bytes().to_vec());
+    alice.change_settings(&gid.0, |s| s.admitted.push(extra2.clone())).await.unwrap();
+
+    for _ in 0..4 {
+        bob.inner.read_group(&gid.0).await.unwrap();
+        if bob.inner.read_state().group(&gid.0).unwrap().evict.is_waiting() {
+            break;
+        }
+    }
+    let (evict_pos, evict_epoch, ec_evict, expected_after_epoch) = {
+        let st = bob.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        assert!(g.evict.is_waiting());
+        let cur_ep = g.mls.epoch();
+        let evict_ep = cur_ep.checked_sub(1).unwrap();
+        (g.rec.position + 1, evict_ep, g.epochs[&evict_ep].clone(), cur_ep + 1)
+    };
+    *intercept_tag.lock().unwrap() = Some(ec_evict.keys.tag);
+
+    let (at_commit_tx, at_commit_rx) = mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let proceed_rx = Arc::new(Mutex::new(proceed_rx));
+    *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = Some(Arc::new(move || {
+        let _ = at_commit_tx.send(());
+        let _ = proceed_rx.lock().unwrap().recv();
+    }));
+
+    let inner_p = bob.inner.clone();
+    let gid_p = gid.0.clone();
+    let poller = std::thread::spawn(move || {
+        at_commit_rx.recv_timeout(Duration::from_secs(5)).expect("worker must hit PersistFirst commit fence");
+        let state_was_held = match inner_p.state.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Ok(mut st) => {
+                // Broken unfenced code: poller applies timed-out commit before credit!
+                let mono_now = st.mono_ms();
+                let _ = inner_p.poll_group(&mut st, &gid_p, mono_now);
+                false
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("state mutex poisoned"),
+        };
+        let _ = proceed_tx.send(());
+        if state_was_held {
+            let mut st = inner_p.lock();
+            let mono_now = st.mono_ms();
+            inner_p.poll_group(&mut st, &gid_p, mono_now).unwrap();
+        }
+        state_was_held
+    });
+
+    let target = EvictTarget {
+        epoch: evict_epoch,
+        tag: ec_evict.keys.tag,
+        outer_aead_key: ec_evict.keys.outer_aead_key,
+        carrier_url: url.clone(),
+        from_cursor: None,
+        from_cursor_token: None,
+        overflow_authors: Vec::new(),
+        only_authors: None,
+        extra_retiring: Vec::new(),
+    };
+    bob.inner.carrier.run_evict_pull(&bob.inner, gid.0.clone(), evict_pos, vec![target]).await;
+    *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = None;
+    let state_was_held = poller.join().unwrap();
+
+    assert!(
+        state_was_held,
+        "persist_first_store_epoch must hold Inner::state continuously across guard.commit() and record_healthy_url"
+    );
+    assert_eq!(
+        get::<String>(&bob.inner.read_state().provider, &super::keys::store_epoch_key(&url)).unwrap().as_deref(),
+        Some(FIRST_CONTACT_EPOCH),
+        "PersistFirst path must have persisted the initial store_epoch in SQLite"
+    );
+    assert_eq!(bob.epoch(&gid.0).unwrap(), expected_after_epoch, "poller must apply timed-out commit");
+    {
+        let mut st = bob.inner.lock();
+        let now_ms = st.mono_ms();
+        let g = st.group_mut(&gid.0).unwrap();
+        let next_pos = g.rec.position + 1;
+        assert!(!g.evict.has_failed_url(&url), "PersistFirst settlement must NOT allow poller to poison healthy url");
+        assert!(!g.evict.url_budget_exceeded(&url, now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS));
+        if g.evict.is_waiting_at(next_pos) {
+            assert!(g.evict.is_in_flight());
+        } else {
+            assert_eq!(
+                g.evict.arm(now_ms + 10, crate::reading::EVICT_WAIT_FAST_MS, next_pos, std::slice::from_ref(&url), &[]),
+                crate::reading::ArmOutcome::Emit,
+                "next commit must get a fresh pull budget after first-contact PersistFirst settlement"
+            );
+        }
+        st.quiet = true;
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
 }

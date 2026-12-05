@@ -555,15 +555,59 @@ enum Tls {
 }
 
 fn rustls_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert> {
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default versions")
-        .with_no_client_auth()
+    rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default versions")
+    .with_no_client_auth()
+}
+
+fn ensure_pq_default_provider() -> Result<()> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+    let active = rustls::crypto::CryptoProvider::get_default()
+        .context("installing post-quantum rustls CryptoProvider failed")?;
+    ensure!(
+        active.kx_groups.first().map(|g| g.name()) == Some(rustls::NamedGroup::X25519MLKEM768),
+        "installed rustls default CryptoProvider does not prefer X25519MLKEM768 (got {:?})",
+        active.kx_groups.first().map(|g| g.name()),
+    );
+    Ok(())
 }
 
 fn with_alpn(mut config: rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(config)
+}
+
+fn build_acme_tls(
+    domain: &str,
+    contact: Option<&str>,
+    cache_dir: PathBuf,
+) -> Result<(
+    tokio_rustls_acme::AcmeState<std::io::Error, std::io::Error>,
+    tokio_rustls_acme::AcmeAcceptor,
+    Arc<rustls::ServerConfig>,
+)> {
+    // `tokio-rustls-acme` constructs both its ACME client (`AcmeConfig::new`) and its
+    // TLS-ALPN-01 `AcmeAcceptor` via rustls's bare process-default builders.
+    ensure_pq_default_provider()?;
+    let state = AcmeConfig::new([domain])
+        .contact(contact.iter().map(|c| format!("mailto:{c}")))
+        .directory_lets_encrypt(true)
+        .cache(DirCache::new(cache_dir))
+        .state();
+    let server_config = with_alpn(rustls_builder().with_cert_resolver(state.resolver()));
+    let acceptor = state.acceptor();
+    Ok((state, acceptor, server_config))
+}
+
+#[doc(hidden)]
+pub fn check_acme_tls_init(domain: &str, contact: Option<&str>, cache_dir: PathBuf) -> Result<()> {
+    let (_state, _acceptor, _server_config) = build_acme_tls(domain, contact, cache_dir)?;
+    Ok(())
 }
 
 async fn shutdown_signal() {
@@ -629,13 +673,8 @@ pub async fn serve_with_shutdown(
     let mut acme_task: Option<JoinHandle<()>> = None;
     let tls = match &config.certificate {
         Certificate::Acme { contact } => {
-            let mut state = AcmeConfig::new([&config.domain])
-                .contact(contact.iter().map(|c| format!("mailto:{c}")))
-                .directory_lets_encrypt(true)
-                .cache(DirCache::new(config.state.join("acme")))
-                .state();
-            let server_config = with_alpn(rustls_builder().with_cert_resolver(state.resolver()));
-            let acceptor = state.acceptor();
+            let (mut state, acceptor, server_config) =
+                build_acme_tls(&config.domain, contact.as_deref(), config.state.join("acme"))?;
             acme_task = Some(tokio::spawn(async move {
                 while let Some(event) = state.next().await {
                     match event {
