@@ -55,7 +55,7 @@ for forbidden in ["--iroh-relay", "iroh_relay", "--qad-port", "--web"]:
     assert forbidden not in prod_service, f"unexpected {forbidden!r} in deploy/letmeknow.service"
 
 # Static checks on GitHub Actions release/CI least-privilege and SHA pinning (C-M2).
-for wf_name in ("ci.yml", "release.yml"):
+for wf_name in ("ci.yml", "release.yml", "audit.yml"):
     wf_text = (ROOT / ".github/workflows" / wf_name).read_text()
     top = wf_text.split("\njobs:\n", 1)[0]
     assert re.search(r"(?m)^permissions:\n  contents: read\n", top), f"{wf_name}: missing top-level contents: read"

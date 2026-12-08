@@ -22,6 +22,8 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, npm: darwin-x64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, npm: win32-x64 }
     runs-on: ${{ matrix.os }}
+    env:
+      AWS_LC_SYS_USE_SYSTEM: "0"
     defaults:
       run:
         shell: bash
@@ -46,6 +48,7 @@ jobs:
       - if: matrix.npm == 'linux-x64'
         name: Test the release backend artifact
         run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p letmeknow --example self_signed
           export LMK_E2E_BIN="$PWD/target/${{ matrix.target }}/release/letmeknow"
           python3 -u test/e2e.py
           python3 -u test/e2e_proxy.py

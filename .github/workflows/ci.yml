@@ -21,32 +21,27 @@ jobs:
         os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      AWS_LC_SYS_USE_SYSTEM: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          env-vars: AWS_LC_SYS_USE_SYSTEM
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - uses: taiki-e/install-action@6e06ae492485e6fb46d19b2658b80975e90a0b9e # nextest
       - run: cargo nextest run --locked --workspace --no-fail-fast
       - run: cargo test --locked --workspace --doc
-      # The binary released for Termux builds for Android, with the runner's NDK.
-      - if: runner.os == 'Linux'
-        run: |
-          rustup target add aarch64-linux-android
-          ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android24-clang \
-            CC_aarch64_linux_android=$ndk/aarch64-linux-android24-clang \
-            CXX_aarch64_linux_android=$ndk/aarch64-linux-android24-clang++ \
-            AR_aarch64_linux_android=$ndk/llvm-ar \
-            ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME \
-            cargo build --locked --release -p letmeknow --target aarch64-linux-android
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-        with:
-          python-version: "3.12"
+      - run: cargo build --locked --bins --examples -p letmeknow
+      - run: python -c "import os, sys; sys.path.insert(0, 'test'); import common; f = open(os.environ['GITHUB_ENV'], 'a'); print('LMK_E2E_BIN=' + common.resolve_bin(), file=f); f.close()"
       - if: runner.os == 'Linux'
         run: python -u test/deploy.py
       - if: runner.os == 'Linux'
@@ -62,3 +57,28 @@ jobs:
       - if: runner.os == 'Linux'
         run: python -u test/e2e_ssrf.py
         timeout-minutes: 15
+
+  # The binary released for Termux builds for Android, with the runner's NDK.
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AWS_LC_SYS_USE_SYSTEM: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          env-vars: AWS_LC_SYS_USE_SYSTEM
+      - run: |
+          ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android24-clang \
+            CC_aarch64_linux_android=$ndk/aarch64-linux-android24-clang \
+            CXX_aarch64_linux_android=$ndk/aarch64-linux-android24-clang++ \
+            AR_aarch64_linux_android=$ndk/llvm-ar \
+            ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME \
+            cargo build --locked --release -p letmeknow --target aarch64-linux-android
