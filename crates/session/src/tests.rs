@@ -586,7 +586,7 @@ fn leave_pending_own_leave_rejoin_and_hourly_deliver() {
         let (mut session, mut events) = world.open_session(world.config("alice", "alice")).await;
         // Synthetic Event::Removed with `leave` persists signed leave to `<home>/leaves`.
         let synth = lmk_node::Leave { group: lmk_proto::Bytes(vec![1]), key: lmk_proto::Bytes(vec![2; 32]), joined: 3, sig: lmk_proto::Bytes(vec![4; 64]) };
-        session.event(lmk_node::Event::Removed { event_id: 0, group: synth.group.clone(), by: None, not_kept: vec![], leave: Some(synth.clone()), parent: None, final_messages: vec![], final_reply_to_me: vec![] });
+        session.event(lmk_node::Event::Removed { event_id: 0, group: synth.group.clone(), by: None, not_kept: vec![], leave: Some(synth.clone()), final_messages: vec![], final_reply_to_me: vec![] });
         assert!(alice.home.join("leaves").join(lmk_node::fp(&synth.sig.0)).is_file());
         session.tick();
         loop {
@@ -1433,7 +1433,7 @@ fn carrier_switch_offline_fallback_non_revert_and_split_host() {
                 lmk_node::Config { home: lmk_proto::links::DOMAIN.into(), post: base_net.post.clone(), resolve: bi_res.clone(), carriers: base_net.carriers.clone(), device: ed25519_dalek::SigningKey::from_bytes(&[77; 32]) },
             ).await.unwrap();
             node.note_directory(lmk_proto::links::DOMAIN, &ResolvedDirectory::live(Directory { key: Directory::builtin().key, carriers: vec![url_b.clone()] }));
-            let gid_b = node.create(lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: Some(lmk_proto::group::Carrier::Directory), admins: vec![], admitted: vec![], subgroup: None }).unwrap();
+            let gid_b = node.create(lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] }).unwrap();
             node.note_directory(lmk_proto::links::DOMAIN, &bi_res(lmk_proto::links::DOMAIN.into()).await.unwrap());
             assert_eq!(node.carrier(&gid_b.0).unwrap(), url_b);
             node.shutdown().await.unwrap();
@@ -1567,7 +1567,7 @@ fn sessions_listing_and_gc_lifecycle() {
             let p = lmk_core::provider::SqliteProvider::open(&d.join("session.db")).unwrap();
             lmk_node::create(&p).unwrap();
             let sess = lmk_core::group::Session::load(&p).unwrap();
-            let settings = lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: Some(lmk_proto::group::Carrier::Directory), admins: vec![], admitted: vec![], subgroup: None };
+            let settings = lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] };
             let mls = lmk_core::group::Group::create(&p, &sess, &settings, "https://relay.letmeknow.dev").unwrap();
             let gid_b64 = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
             let gs = serde_json::to_string(&vec![gid_b64.clone()]).unwrap();
@@ -1891,7 +1891,7 @@ fn removal_transient_faults_and_keep_leave_guard() {
                 crate::store::open(&db_path).unwrap(), node, Arc::new(crate::lock::SessionLock::try_acquire(&sdir).unwrap()),
                 lmk_proto::group::Service::Serve { key: Bytes(vec![1; 32]), domain: "relay.example.com".into(), rest: Default::default() },
             ).await.unwrap();
-            let mk_ev = || lmk_node::Event::Removed { event_id: eid, group: Bytes(vec![0x77; 16]), by: None, not_kept: vec![], leave: Some(leave.clone()), parent: None, final_messages: vec![], final_reply_to_me: vec![] };
+            let mk_ev = || lmk_node::Event::Removed { event_id: eid, group: Bytes(vec![0x77; 16]), by: None, not_kept: vec![], leave: Some(leave.clone()), final_messages: vec![], final_reply_to_me: vec![] };
 
             let mut printed = Vec::new();
             s.event(mk_ev());

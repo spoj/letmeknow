@@ -418,15 +418,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let now_ms = lmk_node::now();
 
-        // 1. Terminal outbox: unexpired preserved (both GC & teardown), expired deleted.
-        let put_term = |p: &SqliteProvider, exp: u64| {
-            let meta = serde_json::json!({"tag":([1u8;32]),"write_pk":([2u8;32]),"put_sig":lmk_proto::Bytes(vec![3u8;64]),"carrier_url":"https://relay.example.com","expires_at":exp,"is_leave":true});
-            p.put(b"node/terminal_outbox/000000000001", &serde_json::to_vec(&meta).unwrap()).unwrap();
-        };
-        let live_term = mk_db_session(&sessions, "term-live", b"[]", "[]", |p| put_term(p, now_ms + 600_000));
-        let exp_term = mk_db_session(&sessions, "term-exp", b"[]", "[]", |p| put_term(p, now_ms.saturating_sub(60_000)));
-
-        // 2. Ordinary active-group outbox_meta preserved regardless of age; orphan outbox_meta deleted.
+        // Ordinary active-group outbox_meta preserved regardless of age; orphan outbox_meta deleted.
         let gid = b"active-group-id!";
         let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec())).unwrap().as_str().unwrap().to_owned();
         let groups_json = serde_json::to_string(&vec![&gid_b64]).unwrap();
@@ -447,9 +439,7 @@ mod tests {
         });
 
         assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
-        assert!(live_term.exists() && !exp_term.exists() && active_ob.exists() && !orphan_ob.exists());
-        crate::remove_empty_session(&live_term, std::sync::Arc::new(SessionLock::try_acquire(&live_term).unwrap())).unwrap();
-        assert!(live_term.exists(), "remove_empty_session must preserve unexpired terminal_outbox");
+        assert!(active_ob.exists() && !orphan_ob.exists());
     }
 
     #[tokio::test]
@@ -465,7 +455,7 @@ mod tests {
             k.extend_from_slice(&eid.to_be_bytes());
             p.put(&k, &serde_json::to_vec(&val).unwrap()).unwrap();
         };
-        let rem_val = serde_json::json!({"kind":"removed","event_id":1u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"by":serde_json::Value::Null,"not_kept":[lmk_proto::Bytes(vec![0xDD;32])],"leave":leave,"parent":serde_json::Value::Null});
+        let rem_val = serde_json::json!({"kind":"removed","event_id":1u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"by":serde_json::Value::Null,"not_kept":[lmk_proto::Bytes(vec![0xDD;32])],"leave":leave});
         let fail_val = serde_json::json!({"kind":"send_failed","event_id":2u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"id":lmk_proto::Bytes(vec![0xEE;32]),"reason":"epoch closed"});
 
         let rem_dir = mk_db_session(&sessions, "notify-removed", b"[]", "[]", |p| put_notify(p, 1, rem_val.clone()));

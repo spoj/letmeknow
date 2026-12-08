@@ -2269,7 +2269,6 @@ dependencies = [
  "lmk-membership",
  "lmk-proto",
  "lmk-testing",
- "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

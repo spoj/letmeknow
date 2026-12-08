@@ -562,14 +562,14 @@ impl Session {
                     let existing_gid = existing_gid?;
                     let carrier = if existing_gid.is_none() {
                         match carrier {
-                            None => Some(Carrier::Directory),
+                            None => Carrier::Directory,
                             Some(url) => {
                                 lmk_proto::carrier::check_carrier_url(&url)?;
-                                Some(Carrier::Mailbox { url, rest: Default::default() })
+                                Carrier::Mailbox { url, rest: Default::default() }
                             }
                         }
                     } else {
-                        None
+                        Carrier::Directory
                     };
                     let target = match for_member {
                         Some(fp) => Some(resolve_known_member(&node, &fp).await?),
@@ -590,7 +590,6 @@ impl Session {
                             carrier,
                             admins: vec![],
                             admitted: vec![],
-                            subgroup: None,
                         })?,
                     };
                     let valid = valid.saturating_mul(60_000);
@@ -638,8 +637,8 @@ impl Session {
                         node.set_carrier(&gid.0, next).await?;
                     }
                     let mode = match node.settings(&gid.0)?.carrier {
-                        Some(Carrier::Directory) => "directory",
-                        Some(Carrier::Mailbox { .. }) => "mailbox",
+                        Carrier::Directory => "directory",
+                        Carrier::Mailbox { .. } => "mailbox",
                         _ => "unknown",
                     };
                     Ok(json!({ "group": b64(&gid.0), "carrier": node.carrier(&gid.0)?, "mode": mode }))
