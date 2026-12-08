@@ -27,8 +27,6 @@ pub const WATCH_EXTRA: Duration = Duration::from_secs(30);
 
 const PUT_RESP_MAX_BYTES: usize = 64 << 10;
 const WATCH_RESP_MAX_BYTES: usize = 256 << 10;
-const ERR_BODY_MAX_BYTES: usize = 1024;
-const ERR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
 const STORE_EPOCH_HEX_LEN: usize = 16;
 const MIN_RETRY_AFTER_SECS: u64 = 1;
 const MAX_RETRY_AFTER_SECS: u64 = 3600;
@@ -134,8 +132,7 @@ impl HttpMailboxCarrier {
 
         let status = resp.status();
         if status != StatusCode::OK {
-            let err_body = read_error_snippet(&mut resp).await;
-            return Err(map_status_error(status, resp.headers(), &err_body));
+            return Err(map_status_error(status, resp.headers()));
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
@@ -191,8 +188,7 @@ impl HttpMailboxCarrier {
 
         let status = resp.status();
         if status != StatusCode::OK {
-            let err_body = read_error_snippet(&mut resp).await;
-            return Err(map_status_error(status, resp.headers(), &err_body));
+            return Err(map_status_error(status, resp.headers()));
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
@@ -295,8 +291,7 @@ impl HttpMailboxCarrier {
 
         let status = resp.status();
         if status != StatusCode::OK {
-            let err_body = read_error_snippet(&mut resp).await;
-            return Err(map_status_error(status, resp.headers(), &err_body));
+            return Err(map_status_error(status, resp.headers()));
         }
 
         let store_epoch = extract_store_epoch(resp.headers())?;
@@ -440,25 +435,6 @@ async fn read_bounded(
     read_chunks_bounded(resp, max_bytes, idle_timeout).await
 }
 
-async fn read_error_snippet(resp: &mut reqwest::Response) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(ERR_BODY_TIMEOUT, async {
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            let remaining = ERR_BODY_MAX_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = chunk.len().min(remaining);
-            buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= ERR_BODY_MAX_BYTES {
-                break;
-            }
-        }
-    })
-    .await;
-    buf
-}
-
 fn map_reqwest_err(err: reqwest::Error) -> CarrierError {
     if err.is_timeout() {
         CarrierError::Timeout
@@ -475,43 +451,37 @@ fn parse_retry_after_opt(headers: &HeaderMap) -> Option<Duration> {
         .map(|secs| Duration::from_secs(secs.clamp(MIN_RETRY_AFTER_SECS, MAX_RETRY_AFTER_SECS)))
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Duration {
-    parse_retry_after_opt(headers).unwrap_or(DEFAULT_RETRY_AFTER)
-}
-
-fn parse_storage_full_scope(headers: &HeaderMap) -> StorageFullScope {
-    match headers
-        .get(sf::HEADER_FULL)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        Some(v) if v.eq_ignore_ascii_case("tag") => StorageFullScope::Tag,
-        _ => StorageFullScope::Other,
-    }
-}
-
-fn map_status_error(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> CarrierError {
+fn map_status_error(status: StatusCode, headers: &HeaderMap) -> CarrierError {
     match status.as_u16() {
-        429 => CarrierError::RateLimited { retry_after: Some(parse_retry_after(headers)) },
-        503 => CarrierError::Overloaded { retry_after: Some(parse_retry_after(headers)) },
-        507 => CarrierError::StorageFull {
-            scope: parse_storage_full_scope(headers),
-            retry_after: parse_retry_after_opt(headers),
+        429 => CarrierError::RateLimited {
+            retry_after: Some(parse_retry_after_opt(headers).unwrap_or(DEFAULT_RETRY_AFTER)),
         },
+        503 => CarrierError::Overloaded {
+            retry_after: Some(parse_retry_after_opt(headers).unwrap_or(DEFAULT_RETRY_AFTER)),
+        },
+        507 => {
+            let scope = match headers
+                .get(sf::HEADER_FULL)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+            {
+                Some(v) if v.eq_ignore_ascii_case("tag") => StorageFullScope::Tag,
+                _ => StorageFullScope::Other,
+            };
+            CarrierError::StorageFull {
+                scope,
+                retry_after: parse_retry_after_opt(headers),
+            }
+        }
         408 => CarrierError::Timeout,
         500..=599 => CarrierError::Transport(format!("HTTP {}", status.as_u16())),
         300..=399 => {
             CarrierError::Protocol(format!("unexpected HTTP {} redirect", status.as_u16()))
         }
-        400..=499 => {
-            let detail = std::str::from_utf8(body)
-                .ok()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("client error").to_owned());
-            CarrierError::Rejected(status.as_u16(), detail)
-        }
+        400..=499 => CarrierError::Rejected(
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("client error").to_owned(),
+        ),
         code => CarrierError::Protocol(format!("unexpected HTTP status {code}")),
     }
 }
@@ -934,14 +904,14 @@ mod tests {
         // 403 -> Rejected (does NOT trip breaker)
         *status_to_return.lock().unwrap() = (403, None, None, b"forbidden".to_vec());
         let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
-        assert_eq!(err, CarrierError::Rejected(403, "forbidden".into()));
+        assert_eq!(err, CarrierError::Rejected(403, "Forbidden".into()));
         assert!(!err.is_breaker_trip());
 
         // 404 / 405 / 410 -> Rejected (endpoint dead; DOES trip breaker per F13)
-        for code in [404u16, 405, 410] {
+        for (code, reason) in [(404u16, "Not Found"), (405, "Method Not Allowed"), (410, "Gone")] {
             *status_to_return.lock().unwrap() = (code, None, None, b"gone".to_vec());
             let err = carrier.put(&keys.tag, &keys.write_sk, wire.clone()).await.unwrap_err();
-            assert_eq!(err, CarrierError::Rejected(code, "gone".into()));
+            assert_eq!(err, CarrierError::Rejected(code, reason.into()));
             assert!(err.is_breaker_trip(), "expected HTTP {code} to trip breaker");
         }
 
@@ -1399,7 +1369,7 @@ mod tests {
                                 _ => Response::builder()
                                     .status(400)
                                     .body(ChunkedBody {
-                                        remaining: ERR_BODY_MAX_BYTES * 8,
+                                        remaining: 8192,
                                         chunk_size: 512,
                                         fill: b'e',
                                     })
@@ -1456,16 +1426,10 @@ mod tests {
             other => panic!("expected Protocol error for chunked oversized watch, got {other:?}"),
         }
 
-        // Chunked oversized error response is bounded to ERR_BODY_MAX_BYTES (1024).
+        // Oversized 4xx error response is mapped cleanly without buffering untrusted error bodies.
         *mode.lock().unwrap() = "err";
         let err = carrier.put(&keys.tag, &keys.write_sk, wire).await.unwrap_err();
-        match err {
-            CarrierError::Rejected(400, detail) => {
-                assert_eq!(detail.len(), ERR_BODY_MAX_BYTES);
-                assert!(detail.bytes().all(|b| b == b'e'));
-            }
-            other => panic!("expected Rejected(400, ..) with bounded snippet, got {other:?}"),
-        }
+        assert_eq!(err, CarrierError::Rejected(400, "Bad Request".to_owned()));
 
         server.abort();
     }

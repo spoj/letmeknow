@@ -213,115 +213,45 @@ pub fn is_allowed_ip(ip: IpAddr, egress: EgressPolicy) -> bool {
 }
 
 fn is_allowed_ipv4(ip: Ipv4Addr, egress: EgressPolicy) -> bool {
-    let [a, b, c, _d] = ip.octets();
-    // 127.0.0.0/8 (loopback)
-    if a == 127 {
-        return egress == EgressPolicy::AllowLoopback;
+    match ip.octets() {
+        [127, ..] => egress == EgressPolicy::AllowLoopback,
+        [10, ..] | [100, 64..=127, ..] | [172, 16..=31, ..] | [192, 168, ..] => {
+            egress == EgressPolicy::AllowPrivate
+        }
+        [0, ..]
+        | [169, 254, ..]
+        | [192, 0, 0 | 2, _]
+        | [192, 88, 99, _]
+        | [198, 18 | 19, ..]
+        | [198, 51, 100, _]
+        | [203, 0, 113, _]
+        | [224..=255, ..] => false,
+        _ => true,
     }
-    // 0.0.0.0/8 (unspecified / this-network)
-    if a == 0 {
-        return false;
-    }
-    // 10.0.0.0/8 (RFC 1918)
-    if a == 10 {
-        return egress == EgressPolicy::AllowPrivate;
-    }
-    // 100.64.0.0/10 (RFC 6598 CGNAT / Tailscale)
-    if a == 100 && (64..=127).contains(&b) {
-        return egress == EgressPolicy::AllowPrivate;
-    }
-    // 169.254.0.0/16 (RFC 3927 link-local / cloud metadata)
-    if a == 169 && b == 254 {
-        return false;
-    }
-    // 172.16.0.0/12 (RFC 1918)
-    if a == 172 && (16..=31).contains(&b) {
-        return egress == EgressPolicy::AllowPrivate;
-    }
-    // 192.0.0.0/24 (IETF protocol assignments)
-    if a == 192 && b == 0 && c == 0 {
-        return false;
-    }
-    // 192.0.2.0/24 (TEST-NET-1 documentation)
-    if a == 192 && b == 0 && c == 2 {
-        return false;
-    }
-    // 192.88.99.0/24 (deprecated 6to4 relay anycast)
-    if a == 192 && b == 88 && c == 99 {
-        return false;
-    }
-    // 192.168.0.0/16 (RFC 1918)
-    if a == 192 && b == 168 {
-        return egress == EgressPolicy::AllowPrivate;
-    }
-    // 198.18.0.0/15 (RFC 2544 benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-    // 198.51.100.0/24 (TEST-NET-2 documentation)
-    if a == 198 && b == 51 && c == 100 {
-        return false;
-    }
-    // 203.0.113.0/24 (TEST-NET-3 documentation)
-    if a == 203 && b == 0 && c == 113 {
-        return false;
-    }
-    // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved + 255.255.255.255 broadcast)
-    if a >= 224 {
-        return false;
-    }
-    true
 }
 
 fn is_allowed_ipv6(ip: Ipv6Addr, egress: EgressPolicy) -> bool {
-    // Unwrap IPv4-mapped IPv6 (::ffff:0:0/96) first to prevent ::ffff:169.254.169.254 / ::ffff:127.0.0.1 bypasses.
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_allowed_ipv4(v4, egress);
     }
-    // ::1/128 (loopback)
     if ip.is_loopback() {
         return egress == EgressPolicy::AllowLoopback;
     }
-    let s = ip.segments();
-    // Unwrap RFC 6052 well-known NAT64 (64:ff9b::/96) and delegate to IPv4 rules so IPv6-only/DNS64
-    // clients can reach public IPv4 carriers while still blocking private/loopback targets.
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-        let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
-        return is_allowed_ipv4(embedded, egress);
+    match ip.segments() {
+        [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+            is_allowed_ipv4(Ipv4Addr::from(((hi as u32) << 16) | lo as u32), egress)
+        }
+        [s0, ..] if (s0 & 0xfe00) == 0xfc00 => egress == EgressPolicy::AllowPrivate,
+        [s0, ..] if (s0 & 0xe000) != 0x2000 => false,
+        [0x2002, hi, lo, ..] => is_allowed_ipv4(
+            Ipv4Addr::from(((hi as u32) << 16) | lo as u32),
+            EgressPolicy::PublicOnly,
+        ),
+        [0x2001, 0x0000 | 0x0db8, ..] | [0x2001, 0x0002, 0x0000, ..] => false,
+        [0x2001, s1, ..] if matches!(s1 & 0xfff0, 0x0010 | 0x0020) => false,
+        [0x3fff, s1, ..] if (s1 & 0xf000) == 0x0000 => false,
+        _ => true,
     }
-    // fc00::/7 (RFC 4193 ULA — allowed only under AllowPrivate)
-    if (s[0] & 0xfe00) == 0xfc00 {
-        return egress == EgressPolicy::AllowPrivate;
-    }
-    // Fail-closed allowlist: require global unicast 2000::/3 (blocks ::, ::/96, ::ffff:0:0:0/96,
-    // local-use NAT64 64:ff9b:1::/48, discard 100::/64, link-local fe80::/10,
-    // site-local fec0::/10, multicast ff00::/8, and all unassigned non-global ranges).
-    if (s[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    // 2001:0000::/32 (RFC 4380 Teredo tunneling)
-    if s[0] == 0x2001 && s[1] == 0x0000 {
-        return false;
-    }
-    // 2001:db8::/32 (RFC 3849 documentation)
-    if s[0] == 0x2001 && s[1] == 0x0db8 {
-        return false;
-    }
-    // 2001:2::/48 (RFC 5180 benchmarking)
-    if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000 {
-        return false;
-    }
-    // 2001:10::/28 (ORCHID) and 2001:20::/28 (ORCHIDv2)
-    if s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020) {
-        return false;
-    }
-    // 2002::/16 (6to4): block if the embedded IPv4 address is not publicly routable.
-    if s[0] == 0x2002 {
-        let embedded = Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
-        return is_allowed_ipv4(embedded, EgressPolicy::PublicOnly);
-    }
-    // 3fff::/20 (RFC 9637 documentation)
-    !(s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000)
 }
 
 /// Fail-closed `reqwest::dns::Resolve` implementation that rejects DNS resolution if ANY returned

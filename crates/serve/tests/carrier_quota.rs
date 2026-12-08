@@ -18,7 +18,7 @@ use lmk_proto::{
     },
 };
 use lmk_serve::{
-    CarrierPolicy, Certificate, IpConnLimiter, ServeConfig,
+    CarrierPolicy, Certificate, ServeConfig,
     carrier::store::{MailboxStore, PullEncoded, StoreConfig},
     serve,
 };
@@ -258,12 +258,12 @@ async fn carrier_disk_exhaustion_never_impacts_membership_plane() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
 
-    // Simulate a 10 GiB partition with only 400 MiB free (< 512 MiB hard floor):
-    // startup passes cleanly (`disk 4 MiB <= 10 GiB - 512 MiB`), while every PUT hits `507`.
+    // Set `disk` to 1 byte below the smallest bucket (4 KiB) so every PUT hits `507 Disk`
+    // while Plane 1 membership remains completely unaffected.
     let carrier = CarrierPolicy {
-        disk: 4 << 20,
-        min_free: Some(1 << 30),
-        space_probe: Some(Arc::new(|| Ok((400 << 20, 10 << 30)))),
+        disk: 1024,
+        min_free: Some(0),
+        max_source_bytes: Some(0),
         ..CarrierPolicy::default()
     };
     let (config, cert) = configure_with(&state, carrier);
@@ -780,45 +780,6 @@ async fn h2_zero_window_full_body_health_and_404_timeout_and_fire_idle_timeout()
     server.abort();
 }
 
-/// IPv6 addresses in the same `/48` share a single per-source connection cap, distinct `/48`s
-/// have independent caps, and IPv4-mapped IPv6 addresses share their IPv4 cap.
-#[test]
-fn ipv6_same_48_and_v4_mapped_share_connection_cap() {
-    let limiter = IpConnLimiter::new(2, 256);
-
-    let g1 = limiter
-        .try_acquire("2001:db8:1:2::1".parse().unwrap())
-        .expect("1st in /48");
-    let g2 = limiter
-        .try_acquire("2001:db8:1:99::2".parse().unwrap())
-        .expect("2nd in same /48");
-    assert!(
-        limiter
-            .try_acquire("2001:db8:1:ff::1".parse().unwrap())
-            .is_none(),
-        "3rd connection in same /48 must be refused"
-    );
-    let other_48 = limiter
-        .try_acquire("2001:db8:2:0::1".parse().unwrap())
-        .expect("different /48 must succeed");
-
-    let v4_1 = limiter
-        .try_acquire("192.0.2.10".parse().unwrap())
-        .expect("v4 #1");
-    let v4_2 = limiter
-        .try_acquire("::ffff:192.0.2.10".parse().unwrap())
-        .expect("v4-mapped #2");
-    assert!(
-        limiter
-            .try_acquire("192.0.2.10".parse().unwrap())
-            .is_none(),
-        "3rd connection across v4 and v4-mapped must be refused"
-    );
-
-    drop((g1, g2, other_48, v4_1, v4_2));
-    assert_eq!(limiter.tracked_sources(), 0);
-}
-
 /// F29 + F45(d): `/sf/1/pull` encodes in a single buffer, refuses with `503` BEFORE reading large
 /// SQLite blobs when `in_flight` headroom is insufficient, and never allows uncharged read
 /// amplification.
@@ -1148,7 +1109,9 @@ async fn slow_trickle_put_body_aborts_quickly_with_408_and_charges_quota() {
         &state,
         CarrierPolicy {
             puts_per_minute: 2,
-            ..CarrierPolicy::default()
+            put_req_timeout: Duration::from_millis(500),
+            put_chunk_stall: Duration::from_millis(250),
+            ..CarrierPolicy::ram_only_default()
         },
     );
     let https = config.https_port;
@@ -1369,7 +1332,7 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
     assert_eq!(r4.status(), 200);
 
     // Verify source.key lives outside carrier.db and carrier.db stores only 32-byte HMAC source
-    // hashes (1 IPv4 /32 row @ 2 MiB + 2 IPv6 rows [/64 and /48] @ 1 MiB each).
+    // hashes (1 IPv4 /32 row @ 2 MiB + 1 IPv6 /48 row @ 1 MiB).
     assert_eq!(std::fs::read(state.join("source.key")).unwrap().len(), 32);
     let conn = rusqlite::Connection::open_with_flags(
         state.join("carrier.db"),
@@ -1383,10 +1346,9 @@ async fn per_source_live_byte_cap_isolates_sources_over_https_and_stores_no_raw_
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].1 as u64, 2 << 20);
     assert_eq!(rows[1].1 as u64, 1 << 20);
-    assert_eq!(rows[2].1 as u64, 1 << 20);
     for (src_key, _) in &rows {
         assert_eq!(src_key.len(), 32);
         assert!(
@@ -1588,296 +1550,4 @@ async fn http_507_emits_scoped_x_lmk_full_headers_and_zero_disables_source_cap()
 
         server.abort();
     }
-}
-
-/// A-M1 (slow drain): A `/sf/1/pull` HTTP/2 client that keeps sending `WINDOW_UPDATE`s below
-/// `pull_min_bytes_per_sec` after `pull_rate_grace` is cut off via `RST_STREAM` well before
-/// `pull_chunk_stall` / `pull_resp_timeout`, immediately releasing its `Admission`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_slow_draining_pull_aborts_on_min_rate_and_releases_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let carrier = CarrierPolicy {
-        pull_resp_timeout: Duration::from_secs(60),
-        pull_chunk_stall: Duration::from_secs(30),
-        pull_rate_grace: Duration::from_millis(400),
-        pull_min_bytes_per_sec: 1 << 20, // 1 MiB/s floor
-        bytes_at_once: 5 << 20,
-        bytes_at_once_in_all: 5 << 20,
-        ..CarrierPolicy::default()
-    };
-    let (config, cert) = configure_with(&state, carrier);
-    let https = config.https_port;
-    let server = tokio::spawn(serve(config));
-    wait_for_https(https).await;
-
-    // Seed a 4 MiB blob (~4.0001 MiB pull response).
-    let keys = CarrierKeys::from_ikm(&[0xe1; 32]);
-    let big_wire = seal_v1(
-        &keys.tag,
-        &keys.outer_aead_key,
-        &keys.nonce_key,
-        SF_KIND_HELD_INLINE,
-        &vec![0x7au8; (3 << 20) + 123],
-    )
-    .unwrap();
-    assert_eq!(big_wire.len(), SF_BUCKETS[5]); // 4 MiB
-    let sig = sign_put(&keys.write_sk, &keys.tag, &big_wire);
-
-    let setup_client = h2_reqwest(&cert);
-    let put_resp = setup_client
-        .post(format!("https://localhost:{https}/sf/1/put"))
-        .header(HEADER_TAG, hex::encode(keys.tag))
-        .header(HEADER_PK, hex::encode(keys.write_pk))
-        .header(HEADER_SIG, hex::encode(sig))
-        .body(big_wire)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(put_resp.status(), 200);
-
-    // Connect H2 client with 64 KiB stream window and drain ~1 chunk every 350 ms (~180 KiB/s << 1 MiB/s).
-    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
-        .await
-        .unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h2(&cert)));
-    let tls = connector
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
-    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .adaptive_window(false)
-        .initial_stream_window_size(64 << 10)
-        .initial_connection_window_size(2 << 20)
-        .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
-        .await
-        .unwrap();
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let pull_req_bytes = serde_json::to_vec(&PullRequest {
-        tag: hex::encode(keys.tag),
-        after: 0,
-        limit: 16,
-    })
-    .unwrap();
-    let pull_req = Request::builder()
-        .method(Method::POST)
-        .uri("/sf/1/pull")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(pull_req_bytes)))
-        .unwrap();
-
-    let started = std::time::Instant::now();
-    let mut resp = sender.send_request(pull_req).await.unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let mut failed = false;
-    while started.elapsed() < Duration::from_secs(6) {
-        match timeout(Duration::from_secs(4), resp.body_mut().frame()).await {
-            Ok(Some(Ok(_frame))) => {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-            }
-            Ok(Some(Err(_))) => {
-                failed = true;
-                break;
-            }
-            Ok(None) => panic!("slow-draining pull completed instead of resetting"),
-            Err(_) => panic!("slow-draining pull hung without resetting"),
-        }
-    }
-    assert!(failed, "slow-draining pull was not reset on min drain rate");
-    assert!(
-        started.elapsed() < Duration::from_secs(6),
-        "slow-draining pull took too long: {:?}",
-        started.elapsed()
-    );
-
-    // Another client's 1 MiB PUT succeeds immediately after the reset, proving the 4 MiB Admission
-    // was released (`4 MiB + 1 MiB + framing > 5 MiB`).
-    let k2 = CarrierKeys::from_ikm(&[0xe2; 32]);
-    let w2 = seal_v1(
-        &k2.tag,
-        &k2.outer_aead_key,
-        &k2.nonce_key,
-        SF_KIND_HELD_INLINE,
-        &vec![0x88u8; 512 << 10],
-    )
-    .unwrap();
-    assert_eq!(w2.len(), SF_BUCKETS[4]); // 1 MiB
-    let s2 = sign_put(&k2.write_sk, &k2.tag, &w2);
-    let ok_put = setup_client
-        .post(format!("https://localhost:{https}/sf/1/put"))
-        .header(HEADER_TAG, hex::encode(k2.tag))
-        .header(HEADER_PK, hex::encode(k2.write_pk))
-        .header(HEADER_SIG, hex::encode(s2))
-        .body(w2)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_put.status(), 200);
-
-    drop(sender);
-    conn_task.abort();
-    server.abort();
-}
-
-/// A-M1 (progressive release): As a 4 MiB `/sf/1/pull` streams its first ~2 MiB, `StreamBody`
-/// progressively releases those bytes from `Admission`, allowing a concurrent 1 MiB pull within
-/// a 4.5 MiB global budget to succeed mid-stream (`200`) where it returned `503` at stream start.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pull_stream_progressively_releases_admission_as_chunks_drain() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let carrier = CarrierPolicy {
-        pull_resp_timeout: Duration::from_secs(30),
-        pull_chunk_stall: Duration::from_secs(10),
-        pull_rate_grace: Duration::from_secs(5),
-        pull_min_bytes_per_sec: 64 << 10,
-        bytes_at_once: (4 << 20) + (512 << 10),
-        bytes_at_once_in_all: (4 << 20) + (512 << 10),
-        ..CarrierPolicy::default()
-    };
-    let (config, cert) = configure_with(&state, carrier);
-    let https = config.https_port;
-    let server = tokio::spawn(serve(config));
-    wait_for_https(https).await;
-
-    let setup_client = h2_reqwest(&cert);
-    let k_big = CarrierKeys::from_ikm(&[0xe3; 32]);
-    let w_big = seal_v1(
-        &k_big.tag,
-        &k_big.outer_aead_key,
-        &k_big.nonce_key,
-        SF_KIND_HELD_INLINE,
-        &vec![0x33u8; (3 << 20) + 123],
-    )
-    .unwrap();
-    assert_eq!(w_big.len(), SF_BUCKETS[5]); // 4 MiB
-    let s_big = sign_put(&k_big.write_sk, &k_big.tag, &w_big);
-    assert_eq!(
-        setup_client
-            .post(format!("https://localhost:{https}/sf/1/put"))
-            .header(HEADER_TAG, hex::encode(k_big.tag))
-            .header(HEADER_PK, hex::encode(k_big.write_pk))
-            .header(HEADER_SIG, hex::encode(s_big))
-            .body(w_big)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-
-    let k_small = CarrierKeys::from_ikm(&[0xe4; 32]);
-    let w_small = seal_v1(
-        &k_small.tag,
-        &k_small.outer_aead_key,
-        &k_small.nonce_key,
-        SF_KIND_HELD_INLINE,
-        &vec![0x44u8; 512 << 10],
-    )
-    .unwrap();
-    assert_eq!(w_small.len(), SF_BUCKETS[4]); // 1 MiB
-    let s_small = sign_put(&k_small.write_sk, &k_small.tag, &w_small);
-    assert_eq!(
-        setup_client
-            .post(format!("https://localhost:{https}/sf/1/put"))
-            .header(HEADER_TAG, hex::encode(k_small.tag))
-            .header(HEADER_PK, hex::encode(k_small.write_pk))
-            .header(HEADER_SIG, hex::encode(s_small))
-            .body(w_small.clone())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-
-    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, https))
-        .await
-        .unwrap();
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_tls_h2(&cert)));
-    let tls = connector
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
-    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .adaptive_window(false)
-        .initial_stream_window_size(64 << 10)
-        .initial_connection_window_size(2 << 20)
-        .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
-        .await
-        .unwrap();
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let pull_big = Request::builder()
-        .method(Method::POST)
-        .uri("/sf/1/pull")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(
-            serde_json::to_vec(&PullRequest {
-                tag: hex::encode(k_big.tag),
-                after: 0,
-                limit: 16,
-            })
-            .unwrap(),
-        )))
-        .unwrap();
-    let mut big_resp = sender.send_request(pull_big).await.unwrap();
-    assert_eq!(big_resp.status(), 200);
-
-    // Before draining 2 MiB of the 4 MiB stream, the 4.5 MiB cap cannot fit a concurrent 1 MiB pull.
-    let small_pull_body = serde_json::to_vec(&PullRequest {
-        tag: hex::encode(k_small.tag),
-        after: 0,
-        limit: 16,
-    })
-    .unwrap();
-    let blocked = setup_client
-        .post(format!("https://localhost:{https}/sf/1/pull"))
-        .body(small_pull_body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(blocked.status(), 503);
-
-    // Drain at least 2.5 MiB from the 4 MiB response, releasing > 2 MiB of Admission budget.
-    let mut drained = 0usize;
-    while drained < (2 << 20) + (512 << 10) {
-        let frame = big_resp.body_mut().frame().await.unwrap().unwrap();
-        if let Ok(data) = frame.into_data() {
-            drained += data.len();
-        }
-    }
-
-    // While the 4 MiB pull is still open mid-stream, the 1 MiB pull now fits and succeeds (200)!
-    let unblocked = setup_client
-        .post(format!("https://localhost:{https}/sf/1/pull"))
-        .body(small_pull_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unblocked.status(), 200);
-    let (_seq, _more, small_items) =
-        decode_pull_response(&unblocked.bytes().await.unwrap()).unwrap();
-    assert_eq!(small_items.len(), 1);
-    assert_eq!(small_items[0].1, w_small);
-
-    // Finish draining the 4 MiB stream cleanly.
-    while let Some(frame) = big_resp.body_mut().frame().await {
-        if let Ok(data) = frame.unwrap().into_data() {
-            drained += data.len();
-        }
-    }
-    assert!(drained > (4 << 20));
-
-    drop(sender);
-    conn_task.abort();
-    server.abort();
 }

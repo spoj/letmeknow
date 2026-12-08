@@ -4,7 +4,6 @@
 pub mod carrier;
 
 use std::{
-    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -16,7 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use http::{Method, Request, Response, StatusCode, Version, header};
+use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -24,7 +23,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lmk_membership::{
-    quota::Source,
+    quota::InFlightGate,
     service::{Admission, Policy, Route, Service},
     store::Store,
 };
@@ -38,7 +37,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use socket2::{Domain, Socket, Type};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::watch,
     task::{JoinHandle, JoinSet},
     time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
@@ -57,19 +56,11 @@ const HEADERS: Duration = Duration::from_secs(20);
 const BODY: Duration = Duration::from_secs(15);
 /// Per-chunk stall timeout when reading a Plane 1 membership request body.
 const BODY_CHUNK_STALL: Duration = Duration::from_secs(10);
-/// Initial grace window before enforcing Plane 1 minimum request upload rate.
-const BODY_RATE_GRACE: Duration = Duration::from_secs(5);
-/// Minimum average Plane 1 request upload progress (bytes/s) after `BODY_RATE_GRACE`.
-const BODY_MIN_BYTES_PER_SEC: u64 = 64 << 10;
-/// Small initial in-flight byte allowance before Plane 1 request body chunks arrive.
+/// Minimum in-flight byte floor on `Route::Append` so small post-commit `Head` responses fit.
 const MEMBERSHIP_INITIAL_ADMIT: usize = 4 << 10;
 /// Maximum time a Plane 1 membership response may take to drain per stream.
 const DRAIN: Duration = Duration::from_secs(30);
-/// Initial grace window before enforcing Plane 1 minimum response drain rate.
-const DRAIN_RATE_GRACE: Duration = Duration::from_secs(5);
-/// Minimum average Plane 1 response drain progress (bytes/s) after `DRAIN_RATE_GRACE`.
-const DRAIN_MIN_BYTES_PER_SEC: u64 = 64 << 10;
-/// Maximum time a non-streaming (`full_body`) response may take to drain.
+/// Maximum time a small response or non-streaming H2 stream may take to drain.
 const SMALL_DRAIN: Duration = Duration::from_secs(15);
 /// Maximum time active connections are allowed to drain during graceful shutdown.
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
@@ -95,37 +86,41 @@ const CHUNK: usize = 64 << 10;
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BoxError>;
 
+#[derive(Clone)]
+struct StreamDeadline {
+    tx: watch::Sender<Option<Instant>>,
+    is_h2: bool,
+    small_drain: Duration,
+}
+
+tokio::task_local! {
+    static STREAM_DEADLINE: StreamDeadline;
+}
+
+pub(crate) fn clear_stream_deadline() {
+    let _ = STREAM_DEADLINE.try_with(|d| {
+        d.tx.send_replace(None);
+    });
+}
+
+pub(crate) fn arm_h2_small_drain() {
+    let _ = STREAM_DEADLINE.try_with(|d| {
+        if d.is_h2 {
+            d.tx.send_replace(Some(Instant::now() + d.small_drain));
+        }
+    });
+}
+
 pub(crate) fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
     Full::new(bytes.into())
         .map_err(|never| match never {})
         .boxed()
 }
 
-pub(crate) fn bounded_body(
-    bytes: impl Into<Bytes>,
-    deadline_tx: watch::Sender<Option<Instant>>,
-) -> BoxBody {
-    bounded_body_with(bytes, SMALL_DRAIN, deadline_tx)
-}
-
-fn bounded_body_with(
-    bytes: impl Into<Bytes>,
-    drain_timeout: Duration,
-    deadline_tx: watch::Sender<Option<Instant>>,
-) -> BoxBody {
-    let data = bytes.into();
-    if data.is_empty() {
-        full_body(data)
-    } else {
-        StreamBody::boxed(data, drain_timeout, drain_timeout, None, None, deadline_tx)
-    }
-}
-
 pub(crate) enum ReadError {
     Timeout,
     TooLarge,
     Other,
-    Overloaded,
 }
 
 impl From<ReadError> for StatusCode {
@@ -134,21 +129,16 @@ impl From<ReadError> for StatusCode {
             ReadError::Timeout => StatusCode::REQUEST_TIMEOUT,
             ReadError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ReadError::Other => StatusCode::BAD_REQUEST,
-            ReadError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
 
-/// Reads a bounded HTTP request body while enforcing total timeout, per-chunk stall timeout, and
-/// minimum average upload rate after a grace period, optionally growing `admission` progressively.
+/// Reads a bounded HTTP request body enforcing total timeout and per-chunk stall timeout.
 pub(crate) async fn read_limited_body<B>(
     mut body: B,
     max_bytes: usize,
     total_timeout: Duration,
     chunk_stall: Duration,
-    rate_grace: Duration,
-    min_bytes_per_sec: u64,
-    mut admission: Option<(&mut Admission, usize)>,
 ) -> std::result::Result<Bytes, ReadError>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -159,26 +149,14 @@ where
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut bytes_read: usize = 0;
 
-    let rate_deadline_for = |read: usize| -> Instant {
-        let earned_ms =
-            (read as u128).saturating_mul(1_000) / (min_bytes_per_sec.max(1) as u128);
-        let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
-            .max(rate_grace)
-            .min(total_timeout);
-        started + budget
-    };
-
     loop {
-        let step_deadline = total_deadline
-            .min(chunk_deadline)
-            .min(rate_deadline_for(bytes_read));
-
-        let frame = match timeout_at_deadline(step_deadline, body.frame()).await {
-            Err(_) => return Err(ReadError::Timeout),
-            Ok(None) => break,
-            Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(_))) => return Err(ReadError::Other),
-        };
+        let frame =
+            match tokio::time::timeout_at(total_deadline.min(chunk_deadline), body.frame()).await {
+                Err(_) => return Err(ReadError::Timeout),
+                Ok(None) => break,
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(_))) => return Err(ReadError::Other),
+            };
 
         if let Ok(data) = frame.into_data()
             && !data.is_empty()
@@ -189,29 +167,12 @@ where
             if bytes_read > max_bytes {
                 return Err(ReadError::TooLarge);
             }
-            if let Some((adm, _)) = admission.as_mut()
-                && (bytes_read as u64) > adm.bytes()
-                && adm.try_resize(bytes_read as u64).is_err()
-            {
-                return Err(ReadError::Overloaded);
-            }
             chunks.push(data);
             chunk_deadline = Instant::now() + chunk_stall;
         }
-
-        // Enforce total and minimum-progress deadlines even when frames arrive without
-        // blocking (e.g. continuous 1-byte trickle below `min_bytes_per_sec` past `rate_grace`).
-        let now_inst = Instant::now();
-        if now_inst >= total_deadline {
+        if Instant::now() >= total_deadline {
             return Err(ReadError::Timeout);
         }
-        if bytes_read < max_bytes && now_inst >= rate_deadline_for(bytes_read) {
-            return Err(ReadError::Timeout);
-        }
-    }
-
-    if let Some((adm, min_keep)) = admission {
-        let _ = adm.try_resize((bytes_read.max(min_keep) as u64).min(adm.bytes()));
     }
 
     Ok(match chunks.len() {
@@ -227,13 +188,6 @@ where
     })
 }
 
-async fn timeout_at_deadline<F: Future>(
-    deadline: Instant,
-    future: F,
-) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
-    tokio::time::timeout_at(deadline, future).await
-}
-
 #[derive(Debug)]
 struct StreamTimedOut;
 
@@ -245,31 +199,18 @@ impl fmt::Display for StreamTimedOut {
 
 impl std::error::Error for StreamTimedOut {}
 
-#[derive(Clone, Copy)]
-pub(crate) struct DrainRate {
-    pub grace: Duration,
-    pub min_bytes_per_sec: u64,
-}
-
-/// Per-stream timeout-enforcing response body holding its in-flight [`Admission`] guard.
+/// Per-stream timeout-enforcing response body holding its in-flight [`Admission`] guard until drop.
 ///
-/// Enforces a total drain deadline, a per-chunk stall deadline, and an optional minimum average
-/// drain rate after a grace window inside [`Body::poll_frame`], progressively releasing
-/// [`Admission`] bytes as chunks drain, AND signals the active deadline to the stream's executor
-/// so stalled HTTP/2 streams reset individually (`RST_STREAM`) even while blocked on flow-control
-/// capacity, immediately releasing their [`Admission`] guard without affecting sibling streams on
-/// the same connection.
+/// Enforces total drain and per-chunk stall deadlines inside [`Body::poll_frame`] and publishes
+/// the active deadline to the task-local [`STREAM_DEADLINE`] channel so stalled HTTP/2 streams
+/// reset individually (`RST_STREAM`) even while blocked on zero receive window.
 pub(crate) struct StreamBody {
     data: Bytes,
-    started: Instant,
-    sent: usize,
-    total_timeout: Duration,
     total_deadline: Pin<Box<Sleep>>,
     chunk_stall: Duration,
-    rate: Option<DrainRate>,
     step_deadline: Pin<Box<Sleep>>,
-    deadline_tx: watch::Sender<Option<Instant>>,
-    admission: Option<Admission>,
+    deadline_tx: Option<watch::Sender<Option<Instant>>>,
+    _admission: Option<Admission>,
 }
 
 impl StreamBody {
@@ -277,49 +218,32 @@ impl StreamBody {
         data: Bytes,
         total_timeout: Duration,
         chunk_stall: Duration,
-        rate: Option<DrainRate>,
         admission: Option<Admission>,
-        deadline_tx: watch::Sender<Option<Instant>>,
     ) -> BoxBody {
         let now = Instant::now();
         let total_at = now + total_timeout;
-        let mut body = StreamBody {
+        let step_at = (now + chunk_stall).min(total_at);
+        let deadline_tx = STREAM_DEADLINE.try_with(|d| d.tx.clone()).ok();
+        if let Some(tx) = &deadline_tx {
+            tx.send_replace(Some(step_at));
+        }
+        StreamBody {
             data,
-            started: now,
-            sent: 0,
-            total_timeout,
             total_deadline: Box::pin(sleep_until(total_at)),
             chunk_stall,
-            rate,
-            step_deadline: Box::pin(sleep_until(total_at)),
+            step_deadline: Box::pin(sleep_until(step_at)),
             deadline_tx,
-            admission,
-        };
-        let step_at = body.next_step_deadline(now);
-        body.step_deadline.as_mut().reset(step_at);
-        body.deadline_tx.send_replace(Some(step_at));
-        body.boxed()
-    }
-
-    fn next_step_deadline(&self, now: Instant) -> Instant {
-        let mut next = (now + self.chunk_stall).min(self.total_deadline.deadline());
-        if let Some(rate) = self.rate
-            && rate.min_bytes_per_sec > 0
-        {
-            let earned_ms =
-                (self.sent as u128).saturating_mul(1_000) / (rate.min_bytes_per_sec as u128);
-            let budget = Duration::from_millis(earned_ms.min(u64::MAX as u128) as u64)
-                .max(rate.grace)
-                .min(self.total_timeout);
-            next = next.min(self.started + budget);
+            _admission: admission,
         }
-        next
+        .boxed()
     }
 }
 
 impl Drop for StreamBody {
     fn drop(&mut self) {
-        self.deadline_tx.send_replace(None);
+        if let Some(tx) = &self.deadline_tx {
+            tx.send_replace(None);
+        }
     }
 }
 
@@ -332,9 +256,6 @@ impl Body for StreamBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         if self.data.is_empty() {
-            if let Some(admission) = self.admission.as_mut() {
-                let _ = admission.try_resize(0);
-            }
             return Poll::Ready(None);
         }
         let now = Instant::now();
@@ -346,19 +267,13 @@ impl Body for StreamBody {
             return Poll::Ready(Some(Err(Box::new(StreamTimedOut))));
         }
 
-        // Release bytes already consumed by Hyper on prior `poll_frame` calls before yielding the
-        // next chunk, keeping the currently buffered chunk accounted until Hyper polls again.
-        let remaining = self.data.len() as u64;
-        if let Some(admission) = self.admission.as_mut() {
-            let _ = admission.try_resize(remaining.min(admission.bytes()));
-        }
-
         let n = self.data.len().min(CHUNK);
         let chunk = self.data.split_to(n);
-        self.sent = self.sent.saturating_add(n);
-        let next_at = self.next_step_deadline(now);
+        let next_at = (now + self.chunk_stall).min(self.total_deadline.deadline());
         self.step_deadline.as_mut().reset(next_at);
-        self.deadline_tx.send_replace(Some(next_at));
+        if let Some(tx) = &self.deadline_tx {
+            tx.send_replace(Some(next_at));
+        }
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 
@@ -402,12 +317,10 @@ pub struct ServeConfig {
     /// Plane 2 blind store-and-forward carrier policy (`None` disables `/sf/1/*`).
     pub carrier: Option<CarrierPolicy>,
     /// Explicit single carrier base URL advertised in `Directory.carriers`.
-    /// When `None` and `carrier.is_some()`, defaults to `["https://<domain>"]`; when `None` and
-    /// `carrier.is_none()`, advertises `[]`.
     pub advertise_carrier: Option<String>,
     /// Maximum concurrent TCP/TLS connections across all clients (default `4096`).
     pub max_connections: usize,
-    /// Maximum concurrent TCP/TLS connections per client IP (default `32`).
+    /// Maximum concurrent TCP/TLS connections per client IP or IPv6 `/48` (default `64`).
     pub max_connections_per_ip: usize,
     /// Maximum idle duration for an HTTP/2 connection with 0 active streams (default `90 s`).
     pub h2_idle_timeout: Duration,
@@ -419,7 +332,7 @@ pub struct ServeConfig {
     pub body_timeout: Duration,
     /// Maximum time a Plane 1 membership response may take to drain per stream (default `30 s`).
     pub drain_timeout: Duration,
-    /// Maximum time a small response or H2 fallback stream may take to drain (default `15 s`).
+    /// Maximum time a small or non-streaming H2 response may take to drain (default `15 s`).
     pub small_drain_timeout: Duration,
     /// Test-only fast SQLite mode (`PRAGMA synchronous = OFF; fullfsync = OFF;` on membership DB).
     /// Absent in release builds so production binaries always enforce full durability.
@@ -537,66 +450,6 @@ impl ServeConfig {
     }
 }
 
-/// Per-source concurrent connection tracker (IPv4 `/32` or IPv6 `/48`) with RAII drop guard
-/// and redacted `Debug` (zero PII).
-pub struct IpConnLimiter {
-    max_per_source: usize,
-    counts: Mutex<HashMap<Source, usize>>,
-}
-
-impl fmt::Debug for IpConnLimiter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IpConnLimiter")
-            .field("max_per_source", &self.max_per_source)
-            .field("tracked_sources", &self.counts.lock().unwrap().len())
-            .finish()
-    }
-}
-
-impl IpConnLimiter {
-    pub fn new(max_per_source: usize, _max_total: usize) -> Arc<Self> {
-        Arc::new(Self {
-            max_per_source: max_per_source.max(1),
-            counts: Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnGuard> {
-        let source = Source::from_ip(raw_ip);
-        let mut counts = self.counts.lock().unwrap();
-        if counts.get(&source).copied().unwrap_or(0) >= self.max_per_source {
-            return None;
-        }
-        *counts.entry(source).or_insert(0) += 1;
-        Some(IpConnGuard {
-            limiter: self.clone(),
-            source,
-        })
-    }
-
-    /// Number of currently tracked source keys (for tests/diagnostics; redacts all addresses).
-    pub fn tracked_sources(&self) -> usize {
-        self.counts.lock().unwrap().len()
-    }
-}
-
-pub struct IpConnGuard {
-    limiter: Arc<IpConnLimiter>,
-    source: Source,
-}
-
-impl Drop for IpConnGuard {
-    fn drop(&mut self) {
-        let mut counts = self.limiter.counts.lock().unwrap();
-        if let Some(count) = counts.get_mut(&self.source) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.source);
-            }
-        }
-    }
-}
-
 enum Tls {
     Acme(tokio_rustls_acme::AcmeAcceptor, Arc<rustls::ServerConfig>),
     Files(tokio_rustls::TlsAcceptor),
@@ -639,8 +492,6 @@ fn build_acme_tls(
     tokio_rustls_acme::AcmeAcceptor,
     Arc<rustls::ServerConfig>,
 )> {
-    // `tokio-rustls-acme` constructs both its ACME client (`AcmeConfig::new`) and its
-    // TLS-ALPN-01 `AcmeAcceptor` via rustls's bare process-default builders.
     ensure_pq_default_provider()?;
     let state = AcmeConfig::new([domain])
         .contact(contact.iter().map(|c| format!("mailto:{c}")))
@@ -707,13 +558,11 @@ pub async fn serve_with_shutdown(
     let h2_idle_timeout = config.h2_idle_timeout;
     let timeouts = config.timeouts();
 
-    // Critical side-effect ordering: when membership is enabled, open `membership.db` BEFORE
-    // opening `carrier.db`, creating ACME dirs, or binding listeners.
+    // Critical side-effect ordering: open `membership.db` BEFORE `carrier.db`, ACME, or sockets.
     let membership_store = match config.membership.as_ref() {
         Some(_) => Some(config.open_membership_store()?),
         None => None,
     };
-
     let carrier_service = match config.carrier {
         Some(carrier_policy) => Some(CarrierService::open(config.state.clone(), carrier_policy)?),
         None => None,
@@ -769,8 +618,7 @@ pub async fn serve_with_shutdown(
                     key: key_bytes,
                     carriers: advertised_carriers,
                 })?);
-                let key_hex = hex::encode(key_bytes);
-                (Some(Service::new(store, policy)), Some(dir), Some(key_hex))
+                (Some(Service::new(store, policy)), Some(dir), Some(hex::encode(key_bytes)))
             }
             _ => (None, None, None),
         };
@@ -785,8 +633,7 @@ pub async fn serve_with_shutdown(
     }))?);
 
     let tls = Arc::new(tls);
-    let conn_sem = Arc::new(Semaphore::new(max_connections));
-    let ip_limiter = IpConnLimiter::new(max_connections_per_ip, max_connections);
+    let conn_gate = InFlightGate::with_requests_in_all(max_connections_per_ip, max_connections, 0, 0);
 
     let mut conn_tasks = JoinSet::new();
     tokio::pin!(shutdown);
@@ -804,13 +651,7 @@ pub async fn serve_with_shutdown(
                 }
             },
         };
-        // Enforce global and subnet-aware per-source connection caps BEFORE TLS handshake.
-        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
-            drop(tcp);
-            continue;
-        };
-        let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
-            drop(conn_permit);
+        let Some(conn_guard) = conn_gate.admit(peer.ip(), 0) else {
             drop(tcp);
             continue;
         };
@@ -824,9 +665,7 @@ pub async fn serve_with_shutdown(
         );
         let mut conn_shutdown = shutdown_rx.clone();
         conn_tasks.spawn(async move {
-            let _conn_permit = conn_permit;
-            let _ip_guard = ip_guard;
-
+            let _conn_guard = conn_guard;
             let handshake = timeout(timeouts.handshake, async move {
                 match &*tls {
                     Tls::Files(acceptor) => acceptor.accept(tcp).await.ok(),
@@ -844,11 +683,6 @@ pub async fn serve_with_shutdown(
             let Some(stream) = stream else { return };
 
             let is_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-
-            // Per-stream deadline channels for HTTP/2 (one per spawned stream via `StreamExecutor`),
-            // an H2 idle-connection timer (90s with 0 active streams), and a single-stream drain
-            // deadline channel for HTTP/1.1 (never touched by HTTP/2 streams).
-            let h2_streams = Arc::new(Mutex::new(VecDeque::new()));
             let active_h2_streams = Arc::new(Mutex::new(0usize));
             let initial_h2_idle = is_h2.then(|| Instant::now() + h2_idle_timeout);
             let (h2_idle_tx, mut h2_idle_rx) = watch::channel(initial_h2_idle);
@@ -861,12 +695,9 @@ pub async fn serve_with_shutdown(
                 carrier,
                 peer: peer.ip(),
                 timeouts,
-                h2_streams: h2_streams.clone(),
-                h1_deadline,
             };
 
             let mut builder = hyper_util::server::conn::auto::Builder::new(StreamExecutor {
-                h2_streams,
                 active_streams: active_h2_streams,
                 idle_tx: h2_idle_tx,
                 idle_timeout: h2_idle_timeout,
@@ -886,64 +717,70 @@ pub async fn serve_with_shutdown(
                 .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
                 .max_send_buf_size(H2_MAX_SEND_BUF_SIZE);
 
-            // Pin protocol strictly to negotiated ALPN so a non-h2 client cannot smuggle an H2
-            // preface to bypass H2_IDLE_TIMEOUT or stall ReadVersion before header_read_timeout.
             let builder = if is_h2 {
                 builder.http2_only()
             } else {
                 builder.http1_only()
             };
 
-            let connection = builder.serve_connection(TokioIo::new(stream), site);
-            tokio::pin!(connection);
-            let mut shutting_down = *conn_shutdown.borrow_and_update();
-            if shutting_down {
-                connection.as_mut().graceful_shutdown();
-            }
-            loop {
-                let h1_deadline = *h1_draining.borrow_and_update();
-                let h2_idle_deadline = *h2_idle_rx.borrow_and_update();
-
-                let h1_expired = async {
-                    match h1_deadline {
-                        Some(at) => sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let h2_idle_expired = async {
-                    match h2_idle_deadline {
-                        Some(at) => sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                };
-
-                tokio::select! {
-                    biased;
-                    _ = &mut connection => return,
-                    Ok(()) = conn_shutdown.changed(), if !shutting_down => {
-                        shutting_down = true;
+            let h1_scope = StreamDeadline {
+                tx: h1_deadline,
+                is_h2: false,
+                small_drain: timeouts.small_drain,
+            };
+            STREAM_DEADLINE
+                .scope(h1_scope, async move {
+                    let connection = builder.serve_connection(TokioIo::new(stream), site);
+                    tokio::pin!(connection);
+                    let mut shutting_down = *conn_shutdown.borrow_and_update();
+                    if shutting_down {
                         connection.as_mut().graceful_shutdown();
                     }
-                    Ok(()) = h1_draining.changed() => {}
-                    Ok(()) = h2_idle_rx.changed() => {}
-                    _ = h1_expired => {
-                        if h1_draining.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
-                            return;
+                    loop {
+                        let h1_at = *h1_draining.borrow_and_update();
+                        let h2_idle_at = *h2_idle_rx.borrow_and_update();
+
+                        let h1_expired = async {
+                            match h1_at {
+                                Some(at) => sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        let h2_idle_expired = async {
+                            match h2_idle_at {
+                                Some(at) => sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+
+                        tokio::select! {
+                            biased;
+                            _ = &mut connection => return,
+                            Ok(()) = conn_shutdown.changed(), if !shutting_down => {
+                                shutting_down = true;
+                                connection.as_mut().graceful_shutdown();
+                            }
+                            Ok(()) = h1_draining.changed() => {}
+                            Ok(()) = h2_idle_rx.changed() => {}
+                            _ = h1_expired => {
+                                if h1_draining.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
+                                    return;
+                                }
+                            }
+                            _ = h2_idle_expired => {
+                                if h2_idle_rx.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
+                                    connection.as_mut().graceful_shutdown();
+                                    let _ = timeout(H2_GRACEFUL_CLOSE_WAIT, &mut connection).await;
+                                    return;
+                                }
+                            }
                         }
                     }
-                    _ = h2_idle_expired => {
-                        if h2_idle_rx.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
-                            connection.as_mut().graceful_shutdown();
-                            let _ = timeout(H2_GRACEFUL_CLOSE_WAIT, &mut connection).await;
-                            return;
-                        }
-                    }
-                }
-            }
+                })
+                .await;
         });
     }
 
-    // Stop accepting new connections and initiate graceful drain across HTTPS and HTTP tasks.
     drop(https);
     let _ = shutdown_tx.send(true);
 
@@ -964,7 +801,6 @@ pub async fn serve_with_shutdown(
     conn_tasks.abort_all();
     while conn_tasks.join_next().await.is_some() {}
 
-    // Abort background maintainers and run final SQLite WAL checkpoints on both planes.
     if let Some(membership) = membership_service {
         membership.shutdown().await;
     }
@@ -992,13 +828,11 @@ impl Drop for ActiveH2StreamGuard {
     }
 }
 
-/// Per-stream executor for HTTP/2 connections. Races each individual H2 stream future against its
-/// own `StreamBody` drain/chunk-stall deadline so a stalled stream resets ONLY itself (`RST_STREAM`)
-/// and drops its [`Admission`] guard immediately without affecting sibling streams, and tracks
-/// active stream count for the H2 idle connection timeout.
+/// Per-stream executor for HTTP/2 connections. Scopes a per-stream [`STREAM_DEADLINE`] channel
+/// (initialized to `small_drain` for static responses, updated by [`StreamBody`] for chunk-stall
+/// wakeups) so a stalled stream resets ONLY itself (`RST_STREAM`) and drops its [`Admission`].
 #[derive(Clone)]
 struct StreamExecutor {
-    h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
     active_streams: Arc<Mutex<usize>>,
     idle_tx: watch::Sender<Option<Instant>>,
     idle_timeout: Duration,
@@ -1024,41 +858,36 @@ where
             idle_timeout: self.idle_timeout,
         };
         let small_drain = self.small_drain;
-        let rx = self.h2_streams.lock().unwrap().pop_front();
-        match rx {
-            Some(mut rx) => {
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    tokio::pin!(fut);
-                    loop {
-                        let deadline = *rx.borrow_and_update();
-                        let expired = async {
-                            match deadline {
-                                Some(at) => sleep_until(at).await,
-                                None => std::future::pending().await,
-                            }
-                        };
-                        tokio::select! {
-                            biased;
-                            _ = &mut fut => return,
-                            _ = expired => return,
-                            changed = rx.changed() => {
-                                if changed.is_err() {
-                                    let _ = timeout(small_drain, &mut fut).await;
-                                    return;
-                                }
-                            }
+        let (tx, mut rx) = watch::channel(Some(Instant::now() + small_drain));
+        let scope = StreamDeadline {
+            tx,
+            is_h2: true,
+            small_drain,
+        };
+        tokio::spawn(STREAM_DEADLINE.scope(scope, async move {
+            let _guard = guard;
+            tokio::pin!(fut);
+            loop {
+                let deadline = *rx.borrow_and_update();
+                let expired = async {
+                    match deadline {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = &mut fut => return,
+                    _ = expired => return,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            let _ = timeout(small_drain, &mut fut).await;
+                            return;
                         }
                     }
-                });
+                }
             }
-            None => {
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    let _ = timeout(small_drain, fut).await;
-                });
-            }
-        }
+        }));
     }
 }
 
@@ -1078,15 +907,11 @@ fn respond(status: StatusCode) -> http::response::Builder {
     Response::builder().status(status)
 }
 
-fn json(
-    bytes: impl Into<Bytes>,
-    small_drain: Duration,
-    deadline_tx: watch::Sender<Option<Instant>>,
-) -> http::Result<Response<BoxBody>> {
+fn json(bytes: impl Into<Bytes>) -> http::Result<Response<BoxBody>> {
     respond(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(bounded_body_with(bytes, small_drain, deadline_tx))
+        .body(full_body(bytes))
 }
 
 /// Port 80: redirects all requests to HTTPS with `301 Moved Permanently`, one request per connection.
@@ -1098,8 +923,8 @@ async fn redirect(
     handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
-    let ip_limiter = IpConnLimiter::new(max_connections_per_ip, max_connections.max(1));
+    let conn_gate =
+        InFlightGate::with_requests_in_all(max_connections_per_ip, max_connections.max(1), 0, 0);
     let mut tasks = JoinSet::new();
     loop {
         let (tcp, peer) = tokio::select! {
@@ -1114,19 +939,13 @@ async fn redirect(
                 }
             },
         };
-        let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
-            drop(tcp);
-            continue;
-        };
-        let Some(ip_guard) = ip_limiter.try_acquire(peer.ip()) else {
-            drop(conn_permit);
+        let Some(conn_guard) = conn_gate.admit(peer.ip(), 0) else {
             drop(tcp);
             continue;
         };
         let base = base.clone();
         tasks.spawn(async move {
-            let _conn_permit = conn_permit;
-            let _ip_guard = ip_guard;
+            let _conn_guard = conn_guard;
             let service = service_fn(move |req: Request<Incoming>| {
                 let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
                 let res = respond(StatusCode::MOVED_PERMANENTLY)
@@ -1156,8 +975,6 @@ struct Site {
     carrier: Option<CarrierService>,
     peer: IpAddr,
     timeouts: ServeTimeouts,
-    h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
-    h1_deadline: watch::Sender<Option<Instant>>,
 }
 
 /// Membership requests (Plane 1). Requests with `Origin` are refused (`403`).
@@ -1166,18 +983,13 @@ async fn answer_membership(
     service: Service,
     peer: IpAddr,
     timeouts: ServeTimeouts,
-    deadline_tx: watch::Sender<Option<Instant>>,
     req: Request<Incoming>,
 ) -> http::Result<Response<BoxBody>> {
     if req.headers().contains_key(header::ORIGIN) {
         return respond(StatusCode::FORBIDDEN).body(full_body(""));
     }
     match (req.method(), route) {
-        (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body_with(
-            "not found",
-            timeouts.small_drain,
-            deadline_tx,
-        )),
+        (_, None) => respond(StatusCode::NOT_FOUND).body(full_body("not found")),
         (&Method::POST, Some(route)) => {
             if !service.fits(peer, route) {
                 return respond(StatusCode::TOO_MANY_REQUESTS).body(full_body(""));
@@ -1187,51 +999,47 @@ async fn answer_membership(
                 service.charge_aborted(peer, route);
                 return respond(StatusCode::PAYLOAD_TOO_LARGE).body(full_body(""));
             }
-            let initial = if matches!(route, Route::Append) {
+            let req_bytes = hint
+                .upper()
+                .map_or(MAX_BODY, |upper| (upper as usize).min(MAX_BODY));
+            let reserve = if matches!(route, Route::Append) {
                 // Keep a 4 KiB floor on Append so a committed Append's small signed Head response
-                // can never fail post-commit resize with 503 (L2).
-                MEMBERSHIP_INITIAL_ADMIT
+                // can never fail post-commit resize with 503.
+                req_bytes.max(MEMBERSHIP_INITIAL_ADMIT)
             } else {
-                hint.upper()
-                    .map_or(MEMBERSHIP_INITIAL_ADMIT, |upper| {
-                        MEMBERSHIP_INITIAL_ADMIT.min(upper as usize)
-                    })
+                req_bytes
             };
-            let Some(mut admission) = service.admit(peer, route, initial) else {
+            let Some(mut admission) = service.admit(peer, route, reserve) else {
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             };
+            clear_stream_deadline();
             let body = match read_limited_body(
                 req.into_body(),
                 MAX_BODY,
                 timeouts.body,
                 BODY_CHUNK_STALL.min(timeouts.body),
-                BODY_RATE_GRACE.min(timeouts.body),
-                BODY_MIN_BYTES_PER_SEC,
-                if matches!(route, Route::Append) {
-                    Some((&mut admission, MEMBERSHIP_INITIAL_ADMIT))
-                } else {
-                    Some((&mut admission, 0))
-                },
             )
             .await
             {
                 Ok(bytes) => bytes,
-                Err(ReadError::Overloaded) => {
-                    return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
-                }
                 Err(err) => {
                     service.charge_aborted(peer, route);
+                    arm_h2_small_drain();
                     return respond(err.into()).body(full_body(""));
                 }
             };
             let answer = match service.post(route, &admission, &body).await {
                 Ok(answer) => answer,
-                Err(_) => return respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body("")),
+                Err(_) => {
+                    arm_h2_small_drain();
+                    return respond(StatusCode::INTERNAL_SERVER_ERROR).body(full_body(""));
+                }
             };
             drop(body);
             if matches!(route, Route::Append) {
                 let _ = admission.try_resize(answer.len() as u64);
             } else if admission.try_resize(answer.len() as u64).is_err() {
+                arm_h2_small_drain();
                 return respond(StatusCode::SERVICE_UNAVAILABLE).body(full_body(""));
             }
             respond(StatusCode::OK)
@@ -1241,12 +1049,7 @@ async fn answer_membership(
                     Bytes::from(answer),
                     timeouts.drain,
                     timeouts.drain,
-                    Some(DrainRate {
-                        grace: DRAIN_RATE_GRACE.min(timeouts.drain),
-                        min_bytes_per_sec: DRAIN_MIN_BYTES_PER_SEC,
-                    }),
                     Some(admission),
-                    deadline_tx,
                 ))
         }
         _ => respond(StatusCode::METHOD_NOT_ALLOWED)
@@ -1263,42 +1066,20 @@ impl HyperService<Request<Incoming>> for Site {
     type Future = Answer;
 
     fn call(&self, req: Request<Incoming>) -> Answer {
-        let deadline_tx = if req.version() == Version::HTTP_2 {
-            let (tx, rx) = watch::channel(None);
-            self.h2_streams.lock().unwrap().push_back(rx);
-            tx
-        } else {
-            self.h1_deadline.clone()
-        };
-
-        // Never return 2xx to CONNECT so Hyper's H2 `execute_upgrade` path is unreachable and
-        // `h2_streams` stays strictly 1:1 with `execute_h2stream`.
-        if req.method() == Method::CONNECT {
-            return Box::pin(std::future::ready(
-                respond(StatusCode::METHOD_NOT_ALLOWED)
-                    .body(full_body(""))
-                    .map_err(Into::into),
-            ));
-        }
-
         let path = req.uri().path();
         let timeouts = self.timeouts;
         if path.starts_with("/membership/") {
             let Some(service) = self.membership.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body_with(
-                            "not found",
-                            timeouts.small_drain,
-                            deadline_tx,
-                        ))
+                        .body(full_body("not found"))
                         .map_err(Into::into),
                 ));
             };
             let route = Route::parse(path);
             let peer = self.peer;
             return Box::pin(async move {
-                answer_membership(route, service, peer, timeouts, deadline_tx, req)
+                answer_membership(route, service, peer, timeouts, req)
                     .await
                     .map_err(Into::into)
             });
@@ -1307,20 +1088,13 @@ impl HyperService<Request<Incoming>> for Site {
             let Some(carrier) = self.carrier.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body_with(
-                            "not found",
-                            timeouts.small_drain,
-                            deadline_tx,
-                        ))
+                        .body(full_body("not found"))
                         .map_err(Into::into),
                 ));
             };
             let peer = self.peer;
             return Box::pin(async move {
-                carrier
-                    .handle(peer, req, deadline_tx)
-                    .await
-                    .map_err(Into::into)
+                carrier.handle(peer, req).await.map_err(Into::into)
             });
         }
         match path {
@@ -1340,29 +1114,19 @@ impl HyperService<Request<Incoming>> for Site {
                     .map_err(Into::into),
             )),
             "/.well-known/letmeknow.json" => match self.directory.clone() {
-                Some(dir) => Box::pin(std::future::ready(
-                    json(dir, timeouts.small_drain, deadline_tx).map_err(Into::into),
-                )),
+                Some(dir) => Box::pin(std::future::ready(json(dir).map_err(Into::into))),
                 None => Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body_with(
-                            "not found",
-                            timeouts.small_drain,
-                            deadline_tx,
-                        ))
+                        .body(full_body("not found"))
                         .map_err(Into::into),
                 )),
             },
             "/health" => Box::pin(std::future::ready(
-                json(self.health.clone(), timeouts.small_drain, deadline_tx).map_err(Into::into),
+                json(self.health.clone()).map_err(Into::into),
             )),
             _ => Box::pin(std::future::ready(
                 respond(StatusCode::NOT_FOUND)
-                    .body(bounded_body_with(
-                        "not found",
-                        timeouts.small_drain,
-                        deadline_tx,
-                    ))
+                    .body(full_body("not found"))
                     .map_err(Into::into),
             )),
         }
@@ -1382,6 +1146,7 @@ mod tests {
         assert_eq!(cfg.drain_timeout, DRAIN);
         assert_eq!(cfg.small_drain_timeout, SMALL_DRAIN);
         assert_eq!(cfg.h2_idle_timeout, H2_IDLE_TIMEOUT);
+        assert_eq!(cfg.max_connections_per_ip, 64);
         assert!(!cfg.fast_sqlite_for_test);
     }
 }

@@ -994,32 +994,33 @@ async fn stalled_plane1_read_bodies_do_not_exhaust_global_budget_and_charge_quot
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let (mut config, cert) = configure(&state);
+    config.body_timeout = Duration::from_millis(300);
     config.membership = Some(lmk_membership::service::Policy {
         bytes_at_once: 2 << 20,
         bytes_at_once_in_all: 4 << 20,
         requests_at_once: 8,
-        reads_per_minute: 3,
+        reads_per_minute: 2,
         ..lmk_membership::service::Policy::default()
     });
     let https = config.https_port;
     let server = tokio::spawn(serve(config));
     wait_for_https(https).await;
 
-    // Open 4 stalled header-only POST /membership/6/read requests claiming 2 MiB each from 127.0.0.1.
-    // Under the old bug, even 1 request reserved 8 MiB and failed or pinned the 4 MiB global cap.
+    // Open 2 stalled header-only POST /membership/6/read requests claiming 1 MiB each from 127.0.0.1
+    // (filling its 2 MiB per-source cap), while another IP (`::1`) still has 2 MiB global headroom.
     let mut stalled = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         let mut tls = tls_connect("127.0.0.1", https, &cert).await;
         tls.write_all(
-            b"POST /membership/6/read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n",
+            b"POST /membership/6/read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
         stalled.push(tls);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // While all 4 stalled reads are held open, a concurrent `/heads` from `::1` succeeds (`200`).
+    // 3rd request from 127.0.0.1 claiming 1 MiB is rejected with 503 upfront; `::1` succeeds (200).
     let heads_body = serde_json::to_vec(&Heads { logs: vec![] }).unwrap();
     let heads_resp = https_raw(
         "::1",
@@ -1028,27 +1029,19 @@ async fn stalled_plane1_read_bodies_do_not_exhaust_global_budget_and_charge_quot
         &post("/membership/6/heads", None, &heads_body),
     )
     .await;
-    assert!(
-        heads_resp.starts_with("HTTP/1.1 200"),
-        "stalled Plane 1 reads starved another IP: {heads_resp}"
-    );
+    assert!(heads_resp.starts_with("HTTP/1.1 200"), "{heads_resp}");
     assert!(matches!(answer::<Moved>(&heads_resp), Answer::Ok(_)));
 
-    // All 4 stalled requests must time out with 408 well before 15s (5s grace).
     for mut tls in stalled {
         let mut buf = Vec::new();
-        let _ = timeout(Duration::from_secs(9), tls.read_to_end(&mut buf))
+        let _ = timeout(Duration::from_secs(3), tls.read_to_end(&mut buf))
             .await
-            .expect("stalled Plane 1 body did not time out within 9s");
+            .expect("stalled Plane 1 body did not time out");
         let resp = String::from_utf8_lossy(&buf);
-        assert!(
-            resp.starts_with("HTTP/1.1 408"),
-            "expected 408 on stalled Plane 1 body, got: {resp}"
-        );
+        assert!(resp.starts_with("HTTP/1.1 408"), "expected 408, got: {resp}");
     }
 
-    // The 4 aborted reads debited `127.0.0.1`'s `reads` quota (3/min), so the next read is
-    // rejected up front with HTTP 429 before reading its body (A-H1 / L1).
+    // The 2 aborted reads debited `127.0.0.1`'s `reads` quota (2/min), so the next read gets 429.
     let read_body = serde_json::to_vec(&Read {
         capability: [5; 32],
         after: 0,

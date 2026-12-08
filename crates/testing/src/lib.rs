@@ -140,7 +140,6 @@ pub fn unlimited_carrier_policy() -> CarrierPolicy {
         watches_per_source: 1 << 16,
         watches_per_minute: u32::MAX,
         put_bytes_per_day: big,
-        put_bytes_per_hour: big,
         puts_per_minute: u32::MAX,
         pulls_per_minute: u32::MAX,
         pull_bytes_per_minute: big,
