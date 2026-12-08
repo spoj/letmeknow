@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -33,10 +33,6 @@ const FORGET: Duration = Duration::from_secs(3600);
 const KEEP: u64 = 7;
 /// Upper bound on catching up a group's membership log when a command names a member not yet in local state.
 const CATCHUP: Duration = Duration::from_secs(30);
-/// Retry interval for transiently aborted `Event::Removed` notifications so a running session recovers without
-/// restarting once local storage (`groups.json`, `pending_forget`, or attachments) becomes writable again
-/// (Neon R10 M2 / Astra R10 M3).
-const REMOVED_RETRY: Duration = Duration::from_secs(5);
 
 pub struct Config {
     pub dir: PathBuf,
@@ -106,29 +102,19 @@ pub struct Session {
     membership: Service,
     /// The invite secrets it is joining by.
     joining: Rc<RefCell<HashSet<Vec<u8>>>>,
-    /// The session's lock, held while this process runs it. Its time, moved each hour, tells that the session ran.
-    held: Arc<SessionLock>,
+    /// The session's lock, held while this process runs it.
+    _held: Arc<SessionLock>,
     /// The localhost command-channel accept task, aborted on shutdown.
     channel: Option<Channel>,
     /// When the session next forgets the messages it took in more than H ago.
     forget_at: Instant,
-    /// The groups as last written to `groups.json`.
+    /// The groups last mirrored to `groups.json`.
     groups: Vec<Bytes>,
-    /// Whether `self.groups` has not yet been durably written to `groups.json` on disk.
-    groups_dirty: bool,
     /// The machine's leaves, which its sessions hand their nodes, and bring as they join a group they left by themselves:
     /// `leaves` in the home this session's directory is in.
     leaves: PathBuf,
     config: Config,
     out: Vec<PendingOut>,
-    /// Durable node `event_id`s already recorded in SQLite `acked_notify` (preventing duplicate `log.jsonl`/`held` on replay).
-    acked_event_ids: HashSet<u64>,
-    /// Durable node `event_id`s already present in `log.jsonl` (deduplicating crash between `log.jsonl` write and `acked_notify`).
-    logged_event_ids: HashSet<u64>,
-    /// Transiently aborted `Event::Removed` notifications awaiting in-process retry (deduped by `event_id`).
-    pending_removed: Vec<Event>,
-    /// Earliest instant to retry `pending_removed` inside `Session::run()`.
-    removed_retry_at: Option<Instant>,
     /// The reader attached to this detached session, while one is.
     reader: Option<ReaderSlot>,
     /// Signals attached readers that the session is shutting down.
@@ -142,64 +128,6 @@ pub struct Session {
 
 fn b64(bytes: &[u8]) -> String {
     serde_json::to_value(Bytes(bytes.to_vec())).expect("JSON").as_str().expect("a string").to_owned()
-}
-
-/// Iterates over complete newline-terminated lines in `log.jsonl`, discarding any unterminated trailing line so
-/// scanners match `rewrite_log()`'s committed-line boundary byte-for-byte (Astra R11 M3).
-fn for_each_committed_log_line(path: &Path, mut f: impl FnMut(&str)) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
-            break;
-        };
-        if n == 0 || !buf.ends_with(b"\n") {
-            break;
-        }
-        buf.pop();
-        if buf.ends_with(b"\r") {
-            buf.pop();
-        }
-        if let Ok(line) = std::str::from_utf8(&buf) {
-            f(line);
-        }
-    }
-}
-
-/// Scans `log.jsonl` for durable `event_id`s already appended to disk on `removed` / `send_failed` lines so a crash
-/// between `log.jsonl` append and `acked_notify` / `ack_notification` never produces duplicate log entries on replay.
-fn scan_logged_event_ids(path: &Path) -> HashSet<u64> {
-    let mut ids = HashSet::new();
-    for_each_committed_log_line(path, |line| {
-        if let Ok(v) = serde_json::from_str::<Value>(line)
-            && matches!(v["type"].as_str(), Some("removed" | "send_failed"))
-            && let Some(eid) = v["event_id"].as_u64()
-            && eid > 0
-        {
-            ids.insert(eid);
-        }
-    });
-    ids
-}
-
-/// Scans `log.jsonl` ONCE for `"message"` line IDs belonging to `group_b64` (12-char compacted IDs written by
-/// `emit()`, Astra R8 M1 / Opus R8 L2).
-fn scan_logged_message_ids(path: &Path, group_b64: &str) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for_each_committed_log_line(path, |line| {
-        if let Ok(v) = serde_json::from_str::<Value>(line)
-            && v["type"] == "message"
-            && v["group"].as_str() == Some(group_b64)
-            && let Some(id) = v["id"].as_str()
-        {
-            ids.insert(id.to_owned());
-        }
-    });
-    ids
 }
 
 /// Snapshot of per-group retention cutoffs and an optional removed group for one [`Session::prune`]
@@ -230,7 +158,7 @@ impl RetentionPolicy {
         let group = item["group"].as_str();
         if group.is_some()
             && group == self.gone.as_deref()
-            && !matches!(item["type"].as_str(), Some("removed" | "send_failed"))
+            && item["type"].as_str() != Some("send_failed")
         {
             return Ok(false);
         }
@@ -241,45 +169,28 @@ impl RetentionPolicy {
 impl Session {
     pub async fn open(config: Config, db: Connection, node: Node, held: Arc<SessionLock>, membership: Service) -> Result<Self> {
         let held_seq = db.query_row("SELECT coalesce(max(seq), 0) FROM held", [], |row| row.get(0))?;
-        let acked_event_ids: HashSet<u64> = db
-            .prepare("SELECT event_id FROM acked_notify")?
-            .query_map([], |row| row.get::<_, i64>(0))?
-            .filter_map(|r| r.ok().and_then(|v| u64::try_from(v).ok()))
-            .collect();
         let (closed, _) = watch::channel(false);
+        let groups = node.groups();
         let mut session = Self {
             db,
-            groups: Vec::new(),
-            groups_dirty: false,
+            groups,
             leaves: config.dir.parent().and_then(Path::parent).expect("a session's directory is in its home's sessions").join("leaves"),
             node,
             membership,
             joining: Rc::default(),
-            held,
+            _held: held,
             channel: None,
             forget_at: Instant::now() + FORGET,
             config,
             out: Vec::new(),
-            acked_event_ids,
-            logged_event_ids: HashSet::new(),
-            pending_removed: Vec::new(),
-            removed_retry_at: None,
             reader: None,
             closed,
             held_seq,
             running: JoinSet::new(),
         };
         session.forget_old()?;
-        session.logged_event_ids = scan_logged_event_ids(&session.log_path());
-        session.held.heartbeat()?;
-        match std::fs::read(session.config.dir.join("groups.json")) {
-            Ok(groups) => session.groups = serde_json::from_slice(&groups)?,
-            Err(_) => {
-                session.groups_dirty = true;
-                if let Err(error) = session.write_groups() {
-                    session.warn(format!("writing this session's groups: {error:#}"));
-                }
-            }
+        if let Err(error) = session.write_groups() {
+            session.warn(format!("writing this session's groups: {error:#}"));
         }
         let me = session.node.key();
         for gid in session.node.groups() {
@@ -307,89 +218,38 @@ impl Session {
         Ok(session)
     }
 
-    /// Lets go of the groups this session is no longer in, removed or left, hands its node the machine's leaves once it is
-    /// in a group it was not, and writes its groups, by id, to `groups.json` in its directory, for `sessions`, when they
-    /// changed.
+    /// Mirrors `node.groups()` to write-only `groups.json` when changed, and hands the node the
+    /// machine's leaves once it joins a new group. Departed-group cleanup is triggered solely by
+    /// `Event::Removed`.
     pub(crate) fn publish(&mut self) {
-        if let Err(error) = self.publish_strict() {
-            self.warn(format!("writing this session's groups: {error:#}"));
-        }
-    }
-
-    fn publish_strict(&mut self) -> Result<()> {
         let groups = self.node.groups();
         if groups == self.groups {
-            if self.groups_dirty {
-                self.write_groups()?;
-            }
-            return Ok(());
+            return;
         }
         let joined = groups.iter().any(|gid| !self.groups.contains(gid));
-        let gone: Vec<Bytes> = self.groups.iter().filter(|gid| !groups.contains(gid)).cloned().collect();
-        let mut recorded_gone = Vec::new();
-        let mut kept_gone = Vec::new();
-        for gid in gone {
-            match self.record_pending_forget(&gid) {
-                Ok(()) => recorded_gone.push(gid),
-                Err(error) => {
-                    self.warn(format!("letting go of a group: {error:#}"));
-                    kept_gone.push(gid);
-                }
-            }
-        }
-        let mut next_groups = groups.clone();
-        next_groups.extend(kept_gone);
-        let baseline_changed = next_groups != self.groups;
-        self.groups = next_groups;
-        if baseline_changed {
-            self.groups_dirty = true;
-        }
-        for gid in recorded_gone {
-            if let Err(error) = self.forget(&gid) {
-                self.warn(format!("letting go of a group: {error:#}"));
-            }
+        let prev = std::mem::replace(&mut self.groups, groups);
+        if let Err(error) = self.write_groups() {
+            self.groups = prev;
+            self.warn(format!("writing this session's groups: {error:#}"));
         }
         if joined {
-            for gid in &groups {
-                let _ = self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0]);
-            }
             self.deliver();
         }
-        if self.groups_dirty {
-            self.write_groups()?;
-        }
-        Ok(())
     }
 
     /// Hands the node the machine's leaves (`crate::keep_leave`), and deletes those of its groups that name a membership
     /// that ended.
     fn deliver(&mut self) {
-        let mut warnings = Vec::new();
-        let mut delivered = || -> Result<()> {
+        let delivered = || -> Result<()> {
             let mut leaves = Vec::new();
             // One is deleted meanwhile as another session found its membership ended; a file whose name begins with a dot is
             // being written.
             for entry in std::fs::read_dir(&self.leaves).into_iter().flatten().flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if !name_str.starts_with('.')
-                    && let Ok(leave) = std::fs::read(entry.path())
+                if !entry.file_name().to_string_lossy().starts_with('.')
+                    && let Ok(bytes) = std::fs::read(entry.path())
+                    && let Ok(leave) = serde_json::from_slice(&bytes)
                 {
-                    match serde_json::from_slice(&leave) {
-                        Ok(leave) => leaves.push(leave),
-                        Err(error) => {
-                            let bad_name = format!(".{name_str}.bad");
-                            match std::fs::rename(entry.path(), self.leaves.join(&bad_name)) {
-                                Ok(()) => warnings.push(format!(
-                                    "quarantined malformed leave file {name_str} to {bad_name}: {error:#}"
-                                )),
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(err) => warnings.push(format!(
-                                    "ignoring malformed leave file {name_str} (quarantine failed: {err:#}): {error:#}"
-                                )),
-                            }
-                        }
-                    }
+                    leaves.push(leave);
                 }
             }
             for ended in self.node.take_leaves(leaves)? {
@@ -400,11 +260,7 @@ impl Session {
             }
             Ok(())
         };
-        let res = delivered();
-        for warning in warnings {
-            self.warn(warning);
-        }
-        if let Err(error) = res {
+        if let Err(error) = delivered() {
             self.warn(format!("handing the node this machine's leaves: {error:#}"));
         }
     }
@@ -412,9 +268,7 @@ impl Session {
     fn write_groups(&mut self) -> Result<()> {
         let groups: Vec<String> = self.groups.iter().map(|gid| b64(&gid.0)).collect();
         private_file(&self.config.dir.join("groups.json"), serde_json::to_string(&groups).expect("JSON").as_bytes())?;
-        self.groups_dirty = false;
-        // Track subgroups separately so `groups.json` keeps the full restart baseline while `delete_stopped` ignores
-        // subgroups when checking whether a stopped session ran last of a group.
+        // Track subgroups separately so `delete_stopped` ignores subgroups when checking last cover.
         let subgroups: Vec<String> = self
             .groups
             .iter()
@@ -430,51 +284,24 @@ impl Session {
         Ok(())
     }
 
+    fn touch_groups(&mut self) -> Result<()> {
+        let path = self.config.dir.join("groups.json");
+        match std::fs::File::options().write(true).open(&path) {
+            Ok(file) => Ok(file.set_modified(SystemTime::now())?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.write_groups(),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn tick(&mut self) {
         self.forget_at = Instant::now() + FORGET;
-        if let Err(error) = self.held.heartbeat() {
-            self.warn(format!("marking that this session runs: {error}"));
+        if let Err(error) = self.touch_groups() {
+            self.warn(format!("marking that this session runs: {error:#}"));
         }
         if let Err(error) = self.forget_old() {
             self.warn(format!("forgetting old messages: {error:#}"));
         }
         self.deliver();
-        self.retry_pending_removed();
-    }
-
-    fn queue_pending_removed(&mut self, event: Event) {
-        let Event::Removed { event_id, ref group, .. } = event else {
-            return;
-        };
-        let duplicate = self.pending_removed.iter().any(|existing| match existing {
-            Event::Removed { event_id: eid, group: g, .. } => {
-                (event_id > 0 && *eid == event_id) || (event_id == 0 && *eid == 0 && g == group)
-            }
-            _ => false,
-        });
-        if !duplicate {
-            self.pending_removed.push(event);
-        }
-        self.removed_retry_at.get_or_insert_with(|| Instant::now() + REMOVED_RETRY);
-    }
-
-    /// Retries any transiently aborted `Event::Removed` notifications in-process, clearing each once it succeeds.
-    pub fn retry_pending_removed(&mut self) {
-        if self.pending_removed.is_empty() {
-            self.removed_retry_at = None;
-            return;
-        }
-        let pending = std::mem::take(&mut self.pending_removed);
-        let mut remaining = Vec::new();
-        for event in pending {
-            let group = event.group().cloned();
-            if let Err(error) = self.on(&event) {
-                self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
-                remaining.push(event);
-            }
-        }
-        self.pending_removed = remaining;
-        self.removed_retry_at = (!self.pending_removed.is_empty()).then(|| Instant::now() + REMOVED_RETRY);
     }
 
     fn log_path(&self) -> PathBuf {
@@ -514,11 +341,6 @@ impl Session {
             })
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
-        for (_, _, event_id) in &out {
-            if let Some((eid, _)) = *event_id {
-                self.logged_event_ids.insert(eid);
-            }
-        }
         let mut lines: Vec<String> = out.iter().zip(items).filter(|((_, wake, _), _)| *wake).map(|(_, mut item)| {
             short::cut(&mut item);
             short::line(&item)
@@ -540,16 +362,10 @@ impl Session {
                     self.warn(format!("marking a message shown: {error:#}"));
                 }
             }
-            if let Some((eid, true)) = *event_id {
-                let mut acked = || -> Result<()> {
-                    self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
-                    self.acked_event_ids.insert(eid);
-                    self.logged_event_ids.insert(eid);
-                    self.node.ack_notification(eid)
-                };
-                if let Err(error) = acked() {
-                    self.warn(format!("acknowledging notification: {error:#}"));
-                }
+            if let Some((eid, true)) = *event_id
+                && let Err(error) = self.node.ack_notification(eid)
+            {
+                self.warn(format!("acknowledging notification: {error:#}"));
             }
         }
         for line in lines {
@@ -603,27 +419,21 @@ impl Session {
         Ok(self.db.query_row("SELECT seq, line FROM held ORDER BY seq LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
 
-    /// Rewrites the log without the lines of `gone` except its `removed` and `send_failed`, and those older than their
+    /// Rewrites the log without the lines of `gone` (except `send_failed`), and those older than their
     /// group's H, or than `KEEP` days where the session is in no such group; the lines held for a reader go as theirs in
     /// the log go.
     pub(crate) fn prune(&self, gone: Option<&Bytes>) -> Result<()> {
-        let _ = self.prune_counting_malformed(gone)?;
-        Ok(())
-    }
-
-    fn prune_counting_malformed(&self, gone: Option<&Bytes>) -> Result<(usize, usize)> {
         let policy = RetentionPolicy::snapshot(&self.node, gone, lmk_proto::clock::now())?;
-        let bad_log = self.rewrite_log(&policy)?;
-        let bad_held = self.prune_held_batched(&policy)?;
-        self.node.scrub()?;
-        Ok((bad_log, bad_held))
+        self.rewrite_log(&policy)?;
+        self.prune_held_batched(&policy)?;
+        self.node.scrub()
     }
 
-    fn rewrite_log(&self, policy: &RetentionPolicy) -> Result<usize> {
+    fn rewrite_log(&self, policy: &RetentionPolicy) -> Result<()> {
         let path = self.log_path();
         let src = match std::fs::File::open(&path) {
             Ok(src) => src,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let tmp = path.with_file_name(format!(".new-{:016x}", rand::random::<u64>()));
@@ -634,59 +444,32 @@ impl Session {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let stream_res = (|| -> Result<Vec<Vec<u8>>> {
+        let stream_res = (|| -> Result<()> {
             let dst = opts.open(&tmp)?;
             let mut reader = BufReader::new(src);
             let mut writer = BufWriter::new(dst);
             let mut buf = Vec::new();
-            let mut bad_lines: Vec<Vec<u8>> = Vec::new();
             loop {
                 buf.clear();
                 let n = reader.read_until(b'\n', &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                // A last line cut short, as when the disk filled while it was written, goes.
-                if !buf.ends_with(b"\n") {
+                if n == 0 || !buf.ends_with(b"\n") {
+                    // EOF or a last line cut short, as when the disk filled while it was written.
                     break;
                 }
                 buf.pop();
                 if buf.ends_with(b"\r") {
                     buf.pop();
                 }
-                let keep = match std::str::from_utf8(&buf) {
-                    Ok(line) => match policy.keeps(line) {
-                        Ok(keep) => keep,
-                        Err(_) => {
-                            bad_lines.push(buf.clone());
-                            false
-                        }
-                    },
-                    Err(_) => {
-                        bad_lines.push(buf.clone());
-                        false
-                    }
-                };
-                if keep {
+                if std::str::from_utf8(&buf).ok().and_then(|line| policy.keeps(line).ok()) == Some(true) {
                     writer.write_all(&buf)?;
                     writer.write_all(b"\n")?;
                 }
             }
             writer.flush()?;
-            let dst = writer.into_inner().map_err(|err| err.into_error())?;
-            dst.sync_all()?;
-            Ok(bad_lines)
+            writer.into_inner().map_err(|err| err.into_error())?.sync_all()?;
+            Ok(())
         })();
-        let bad_lines = match stream_res {
-            Ok(bad_lines) => bad_lines,
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
-        };
-        if !bad_lines.is_empty()
-            && let Err(err) = append_quarantine(&path.with_file_name("log.jsonl.bad"), &bad_lines)
-        {
+        if let Err(err) = stream_res {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
@@ -695,47 +478,47 @@ impl Session {
             return Err(err.into());
         }
         sync_parent_dir(&path)?;
-        Ok(bad_lines.len())
+        Ok(())
     }
 
-    fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<usize> {
+    fn prune_held_batched(&self, policy: &RetentionPolicy) -> Result<()> {
         const HELD_PRUNE_BATCH: i64 = 500;
         let mut cursor = i64::MIN;
         let mut select = self.db.prepare("SELECT seq, line FROM held WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
         let mut delete = self.db.prepare("DELETE FROM held WHERE seq = ?1")?;
-        let mut malformed = 0usize;
         loop {
             let batch: Vec<(i64, String)> = select
                 .query_map(params![cursor, HELD_PRUNE_BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             let count = batch.len();
-            let mut bad_seqs: Vec<i64> = Vec::new();
-            let mut bad_lines: Vec<Vec<u8>> = Vec::new();
+            let mut drop_seqs = Vec::new();
             for (seq, line) in batch {
                 cursor = seq;
-                match policy.keeps(&line) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        delete.execute([seq])?;
-                    }
-                    Err(_) => {
-                        bad_seqs.push(seq);
-                        bad_lines.push(line.into_bytes());
-                    }
+                if !policy.keeps(&line).unwrap_or(false) {
+                    drop_seqs.push(seq);
                 }
             }
-            if !bad_lines.is_empty() {
-                append_quarantine(&self.config.dir.join("held.bad"), &bad_lines)?;
-                for seq in bad_seqs {
-                    delete.execute([seq])?;
+            if !drop_seqs.is_empty() {
+                self.db.execute_batch("BEGIN IMMEDIATE")?;
+                let res = (|| -> rusqlite::Result<()> {
+                    for seq in drop_seqs {
+                        delete.execute([seq])?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => self.db.execute_batch("COMMIT")?,
+                    Err(err) => {
+                        let _ = self.db.execute_batch("ROLLBACK");
+                        return Err(err.into());
+                    }
                 }
-                malformed += bad_lines.len();
             }
             if count < HELD_PRUNE_BATCH as usize {
                 break;
             }
         }
-        Ok(malformed)
+        Ok(())
     }
 
     /// Takes a reader attaching, or a request: what may wait on the network goes on in `running`, and is answered once done.
@@ -779,15 +562,6 @@ impl Session {
             }),
             Request::Send { group, to, only, reply_to, urgent, attach, attach_name, text } => {
                 match self.prepare_send(group, to, only, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
-                    Ok(prepared) => {
-                        _ = self.running.spawn_local(async move { Answered(send(&node, prepared).await, Some(reply)) });
-                        return;
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Request::SendOnly { group, to, reply_to, urgent, attach, attach_name, text } => {
-                match self.prepare_send(group, to, true, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
                     Ok(prepared) => {
                         _ = self.running.spawn_local(async move { Answered(send(&node, prepared).await, Some(reply)) });
                         return;
@@ -1025,9 +799,6 @@ impl Session {
         }
         if let Err(error) = self.on(&event) {
             self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
-            if matches!(event, Event::Removed { .. }) {
-                self.queue_pending_removed(event);
-            }
         }
     }
 
@@ -1035,117 +806,43 @@ impl Session {
         let node = self.node.clone();
         let me = node.key();
         let mut durable_event_id: Option<(u64, bool)> = None;
-        let mut delivered_new_final = false;
-        let mut removed_group_b64: Option<String> = None;
-        let mut detached_replay_finals: Vec<(String, Value)> = Vec::new();
         let mut item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me } => {
                 let event_id = *event_id;
-                if event_id > 0 && self.acked_event_ids.contains(&event_id) {
-                    if let Err(error) = self.node.ack_notification(event_id) {
-                        self.warn(format!("acknowledging notification: {error:#}"));
-                    }
-                    return Ok(());
+                // Mandatory ordering: complete_forget(gid) -> write_groups() -> keep_leave ->
+                // emit final_messages + "removed" -> only then node.ack_notification(event_id).
+                if !self.node.groups().contains(group) {
+                    self.complete_forget(group)?;
+                    self.groups = self.node.groups();
+                    self.write_groups()?;
                 }
-                let group_b64 = b64(&group.0);
-                removed_group_b64 = Some(group_b64.clone());
-                let has_final_chat = final_messages
-                    .iter()
-                    .any(|m| m.payload["type"] == "message" && m.sender.key != me);
-                // Astra R8 H5 / Neon R8 L1 / Astra R9 H4 / Opus R9 L1 / Neon R9 L2: complete any pre-removal cleanup
-                // (`publish_strict` / `pending_forget` / durable `groups.json` update) BEFORE delivering
-                // `final_messages`. If cleanup or `groups.json` persistence fails, abort `Event::Removed` WITHOUT
-                // delivering any final message, logging `"removed"`, or ACKing `event_id` so neither
-                // `retry_pending_forgets()` nor a stale `groups.json` on restart can prune delivered final chat!
-                if has_final_chat && !self.node.groups().contains(group) {
-                    if self.groups.contains(group) || self.groups_dirty {
-                        self.publish_strict()?;
-                    }
-                    ensure!(
-                        !self.groups.contains(group),
-                        "departed group cleanup must be recorded before delivering final messages"
-                    );
-                    let has_pending_forget = self
-                        .db
-                        .query_row("SELECT 1 FROM pending_forget WHERE gid = ?", [&group.0], |_| Ok(()))
-                        .optional()?
-                        .is_some();
-                    if has_pending_forget {
-                        let group_json = json!(group);
-                        self.out.retain(|(item, _, _)| {
-                            item["group"] != group_json || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
-                        });
-                        self.complete_forget(group)?;
-                    }
-                    ensure!(
-                        !self.groups_dirty,
-                        "departed group baseline must be written to groups.json before delivering final messages"
-                    );
-                }
-                // Astra R7 H3 / R8 M1 / R8 M8 / Neon R8 M1 / Opus R8 L2: deliver any unshown final incoming user chat
-                // messages carried atomically inside `PersistedNotification::Removed` BEFORE emitting `"removed"` or
-                // ACKing `event_id`, scanning `log.jsonl` ONCE with 12-char `short::id` dedup and stopping immediately
-                // on any error so message ordering is never reversed!
-                let logged_message_ids = if has_final_chat {
-                    scan_logged_message_ids(&self.log_path(), &group_b64)
-                } else {
-                    HashSet::new()
-                };
-                let reply_to_me_ids: HashSet<&[u8]> = final_reply_to_me.iter().map(|id| id.0.as_slice()).collect();
                 let mut ack_allowed = true;
-                for message in final_messages {
-                    if message.payload["type"] != "message" || message.sender.key == me {
-                        continue;
-                    }
-                    let id_hex = hex::encode(&message.id.0);
-                    let short_id = short::id(&message.id.0);
-                    let already_queued = self
-                        .out
-                        .iter()
-                        .any(|(it, _, _)| it["type"] == "message" && it["id"] == id_hex);
-                    let already_delivered = if already_queued {
-                        true
-                    } else if self.taken(&message.id.0)? {
-                        logged_message_ids.contains(&short_id) || logged_message_ids.contains(&id_hex)
-                    } else {
-                        false
-                    };
-                    let reply_is_mine = reply_to_me_ids.contains(message.id.0.as_slice());
-                    if !already_delivered {
-                        let out_before = self.out.len();
-                        self.received_with_reply_to_me(message, reply_is_mine)?;
-                        if let Some(parent) = parent
-                            && let Some((pushed, _, _)) = self.out.get_mut(out_before)
-                            && pushed.get("via_group").is_none()
-                        {
-                            pushed["via_group"] = json!(b64(&parent.0));
-                        }
-                        delivered_new_final = true;
-                    } else if !already_queued && self.config.detached {
-                        let attachment: Option<Attachment> = message
-                            .payload
-                            .get("attachment")
-                            .and_then(|a| serde_json::from_value(a.clone()).ok());
-                        let mut msg_item = self.message_item(message, attachment.as_ref().map(|a| a.name.as_str()));
-                        if let Some(parent) = parent
-                            && msg_item.get("via_group").is_none()
-                        {
-                            msg_item["via_group"] = json!(b64(&parent.0));
-                        }
-                        if wakes(&msg_item, |id| reply_is_mine || self.mine(id)) {
-                            detached_replay_finals.push((short_id, msg_item));
-                        }
-                    }
-                }
-                // Astra R4-7: successful signed-Leave persistence is a precondition of ACKing `node/notify/*` so an
-                // unwritable `<home>/leaves` directory never deletes the only durable copy of the signature.
                 if let Some(leave) = leave
                     && let Err(error) = crate::keep_leave(&self.leaves, leave)
                 {
                     ack_allowed = false;
                     self.warn(format!("keeping this session's leave: {error:#}"));
+                }
+                let out_before_finals = self.out.len();
+                let reply_to_me_ids: HashSet<&[u8]> = final_reply_to_me.iter().map(|id| id.0.as_slice()).collect();
+                for message in final_messages {
+                    if message.payload["type"] != "message" || message.sender.key == me {
+                        continue;
+                    }
+                    let reply_is_mine = reply_to_me_ids.contains(message.id.0.as_slice());
+                    let idx = self.out.len();
+                    if let Err(err) = self.received_with_reply_to_me(message, reply_is_mine) {
+                        self.out.truncate(out_before_finals);
+                        return Err(err);
+                    }
+                    if let Some(parent) = parent
+                        && let Some((pushed, _, _)) = self.out.get_mut(idx)
+                        && pushed.get("via_group").is_none()
+                    {
+                        pushed["via_group"] = json!(b64(&parent.0));
+                    }
                 }
                 if event_id > 0 {
                     durable_event_id = Some((event_id, ack_allowed));
@@ -1182,12 +879,6 @@ impl Session {
             }
             Event::SendFailed { event_id, group, id, reason } => {
                 let event_id = *event_id;
-                if event_id > 0 && self.acked_event_ids.contains(&event_id) {
-                    if let Err(error) = self.node.ack_notification(event_id) {
-                        self.warn(format!("acknowledging notification: {error:#}"));
-                    }
-                    return Ok(());
-                }
                 if event_id > 0 {
                     durable_event_id = Some((event_id, true));
                 }
@@ -1208,143 +899,21 @@ impl Session {
             item["via_group"] = json!(b64(&sub.parent.0));
         }
         let wake = wakes(&item, |id| self.mine(id));
-        // Neon R10 M1 / Astra R10 M2: reconstruct detached `held` lines for waking final messages already in
-        // `taken` + `log.jsonl` (e.g. crash between `append(log.jsonl)` and `hand()`, or partial/torn `Removed` log
-        // append before `"removed"` was written), BEFORE `emit()` holds any remaining new finals and `"removed"`.
-        if self.config.detached && !detached_replay_finals.is_empty() {
-            let group_b64 = removed_group_b64.as_deref().unwrap_or("");
-            let mut held_ids = self.held_message_ids(group_b64)?;
-            for (short_id, mut msg_item) in detached_replay_finals {
-                if !held_ids.contains(&short_id) {
-                    msg_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                    short::compact(&mut msg_item);
-                    short::cut(&mut msg_item);
-                    self.hand(short::line(&msg_item)).context("holding a line for a reader")?;
-                    held_ids.insert(short_id);
-                }
-            }
-        }
-        // Crash recovery between `log.jsonl` append and `acked_notify`/`ack_notification`: do not duplicate the
-        // `log.jsonl` line, still ensure `held` has it once when detached, then record `acked_notify` and ACK node
-        // (only when `can_ack == true`, preserving `node/notify/*` if final delivery or `keep_leave` failed).
-        if let Some((eid, can_ack)) = durable_event_id
-            && self.logged_event_ids.contains(&eid)
-        {
-            if self.config.detached
-                && wake
-                && !self.held_has_event_id(eid)?
-            {
-                let mut held_item = item;
-                held_item["at"] = json!(short::iso(lmk_proto::clock::now()));
-                held_item["event_id"] = json!(eid);
-                short::compact(&mut held_item);
-                short::cut(&mut held_item);
-                self.hand(short::line(&held_item)).context("holding a line for a reader")?;
-            }
-            if delivered_new_final {
-                if let Some((_, _, slot)) = self.out.last_mut() {
-                    *slot = Some((eid, can_ack));
-                }
-            } else if can_ack {
-                self.db.execute("INSERT OR IGNORE INTO acked_notify (event_id) VALUES (?)", [eid as i64])?;
-                self.acked_event_ids.insert(eid);
-                if let Err(error) = self.node.ack_notification(eid) {
-                    self.warn(format!("acknowledging notification: {error:#}"));
-                }
-            }
-            return Ok(());
-        }
         self.out.push((item, wake, durable_event_id));
         Ok(())
     }
 
-    fn held_message_ids(&self, group_b64: &str) -> Result<HashSet<String>> {
-        let mut ids = HashSet::new();
-        let mut stmt = self.db.prepare("SELECT line FROM held")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let line: String = row.get(0)?;
-            if let Ok(v) = serde_json::from_str::<Value>(&line)
-                && v["type"] == "message"
-                && v["group"].as_str() == Some(group_b64)
-                && let Some(id) = v["id"].as_str()
-            {
-                ids.insert(id.to_owned());
-            }
-        }
-        Ok(ids)
-    }
-
-    fn held_has_event_id(&self, event_id: u64) -> Result<bool> {
-        let mut stmt = self.db.prepare("SELECT line FROM held")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let line: String = row.get(0)?;
-            if serde_json::from_str::<Value>(&line).ok().and_then(|v| v["event_id"].as_u64()) == Some(event_id) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Persists a `pending_forget` record for a departed group before local cleanup or advancing `groups.json`.
-    fn record_pending_forget(&self, gid: &Bytes) -> Result<()> {
-        self.db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&gid.0])?;
-        Ok(())
-    }
-
-    /// Clears what the session kept of a group it is no longer in, its lines in the log too.
-    ///
-    /// Persists a `pending_forget` record before deleting anything so partial failures (e.g. full disk during `prune`)
-    /// are retried on startup and periodic ticks until all local artifacts are removed.
-    pub(crate) fn forget(&mut self, gid: &Bytes) -> Result<()> {
-        if self.node.groups().contains(gid) {
-            self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
-            return Ok(());
-        }
-        self.record_pending_forget(gid)?;
+    fn complete_forget(&mut self, gid: &Bytes) -> Result<()> {
         let group = json!(gid);
-        self.out.retain(|(item, _, _)| {
-            item["group"] != group || matches!(item["type"].as_str(), Some("removed" | "send_failed"))
-        });
-        self.complete_forget(gid)
-    }
-
-    fn complete_forget(&self, gid: &Bytes) -> Result<()> {
-        if self.node.groups().contains(gid) {
-            self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
-            return Ok(());
-        }
+        self.out.retain(|(item, _, _)| item["group"] != group || item["type"] == "send_failed");
         self.db.execute("DELETE FROM taken WHERE gid = ?", [&gid.0])?;
         self.prune(Some(gid))?;
-        let attachments = self.attachments_dir(gid);
-        match std::fs::remove_dir_all(&attachments) {
+        match std::fs::remove_dir_all(self.attachments_dir(gid)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        self.db.execute("DELETE FROM pending_forget WHERE gid = ?", [&gid.0])?;
         self.node.scrub()
-    }
-
-    fn retry_pending_forgets(&self) -> Result<()> {
-        let pending: Vec<Vec<u8>> = self
-            .db
-            .prepare("SELECT gid FROM pending_forget")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut first_err: Option<anyhow::Error> = None;
-        for gid in pending {
-            if let Err(error) = self.complete_forget(&Bytes(gid))
-                && first_err.is_none()
-            {
-                first_err = Some(error);
-            }
-        }
-        match first_err {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
     }
 
     // Messages.
@@ -1406,93 +975,71 @@ impl Session {
     }
 
     /// Forgets the messages taken in more than the group's H ago (or `KEEP` days for departed groups), with the copies
-    /// of their attachments and their lines in the log: no member can send them again by then. Also retries any
-    /// previously incomplete group cleanups and removes aged orphan attachment files in departed-group directories.
-    fn forget_old(&mut self) -> Result<()> {
-        self.retry_pending_forgets()?;
-        let (bad_log, bad_held) = self.prune_counting_malformed(None)?;
-        if bad_log > 0 {
-            self.warn(format!("quarantined {bad_log} malformed line(s) from log.jsonl to log.jsonl.bad"));
-        }
-        if bad_held > 0 {
-            self.warn(format!("quarantined {bad_held} malformed row(s) from held backlog to held.bad"));
-        }
-        let node = &self.node;
+    /// of their attachments and their lines in the log: no member can send them again by then.
+    fn forget_old(&self) -> Result<()> {
+        self.prune(None)?;
         let now_ms = lmk_proto::clock::now();
-        let active_groups = node.groups();
-        let mut active_gids = HashSet::with_capacity(active_groups.len());
-        let mut active_hex_dirs = HashSet::with_capacity(active_groups.len());
-        for gid in &active_groups {
-            let Ok(settings) = node.settings(&gid.0) else { continue };
-            active_gids.insert(gid.0.clone());
-            active_hex_dirs.insert(hex::encode(&gid.0));
-            let before = now_ms.saturating_sub(settings.carry as u64 * 24 * 3600 * 1000);
-            let old = "SELECT attachment FROM taken WHERE gid = ?1 AND at < ?2 AND attachment IS NOT NULL";
-            let paths: Vec<String> = self.db.prepare(old)?.query_map(params![gid.0, before], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-            for path in paths {
-                match std::fs::remove_file(&path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-                    _ => {}
-                }
-            }
-            self.db.execute("DELETE FROM taken WHERE gid = ?1 AND at < ?2", params![gid.0, before])?;
+        let day_ms = 24 * 3600 * 1000;
+        let default_cutoff = now_ms.saturating_sub(KEEP * day_ms);
+        let mut cutoffs = std::collections::HashMap::new();
+        let mut max_cutoff = default_cutoff;
+        for gid in self.node.groups() {
+            let Ok(settings) = self.node.settings(&gid.0) else { continue };
+            let cutoff = now_ms.saturating_sub(settings.carry as u64 * day_ms);
+            max_cutoff = max_cutoff.max(cutoff);
+            cutoffs.insert(gid.0, cutoff);
         }
-        // Astra R8 M3 / Opus R8 L1: prune aged `taken` rows and final/orphan attachment files for departed groups.
-        let keep_ms = KEEP * 24 * 3600 * 1000;
-        let departed_before = now_ms.saturating_sub(keep_ms);
-        let departed_rows: Vec<(Vec<u8>, Vec<u8>, Option<String>)> = self
+        struct TakenRow {
+            id: Vec<u8>,
+            gid: Vec<u8>,
+            at: u64,
+            attachment: Option<String>,
+        }
+        let rows: Vec<TakenRow> = self
             .db
-            .prepare("SELECT id, gid, attachment FROM taken WHERE at < ?1")?
-            .query_map(params![departed_before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .prepare("SELECT id, gid, at, attachment FROM taken WHERE at < ?1")?
+            .query_map(params![max_cutoff], |row| {
+                Ok(TakenRow { id: row.get(0)?, gid: row.get(1)?, at: row.get(2)?, attachment: row.get(3)? })
+            })?
             .collect::<rusqlite::Result<_>>()?;
-        for (id, gid, attachment) in departed_rows {
-            if active_gids.contains(&gid) {
-                continue;
-            }
-            if let Some(path) = attachment {
-                match std::fs::remove_file(&path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-                    _ => {}
-                }
-            }
-            self.db.execute("DELETE FROM taken WHERE id = ?1", params![id])?;
-        }
-        let attachments_root = self.config.dir.join("attachments");
-        if std::fs::symlink_metadata(&attachments_root).is_ok_and(|m| m.file_type().is_dir())
-            && let Ok(dirs) = std::fs::read_dir(&attachments_root)
-        {
-            let keep_dur = Duration::from_millis(keep_ms);
-            for entry in dirs.flatten() {
-                let name = entry.file_name();
-                if active_hex_dirs.contains(name.to_string_lossy().as_ref()) {
-                    continue;
-                }
-                // Astra R9 M6: never follow directory or file symlinks under `attachments/`.
-                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    continue;
-                }
-                let subdir = entry.path();
-                if let Ok(files) = std::fs::read_dir(&subdir) {
-                    for file in files.flatten() {
-                        if !file.file_type().is_ok_and(|ft| ft.is_file()) {
-                            continue;
-                        }
-                        let path = file.path();
-                        if std::fs::symlink_metadata(&path)
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.elapsed().ok())
-                            .is_some_and(|age| age >= keep_dur)
-                        {
-                            match std::fs::remove_file(&path) {
-                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-                                _ => {}
-                            }
-                        }
+        let mut expired_ids = Vec::new();
+        let mut empty_dirs = HashSet::new();
+        for TakenRow { id, gid, at, attachment } in rows {
+            let cutoff = cutoffs.get(&gid).copied().unwrap_or(default_cutoff);
+            if at < cutoff {
+                if let Some(path) = attachment {
+                    match std::fs::remove_file(&path) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                        _ => {}
+                    }
+                    if !cutoffs.contains_key(&gid)
+                        && let Some(parent) = Path::new(&path).parent()
+                    {
+                        empty_dirs.insert(parent.to_path_buf());
                     }
                 }
-                let _ = std::fs::remove_dir(&subdir);
+                expired_ids.push(id);
             }
+        }
+        if !expired_ids.is_empty() {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
+            let res = (|| -> rusqlite::Result<()> {
+                let mut del = self.db.prepare("DELETE FROM taken WHERE id = ?1")?;
+                for id in expired_ids {
+                    del.execute([id])?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => self.db.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = self.db.execute_batch("ROLLBACK");
+                    return Err(err.into());
+                }
+            }
+        }
+        for dir in empty_dirs {
+            let _ = std::fs::remove_dir(dir);
         }
         Ok(())
     }
@@ -1658,56 +1205,29 @@ struct Prepared {
     text: String,
 }
 
-type CatchupOutcome = Result<Result<()>, tokio::time::error::Elapsed>;
-
-enum Lookup<T> {
-    Found(T),
-    Missing(anyhow::Error),
-    Ambiguous(anyhow::Error),
-}
-
-fn annotate_miss(miss: anyhow::Error, caught: Option<&CatchupOutcome>) -> anyhow::Error {
-    match caught {
-        Some(Ok(Err(err))) => anyhow::anyhow!("{miss:#} (could not read the group's log: {err:#})"),
-        Some(Err(_)) => anyhow::anyhow!("{miss:#} (timed out reading the group's log)"),
-        _ => miss,
-    }
-}
-
-fn lookup_member_in(gid: &Bytes, members: &[Member], prefix: &str) -> Lookup<Member> {
+fn member_by_fp_in(gid: &Bytes, members: &[Member], prefix: &str) -> Result<Member> {
     let mut found: Vec<Member> = members.iter().filter(|m| !prefix.is_empty() && fp(&m.key.0).starts_with(prefix)).cloned().collect();
     match found.len() {
-        1 => Lookup::Found(found.remove(0)),
-        0 => Lookup::Missing(anyhow::anyhow!("no member of {} has a fingerprint that begins {prefix}", b64(&gid.0))),
-        _ => Lookup::Ambiguous(anyhow::anyhow!("several members of {} have fingerprints that begin {prefix}; give more of it", b64(&gid.0))),
+        1 => Ok(found.remove(0)),
+        0 => bail!("no member of {} has a fingerprint that begins {prefix}", b64(&gid.0)),
+        _ => bail!("several members of {} have fingerprints that begin {prefix}; give more of it", b64(&gid.0)),
     }
 }
 
-/// Resolves `fps` in `gid`, reading the group's log once (with verified cache stamping) when any non-empty prefix
-/// matches no local member yet (or when `require_peer` is true and only this session is present). Ambiguous prefixes
-/// and already-known members incur no extra round trip.
+/// Resolves `fps` in `gid`, catching up once on a `--to <fp>` miss (or missing subgroup peer) so a send
+/// right after a join does not race background sync.
 async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String], require_peer: bool) -> Result<Vec<Member>> {
-    let needs_catchup = {
-        let members = node.members(&gid.0)?;
-        (require_peer && members.len() <= 1)
-            || fps.iter().any(|target| !target.is_empty() && matches!(lookup_member_in(gid, &members, target), Lookup::Missing(_)))
-    };
-    let caught = if needs_catchup {
-        Some(tokio::time::timeout(CATCHUP, node.caught_up_verified(&gid.0)).await)
-    } else {
-        None
-    };
     let members = node.members(&gid.0)?;
-    if require_peer && members.len() <= 1 {
-        return Err(annotate_miss(anyhow::anyhow!("no other member is in this subgroup"), caught.as_ref()));
+    let needs_catchup = (require_peer && members.len() <= 1)
+        || fps.iter().any(|t| !t.is_empty() && !members.iter().any(|m| fp(&m.key.0).starts_with(t)));
+    if needs_catchup {
+        let _ = tokio::time::timeout(CATCHUP, node.caught_up_verified(&gid.0)).await;
     }
+    let members = node.members(&gid.0)?;
+    ensure!(!require_peer || members.len() > 1, "no other member is in this subgroup");
     let mut addressed = Vec::new();
     for target in fps {
-        let member = match lookup_member_in(gid, &members, target) {
-            Lookup::Found(member) => member,
-            Lookup::Missing(err) => return Err(annotate_miss(err, caught.as_ref())),
-            Lookup::Ambiguous(err) => return Err(err),
-        };
+        let member = member_by_fp_in(gid, &members, target)?;
         if !addressed.contains(&member) {
             addressed.push(member);
         }
@@ -1739,10 +1259,7 @@ async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
 
 /// The member of a group whose fingerprint begins with `prefix`.
 fn member_by_fp(node: &Node, gid: &Bytes, prefix: &str) -> Result<Member> {
-    match lookup_member_in(gid, &node.members(&gid.0)?, prefix) {
-        Lookup::Found(member) => Ok(member),
-        Lookup::Missing(err) | Lookup::Ambiguous(err) => Err(err),
-    }
+    member_by_fp_in(gid, &node.members(&gid.0)?, prefix)
 }
 
 /// The members of a group, but this session, whose leaves name the device whose fingerprint begins with `fp`.
@@ -1783,72 +1300,43 @@ fn listed_lists(node: &Node, gid: &Bytes) -> Result<Value> {
 }
 
 /// The member of any of this session's groups, other than this session, whose fingerprint begins with `prefix`.
-fn lookup_known_member(node: &Node, prefix: &str) -> Result<Lookup<Member>> {
+fn find_known_member(node: &Node, prefix: &str) -> Result<Vec<Member>> {
     let me = node.key();
-    let mut found: Vec<Member> = Vec::new();
+    let mut found = Vec::new();
     for gid in node.groups() {
         for member in node.members(&gid.0)? {
-            if member.key != me && !prefix.is_empty() && fp(&member.key.0).starts_with(prefix) && !found.iter().any(|m| m.key == member.key) {
+            if member.key != me && !prefix.is_empty() && fp(&member.key.0).starts_with(prefix) && !found.iter().any(|m: &Member| m.key == member.key) {
                 found.push(member);
             }
         }
     }
-    Ok(match found.len() {
-        1 => Lookup::Found(found.remove(0)),
-        0 => Lookup::Missing(anyhow::anyhow!("no known member has a fingerprint that begins {prefix}")),
-        _ => Lookup::Ambiguous(anyhow::anyhow!("several members have fingerprints that begin {prefix}; give more of it")),
-    })
+    Ok(found)
 }
 
 /// Resolves `--for <prefix>` against known members of this session's groups, catching up candidate groups once on a
 /// zero-match miss (the parent group when `target_gid` names a subgroup, otherwise all top-level groups).
 async fn resolve_known_member(node: &Node, prefix: &str, target_gid: Option<&Bytes>) -> Result<Member> {
-    match lookup_known_member(node, prefix)? {
-        Lookup::Found(member) => return Ok(member),
-        Lookup::Ambiguous(err) => return Err(err),
-        Lookup::Missing(err) if prefix.is_empty() => return Err(err),
-        Lookup::Missing(_) => {}
+    let mut found = find_known_member(node, prefix)?;
+    if found.is_empty() && !prefix.is_empty() {
+        let candidates: Vec<Bytes> = match target_gid.and_then(|gid| node.settings(&gid.0).ok()).and_then(|s| s.subgroup) {
+            Some(sub) => vec![sub.parent],
+            None => node.groups().into_iter().filter(|gid| node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_none()).collect(),
+        };
+        let _ = tokio::time::timeout(CATCHUP, async {
+            let mut set = JoinSet::new();
+            for gid in candidates {
+                let node = node.clone();
+                set.spawn_local(async move { let _ = node.caught_up(&gid.0).await; });
+            }
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+        found = find_known_member(node, prefix)?;
     }
-    let candidates: Vec<Bytes> = match target_gid.and_then(|gid| node.settings(&gid.0).ok()).and_then(|s| s.subgroup) {
-        Some(sub) => vec![sub.parent],
-        None => node
-            .groups()
-            .into_iter()
-            .filter(|gid| node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_none())
-            .collect(),
-    };
-    let caught = if candidates.is_empty() {
-        None
-    } else {
-        Some(
-            tokio::time::timeout(CATCHUP, async {
-                let mut set = JoinSet::new();
-                for gid in candidates {
-                    let node = node.clone();
-                    set.spawn_local(async move { node.caught_up(&gid.0).await });
-                }
-                let mut first_err: Option<anyhow::Error> = None;
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
-                        Ok(Err(_)) => {}
-                        Err(err) if first_err.is_none() => first_err = Some(err.into()),
-                        Err(_) => {}
-                    }
-                }
-                match first_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                }
-            })
-            .await,
-        )
-    };
-    match lookup_known_member(node, prefix)? {
-        Lookup::Found(member) => Ok(member),
-        Lookup::Missing(err) => Err(annotate_miss(err, caught.as_ref())),
-        Lookup::Ambiguous(err) => Err(err),
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => bail!("no known member has a fingerprint that begins {prefix}"),
+        _ => bail!("several members have fingerprints that begin {prefix}; give more of it"),
     }
 }
 
@@ -1917,18 +1405,6 @@ fn append(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(file.sync_data()?)
 }
 
-/// Appends malformed raw lines (one per newline) to a private quarantine file (`0600`) and syncs parent dir.
-fn append_quarantine(path: &Path, lines: &[Vec<u8>]) -> Result<()> {
-    let mut buf = Vec::new();
-    for line in lines {
-        buf.extend_from_slice(line);
-        buf.push(b'\n');
-    }
-    append(path, &buf)?;
-    sync_parent_dir(path)?;
-    Ok(())
-}
-
 /// Runs a session until `shutdown` or a line it prints that cannot be written: prints `ready`, then handles what arrives,
 /// logs it and prints what concerns the agent, one JSON object per line.
 pub async fn run(
@@ -1952,9 +1428,6 @@ pub async fn run(
                     break;
                 }
             }
-            let due = session
-                .removed_retry_at
-                .map_or(session.forget_at, |retry_at| session.forget_at.min(retry_at));
             tokio::select! {
                 Some(item) = inbound.recv() => session.handle(item),
                 Some(done) = session.running.join_next() => {
@@ -1973,15 +1446,7 @@ pub async fn run(
                     }
                 }
                 Some(event) = events.recv() => session.event(event),
-                _ = tokio::time::sleep_until(due) => {
-                    let now = Instant::now();
-                    if now >= session.forget_at {
-                        session.tick();
-                    }
-                    if session.removed_retry_at.is_some_and(|at| now >= at) {
-                        session.retry_pending_removed();
-                    }
-                }
+                _ = tokio::time::sleep_until(session.forget_at) => session.tick(),
                 _ = &mut shutdown => break,
             }
         }
@@ -2028,16 +1493,20 @@ mod tests {
         assert!(!policy.keeps(r#"{"type":"warning","at":"2026-06-04T23:59:59Z"}"#).unwrap());
         assert!(policy.keeps(r#"{"type":"message","group":"other","at":"2026-06-05T00:00:00Z"}"#).unwrap());
 
-        // Gone group: non-removed/non-send_failed lines dropped regardless of age; removed and send_failed lines still
-        // checked against cutoff.
+        // Gone group: non-send_failed lines dropped regardless of age (complete_forget runs before emitting removed);
+        // send_failed lines still checked against cutoff.
         assert!(!policy.keeps(r#"{"type":"message","group":"gone","at":"2026-06-20T00:00:00Z"}"#).unwrap());
-        assert!(policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-05T00:00:00Z"}"#).unwrap());
-        assert!(!policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-04T23:59:59Z"}"#).unwrap());
+        assert!(!policy.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-05T00:00:00Z"}"#).unwrap());
         assert!(policy.keeps(r#"{"type":"send_failed","group":"gone","id":"abcd","reason":"closed","at":"2026-06-05T00:00:00Z"}"#).unwrap());
         assert!(!policy.keeps(r#"{"type":"send_failed","group":"gone","id":"abcd","reason":"closed","at":"2026-06-04T23:59:59Z"}"#).unwrap());
 
+        // Without gone (hourly forget_old), departed-group removed lines stay until default_cutoff.
+        let hourly = RetentionPolicy { gone: None, ..policy };
+        assert!(hourly.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-05T00:00:00Z"}"#).unwrap());
+        assert!(!hourly.keeps(r#"{"type":"removed","group":"gone","at":"2026-06-04T23:59:59Z"}"#).unwrap());
+
         // Malformed complete line errors instead of silently dropping.
-        assert!(policy.keeps("{not valid json").is_err());
+        assert!(hourly.keeps("{not valid json").is_err());
     }
 
     #[test]

@@ -248,57 +248,50 @@ fn fetch(transport: HttpTransport, timeout: Duration) -> Resolve {
     })
 }
 
-/// Answers a domain's directory from its copy in `dir` while that is younger than `FRESH` (`FreshCache`, raw local
-/// file mtime matching machine-local wall clock). Otherwise fetches it with `fetch`, stores it and answers it (`Live`,
-/// local observation time); where the fetch fails, answers the stale copy (`OfflineFallback`, `verified_at = 0`), else
-/// letmeknow.dev's built-in directory (`OfflineFallback`, `verified_at = 0`), else the failure. A fetch is not
-/// repeated for `RETRY` after one that failed or started, so lookups during a fetch do not start another.
+/// Answers a domain's directory from an in-process `FRESH` RAM cache when available. Otherwise fetches it with
+/// `fetch`, caches it in RAM and writes a plain copy to `dir` for offline bootstrap. When a fetch fails, falls back
+/// to the on-disk copy (or letmeknow.dev's built-in directory) strictly as [`DirectorySource::OfflineFallback`].
+/// A fetch is not repeated for `RETRY` after one that failed or started.
 fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
-    let failed: Arc<Mutex<BTreeMap<String, Instant>>> = Default::default();
+    #[derive(Default)]
+    struct CacheState {
+        fresh: BTreeMap<String, (ResolvedDirectory, Instant)>,
+        failed: BTreeMap<String, Instant>,
+    }
+    let state: Arc<Mutex<CacheState>> = Default::default();
     Arc::new(move |domain: String| -> BoxFuture<Result<ResolvedDirectory>> {
-        let (dir, fetch, failed) = (dir.clone(), fetch.clone(), failed.clone());
+        let (dir, fetch, state) = (dir.clone(), fetch.clone(), state.clone());
         Box::pin(async move {
             check_domain(&domain)?;
-            let file = dir.join(format!("{}.json", domain.replace(':', "_")));
-            if let Some((directory, modified)) = stored_with_modified(&file)
-                && modified.and_then(|t| t.elapsed().ok()).is_some_and(|age| age < FRESH)
-            {
-                let mtime = modified
-                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                return Ok(if mtime > 0 {
-                    ResolvedDirectory::fresh_cache(directory, mtime)
-                } else {
-                    ResolvedDirectory::offline_fallback(directory)
-                });
-            }
             let recent = {
-                let mut failed = failed.lock().unwrap();
-                let recent = failed.get(&domain).is_some_and(|at| at.elapsed() < RETRY);
+                let mut st = state.lock().unwrap();
+                if let Some((resolved, at)) = st.fresh.get(&domain)
+                    && at.elapsed() < FRESH
+                {
+                    return Ok(resolved.clone());
+                }
+                let recent = st.failed.get(&domain).is_some_and(|at| at.elapsed() < RETRY);
                 if !recent {
-                    failed.insert(domain.clone(), Instant::now());
+                    st.failed.insert(domain.clone(), Instant::now());
                 }
                 recent
             };
+            let file = dir.join(format!("{}.json", domain.replace(':', "_")));
             let fetched = if recent {
                 Err(anyhow!("a fetch of {domain} started less than a minute ago and has not succeeded"))
             } else {
                 let fetched = fetch(domain.clone()).await;
-                if fetched.is_ok() {
-                    failed.lock().unwrap().remove(&domain);
+                if let Ok(ref resolved) = fetched {
+                    let mut st = state.lock().unwrap();
+                    st.failed.remove(&domain);
+                    st.fresh.insert(domain.clone(), (resolved.clone(), Instant::now()));
                 }
                 fetched
             };
             match fetched {
                 Ok(resolved) => {
                     cli::private_dir(&dir)?;
-                    let entry = CachedDirectory {
-                        directory: resolved.dir.clone(),
-                        fetched_at_ms: resolved.verified_at,
-                    };
-                    let bytes = serde_json::to_vec(&entry)?;
-                    cli::private_file(&file, &bytes)?;
+                    cli::private_file(&file, &serde_json::to_vec(&resolved.dir)?)?;
                     Ok(resolved)
                 }
                 Err(error) => match stored(&file) {
@@ -311,48 +304,10 @@ fn cached(dir: PathBuf, fetch: Resolve) -> Resolve {
     })
 }
 
-/// On-disk directory cache payload: embeds the exact live observation timestamp (`fetched_at_ms`, machine-local ms
-/// captured before any writer pause) alongside `Directory` so a delayed cache writer cannot forge a post-retirement
-/// `mtime` (Astra R7 M4). Backward-compatible with legacy plain `Directory` files (`fetched_at_ms == 0` falls back
-/// to the same-FD `fstat` `mtime`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct CachedDirectory {
-    #[serde(flatten)]
-    directory: Directory,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    fetched_at_ms: u64,
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
+/// Reads an on-disk `<domain>.json` offline fallback copy, tolerating unknown fields (such as `0.28.5` `fetched_at_ms`).
 fn stored(file: &Path) -> Option<Directory> {
-    stored_with_modified(file).map(|(dir, _)| dir)
-}
-
-/// Reads a cached directory JSON and its observation time from the SAME open `std::fs::File` descriptor (`fstat` +
-/// `read`) so a concurrent atomic sibling rename cannot pair old directory contents with a newer replacement file's
-/// `mtime` (Astra R6 M5). Clamps embedded `fetched_at_ms` to `min(fetched_at_ms, fstat mtime)` when `> 0` (Astra R7
-/// M4), and returns `None` for legacy plain-`Directory` files (`fetched_at_ms == 0`) so `cached()` treats legacy
-/// cache files as `OfflineFallback` (seed-only bootstrap, no automatic rollback authority — Astra R8 M6).
-pub(crate) fn stored_with_modified(path: &Path) -> Option<(Directory, Option<SystemTime>)> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let file_modified = file.metadata().ok().and_then(|meta| meta.modified().ok());
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    if bytes.len() > lmk_proto::directory::MAX_BYTES + 64 {
-        return None;
-    }
-    let cached: CachedDirectory = serde_json::from_slice(&bytes).ok()?;
-    let observed = if cached.fetched_at_ms > 0 {
-        let embedded = SystemTime::UNIX_EPOCH + Duration::from_millis(cached.fetched_at_ms);
-        Some(file_modified.map_or(embedded, |mtime| embedded.min(mtime)))
-    } else {
-        None
-    };
-    Some((cached.directory, observed))
+    let bytes = std::fs::read(file).ok()?;
+    (bytes.len() <= MAX_BYTES + 64).then(|| serde_json::from_slice(&bytes).ok())?
 }
 
 /// The directory of the own membership service at `domain`. Its key is pinned in `home` at the first directory that names
@@ -455,24 +410,23 @@ pub fn device(dir: &Path) -> Result<SigningKey> {
     held.lock()?;
 
     let path = dir.join("device.json");
-    let kept = match std::fs::read(&path) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
+    let existing = match std::fs::read(&path) {
+        Ok(bytes) if !bytes.is_empty() => Some(bytes),
         Ok(_) => {
-            // Existing 0-byte file (e.g. left by an interrupted older version): generate and replace atomically.
             #[cfg(windows)]
             let _ = std::fs::remove_file(&path);
-            let made = Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) };
-            let bytes = serde_json::to_vec(&made)?;
-            cli::private_file(&path, &bytes)?;
-            bytes
+            None
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let made = Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) };
-            let bytes = serde_json::to_vec(&made)?;
-            cli::private_file(&path, &bytes)?;
-            bytes
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("reading the device key {}", path.display())),
+    };
+    let kept = match existing {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = serde_json::to_vec(&Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) })?;
+            cli::private_file(&path, &bytes)?;
+            bytes
+        }
     };
     drop(held);
     let Kept { secret } = serde_json::from_slice(&kept).with_context(|| format!("reading the device key {}", path.display()))?;

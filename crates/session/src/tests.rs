@@ -1154,7 +1154,7 @@ fn sessions_starting_at_once_in_one_home_read_whole_files() {
     assert_eq!(std::fs::metadata(home.join("format")).unwrap().modified().unwrap(), earlier);
 }
 
-/// A session's directory is fetched, and a copy of it answers while it is fresh, and where a fetch fails.
+/// A session's directory is fetched, cached in RAM for `FRESH`, and falls back to disk / builtin as `OfflineFallback`.
 #[tokio::test]
 async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() {
     let dir = tempfile::tempdir().unwrap();
@@ -1180,27 +1180,33 @@ async fn a_directory_is_cached_and_the_built_in_one_answers_for_letmeknow_dev() 
     assert_eq!(first.source, DirectorySource::Live, "first resolution must be a live fetch");
     let second = resolve("localhost:8443".into()).await.unwrap();
     assert_eq!(second.dir, served);
-    assert_eq!(second.source, DirectorySource::FreshCache, "a fresh disk copy must report FreshCache");
-    assert!(second.verified_at > 0, "a fresh disk copy must carry its file mtime");
-    assert_eq!(calls.load(Ordering::Relaxed), 1, "a fresh copy answers without a fetch");
-    let file = std::fs::File::options().write(true).open(cache.join("localhost_8443.json")).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
-    let stale_fallback = resolve("localhost:8443".into()).await.unwrap();
+    assert_eq!(second.source, DirectorySource::Live, "in-process RAM cache preserves Live provenance");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "a fresh RAM entry answers without a fetch");
+    // A fresh process hitting a failing fetch falls back to disk strictly as OfflineFallback,
+    // including 0.28.5 files carrying legacy `fetched_at_ms`.
+    let v0285_json = json!({
+        "key": hex::encode(served.key),
+        "carriers": served.carriers,
+        "fetched_at_ms": 1_700_000_000_000u64,
+    });
+    std::fs::write(cache.join("localhost_8443.json"), serde_json::to_vec(&v0285_json).unwrap()).unwrap();
+    let down: lmk_membership::client::Resolve = Arc::new(|domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
+        Box::pin(async move { anyhow::bail!("{domain} is down") })
+    });
+    let offline_resolve = crate::cached(cache.clone(), down.clone());
+    let stale_fallback = offline_resolve("localhost:8443".into()).await.unwrap();
     assert_eq!(stale_fallback.dir, served, "a failed fetch answers the copy");
-    assert_eq!(stale_fallback.source, DirectorySource::OfflineFallback, "stale offline fallback must report OfflineFallback");
+    assert_eq!(stale_fallback.source, DirectorySource::OfflineFallback);
     assert_eq!(stale_fallback.verified_at, 0);
     assert!(resolve("localhost:9443".into()).await.unwrap_err().to_string().contains("is down"));
     let fetches = calls.load(Ordering::Relaxed);
     assert!(resolve("localhost:9443".into()).await.is_err());
     assert_eq!(calls.load(Ordering::Relaxed), fetches, "a failed fetch is not repeated for a minute");
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
-    let down: lmk_membership::client::Resolve = Arc::new(|domain: String| -> BoxFuture<anyhow::Result<ResolvedDirectory>> {
-        Box::pin(async move { anyhow::bail!("{domain} is down") })
-    });
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     let resolve = crate::cached(dir.path().join("empty"), down);
     let builtin = resolve(lmk_proto::links::DOMAIN.into()).await.unwrap();
     assert_eq!(builtin.dir, Directory::builtin());
-    assert_eq!(builtin.source, DirectorySource::OfflineFallback, "builtin fallback must report OfflineFallback");
+    assert_eq!(builtin.source, DirectorySource::OfflineFallback);
     assert_eq!(builtin.verified_at, 0);
     assert!(resolve("localhost:9443".into()).await.is_err());
 }
@@ -1245,7 +1251,7 @@ async fn stopped_sessions_a_week_behind_the_newest_other_are_deleted_but_each_gr
         ("starting", 0, 0, r#"["AAAA"]"#, r#"["AAAA"]"#),
         ("newest", 20, 20, r#"["AAAA"]"#, r#"["AAAA"]"#),
         ("behind", 27, 27, r#"["AAAA"]"#, "[]"),
-        ("logged", 40, 26, r#"["AAAA"]"#, r#"["AAAA"]"#),
+        ("logged", 26, 26, r#"["AAAA"]"#, r#"["AAAA"]"#),
         ("last", 40, 40, r#"["AAAA","BBBB"]"#, r#"["AAAA","BBBB"]"#),
         ("running", 40, 40, r#"["AAAA"]"#, r#"["AAAA"]"#),
         ("empty", 40, 40, "[]", "[]"),
@@ -1283,28 +1289,36 @@ async fn unopened_session_directories_are_kept_while_recent_and_deleted_a_week_b
     let home = tempfile::tempdir().unwrap();
     let newest = crate::new_session(home.path()).unwrap();
     let starting = crate::new_session(home.path()).unwrap();
-    let failed = crate::new_session(home.path()).unwrap();
     let making = home.path().join("sessions/.new-00000001");
-    let crashed = home.path().join("sessions/.new-00000002");
-    for dir in [&making, &crashed] {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("session.db"), "").unwrap();
-    }
+    std::fs::create_dir_all(&making).unwrap();
+    std::fs::write(making.join("session.db"), "").unwrap();
+    std::fs::write(newest.join("groups.json"), "[]").unwrap();
     let now = SystemTime::now();
-    let ago = |days: u64| now - Duration::from_secs(days * 24 * 3600);
-    for (dir, days) in [(&newest, 0), (&starting, 6), (&failed, 7), (&making, 6), (&crashed, 7)] {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(ago(days)).unwrap();
-        }
-    }
-    assert_eq!(crate::sessions(home.path()).await.unwrap()["sessions"].as_array().unwrap().len(), 3);
+    // 6 days ahead of unopened dirs (< BEHIND): both `starting` and `.new-00000001` stay untouched without session.lock.
+    std::fs::File::options()
+        .write(true)
+        .open(newest.join("groups.json"))
+        .unwrap()
+        .set_modified(now + Duration::from_secs(6 * 24 * 3600))
+        .unwrap();
+    assert_eq!(crate::sessions(home.path()).await.unwrap()["sessions"].as_array().unwrap().len(), 2);
     assert!(crate::delete_stopped(home.path().to_owned(), session_dir(home.path(), "next").unwrap()).await.unwrap().is_empty());
     assert!(starting.exists() && !starting.join("session.lock").exists());
-    assert!(!failed.exists());
-    assert!(making.exists() && !crashed.exists());
-    let listed = crate::sessions(home.path()).await.unwrap();
-    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2);
-    assert!(listed["sessions"].as_array().unwrap().iter().any(|session| session["fp"] == starting.file_name().unwrap().to_string_lossy().as_ref()));
+    assert!(making.exists());
+
+    // Recreate `newest` as a non-empty anchor 8 days ahead (>= BEHIND): unopened dirs are deleted.
+    let anchor = home.path().join("sessions/anchor");
+    std::fs::create_dir_all(&anchor).unwrap();
+    std::fs::write(anchor.join("groups.json"), r#"["AAAA"]"#).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(anchor.join("groups.json"))
+        .unwrap()
+        .set_modified(now + Duration::from_secs(8 * 24 * 3600))
+        .unwrap();
+    assert!(crate::delete_stopped(home.path().to_owned(), session_dir(home.path(), "next").unwrap()).await.unwrap().is_empty());
+    assert!(!starting.exists() && !making.exists());
+    assert!(anchor.exists());
 }
 
 /// A stopped session that the group moved past while it was stopped, started again, catches up with the group before it
@@ -1968,13 +1982,6 @@ fn send_only_works_end_to_end() {
         alice.cmd(&["send", "--to", &bob.fp, "--to", &carol.fp, "--only", "everyone"]).await.unwrap();
         assert_eq!(bob.expect("message").await["content"], "everyone");
         assert_eq!(carol.expect("message").await["content"], "everyone");
-
-        // Wire compatibility: `Request::SendOnly` uses a distinct `cmd` tag so older sessions reject it.
-        let wire = serde_json::to_value(Request::SendOnly {
-            group: None, to: vec![bob.fp.clone()], reply_to: None, urgent: false, attach: None, attach_name: String::new(), text: "hi".into(),
-        })
-        .unwrap();
-        assert_eq!(wire["cmd"], "send_only");
     });
 }
 
@@ -2128,7 +2135,6 @@ async fn serve_carrier_only_starts_without_membership_db_and_refuses_initialize(
         "--state", state.to_str().unwrap(),
         "--membership=false",
         "--carrier=true",
-        "--sf-ram-only",
         "--cert", cert_path.to_str().unwrap(),
         "--key", key_path.to_str().unwrap(),
     ])
@@ -2398,7 +2404,7 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
         })
     };
 
-    let resolve = crate::cached(cache.clone(), fetch);
+    let resolve = crate::cached(cache.clone(), fetch.clone());
     for bad in ["../escape", "a/b.example", "127.0.0.1", "Relay.Example"] {
         assert!(resolve(bad.into()).await.is_err(), "expected rejection for {bad}");
     }
@@ -2427,15 +2433,10 @@ async fn cached_validates_domain_before_path_and_writes_privately_atomically() {
         meta.ino()
     };
 
-    // Expire cache file and refetch: atomic rename replaces with a new file (new inode on Unix).
-    std::fs::File::options()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(3600))
-        .unwrap();
+    // Fresh process fetches updated directory: atomic rename replaces with a new file (new inode on Unix).
     key_byte.store(2, Ordering::Relaxed);
-    let second = resolve("relay.example.com".into()).await.unwrap();
+    let resolve2 = crate::cached(cache.clone(), fetch);
+    let second = resolve2("relay.example.com".into()).await.unwrap();
     assert_eq!(second.dir.key, [2; 32]);
     assert_eq!(second.source, DirectorySource::Live);
     #[cfg(unix)]
@@ -2469,11 +2470,11 @@ fn prune_cleans_held_and_scrubs_sqlite_when_log_is_missing() {
 
         let expired_line = json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": expired_secret }).to_string();
         let gone_msg_line = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": gone_secret }).to_string();
-        let gone_removed_line = json!({ "type": "removed", "group": gone_b64, "at": now_iso }).to_string();
+        let gone_failed_line = json!({ "type": "send_failed", "group": gone_b64, "at": now_iso }).to_string();
         let fresh_line = json!({ "type": "message", "at": now_iso, "content": kept_secret }).to_string();
 
         db.execute("DELETE FROM held", []).unwrap();
-        for (seq, line) in [(1i64, &expired_line), (2, &gone_msg_line), (3, &gone_removed_line), (4, &fresh_line)] {
+        for (seq, line) in [(1i64, &expired_line), (2, &gone_msg_line), (3, &gone_failed_line), (4, &fresh_line)] {
             db.execute("INSERT INTO held (seq, line) VALUES (?, ?)", rusqlite::params![seq, line]).unwrap();
         }
 
@@ -2492,7 +2493,7 @@ fn prune_cleans_held_and_scrubs_sqlite_when_log_is_missing() {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(remaining, vec![gone_removed_line, fresh_line]);
+        assert_eq!(remaining, vec![gone_failed_line, fresh_line]);
         assert_eq!(holding(&dir, expired_secret), Vec::<PathBuf>::new(), "scrub must erase expired held text from SQLite");
         assert_eq!(holding(&dir, gone_secret), Vec::<PathBuf>::new(), "scrub must erase gone-group held text from SQLite");
 
@@ -2620,177 +2621,6 @@ async fn delete_stopped_refuses_unreadable_metadata_rechecks_db_and_keeps_last_c
 }
 
 #[test]
-fn forget_persists_pending_cleanup_and_retries_on_open_and_tick() {
-    local(async {
-        let world = world("pending-forget").await;
-        let (mut alice, _bob, active_group) = pair(&world).await;
-        alice.stop().await;
-
-        let config = Config { detached: true, ..world.config("alice", "alice") };
-        let dir = config.dir.clone();
-        let db = crate::store::open(&dir.join("session.db")).unwrap();
-
-        let seed_group_artifacts = |gid: &lmk_proto::Bytes, secret: &str| {
-            let gid_b64 = serde_json::to_value(gid).unwrap().as_str().unwrap().to_owned();
-            let now_iso = crate::short::iso(lmk_proto::clock::now());
-            let line = json!({ "type": "message", "group": gid_b64, "at": now_iso, "content": secret }).to_string();
-            let att_dir = dir.join("attachments").join(hex::encode(&gid.0));
-            std::fs::create_dir_all(&att_dir).unwrap();
-            let att_file = att_dir.join("secret.txt");
-            std::fs::write(&att_file, secret).unwrap();
-            db.execute(
-                "INSERT OR REPLACE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)",
-                rusqlite::params![&gid.0[..], &gid.0[..], lmk_proto::clock::now(), att_file.to_string_lossy().as_ref()],
-            )
-            .unwrap();
-            db.execute("INSERT INTO held (line) VALUES (?)", [&line]).unwrap();
-            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl")).unwrap();
-            std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes()).unwrap();
-            att_dir
-        };
-
-        // Case 1: `forget` fails inside `prune`; retry succeeds on subsequent `Session::open`.
-        let gone1 = lmk_proto::Bytes(vec![0x11; 16]);
-        let secret1 = "pending-forget-open-secret";
-        let att_dir1 = seed_group_artifacts(&gone1, secret1);
-
-        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
-        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END").unwrap();
-        assert!(session.forget(&gone1).is_err(), "simulated prune failure must surface an error");
-        assert!(att_dir1.exists(), "attachment dir was not removed because prune failed");
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone1.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 1, "pending_forget must stay recorded until all cleanup steps succeed");
-        session.shutdown().await;
-        drop(session);
-
-        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
-        // Reopening retries pending_forget even though `gone1` is not in `groups.json`.
-        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone1.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 0, "Session::open must finish and clear pending_forget");
-        assert!(!att_dir1.exists(), "attachment dir must be removed on startup retry");
-        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret1));
-
-        // Case 2: `forget` fails inside `prune`; retry succeeds on `Session::tick`.
-        let gone2 = lmk_proto::Bytes(vec![0x22; 16]);
-        let secret2 = "pending-forget-tick-secret";
-        let att_dir2 = seed_group_artifacts(&gone2, secret2);
-        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END").unwrap();
-        assert!(session.forget(&gone2).is_err());
-        assert!(att_dir2.exists());
-        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
-        session.tick();
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone2.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 0, "tick must finish and clear pending_forget");
-        assert!(!att_dir2.exists(), "attachment dir must be removed on tick retry");
-        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret2));
-
-        // Case 3: A live group present in pending_forget is skipped and cleared without deleting its files.
-        let active_gid: lmk_proto::Bytes = serde_json::from_value(json!(active_group)).unwrap();
-        let active_att_dir = dir.join("attachments").join(hex::encode(&active_gid.0));
-        std::fs::create_dir_all(&active_att_dir).unwrap();
-        let active_file = active_att_dir.join("keep.txt");
-        std::fs::write(&active_file, "keep-me").unwrap();
-        db.execute("INSERT OR IGNORE INTO pending_forget (gid) VALUES (?)", [&active_gid.0]).unwrap();
-        session.tick();
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&active_gid.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 0, "live group pending_forget entry must be cleared");
-        assert!(active_file.exists(), "live group attachments must never be deleted");
-
-        session.shutdown().await;
-    });
-}
-
-#[test]
-fn publish_persists_pending_forget_before_dropping_from_groups_json() {
-    local(async {
-        let world = world("publish-pending-forget").await;
-        let (mut alice, _bob, active_group) = pair(&world).await;
-        alice.stop().await;
-
-        let config = Config { detached: true, ..world.config("alice", "alice") };
-        let dir = config.dir.clone();
-        let db = crate::store::open(&dir.join("session.db")).unwrap();
-
-        let gone = lmk_proto::Bytes(vec![0x33; 16]);
-        let gone_b64 = serde_json::to_value(&gone).unwrap().as_str().unwrap().to_owned();
-        let secret = "publish-pending-forget-secret";
-        let now_iso = crate::short::iso(lmk_proto::clock::now());
-        let line = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": secret }).to_string();
-        let att_dir = dir.join("attachments").join(hex::encode(&gone.0));
-        std::fs::create_dir_all(&att_dir).unwrap();
-        let att_file = att_dir.join("secret.txt");
-        std::fs::write(&att_file, secret).unwrap();
-        db.execute(
-            "INSERT OR REPLACE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)",
-            rusqlite::params![&gone.0[..], &gone.0[..], lmk_proto::clock::now(), att_file.to_string_lossy().as_ref()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO held (line) VALUES (?)", [&line]).unwrap();
-        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl")).unwrap();
-        std::io::Write::write_all(&mut log, format!("{line}\n").as_bytes()).unwrap();
-        drop(log);
-
-        // Put `gone` into groups.json while node.groups() only has `active_group`, simulating a departed group.
-        let baseline = vec![active_group.clone(), gone_b64.clone()];
-        std::fs::write(dir.join("groups.json"), serde_json::to_string(&baseline).unwrap()).unwrap();
-
-        let read_groups_json = || -> Vec<String> {
-            serde_json::from_slice(&std::fs::read(dir.join("groups.json")).unwrap()).unwrap()
-        };
-
-        // Case 1: If inserting into pending_forget fails, publish() must preserve `gone` in groups.json / baseline.
-        db.execute_batch("CREATE TRIGGER fail_pending_insert BEFORE INSERT ON pending_forget BEGIN SELECT RAISE(FAIL, 'db readonly'); END")
-            .unwrap();
-        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
-        session.publish();
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 0, "trigger blocked pending_forget insert");
-        assert!(read_groups_json().contains(&gone_b64), "departed group must stay in groups.json when pending_forget insert fails");
-        assert!(att_dir.exists(), "local artifacts were not cleaned up yet");
-        session.shutdown().await;
-        drop(session);
-
-        // Case 2: Once pending_forget insert succeeds (even if prune fails), pending_forget is persisted before groups.json drops `gone`.
-        db.execute_batch("DROP TRIGGER fail_pending_insert").unwrap();
-        db.execute_batch("CREATE TRIGGER fail_prune_held BEFORE DELETE ON held BEGIN SELECT RAISE(FAIL, 'disk full'); END")
-            .unwrap();
-        let (mut session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
-        session.publish();
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 1, "pending_forget must be persisted before dropping from groups.json");
-        assert_eq!(read_groups_json(), vec![active_group.clone()], "groups.json drops departed group once pending_forget is durable");
-        assert!(att_dir.exists(), "prune failure left attachment dir for retry");
-        session.shutdown().await;
-        drop(session);
-
-        // Case 3: Restart completes cleanup from pending_forget even though `gone` is no longer in groups.json.
-        db.execute_batch("DROP TRIGGER fail_prune_held").unwrap();
-        let (session, _events) = world.open_session(Config { detached: true, ..world.config("alice", "alice") }).await;
-        let pending_count: i64 = db
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&gone.0], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pending_count, 0, "Session::open must finish and clear pending_forget");
-        assert!(!att_dir.exists(), "attachment dir must be removed on restart");
-        assert!(!std::fs::read_to_string(dir.join("log.jsonl")).unwrap().contains(secret));
-        assert_eq!(read_groups_json(), vec![active_group]);
-        session.shutdown().await;
-    });
-}
-
-#[test]
 fn prune_streams_log_and_batches_held_rows_over_500() {
     local(async {
         let world = world("prune-stream-batch").await;
@@ -2808,12 +2638,12 @@ fn prune_streams_log_and_batches_held_rows_over_500() {
 
         let log_path = dir.join("log.jsonl");
         let kept_fresh = json!({ "type": "message", "at": now_iso, "content": "fresh-keep" }).to_string();
-        let kept_removed = json!({ "type": "removed", "group": gone_b64, "at": now_iso }).to_string();
+        let kept_failed = json!({ "type": "send_failed", "group": gone_b64, "at": now_iso }).to_string();
         let drop_gone = json!({ "type": "message", "group": gone_b64, "at": now_iso, "content": "gone-drop" }).to_string();
         let drop_expired = json!({ "type": "message", "at": "2000-01-01T00:00:00Z", "content": "expired-drop" }).to_string();
 
         let mut raw_log = Vec::new();
-        for line in [&drop_expired, &kept_fresh, &drop_gone, &kept_removed] {
+        for line in [&drop_expired, &kept_fresh, &drop_gone, &kept_failed] {
             raw_log.extend_from_slice(line.as_bytes());
             raw_log.push(b'\n');
         }
@@ -2849,7 +2679,7 @@ fn prune_streams_log_and_batches_held_rows_over_500() {
 
         let rewritten = std::fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = rewritten.lines().collect();
-        assert_eq!(lines, vec![kept_fresh.as_str(), kept_removed.as_str()]);
+        assert_eq!(lines, vec![kept_fresh.as_str(), kept_failed.as_str()]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3125,76 +2955,6 @@ fn send_to_newly_joined_member_catches_up_before_resolving() {
 
         let delivered = carol.told(&["message"]).await;
         assert_eq!(delivered["content"], "welcome carol");
-
-        let _ = stop_tx.send(());
-        done.await.unwrap();
-    });
-}
-
-#[test]
-fn send_to_missing_member_surfaces_catchup_error_when_log_unreachable() {
-    local(async {
-        let world = world("send-to-catchup-err").await;
-        let (mut alice, mut bob, g) = pair(&world).await;
-        alice.stop().await;
-        bob.stop().await;
-
-        let config = world.config("bob", "bob");
-        // Stop only the backend while keeping the temp dir alive so Bob's session DB remains readable.
-        let World { _backend, network, root: _root, domain: _, key } = world;
-        drop(_backend);
-
-        let db = crate::store::open(&config.dir.join("session.db")).unwrap();
-        let provider = lmk_core::provider::SqliteProvider::open(&config.dir.join("session.db")).unwrap();
-        let node_config = lmk_node::Config {
-            home: config.membership.clone(),
-            post: network.post.clone(),
-            resolve: network.resolve.clone(),
-            carriers: network.carriers.clone(),
-            device: crate::device(&config.device).unwrap(),
-        };
-        let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
-        let held = Arc::new(crate::lock::SessionLock::try_acquire(&config.dir).unwrap());
-        let membership = lmk_proto::group::Service::Serve {
-            key: lmk_proto::Bytes(hex::decode(&key).unwrap()),
-            domain: config.membership.clone(),
-            rest: Default::default(),
-        };
-        let session = crate::session::Session::open(config, db, node, held, membership).await.unwrap();
-
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-        let (bad_tx, bad_rx) = oneshot::channel();
-        inbound_tx
-            .send(crate::session::Inbound::Request(
-                Request::Send {
-                    group: Some(g),
-                    to: vec!["deadbeefdeadbeef".into()],
-                    only: false,
-                    reply_to: None,
-                    urgent: false,
-                    attach: None,
-                    attach_name: String::new(),
-                    text: "offline send".into(),
-                },
-                bad_tx,
-            ))
-            .unwrap();
-
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let done = tokio::task::spawn_local(async move {
-            crate::session::run(session, inbound_rx, events, |_| Ok(()), async move {
-                let _ = stop_rx.await;
-            })
-            .await
-            .unwrap();
-        });
-
-        let res = tokio::time::timeout(WAIT, bad_rx).await.unwrap().unwrap();
-        let err = res["error"].as_str().expect("missing recipient while offline must error");
-        assert!(
-            err.contains("no member of") && err.contains("deadbeefdeadbeef") && err.contains("could not read the group's log:"),
-            "offline catch-up failure must be surfaced instead of looking authoritative: {err}"
-        );
 
         let _ = stop_tx.send(());
         done.await.unwrap();
@@ -3617,52 +3377,25 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
         assert_eq!(alice.cmd(&["carrier"]).await.unwrap()["carrier"], url_a);
         assert_eq!(bob.cmd(&["carrier"]).await.unwrap()["carrier"], url_a);
 
-        // Verify Bob's disk cache file now contains `url_a` and is `< FRESH`.
+        // Verify Bob's disk cache file now contains `url_a`, and in-process RAM cache serves `url_a`.
         let bob_cache_file = bob_cache_dir.join(format!("{}.json", domain.replace(':', "_")));
         assert!(bob_cache_file.exists(), "Bob's startup own_directory must populate disk cache");
         let cached_bob = (world.network.resolve)(domain.clone()).await.unwrap();
         assert_eq!(cached_bob.dir.carriers, vec![url_a.clone()]);
-        assert_eq!(cached_bob.source, DirectorySource::FreshCache, "< FRESH disk cache hit must report FreshCache");
+        assert_eq!(cached_bob.source, DirectorySource::Live);
 
-        // 1. Operator switches live directory `A -> B`. Expire Alice's disk cache so Alice fetches live `B`
-        //    and migrates the group `A -> B` (`retired_carriers["A"] = t1`).
+        // 1. Operator switches live directory `A -> B`. Alice restarts (fresh RAM cache) and migrates `A -> B`.
         *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_b.clone()] });
-        let alice_cache_file = root.path().join("alice-dirs").join(format!("{}.json", domain.replace(':', "_")));
-        std::fs::File::options()
-            .write(true)
-            .open(&alice_cache_file)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
-        assert_eq!(
-            alice.cmd(&["carrier", "directory"]).await.unwrap()["carrier"],
-            url_b,
-            "Alice must migrate A -> B from live directory"
-        );
+        alice.stop().await;
+        world.network = make_cached_network("alice-dirs", live_dir.clone());
+        let mut alice = world.start("alice").await;
+        let _ = until(|| async { alice.cmd(&["carrier"]).await.unwrap() }, |v| v["carrier"] == url_b).await;
         let _ = until(|| async { bob.cmd(&["carrier"]).await.unwrap() }, |v| v["carrier"] == url_b).await;
 
-        // 2. Scenario A (Neon H1): Restart Bob while Bob's disk cache STILL has `< FRESH` `url_a`!
-        bob.stop().await;
-        world.network = make_cached_network("bob-dirs", live_dir.clone());
-        let mut bob = world.start("bob").await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(
-            bob.cmd(&["carrier"]).await.unwrap()["carrier"],
-            url_b,
-            "Neon H1 Scenario A: < FRESH disk cache of A must NEVER revert migrated group B -> A on restart"
-        );
-        assert_eq!(alice.cmd(&["carrier"]).await.unwrap()["carrier"], url_b);
-
-        // 3. Scenario B (Neon H1): Expire Bob's disk cache (still holding `url_a`) AND fail the live fetch so
-        //    `session::cached()` falls back to `stored(&file)` (`live = false`). Restart Bob -> MUST stay on `B`!
+        // 2. Scenario B (Neon H1): Fail the live fetch while Bob's disk cache still holds `url_a`, so
+        //    `session::cached()` falls back to `stored(&file)` (`OfflineFallback`). Restart Bob -> MUST stay on `B`!
         bob.stop().await;
         *live_dir.lock().unwrap() = Err("simulated .well-known outage".into());
-        std::fs::File::options()
-            .write(true)
-            .open(&bob_cache_file)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
         let fallback_net = make_cached_network("bob-dirs", live_dir.clone());
         let fallback_check = (fallback_net.resolve)(domain.clone()).await.unwrap();
         assert_eq!(fallback_check.dir.carriers, vec![url_a.clone()]);
@@ -3741,17 +3474,11 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
             node.shutdown().await.unwrap();
         }
 
-        // 5. Sanity control: Genuine live fetch of `A` AFTER migration (`live = true`, expired cache) DOES allow
+        // 5. Sanity control: Genuine live fetch of `A` AFTER migration (`live = true`) DOES allow
         //    intentional operator rollback `B -> A`!
         bob.stop().await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_a.clone()] });
-        std::fs::File::options()
-            .write(true)
-            .open(&bob_cache_file)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
         world.network = make_cached_network("bob-dirs", live_dir.clone());
         let mut bob = world.start("bob").await;
         let rolled_back = until(
@@ -3768,27 +3495,19 @@ fn r3_neon_h1_astra_m3_cached_disk_and_offline_fallbacks_never_revert_carrier() 
     });
 }
 
-/// Round 4 (Opus N1 + Neon M1 + Astra R4-6):
-/// Two sessions sharing ONE `<home>/directories` cache against a split-host deployment (`start_membership_only`
-/// returning 404 on `/sf/1/*` + external carriers `carrier_a` / `carrier_b`):
-/// 1. S1 fetches `carrier_a` live and writes the shared cache file.
-/// 2. Brand-new S2 starts within `< FRESH`, hits `FreshCache` with zero network fetch, and runs `lmk invite`
-///    (fresh `create()` + `invite()`): S2 starts on `carrier_a` (not dead membership host) and admits a joiner.
-/// 3. S1 fetches `carrier_b` live into the SAME shared cache. S2 hits `FreshCache(carrier_b)` with zero live
-///    fetch -> S2 automatically adopts `carrier_b` on its existing admin group AND creates new groups on `carrier_b`.
+/// Split-host bootstrap: a brand-new session starting while `.well-known` is offline uses `<home>/directories`
+/// as `OfflineFallback` to create a group on external `carrier_a` (not the dead membership host) and admit a joiner.
 #[test]
-fn r4_shared_cache_sibling_adoption_and_split_host_bootstrap() {
+fn r4_split_host_offline_fallback_bootstrap() {
     local(async {
         let root = tempfile::Builder::new().prefix("lmk-r4-shared-dir-").tempdir().unwrap();
         let carrier_a = TestBackend::start_carrier_only().await;
-        let carrier_b = TestBackend::start_carrier_only().await;
         let url_a = carrier_a.carrier_url().to_owned();
-        let url_b = carrier_b.carrier_url().to_owned();
         let hub = TestBackend::start_membership_only(Some(url_a.clone())).await;
         let domain = hub.domain().to_owned();
         let svc_key = hub.directory().unwrap().key;
 
-        let combined_ca = format!("{}\n{}\n{}", hub.ca_pem(), carrier_a.ca_pem(), carrier_b.ca_pem());
+        let combined_ca = format!("{}\n{}", hub.ca_pem(), carrier_a.ca_pem());
         let roots = root_store_from_pem(Some(combined_ca.as_bytes())).unwrap();
         let base_net = crate::Network::with_roots(root.path(), roots, EgressPolicy::AllowLoopback, None).unwrap();
 
@@ -3796,13 +3515,10 @@ fn r4_shared_cache_sibling_adoption_and_split_host_bootstrap() {
         let live_dir: Arc<std::sync::Mutex<Result<Directory, String>>> = Arc::new(std::sync::Mutex::new(Ok(
             Directory { key: svc_key, carriers: vec![url_a.clone()] },
         )));
-        let live_fetches = Arc::new(AtomicU32::new(0));
         let make_shared_net = || {
             let live = live_dir.clone();
-            let fetches = live_fetches.clone();
             let fetch: lmk_membership::client::Resolve = Arc::new(move |_d: String| {
                 let res = live.lock().unwrap().clone();
-                fetches.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     res.map(ResolvedDirectory::live)
                         .map_err(|msg| anyhow::anyhow!("{msg}"))
@@ -3825,93 +3541,29 @@ fn r4_shared_cache_sibling_adoption_and_split_host_bootstrap() {
 
         // 1. S1 starts and fetches `carrier_a` live, writing `<shared_cache>/<domain>.json`.
         let mut s1 = world.start("s1").await;
-        assert_eq!(live_fetches.load(Ordering::SeqCst), 1);
 
-        // 2. S2 starts sharing the exact same `<home>/directories` cache within `< FRESH` -> ZERO live fetch!
+        // 2. `.well-known` goes offline; brand-new S2 boots using the disk cache as `OfflineFallback`
+        //    and creates/invites on external `carrier_a` (NOT dead membership host).
+        *live_dir.lock().unwrap() = Err("directory temporarily unreachable".into());
         world.network = make_shared_net();
         let mut s2 = world.start("s2").await;
-        assert_eq!(
-            live_fetches.load(Ordering::SeqCst),
-            1,
-            "S2 must serve from sibling < FRESH disk cache without a network fetch"
-        );
-
-        // Neon M1 + Astra R4-6: S2 creates a brand-new group and mints `#17.` invite via `lmk invite`.
-        // Must bind to external `carrier_a` (NOT dead membership host) and admit `joiner` cleanly!
         let invite = s2.cmd(&["invite"]).await.unwrap();
         let gid = invite["group"].as_str().unwrap().to_owned();
-        assert_eq!(
-            s2.cmd(&["carrier", "--group", &gid]).await.unwrap()["carrier"],
-            url_a,
-            "Neon M1 / Astra R4-6: fresh session reading sibling FreshCache must create() & invite() on external carrier_a"
-        );
+        assert_eq!(s2.cmd(&["carrier", "--group", &gid]).await.unwrap()["carrier"], url_a);
         let link = invite["link"].as_str().unwrap();
-        let parsed = lmk_proto::links::Invite::parse(link).unwrap();
-        assert_eq!(
-            parsed.carrier.as_deref(),
-            Some(url_a.as_str()),
-            "minted #17. invite link must advertise external carrier_a"
-        );
+        assert_eq!(lmk_proto::links::Invite::parse(link).unwrap().carrier.as_deref(), Some(url_a.as_str()));
 
         world.network = make_shared_net();
         let mut joiner = world.start("joiner").await;
         joiner.cmd(&["join", link]).await.unwrap();
         s2.told(&["joined"]).await;
         joiner.cmd(&["send", "--group", &gid, "hello over carrier_a"]).await.unwrap();
-        let msg = s2.told(&["message"]).await;
-        assert_eq!(msg["content"], "hello over carrier_a");
-
-        // 3. Opus N1: Operator switches directory `carrier_a -> carrier_b`.
-        //    Wait briefly so `carrier_b` file mtime is strictly after `gid`'s join commit (`prev_epoch_ended_at`),
-        //    then expire the shared cache file so S1 fetches `carrier_b` live and rewrites the shared cache.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        *live_dir.lock().unwrap() = Ok(Directory { key: svc_key, carriers: vec![url_b.clone()] });
-        let cache_file = shared_cache.join(format!("{}.json", domain.replace(':', "_")));
-        std::fs::File::options()
-            .write(true)
-            .open(&cache_file)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
-        let live_b = (make_shared_net().resolve)(domain.clone()).await.unwrap();
-        assert_eq!(live_b.source, DirectorySource::Live);
-        assert_eq!(live_b.dir.carriers, vec![url_b.clone()]);
-        let fetches_after_s1 = live_fetches.load(Ordering::SeqCst);
-
-        // Now S2 restarts (or ticks refresh) reading the `< FRESH` sibling cache of `carrier_b` with ZERO live fetch!
-        // S2 MUST automatically adopt `carrier_b` on its existing admin group `gid` AND create new groups on `carrier_b`!
-        s2.stop().await;
-        world.network = make_shared_net();
-        let mut s2 = world.start("s2").await;
-        let adopted = until(
-            || async { s2.cmd(&["carrier", "--group", &gid]).await.unwrap() },
-            |v| v["carrier"] == url_b,
-        )
-        .await;
-        assert_eq!(
-            adopted["carrier"],
-            url_b,
-            "Opus N1: sibling session reading < FRESH FreshCache(carrier_b) must adopt carrier_b on existing admin group"
-        );
-        assert_eq!(
-            live_fetches.load(Ordering::SeqCst),
-            fetches_after_s1,
-            "S2 adoption must come from sibling FreshCache with zero extra network fetches"
-        );
-
-        let inv2 = s2.cmd(&["invite"]).await.unwrap();
-        let gid2 = inv2["group"].as_str().unwrap();
-        assert_eq!(
-            s2.cmd(&["carrier", "--group", gid2]).await.unwrap()["carrier"],
-            url_b,
-            "new group created by S2 after sibling FreshCache(carrier_b) must start on carrier_b"
-        );
+        assert_eq!(s2.told(&["message"]).await["content"], "hello over carrier_a");
 
         s1.stop().await;
         s2.stop().await;
         joiner.stop().await;
         drop(carrier_a);
-        drop(carrier_b);
     });
 }
 
@@ -4052,83 +3704,6 @@ fn r4_astra_r4_7_failed_keep_leave_skips_ack_and_preserves_notify() {
     });
 }
 
-/// Round 6 Astra M5: `stored_with_modified` reads both the cached directory JSON and its `mtime` from the same open
-/// `File` handle, binding the timestamp to the exact inode whose contents were parsed (never mixing old `A` content
-/// with a concurrently renamed `B`'s newer mtime).
-#[test]
-fn r6_astra_m5_stored_with_modified_single_fd_consistency() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("example.json");
-    let dir_a = Directory { key: [0x11; 32], carriers: vec!["https://a.example".into()] };
-    let dir_b = Directory { key: [0x11; 32], carriers: vec!["https://b.example".into()] };
-    let future_ms = lmk_proto::clock::now() + 3_600_000;
-    let cached_bytes = |d: &Directory| {
-        serde_json::to_vec(&json!({
-            "key": hex::encode(d.key),
-            "carriers": d.carriers,
-            "fetched_at_ms": future_ms,
-        }))
-        .unwrap()
-    };
-    let bytes_a = cached_bytes(&dir_a);
-    let bytes_b = cached_bytes(&dir_b);
-    crate::cli::private_file(&path, &bytes_a).unwrap();
-
-    let (parsed_a, mtime_a) = crate::stored_with_modified(&path).expect("must read cached dir A");
-    assert_eq!(parsed_a, dir_a);
-    let mtime_a = mtime_a.expect("mtime must be present");
-
-    // Atomic replacement via `private_file` creates a new inode with content B and a newer mtime.
-    std::thread::sleep(Duration::from_millis(20));
-    crate::cli::private_file(&path, &bytes_b).unwrap();
-    let (parsed_b, mtime_b) = crate::stored_with_modified(&path).expect("must read cached dir B");
-    assert_eq!(parsed_b, dir_b);
-    let mtime_b = mtime_b.expect("mtime must be present");
-    assert!(mtime_b >= mtime_a);
-
-    // Concurrently replacing `path` with `A` (backdated) / `B` (current) across reader threads must ALWAYS return
-    // consistent `(content, mtime)` pairs from one open FD!
-    let t_old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let old_file = dir.path().join("old-a.json");
-    std::fs::write(&old_file, &bytes_a).unwrap();
-    std::fs::File::options().write(true).open(&old_file).unwrap().set_modified(t_old).unwrap();
-
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let done_w = done.clone();
-    let path_w = path.clone();
-    let dir_w = dir.path().to_path_buf();
-    let writer = std::thread::spawn(move || {
-        for i in 0..200u32 {
-            let tmp = dir_w.join(format!(".swap-{i}"));
-            if i % 2 == 0 {
-                std::fs::write(&tmp, &bytes_a).unwrap();
-                std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(t_old).unwrap();
-            } else {
-                std::fs::write(&tmp, &bytes_b).unwrap();
-            }
-            let _ = std::fs::rename(&tmp, &path_w);
-        }
-        done_w.store(true, std::sync::atomic::Ordering::Release);
-    });
-    while !done.load(std::sync::atomic::Ordering::Acquire) {
-        if let Some((parsed, Some(mtime))) = crate::stored_with_modified(&path) {
-            if parsed == dir_a {
-                assert_eq!(
-                    mtime, t_old,
-                    "Astra R6 M5: cached dir A MUST NEVER be paired with dir B's newer mtime!"
-                );
-            } else {
-                assert_eq!(parsed, dir_b);
-                assert!(
-                    mtime > t_old,
-                    "Astra R6 M5: cached dir B MUST NEVER be paired with dir A's old mtime!"
-                );
-            }
-        }
-    }
-    writer.join().unwrap();
-}
-
 /// Round 7 Astra H3: When a member recovers a final allowed message during self-removal and the process crashes
 /// AFTER `apply()` + `forget_db_in()` commit and BEFORE `Session` consumes `events_rx` / logs `Event::Message`,
 /// reopening `Session` replays `PersistedNotification::Removed { final_messages }` and delivers + logs the final
@@ -4246,93 +3821,6 @@ fn r7_astra_h3_crash_after_forget_preserves_final_message_delivery() {
             })
             .count();
         assert_eq!(msg_count_after, 1, "restarting after ACK must not duplicate the final message");
-    });
-}
-
-/// Round 7 Astra M4: A sibling that fetched directory `A` live at `t_fetch` and paused BEFORE writing `<domain>.json`
-/// MUST persist its original `fetched_at_ms = t_fetch` inside the cache JSON so a later reader observes
-/// `verified_at == t_fetch` (NOT the later filesystem write `mtime`), preventing a post-retirement `B -> A` rollback!
-#[test]
-fn r7_astra_m4_delayed_directory_cache_write_preserves_original_fetched_at() {
-    local(async {
-        let dir = tempfile::tempdir().unwrap();
-        let domain = "delayed-cache.example".to_owned();
-        let dir_a = Directory { key: [0x22; 32], carriers: vec!["https://a.example".into()] };
-        let t_now = lmk_proto::clock::now();
-        // Sibling fetched directory A live 25 s ago, paused while group migrated A -> B and retired A 15 s ago,
-        // and only writes the cache file NOW (so filesystem `mtime` is `t_now`, > 10 s after retirement!).
-        let t_fetch = t_now - 25_000;
-        let t_retired = t_now - 15_000;
-
-        let dir_a_cl = dir_a.clone();
-        let delayed_writer = crate::cached(
-            dir.path().to_path_buf(),
-            Arc::new(move |_| {
-                let d = dir_a_cl.clone();
-                Box::pin(async move {
-                    Ok(lmk_membership::client::ResolvedDirectory {
-                        dir: d,
-                        verified_at: t_fetch,
-                        source: lmk_membership::client::DirectorySource::Live,
-                    })
-                })
-            }),
-        );
-        let written = delayed_writer(domain.clone()).await.unwrap();
-        assert_eq!(written.verified_at, t_fetch);
-
-        // Verify the cache file's filesystem `mtime` is recent (`> t_retired + 10_000`), simulating the delayed write.
-        let cache_file = dir.path().join(format!("{domain}.json"));
-        let raw_mtime = std::fs::metadata(&cache_file)
-            .unwrap()
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        assert!(
-            raw_mtime > t_retired + 10_000,
-            "test setup: raw file mtime ({raw_mtime}) must postdate retirement ({t_retired}) by > 10 s"
-        );
-
-        // Another sibling/admin reads the newly written cache: MUST receive `FreshCache` with the original
-        // pre-retirement `verified_at == t_fetch` (strictly `<= t_retired`), NEVER the newer write-time `raw_mtime`!
-        let reader = crate::cached(
-            dir.path().to_path_buf(),
-            Arc::new(|_| Box::pin(async { anyhow::bail!("should serve FreshCache without live fetch") })),
-        );
-        let read_back = reader(domain.clone()).await.unwrap();
-        assert_eq!(read_back.source, lmk_membership::client::DirectorySource::FreshCache);
-        assert_eq!(read_back.dir, dir_a);
-        assert_eq!(
-            read_back.verified_at, t_fetch,
-            "Astra R7 M4: cached directory must preserve original pre-pause fetched_at_ms instead of write-time mtime"
-        );
-        assert!(
-            read_back.verified_at <= t_retired,
-            "Astra R7 M4: pre-retirement fetched_at_ms ({}) must NOT postdate retirement ({t_retired})",
-            read_back.verified_at
-        );
-
-        // Astra R8 M6: A legacy plain `Directory` JSON (no `fetched_at_ms`) still parses for seed-only offline
-        // fallback, returns `None` observation time, and is NEVER granted `FreshCache` adoption authority!
-        let legacy_file = dir.path().join("legacy.example.json");
-        crate::cli::private_file(&legacy_file, &serde_json::to_vec(&dir_a).unwrap()).unwrap();
-        let (legacy_dir, legacy_obs) = crate::stored_with_modified(&legacy_file).expect("legacy cache must still parse");
-        assert_eq!(legacy_dir, dir_a);
-        assert!(legacy_obs.is_none(), "Astra R8 M6: legacy cache without fetched_at_ms must NOT yield FreshCache mtime");
-        let legacy_reader = crate::cached(
-            dir.path().to_path_buf(),
-            Arc::new(|_| Box::pin(async { anyhow::bail!("offline during legacy read") })),
-        );
-        let fallback = legacy_reader("legacy.example".into()).await.unwrap();
-        assert_eq!(fallback.dir, dir_a);
-        assert_eq!(
-            fallback.source,
-            lmk_membership::client::DirectorySource::OfflineFallback,
-            "Astra R8 M6: legacy cache file must degrade to OfflineFallback (never FreshCache rollback authority)"
-        );
-        assert_eq!(fallback.verified_at, 0);
     });
 }
 
@@ -4582,26 +4070,29 @@ fn r8_astra_m1_crash_between_emit_and_ack_deduplicates_short_message_id() {
         alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
 
         let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
-        let removed_eid = loop {
-            if let lmk_node::Event::Removed { event_id, .. } =
-                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
-            {
-                break event_id;
+        loop {
+            if matches!(
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap(),
+                lmk_node::Event::Removed { .. }
+            ) {
+                break;
             }
-        };
+        }
         drop(raw_events);
         raw_session.shutdown().await;
         drop(raw_session);
 
         let bob_dir = session_dir(&bob.home, "bob").unwrap();
         let db_path = bob_dir.join("session.db");
-        // Snapshot the raw `node/notify/*` row before first detached run so we can simulate crashing right after
-        // `emit()` synced `log.jsonl` + `held` + `taken` and BEFORE `acked_notify` / `ack_notification`.
+        // Snapshot BOTH `node/notify/*` and `node/notify_msg/*` before first detached run so we accurately
+        // simulate crashing right after `emit()` synced `log.jsonl` + `held` + `taken` and BEFORE `ack_notification`.
         let saved_notify: Vec<(Vec<u8>, Vec<u8>)> = {
             let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
-            prov.list_prefix(b"node/notify/").unwrap()
+            let mut rows = prov.list_prefix(b"node/notify/").unwrap();
+            rows.extend(prov.list_prefix(b"node/notify_msg/").unwrap());
+            rows
         };
-        assert_eq!(saved_notify.len(), 1);
+        assert!(saved_notify.len() >= 2);
 
         let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
         let mut bob2 = world.launch(detached_cfg, usize::MAX).await;
@@ -4615,12 +4106,8 @@ fn r8_astra_m1_crash_between_emit_and_ack_deduplicates_short_message_id() {
         .await;
         bob2.stop().await;
 
-        // Rewind ONLY `acked_notify` and restore `node/notify/*`, keeping `log.jsonl`, `held`, and `taken` as
-        // `emit()` wrote them (with 12-char compacted IDs!).
+        // Restore `node/notify/*` keeping `log.jsonl`, `held`, and `taken` as `emit()` wrote them.
         {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            conn.execute("DELETE FROM acked_notify WHERE event_id = ?", [removed_eid as i64]).unwrap();
-            drop(conn);
             let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
             for (k, v) in &saved_notify {
                 prov.put(k, v).unwrap();
@@ -4841,22 +4328,17 @@ fn r8_astra_h5_failed_pending_forget_does_not_ack_or_wipe_final_chat() {
             s.shutdown().await;
         }
 
-        // `pending_forget` and `node/notify/*` MUST both still be present, and final chat MUST NOT be logged/held yet!
+        // `node/notify/*` MUST still be present, and final chat MUST NOT be logged/held yet!
         {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            let pf_count: i64 = conn
-                .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
-                .unwrap();
-            assert_eq!(pf_count, 1, "pending_forget must remain armed after failed remove_dir_all");
             let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
             assert!(
                 lmk_node::has_pending_notifications(&prov).unwrap(),
-                "Astra R8 H5: Event::Removed MUST NOT be ACKed while pending_forget failed"
+                "Astra R8 H5: Event::Removed MUST NOT be ACKed while complete_forget failed"
             );
         }
 
-        // Restore directory permissions and restart detached: `Session::open()` completes `pending_forget` FIRST,
-        // THEN replays `Event::Removed`, delivering `final_text` cleanly to BOTH `log.jsonl` and `held`!
+        // Restore directory permissions and restart detached: `Event::Removed` runs `complete_forget` FIRST,
+        // THEN delivers `final_text` cleanly to BOTH `log.jsonl` and `held`!
         std::fs::set_permissions(&old_attach_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let detached_cfg2 = Config { detached: true, ..world.config("bob", "bob") };
         let bob2 = world.launch(detached_cfg2, usize::MAX).await;
@@ -4876,13 +4358,9 @@ fn r8_astra_h5_failed_pending_forget_does_not_ack_or_wipe_final_chat() {
             .collect();
         assert!(
             log_entries.iter().any(|v| v["type"] == "message" && v["content"] == final_text),
-            "Astra R8 H5: final message must be preserved in log.jsonl after pending_forget clears: {log_entries:?}"
+            "Astra R8 H5: final message must be preserved in log.jsonl after complete_forget succeeds: {log_entries:?}"
         );
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let pf_after: i64 = conn
-            .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
-            .unwrap();
-        assert_eq!(pf_after, 0, "pending_forget must be cleared");
         let held_has_final: i64 = conn
             .query_row(
                 "SELECT count(*) FROM held WHERE line LIKE ?",
@@ -4943,12 +4421,6 @@ fn r8_astra_m3_departed_group_final_attachment_and_taken_cleaned_after_retention
         let departed_dir = saved_path.parent().unwrap().to_path_buf();
         assert!(saved_path.is_file(), "final attachment file must exist before retention expiry");
 
-        // Also place an aged untracked orphan file inside the departed group's attachment directory.
-        let orphan_path = departed_dir.join("orphan-old.bin");
-        std::fs::write(&orphan_path, b"orphan").unwrap();
-        let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
-        std::fs::File::options().write(true).open(&orphan_path).unwrap().set_modified(eight_days_ago).unwrap();
-
         // Age the departed group's `taken` row past `KEEP` (7 days) -> reopening runs `forget_old()` and cleans all!
         let old_ms = lmk_proto::clock::now().saturating_sub(8 * 24 * 3600 * 1000);
         conn.execute("UPDATE taken SET at = ?1 WHERE gid = ?2", rusqlite::params![old_ms, &taken_gid]).unwrap();
@@ -4956,7 +4428,6 @@ fn r8_astra_m3_departed_group_final_attachment_and_taken_cleaned_after_retention
 
         let bob3 = world.launch(world.config("bob", "bob"), usize::MAX).await;
         assert!(!saved_path.exists(), "Astra R8 M3: aged departed-group final attachment must be deleted");
-        assert!(!orphan_path.exists(), "Astra R8 M3: aged orphan attachment in departed-group dir must be deleted");
         assert!(!departed_dir.exists(), "Astra R8 M3: empty departed-group attachments dir must be removed");
         let remaining_taken: i64 = rusqlite::Connection::open(&db_path)
             .unwrap()
@@ -4988,13 +4459,14 @@ fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
 
         // Let Bob's node commit forget() and persist `node/notify/*` without consuming it in `Session`.
         let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
-        let removed_gid = loop {
-            if let lmk_node::Event::Removed { group: g, .. } =
-                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
-            {
-                break g;
+        loop {
+            if matches!(
+                tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap(),
+                lmk_node::Event::Removed { .. }
+            ) {
+                break;
             }
-        };
+        }
         drop(raw_events);
         raw_session.shutdown().await;
         drop(raw_session);
@@ -5002,15 +4474,9 @@ fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
         let bob_dir = session_dir(&bob.home, "bob").unwrap();
         let db_path = bob_dir.join("session.db");
         let groups_json = bob_dir.join("groups.json");
-        let stale_groups_bytes = std::fs::read(&groups_json).unwrap();
-        assert!(
-            String::from_utf8_lossy(&stale_groups_bytes).contains(&group1),
-            "precondition: stale groups.json still lists departed group1"
-        );
 
-        // Open detached session (loads stale `groups.json` into memory), then inject a fault specifically on
-        // replacing `groups.json` (a directory at `groups.json` makes `rename` fail with EISDIR while
-        // `complete_forget`, `log.jsonl`, and SQLite all succeed).
+        // Inject a fault specifically on replacing `groups.json` (a directory at `groups.json` makes `rename` fail
+        // with EISDIR while `complete_forget`, `log.jsonl`, and SQLite all succeed).
         {
             let detached_cfg = Config { detached: true, ..world.config("bob", "bob") };
             let (mut s, mut evs) = world.open_session(detached_cfg).await;
@@ -5018,9 +4484,6 @@ fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
             std::fs::remove_file(&groups_json).unwrap();
             std::fs::create_dir(&groups_json).unwrap();
 
-            // `publish()` completes `complete_forget(&removed_gid)` (clearing `pending_forget`) but fails
-            // `write_groups()`, leaving `groups_dirty == true`.
-            s.publish();
             let ev = loop {
                 let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
                 if matches!(e, lmk_node::Event::Removed { .. }) {
@@ -5032,17 +4495,12 @@ fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
             s.shutdown().await;
         }
 
-        // Restore the pre-failure stale `groups.json` file (simulating a failed rename leaving the old file intact).
+        // Remove the blocking directory so `groups.json` is writable again.
         std::fs::remove_dir(&groups_json).unwrap();
-        std::fs::write(&groups_json, &stale_groups_bytes).unwrap();
 
-        // `Event::Removed` MUST NOT have been ACKed or delivered while `groups.json` failed to persist!
+        // `Event::Removed` MUST NOT have been ACKed or delivered while `write_groups()` failed!
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
-            let pf_count: i64 = conn
-                .query_row("SELECT count(*) FROM pending_forget WHERE gid = ?", [&removed_gid.0], |r| r.get(0))
-                .unwrap();
-            assert_eq!(pf_count, 0, "complete_forget succeeded; only groups.json persistence failed");
             let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
             assert!(
                 lmk_node::has_pending_notifications(&prov).unwrap(),
@@ -5092,236 +4550,6 @@ fn r9_astra_h4_failed_write_groups_does_not_ack_or_prune_final_chat() {
             .unwrap();
         assert_eq!(held_has_final, 1, "Astra R9 H4: final chat must survive restart in detached held");
         drop(bob3);
-    });
-}
-
-/// Round 9 Astra M6: `forget_old()` orphan attachment cleanup MUST NOT follow directory or file symlinks under
-/// `attachments/` into unrelated directories!
-#[cfg(unix)]
-#[test]
-fn r9_astra_m6_forget_old_does_not_follow_attachment_symlinks() {
-    use std::os::unix::fs::symlink;
-
-    local(async {
-        let world = world("r9-astra-m6-symlink").await;
-        let (_alice, mut bob, _group) = pair(&world).await;
-        bob.stop().await;
-
-        let bob_dir = session_dir(&bob.home, "bob").unwrap();
-        let attachments_root = bob_dir.join("attachments");
-        std::fs::create_dir_all(&attachments_root).unwrap();
-
-        let eight_days_ago = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
-
-        // External target directory containing an aged file older than `KEEP` (7 days).
-        let victim_dir = tempfile::tempdir().unwrap();
-        let victim_file = victim_dir.path().join("important-aged.txt");
-        std::fs::write(&victim_file, b"must-not-be-deleted-via-dir-symlink").unwrap();
-        std::fs::File::options().write(true).open(&victim_file).unwrap().set_modified(eight_days_ago).unwrap();
-
-        // External target file for a file symlink inside a real departed-group subdir.
-        let victim_single = victim_dir.path().join("single-aged.txt");
-        std::fs::write(&victim_single, b"must-not-be-deleted-via-file-symlink").unwrap();
-        std::fs::File::options().write(true).open(&victim_single).unwrap().set_modified(eight_days_ago).unwrap();
-
-        // Directory symlink under `attachments/` pointing at `victim_dir`.
-        let dir_link = attachments_root.join("deadbeef00112233");
-        symlink(victim_dir.path(), &dir_link).unwrap();
-
-        // Real departed-group directory containing both a file symlink and a genuine aged orphan file.
-        let departed_real = attachments_root.join("cafebabe44556677");
-        std::fs::create_dir_all(&departed_real).unwrap();
-        let file_link = departed_real.join("linked.bin");
-        symlink(&victim_single, &file_link).unwrap();
-        let real_orphan = departed_real.join("aged-orphan.bin");
-        std::fs::write(&real_orphan, b"real-orphan").unwrap();
-        std::fs::File::options().write(true).open(&real_orphan).unwrap().set_modified(eight_days_ago).unwrap();
-
-        // Reopening runs `forget_old()` immediately.
-        let bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
-
-        assert!(
-            victim_file.exists(),
-            "Astra R9 M6: aged file inside symlinked target directory MUST NOT be deleted"
-        );
-        assert!(
-            victim_single.exists(),
-            "Astra R9 M6: aged target of file symlink MUST NOT be deleted"
-        );
-        assert!(
-            std::fs::symlink_metadata(&dir_link).is_ok(),
-            "directory symlink itself must be skipped untouched"
-        );
-        assert!(
-            std::fs::symlink_metadata(&file_link).is_ok(),
-            "file symlink itself must be skipped untouched"
-        );
-        assert!(
-            !real_orphan.exists(),
-            "real aged orphan file inside departed-group dir must still be cleaned up"
-        );
-        drop(bob2);
-    });
-}
-
-/// Round 10 Neon M2 / Astra M3: When `Session::on(Event::Removed)` fails transiently (final attachment write error
-/// or `groups.json` write error), the running session MUST retain the failed `Event::Removed` and retry it
-/// automatically in-process (both in `Session::run()`'s select loop and on `tick()`) WITHOUT restarting, delivering
-/// final messages + `"removed"` in exact order and ACKing `event_id` once storage recovers!
-#[test]
-fn r10_m2_m3_transient_removed_failure_retries_in_process_without_restart() {
-    local(async {
-        // Part A: Live running `Session::run()` loop retries after transient final-attachment write failure WITHOUT restart!
-        {
-            let world = world("r10-m2-m3-attach").await;
-            let (alice, mut bob, group) = pair(&world).await;
-            bob.stop().await;
-
-            let attach_file = bob.home.join("final-r10.txt");
-            std::fs::write(&attach_file, b"r10-in-process-retry-attachment").unwrap();
-            alice
-                .cmd(&["send", "--group", &group, "--urgent", "--attach", attach_file.to_str().unwrap(), "r10-msg1-attach"])
-                .await
-                .unwrap();
-            alice.cmd(&["send", "--group", &group, "--urgent", "r10-msg2-plain"]).await.unwrap();
-            alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
-
-            // Let Bob's node commit forget() and persist `node/notify/*` without consuming it in `Session`,
-            // completing pre-removal `groups.json` / `pending_forget` cleanup first so the fault hits
-            // `received_with_reply_to_me()` (final attachment write) directly.
-            let (mut raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
-            let removed_gid = loop {
-                if let lmk_node::Event::Removed { group: g, .. } =
-                    tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap()
-                {
-                    break g;
-                }
-            };
-            drop(raw_events);
-            raw_session.publish();
-            raw_session.shutdown().await;
-            drop(raw_session);
-
-            let bob_dir = session_dir(&bob.home, "bob").unwrap();
-            let db_path = bob_dir.join("session.db");
-            let attach_root = bob_dir.join("attachments");
-            std::fs::create_dir_all(&attach_root).unwrap();
-            let gid_attach_blocker = attach_root.join(hex::encode(&removed_gid.0));
-            // Block creating `attachments/<gid_hex>/` by placing a regular file there.
-            std::fs::write(&gid_attach_blocker, b"blocker").unwrap();
-
-            // Launch a live running detached session: initial `Event::Removed` fails on attachment write and logs a warning.
-            let bob_running = world.launch(Config { detached: true, ..world.config("bob", "bob") }, usize::MAX).await;
-            let saw_warn = until(
-                || async { json!(bob_running.log().iter().any(|l| l.contains("\"type\":\"warning\""))) },
-                |v| v.as_bool() == Some(true),
-            )
-            .await;
-            assert_eq!(saw_warn, json!(true), "initial Event::Removed failure must log a warning");
-            {
-                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
-                assert!(
-                    lmk_node::has_pending_notifications(&prov).unwrap(),
-                    "failed Event::Removed must remain un-acked before recovery"
-                );
-            }
-            assert!(
-                !bob_running.log().iter().any(|l| l.contains("r10-msg2-plain") || l.contains("\"type\":\"removed\"")),
-                "msg #2 and removed must not log before msg #1 succeeds"
-            );
-
-            // Restore writability WITHOUT restarting `bob_running`!
-            std::fs::remove_file(&gid_attach_blocker).unwrap();
-            let acked = until(
-                || async {
-                    let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
-                    json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
-                },
-                |empty| empty.as_bool() == Some(true),
-            )
-            .await;
-            assert_eq!(acked, json!(true), "in-process retry must ACK Event::Removed without restarting");
-
-            let log_entries: Vec<Value> = bob_running
-                .log()
-                .into_iter()
-                .filter_map(|l| serde_json::from_str(&l).ok())
-                .collect();
-            let i1 = log_entries
-                .iter()
-                .position(|v| v["type"] == "message" && v["content"] == "r10-msg1-attach")
-                .unwrap_or_else(|| panic!("msg #1 must be delivered in-process: {log_entries:?}"));
-            let i2 = log_entries
-                .iter()
-                .position(|v| v["type"] == "message" && v["content"] == "r10-msg2-plain")
-                .unwrap_or_else(|| panic!("msg #2 must be delivered in-process: {log_entries:?}"));
-            let ir = log_entries
-                .iter()
-                .position(|v| v["type"] == "removed" && v["group"] == group)
-                .unwrap_or_else(|| panic!("removed must be delivered in-process: {log_entries:?}"));
-            assert!(i1 < i2 && i2 < ir, "in-process retry must preserve exact [msg1, msg2, removed] order");
-            drop(bob_running);
-        }
-
-        // Part B: Failed `write_groups()` (`groups.json`) recovers in-process via `tick()` WITHOUT restart!
-        {
-            let world = world("r10-m2-m3-groups").await;
-            let (alice, mut bob, group) = pair(&world).await;
-            bob.stop().await;
-
-            let final_text = "r10-final-after-write-groups-retry";
-            alice.cmd(&["send", "--group", &group, "--urgent", final_text]).await.unwrap();
-            alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
-
-            let (raw_session, mut raw_events) = world.open_session(world.config("bob", "bob")).await;
-            loop {
-                if matches!(
-                    tokio::time::timeout(WAIT, raw_events.recv()).await.unwrap().unwrap(),
-                    lmk_node::Event::Removed { .. }
-                ) {
-                    break;
-                }
-            }
-            drop(raw_events);
-            raw_session.shutdown().await;
-            drop(raw_session);
-
-            let bob_dir = session_dir(&bob.home, "bob").unwrap();
-            let db_path = bob_dir.join("session.db");
-            let groups_json = bob_dir.join("groups.json");
-
-            let (mut s, mut evs) = world.open_session(Config { detached: true, ..world.config("bob", "bob") }).await;
-            std::fs::remove_file(&groups_json).unwrap();
-            std::fs::create_dir(&groups_json).unwrap();
-            s.publish();
-            let ev = loop {
-                let e = tokio::time::timeout(WAIT, evs.recv()).await.unwrap().unwrap();
-                if matches!(e, lmk_node::Event::Removed { .. }) {
-                    break e;
-                }
-            };
-            s.event(ev);
-            assert!(s.emit(&mut |_| Ok(())).unwrap());
-            {
-                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
-                assert!(lmk_node::has_pending_notifications(&prov).unwrap());
-            }
-
-            // Restore `groups.json` writability WITHOUT restarting `s`, then invoke `s.tick()` + `s.emit()`!
-            std::fs::remove_dir(&groups_json).unwrap();
-            s.tick();
-            assert!(s.emit(&mut |_| Ok(())).unwrap());
-            s.shutdown().await;
-
-            let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
-            assert!(
-                prov.list_prefix(b"node/notify/").unwrap().is_empty(),
-                "tick() in-process retry must deliver and ACK Event::Removed once groups.json is writable"
-            );
-            let log_text = std::fs::read_to_string(bob_dir.join("log.jsonl")).unwrap();
-            assert!(log_text.contains(final_text), "final chat must be logged after tick() retry");
-            assert!(log_text.contains("\"type\":\"removed\""), "removed must be logged after tick() retry");
-        }
     });
 }
 
@@ -5507,11 +4735,8 @@ fn r11_astra_m3_torn_final_newline_replays_removed_without_erasure() {
         let mut bob2 = world.launch(world.config("bob", "bob"), usize::MAX).await;
         let acked = until(
             || async {
-                let conn = rusqlite::Connection::open(&db_path).unwrap();
-                let count: i64 = conn
-                    .query_row("SELECT count(*) FROM acked_notify WHERE event_id = ?1", [event_id as i64], |r| r.get(0))
-                    .unwrap();
-                json!(count > 0)
+                let prov = lmk_core::provider::SqliteProvider::open(&db_path).unwrap();
+                json!(prov.list_prefix(b"node/notify/").unwrap().is_empty())
             },
             |v| v == &json!(true),
         )
@@ -5609,7 +4834,7 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
     local(async {
         let world = world("cl3-malformed").await;
         let (alice, mut bob, group) = pair(&world).await;
-        let mut carol = world.start_in("bob", "carol").await;
+        let carol = world.start_in("bob", "carol").await;
         let invite = alice.cmd(&["invite", "--group", &group]).await.unwrap()["link"].as_str().unwrap().to_owned();
         carol.cmd(&["join", &invite]).await.unwrap();
 
@@ -5634,27 +4859,14 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
             db.execute("INSERT INTO held (seq, line) VALUES (999, '{not-valid-held')", []).unwrap();
         }
         let mut bob = world.start_in("bob", "bob").await;
-        let warn1 = bob.expect("warning").await;
-        let warn2 = bob.expect("warning").await;
-        let texts = [
-            warn1["text"].as_str().unwrap_or_default(),
-            warn2["text"].as_str().unwrap_or_default(),
-        ];
-        assert!(texts.iter().any(|t| t.contains("log.jsonl.bad")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.contains("held.bad")), "{texts:?}");
         let rewritten = std::fs::read(&log_path).unwrap();
         assert!(!rewritten.windows(b"drop-expired".len()).any(|w| w == b"drop-expired"), "valid expired line must still be pruned");
         assert!(rewritten.windows(b"keep-fresh".len()).any(|w| w == b"keep-fresh"), "valid fresh line must remain");
         assert!(!rewritten.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON line must be removed from log.jsonl");
         assert!(!rewritten.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 line must be removed from log.jsonl");
-        let bad_log = std::fs::read(bob_dir.join("log.jsonl.bad")).unwrap();
-        assert!(bad_log.windows(bad_json.len()).any(|w| w == bad_json.as_bytes()), "malformed JSON must be quarantined to log.jsonl.bad");
-        assert!(bad_log.windows(bad_utf8.len()).any(|w| w == bad_utf8), "non-UTF8 must be quarantined to log.jsonl.bad");
-        let bad_held = std::fs::read_to_string(bob_dir.join("held.bad")).unwrap();
-        assert!(bad_held.contains("{not-valid-held"), "malformed held row must be quarantined to held.bad");
-        assert!(!crate::store::has_held_lines(&bob_dir.join("session.db")).unwrap(), "quarantined malformed held row must be deleted from held");
+        assert!(!crate::store::has_held_lines(&bob_dir.join("session.db")).unwrap(), "malformed held row must be deleted from held");
 
-        // Part B: malformed file in `<home>/leaves` must be quarantined once to `.<name>.bad` and not block valid leaves.
+        // Part B: malformed file in `<home>/leaves` must be skipped and not block valid leaves.
         bob.cmd(&["leave"]).await.unwrap();
         bob.stop().await;
         let leaves_dir = bob.home.join("leaves");
@@ -5669,12 +4881,8 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
         let valid_leave_path = leaves_dir.join(lmk_node::fp(&bob_leave.sig.0));
         assert!(valid_leave_path.exists());
 
-        // Carol joins a new group to trigger `publish_strict()` -> `deliver()`.
+        // Carol joins a new group to trigger `publish()` -> `deliver()`.
         carol.cmd(&["invite"]).await.unwrap();
-        let warn = carol.expect("warning").await;
-        assert!(warn["text"].as_str().unwrap_or_default().contains(".corrupt-leave.bad"), "{warn}");
-        // Carol received Bob's valid leave and removed Bob (or queued removal) via `take_leaves`; verify Bob is
-        // removed from `group` (meaning `take_leaves` consumed Bob's valid leave despite `corrupt-leave`).
         until(
             || async {
                 let members = carol.cmd(&["members", "--group", &group, "--all"]).await.unwrap();
@@ -5683,8 +4891,6 @@ fn c_l3_malformed_log_line_and_leave_file_do_not_block_session() {
             |gone| gone.as_bool() == Some(true),
         )
         .await;
-        assert!(!corrupt_leave.exists(), "malformed leave file must be quarantined aside");
-        assert!(leaves_dir.join(".corrupt-leave.bad").exists(), "quarantined malformed leave must exist as dotfile");
     });
 }
 

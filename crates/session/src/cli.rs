@@ -109,51 +109,24 @@ pub struct Serve {
     /// Days a group's log is kept after its first entry, 7 to 25
     #[arg(long, default_value_t = Policy::default().retention_days, value_parser = clap::value_parser!(u64).range(7..=lmk_proto::membership::MAX_RETENTION_DAYS))]
     pub retention: u64,
-    /// Appends each address may make a minute
-    #[arg(long, default_value_t = Policy::default().appends_per_minute)]
-    pub appends_per_minute: u32,
-    /// MiB each address may append a day
-    #[arg(long, default_value_t = Policy::default().append_bytes_per_day >> 20)]
-    pub append_mib_per_day: u64,
-    /// Reads each address may make a minute
-    #[arg(long, default_value_t = Policy::default().reads_per_minute)]
-    pub reads_per_minute: u32,
-    /// MiB each address may read a minute
-    #[arg(long, default_value_t = Policy::default().read_bytes_per_minute >> 20)]
-    pub read_mib_per_minute: u64,
-    /// Logs each address may start a day, by their first entries
-    #[arg(long, default_value_t = Policy::default().new_logs_per_day)]
-    pub new_logs_per_day: u64,
-    /// Requests each source may have in flight
-    #[arg(long, default_value_t = Policy::default().requests_at_once)]
-    pub requests_at_once: usize,
-    /// MiB of requests and answers each source may have in flight
-    #[arg(long, default_value_t = Policy::default().bytes_at_once >> 20)]
-    pub mib_at_once: u64,
     /// MiB of requests and answers in flight over all sources
     #[arg(long, default_value_t = Policy::default().bytes_at_once_in_all >> 20)]
     pub mib_at_once_in_all: u64,
-    /// Requests that work on the database at once
-    #[arg(long, default_value_t = Policy::default().db_work)]
-    pub db_work: usize,
     /// Sources each rate limit tracks at once; past them, new sources are refused
     #[arg(long, default_value_t = Policy::default().sources)]
     pub sources: usize,
-    /// Logical storage cap for carrier.db in MiB [default: 16384, or 512 with --sf-ram-only]
+    /// Logical storage cap for carrier.db in MiB [default: 16384]
     #[arg(long, value_name = "MiB")]
     pub sf_disk: Option<u64>,
     /// Per-source live storage cap for carrier.db in MiB (`0` disables per-source cap for reverse proxies) [default: sf_disk / 16]
     #[arg(long, value_name = "MiB")]
     pub sf_source_mib: Option<u64>,
-    /// Soft OS partition free-space floor for the carrier in MiB [default: max(1024, fs_total/10)]
+    /// OS partition free-space floor for the carrier in MiB [default: max(1024, fs_total/10)]
     #[arg(long, value_name = "MiB")]
     pub sf_min_free: Option<u64>,
     /// Uniform retention TTL for carrier blobs in hours (1 to 720)
     #[arg(long, value_name = "HOURS", default_value_t = lmk_proto::sf::SF_TTL_SECS / 3600, value_parser = clap::value_parser!(u64).range(1..=720))]
     pub sf_ttl_hours: u64,
-    /// Run the carrier mailbox store in SQLite :memory: (ephemeral/best-effort; reboot loses RAM store; default 512 MiB cap unless --sf-disk is set)
-    #[arg(long)]
-    pub sf_ram_only: bool,
     /// MiB of carrier requests and answers each source may have in flight
     #[arg(long, value_name = "MiB", default_value_t = CarrierPolicy::default().bytes_at_once >> 20)]
     pub sf_mib_at_once: u64,
@@ -185,39 +158,29 @@ impl Serve {
         Policy {
             retention_days: self.retention,
             disk: self.disk.saturating_mul(1 << 20),
-            appends_per_minute: self.appends_per_minute,
-            append_bytes_per_day: self.append_mib_per_day.saturating_mul(1 << 20),
-            reads_per_minute: self.reads_per_minute,
-            read_bytes_per_minute: self.read_mib_per_minute.saturating_mul(1 << 20),
-            new_logs_per_day: self.new_logs_per_day,
-            requests_at_once: self.requests_at_once,
-            bytes_at_once: self.mib_at_once.saturating_mul(1 << 20),
             bytes_at_once_in_all: self.mib_at_once_in_all.saturating_mul(1 << 20),
-            db_work: self.db_work,
             sources: self.sources,
+            ..Policy::default()
         }
     }
 
     /// The store-and-forward carrier's limits, as the flags set them.
     pub fn carrier_policy(&self) -> CarrierPolicy {
-        let mut policy = if self.sf_ram_only {
-            CarrierPolicy::ram_only_default()
-        } else {
-            CarrierPolicy::default()
+        let mut policy = CarrierPolicy {
+            state: self.carrier_state.clone(),
+            max_source_bytes: self.sf_source_mib.map(|mib| mib.saturating_mul(1 << 20)),
+            min_free: self.sf_min_free.map(|mib| mib.saturating_mul(1 << 20)),
+            ttl: Duration::from_secs(self.sf_ttl_hours.saturating_mul(3600)),
+            bytes_at_once: self.sf_mib_at_once.saturating_mul(1 << 20),
+            bytes_at_once_in_all: self.sf_mib_at_once_in_all.saturating_mul(1 << 20),
+            watches_total: self.sf_watches_total,
+            put_bytes_per_day: self.sf_put_mib_per_day.saturating_mul(1 << 20),
+            sources: self.sources,
+            ..CarrierPolicy::default()
         };
-        policy.state = self.carrier_state.clone();
         if let Some(mib) = self.sf_disk {
             policy.disk = mib.saturating_mul(1 << 20);
         }
-        policy.max_source_bytes = self.sf_source_mib.map(|mib| mib.saturating_mul(1 << 20));
-        policy.min_free = self.sf_min_free.map(|mib| mib.saturating_mul(1 << 20));
-        policy.ttl = Duration::from_secs(self.sf_ttl_hours.saturating_mul(3600));
-        policy.ram_only = self.sf_ram_only;
-        policy.bytes_at_once = self.sf_mib_at_once.saturating_mul(1 << 20);
-        policy.bytes_at_once_in_all = self.sf_mib_at_once_in_all.saturating_mul(1 << 20);
-        policy.watches_total = self.sf_watches_total;
-        policy.put_bytes_per_day = self.sf_put_mib_per_day.saturating_mul(1 << 20);
-        policy.sources = self.sources;
         policy
     }
 }
@@ -355,18 +318,6 @@ pub enum Request {
         attach: Option<String>,
         /// The attached file's name, set from its path
         #[arg(skip)]
-        #[serde(default)]
-        attach_name: String,
-        text: String,
-    },
-    /// Wire-only variant for `send --only`, so running <=0.26.3 sessions reject it instead of ignoring `only`.
-    #[command(skip)]
-    SendOnly {
-        group: Option<String>,
-        to: Vec<String>,
-        reply_to: Option<String>,
-        urgent: bool,
-        attach: Option<String>,
         #[serde(default)]
         attach_name: String,
         text: String,
@@ -611,23 +562,27 @@ async fn answer(
             };
             // A line goes out once the reader has printed the one before it, and says so with an empty line. Anything else
             // from the reader, or its end closing, ends the attachment.
+            async fn send_and_ack(
+                line: &str,
+                write: &mut tokio::net::tcp::OwnedWriteHalf,
+                acks: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+                reader: &mut crate::session::AttachedReader,
+            ) -> bool {
+                let out = format!("{line}\n");
+                tokio::select! {
+                    res = write.write_all(out.as_bytes()) => if res.is_err() { return false; },
+                    _ = reader.closed() => return false,
+                }
+                tokio::select! {
+                    ack = acks.next_line() => matches!(ack, Ok(Some(ack)) if ack.is_empty()),
+                    _ = reader.closed() => false,
+                }
+            }
             let mut acks = read.into_inner().lines();
             let wake = Arc::clone(&reader.wake);
-            let ready_line = format!("{}\n", reader.ready);
-            tokio::select! {
-                res = write.write_all(ready_line.as_bytes()) => {
-                    if res.is_err() {
-                        return;
-                    }
-                }
-                _ = reader.closed() => return,
-            }
-            tokio::select! {
-                ack = acks.next_line() => match ack {
-                    Ok(Some(ack)) if ack.is_empty() => {}
-                    _ => return,
-                },
-                _ = reader.closed() => return,
+            let ready = reader.ready.clone();
+            if !send_and_ack(&ready, &mut write, &mut acks, &mut reader).await {
+                return;
             }
             loop {
                 let (tx, rx) = oneshot::channel();
@@ -635,12 +590,10 @@ async fn answer(
                     return;
                 }
                 let next = tokio::select! {
-                    res = rx => match res {
-                        Ok(item) => item,
-                        Err(_) => return,
-                    },
+                    Ok(item) = rx => item,
                     _ = acks.next_line() => return,
                     _ = reader.closed() => return,
+                    else => return,
                 };
                 let Some((seq, line)) = next else {
                     tokio::select! {
@@ -649,25 +602,10 @@ async fn answer(
                         _ = reader.closed() => return,
                     }
                 };
-                let out_line = format!("{line}\n");
-                tokio::select! {
-                    res = write.write_all(out_line.as_bytes()) => {
-                        if res.is_err() {
-                            return;
-                        }
-                    }
-                    _ = reader.closed() => return,
-                }
-                tokio::select! {
-                    ack = acks.next_line() => match ack {
-                        Ok(Some(ack)) if ack.is_empty() => {
-                            if inbound.send(Inbound::Printed(seq)).is_err() {
-                                return;
-                            }
-                        }
-                        _ => return,
-                    },
-                    _ = reader.closed() => return,
+                if !send_and_ack(&line, &mut write, &mut acks, &mut reader).await
+                    || inbound.send(Inbound::Printed(seq)).is_err()
+                {
+                    return;
                 }
             }
         }
@@ -679,7 +617,7 @@ async fn answer(
 /// Sends a request to the running session and returns its answer: made short, but for `members`. Files the request
 /// names are read here: the session process runs elsewhere.
 pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Value> {
-    let read_inputs = |text: &mut String, attach: &mut Option<String>, attach_name: &mut String| -> Result<()> {
+    if let Request::Send { text, attach, attach_name, .. } = &mut request {
         if let Some(file) = attach {
             let (bytes, name) = match file.as_str() {
                 "-" => {
@@ -699,17 +637,6 @@ pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Va
             text.clear();
             std::io::stdin().read_to_string(text)?;
         }
-        Ok(())
-    };
-    match &mut request {
-        Request::Send { text, attach, attach_name, .. }
-        | Request::SendOnly { text, attach, attach_name, .. } => {
-            read_inputs(text, attach, attach_name)?;
-        }
-        _ => {}
-    }
-    if let Request::Send { group, to, only: true, reply_to, urgent, attach, attach_name, text } = request {
-        request = Request::SendOnly { group, to, reply_to, urgent, attach, attach_name, text };
     }
     let full = matches!(request, Request::Members { .. } | Request::Join { .. } | Request::Admins { .. } | Request::Admitted { .. });
     let channel = connect(&session_dir(home, session)?.join("endpoint"))
@@ -780,26 +707,7 @@ pub async fn exchange((stream, token): (TcpStream, String), request: Request) ->
 #[cfg(unix)]
 pub fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    // Collect missing ancestor components BEFORE creating them so every newly created directory entry has its
-    // parent directory fsynced on Unix (Astra R6 M6: ensures `<home>/leaves` itself is durable before returning).
-    let mut created = Vec::new();
-    let mut cur = dir;
-    while !cur.exists() {
-        created.push(cur.to_path_buf());
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
-            _ => break,
-        }
-    }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    for path in &created {
-        if let Err(err) = sync_parent_dir(path) {
-            for undo in &created {
-                let _ = std::fs::remove_dir(undo);
-            }
-            return Err(err.into());
-        }
-    }
     Ok(())
 }
 
@@ -928,8 +836,8 @@ mod tests {
             _ => panic!("not serve"),
         };
         assert_eq!(format!("{:?}", policy(&[])), format!("{:?}", Policy::default()));
-        let set = policy(&["--append-mib-per-day", "1", "--new-logs-per-day", "50000", "--sources", "10"]);
-        assert_eq!((set.append_bytes_per_day, set.new_logs_per_day, set.sources), (1 << 20, 50_000, 10));
+        let set = policy(&["--disk", "2048", "--mib-at-once-in-all", "64", "--sources", "10"]);
+        assert_eq!((set.disk, set.bytes_at_once_in_all, set.sources), (2048 << 20, 64 << 20, 10));
     }
 
     #[test]
@@ -966,10 +874,6 @@ mod tests {
 
         let neither = parse_serve(&["--membership=false", "--carrier=false"]).unwrap();
         assert!(!neither.membership && !neither.carrier);
-
-        let ram = parse_serve(&["--sf-ram-only"]).unwrap();
-        assert_eq!(ram.carrier_policy().disk, 512 << 20);
-        assert!(ram.carrier_policy().ram_only);
 
         let custom = parse_serve(&[
             "--carrier-state", "/var/lib/lmk-sf",
@@ -1246,36 +1150,5 @@ mod tests {
                 "Astra R5 Med #8: private_file must propagate parent-dir open/sync_all errors on Unix"
             );
         }
-    }
-
-    /// Round 6 Astra M6: On Unix, creating a new directory (such as `<home>/leaves` for the first signed Leave) via
-    /// `private_dir` MUST also fsync the newly created directory's parent (`<home>`) and propagate sync errors so the
-    /// directory entry itself is durable before `keep_leave` / `ack_notification` succeeds.
-    #[cfg(unix)]
-    #[test]
-    fn r6_astra_m6_private_dir_syncs_parent_of_created_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("wx_home");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let parent_open_fails = std::fs::File::open(&home).is_err();
-        let leaves = home.join("leaves");
-        let res = super::private_dir(&leaves);
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if parent_open_fails {
-            assert!(
-                res.is_err(),
-                "Astra R6 M6: private_dir must fsync newly created directory's parent and propagate sync errors on Unix"
-            );
-            assert!(
-                !leaves.exists(),
-                "empty newly created directory should be rolled back on parent sync failure so retry re-syncs it"
-            );
-        }
-        // With normal `0o700` permissions, `private_dir` succeeds cleanly.
-        super::private_dir(&leaves).unwrap();
-        assert!(leaves.is_dir());
     }
 }

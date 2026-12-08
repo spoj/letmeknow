@@ -1,15 +1,16 @@
 //! Garbage collection of stopped local sessions (`delete_stopped`).
 //!
 //! Stopped-session deletion runs in two named phases:
-//! 1. `mark_aside`: prechecks each candidate, acquires its lock and authoritative post-lock
-//!    evidence via [`LockedCandidate`], rescans other sessions on disk per candidate (so a
-//!    session renamed aside earlier in the pass immediately stops counting as cover), evaluates
-//!    the pure [`is_eligible`] predicate, and renames eligible directories to `.gone-<name>`.
+//! 1. `mark_aside`: scans `sessions/` once into an in-memory summary map, locks each eligible
+//!    candidate, gathers authoritative post-lock evidence via [`LockedCandidate`], evaluates
+//!    the pure [`is_eligible`] predicate, renames eligible directories to `.gone-<name>`, and
+//!    removes them from the summary map so they immediately stop counting as cover.
 //! 2. `finish_aside`: for each `.gone-*` directory (including any left by a prior crash),
 //!    acquires its lock, persists its leaves to `<home>/leaves`, and removes the directory.
 
 use anyhow::Result;
 use lmk_core::provider::SqliteProvider;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,20 +20,14 @@ use crate::lock::SessionLock;
 /// it is deleted.
 const BEHIND: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// When a session last ran: when the last of its files changed, or its directory if it has none.
-/// One that runs moves its lock's time each hour.
+/// When a session last ran: its `groups.json` mtime (touched hourly while running),
+/// or its directory's mtime for half-started dirs that have not written `groups.json` yet.
 pub(crate) fn last_ran(dir: &Path) -> Option<SystemTime> {
-    last_ran_excluding(dir, None)
-}
-
-fn last_ran_excluding(dir: &Path, skip: Option<&str>) -> Option<SystemTime> {
-    std::fs::read_dir(dir)
+    std::fs::metadata(dir.join("groups.json"))
+        .or_else(|_| std::fs::metadata(dir))
         .ok()?
-        .flatten()
-        .filter(|entry| skip.is_none_or(|name| entry.file_name().to_string_lossy() != name))
-        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
-        .max()
-        .or_else(|| dir.metadata().ok()?.modified().ok())
+        .modified()
+        .ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,39 +48,61 @@ fn read_json_list(path: &Path) -> MetadataRead<Vec<String>> {
     }
 }
 
+struct SessionSummary {
+    ran: SystemTime,
+    groups: MetadataRead<Vec<String>>,
+    subgroups: MetadataRead<Vec<String>>,
+}
+
 struct OtherSession {
     name: String,
     ran: SystemTime,
     groups: Vec<String>,
 }
 
-/// Scans existing local sessions (excluding `own`, `.gone-*`, and `exclude_name`) on disk,
-/// returning the newest `last_ran` among them and the list of sessions with readable membership
-/// metadata that can cover groups.
-fn scan_other_sessions(sessions: &Path, own: &Path, exclude_name: Option<&str>) -> Result<(Option<SystemTime>, Vec<OtherSession>)> {
-    let mut newest: Option<SystemTime> = None;
-    let mut covering = Vec::new();
+/// Scans `sessions/` once into an in-memory map (sampling `dir` mtime before any lock creation).
+fn scan_sessions(sessions: &Path, own: &Path) -> Result<BTreeMap<String, SessionSummary>> {
+    let mut map = BTreeMap::new();
     for entry in std::fs::read_dir(sessions)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.path() == own || name.starts_with(".gone-") || exclude_name == Some(name.as_str()) {
+        if entry.path() == own || name.starts_with(".gone-") {
             continue;
         }
         let dir = entry.path();
         let Some(ran) = last_ran(&dir) else {
             continue;
         };
-        newest = Some(newest.map_or(ran, |prev| prev.max(ran)));
-        let MetadataRead::Present(mut groups) = read_json_list(&dir.join("groups.json")) else {
+        map.insert(
+            name,
+            SessionSummary {
+                ran,
+                groups: read_json_list(&dir.join("groups.json")),
+                subgroups: read_json_list(&dir.join("subgroups.json")),
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn others_view(map: &BTreeMap<String, SessionSummary>, exclude: &str) -> (Option<SystemTime>, Vec<OtherSession>) {
+    let mut newest: Option<SystemTime> = None;
+    let mut covering = Vec::new();
+    for (name, summary) in map {
+        if name == exclude {
+            continue;
+        }
+        newest = Some(newest.map_or(summary.ran, |prev| prev.max(summary.ran)));
+        let MetadataRead::Present(mut groups) = summary.groups.clone() else {
             continue;
         };
-        match read_json_list(&dir.join("subgroups.json")) {
+        match &summary.subgroups {
             MetadataRead::Present(subgroups) => groups.retain(|g| !subgroups.contains(g)),
             MetadataRead::Missing => {}
             MetadataRead::Invalid => continue,
         }
-        covering.push(OtherSession { name, ran, groups });
+        covering.push(OtherSession { name: name.clone(), ran: summary.ran, groups });
     }
-    Ok((newest, covering))
+    (newest, covering)
 }
 
 /// Authoritative post-lock observations about a stopped-session candidate.
@@ -101,96 +118,49 @@ struct CandidateEvidence {
     has_held_lines: bool,
 }
 
-/// Restores a file's modification time on drop unless disarmed.
-struct MtimeGuard {
-    path: PathBuf,
-    mtime: SystemTime,
-    armed: bool,
-}
-
-impl MtimeGuard {
-    fn new(path: PathBuf, mtime: SystemTime) -> Self {
-        Self { path, mtime, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-
-    fn restore(&mut self) -> std::io::Result<()> {
-        self.armed = false;
-        std::fs::File::options().write(true).open(&self.path)?.set_modified(self.mtime)
-    }
-}
-
-impl Drop for MtimeGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::File::options().write(true).open(&self.path).and_then(|file| file.set_modified(self.mtime));
-        }
-    }
-}
-
 /// Owns the exclusive lock on a stopped-session candidate together with its post-lock evidence.
 struct LockedCandidate {
-    // Declared before `lock` so non-rename drops restore `session.lock` mtime before releasing the lock.
-    lock_mtime: Option<MtimeGuard>,
     lock: SessionLock,
     dir: PathBuf,
     evidence: CandidateEvidence,
 }
 
 impl LockedCandidate {
-    /// Acquires `dir/session.lock` (tracking whether this call created it) and collects
-    /// authoritative post-lock observations (`actual_ran`, metadata files, and `session.db`
-    /// groups). Returns `Ok(None)` when the candidate is running, lacks readable metadata, or
-    /// cannot be proved empty without a database.
-    fn acquire(name: &str, dir: PathBuf) -> Result<Option<Self>> {
-        let Some((lock, created_lock)) = SessionLock::try_acquire_existing_or_create(&dir)? else {
+    /// Acquires `dir/session.lock` and collects authoritative post-lock observations.
+    /// Uses post-lock `groups.json` mtime when present, falling back to `pre_lock_ran` sampled
+    /// before `session.lock` creation for half-started directories.
+    fn acquire(name: &str, dir: PathBuf, pre_lock_ran: SystemTime) -> Result<Option<Self>> {
+        let Some(lock) = SessionLock::try_acquire_if_unlocked(&dir)? else {
             return Ok(None);
         };
-        let Some(actual_ran) = last_ran_excluding(&dir, created_lock.then_some("session.lock")) else {
-            return Ok(None);
-        };
-        let lock_mtime = created_lock.then(|| MtimeGuard::new(dir.join("session.lock"), actual_ran));
+        let actual_ran = std::fs::metadata(dir.join("groups.json"))
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(pre_lock_ran);
         let groups_meta = read_json_list(&dir.join("groups.json"));
         let subgroups_meta = read_json_list(&dir.join("subgroups.json"));
         if matches!(groups_meta, MetadataRead::Invalid) || matches!(subgroups_meta, MetadataRead::Invalid) {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
-        let (actual_groups, has_pending_outbox, has_pending_notifications, has_pending_joins, has_held_lines): (
-            Vec<String>,
-            bool,
-            bool,
-            bool,
-            bool,
-        ) = if db_path.exists() {
-            let db_mtime = std::fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()).unwrap_or(actual_ran);
-            let mut db_guard = MtimeGuard::new(db_path.clone(), db_mtime);
-            // Reading recovers a WAL that a killed session left into its database: it did not run for that.
-            let res = {
-                let provider = SqliteProvider::open(&db_path)?;
-                let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
-                let pending_notifications = lmk_node::has_pending_notifications(&provider)?;
-                let pending_joins = lmk_node::has_pending_joins(&provider)?;
-                // Query `held` before `provider` drops so the RW connection's final close cleans up `-wal`/`-shm`.
-                let held_lines = crate::store::has_held_lines(&db_path)?;
-                let groups = lmk_node::groups(&provider)?
-                    .into_iter()
-                    .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
-                    .collect();
-                (groups, pending_outbox, pending_notifications, pending_joins, held_lines)
-            };
-            db_guard.restore()?;
-            res
+        let (actual_groups, has_pending_outbox, has_pending_notifications, has_pending_joins, has_held_lines) = if db_path.exists() {
+            let provider = SqliteProvider::open(&db_path)?;
+            let pending_outbox = lmk_node::has_pending_outbox(&provider)?;
+            let pending_notifications = lmk_node::has_pending_notifications(&provider)?;
+            let pending_joins = lmk_node::has_pending_joins(&provider)?;
+            // Query `held` before `provider` drops so the RW connection's final close cleans up `-wal`/`-shm`.
+            let held_lines = crate::store::has_held_lines(&db_path)?;
+            let groups = lmk_node::groups(&provider)?
+                .into_iter()
+                .map(|gid| serde_json::to_value(gid).expect("JSON").as_str().expect("a string").to_owned())
+                .collect();
+            (groups, pending_outbox, pending_notifications, pending_joins, held_lines)
         } else if name.starts_with(".new-") || matches!(&groups_meta, MetadataRead::Present(groups) if groups.is_empty()) {
             (Vec::new(), false, false, false, false)
         } else {
             return Ok(None);
         };
         Ok(Some(Self {
-            lock_mtime,
             lock,
             dir,
             evidence: CandidateEvidence {
@@ -205,21 +175,6 @@ impl LockedCandidate {
                 has_held_lines,
             },
         }))
-    }
-
-    fn evidence(&self) -> &CandidateEvidence {
-        &self.evidence
-    }
-
-    /// Consumes the locked candidate and renames its directory aside using platform-correct lock
-    /// ordering. Restores any GC-created lock's mtime through the held handle *before* releasing
-    /// the lock so a failed rename can never overwrite a newly started session's heartbeat.
-    fn rename_aside(mut self, dest: &Path) -> Result<()> {
-        if let Some(mut guard) = self.lock_mtime.take() {
-            let _ = self.lock.set_modified(guard.mtime);
-            guard.disarm();
-        }
-        self.lock.rename_dir(&self.dir, dest)
     }
 }
 
@@ -264,54 +219,44 @@ fn is_aside(entry: &std::fs::DirEntry) -> bool {
     entry.file_name().to_string_lossy().starts_with(".gone-")
 }
 
-/// Inexpensive unlocked precheck filter: rejects candidates with unreadable metadata or missing
-/// `groups.json` that are not yet `BEHIND` the newest other session (so a starting session is
-/// left untouched without creating `session.lock`).
-fn precheck_candidate(sessions: &Path, own: &Path, name: &str, dir: &Path) -> Result<bool> {
-    let pre_groups = read_json_list(&dir.join("groups.json"));
-    let pre_subgroups = read_json_list(&dir.join("subgroups.json"));
-    if matches!(pre_groups, MetadataRead::Invalid) || matches!(pre_subgroups, MetadataRead::Invalid) {
-        return Ok(false);
-    }
-    if matches!(pre_groups, MetadataRead::Missing) {
-        // One without `groups.json` may still be starting; leave it untouched until it is behind.
-        let Some(pre_ran) = last_ran(dir) else {
-            return Ok(false);
-        };
-        let (newest_other, _) = scan_other_sessions(sessions, own, Some(name))?;
-        if newest_other.is_none_or(|other| pre_ran + BEHIND > other) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Phase 1: prechecks each candidate, locks it to gather authoritative post-lock evidence,
-/// rescans other sessions on disk per candidate, and renames eligible sessions to `.gone-<name>`.
+/// Phase 1: scans `sessions/` once, prechecks each candidate from memory, locks it for authoritative
+/// post-lock evidence, and renames eligible sessions to `.gone-<name>`.
 fn mark_aside(sessions: &Path, own: &Path, warnings: &mut Vec<String>) -> Result<()> {
-    let candidates: Vec<String> = std::fs::read_dir(sessions)?
-        .flatten()
-        .filter(|entry| entry.path() != own && !is_aside(entry))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut summaries = scan_sessions(sessions, own)?;
+    let candidates: Vec<String> = summaries.keys().cloned().collect();
     for name in &candidates {
+        let Some(info) = summaries.get(name) else {
+            continue;
+        };
+        if matches!(info.groups, MetadataRead::Invalid) || matches!(info.subgroups, MetadataRead::Invalid) {
+            continue;
+        }
+        let (newest_other, covering_others) = others_view(&summaries, name);
+        if matches!(info.groups, MetadataRead::Missing)
+            && newest_other.is_none_or(|other| info.ran + BEHIND > other)
+        {
+            // One without `groups.json` may still be starting; leave it untouched without creating `session.lock`.
+            continue;
+        }
+        let pre_lock_ran = info.ran;
         let dir = sessions.join(name);
+        let mut renamed = false;
         let marked = || -> Result<()> {
-            if !precheck_candidate(sessions, own, name, &dir)? {
-                return Ok(());
-            }
-            let Some(candidate) = LockedCandidate::acquire(name, dir)? else {
+            let Some(candidate) = LockedCandidate::acquire(name, dir, pre_lock_ran)? else {
                 return Ok(());
             };
-            // Rescan per candidate so a session renamed aside earlier stops counting as cover.
-            let (newest_other_ran, covering_others) = scan_other_sessions(sessions, own, Some(name))?;
-            if !is_eligible(candidate.evidence(), newest_other_ran, &covering_others) {
+            if !is_eligible(&candidate.evidence, newest_other, &covering_others) {
                 return Ok(());
             }
-            candidate.rename_aside(&sessions.join(format!(".gone-{name}")))
+            candidate.lock.rename_dir(&candidate.dir, &sessions.join(format!(".gone-{name}")))?;
+            renamed = true;
+            Ok(())
         };
         if let Err(error) = marked() {
             warnings.push(format!("deleting the stopped session {name}: {error:#}"));
+        }
+        if renamed {
+            summaries.remove(name);
         }
     }
     Ok(())
@@ -497,34 +442,6 @@ mod tests {
         // Invalid subgroups.json => ineligible even when top-level group is covered.
         let invalid_sub = candidate("a", BASE, present(&["g1"]), MetadataRead::Invalid, &["g1"]);
         assert!(!is_eligible(&invalid_sub, newest, &[other("b", BASE + 1, &["g1"])]));
-    }
-
-    #[test]
-    fn mtime_guard_restores_on_drop_and_skips_when_disarmed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file");
-        std::fs::write(&path, "data").unwrap();
-        let past = SystemTime::now() - Duration::from_secs(10 * DAY);
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(past).unwrap();
-
-        // Armed guard restores mtime on drop.
-        {
-            let _guard = MtimeGuard::new(path.clone(), past);
-            std::fs::File::options().write(true).open(&path).unwrap().set_modified(SystemTime::now()).unwrap();
-        }
-        let restored = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let delta = restored.duration_since(past).or_else(|_| past.duration_since(restored)).unwrap();
-        assert!(delta < Duration::from_secs(2), "armed guard must restore mtime on drop (delta={delta:?})");
-
-        // Disarmed guard leaves the updated mtime intact.
-        let recent = SystemTime::now();
-        {
-            let mut guard = MtimeGuard::new(path.clone(), past);
-            std::fs::File::options().write(true).open(&path).unwrap().set_modified(recent).unwrap();
-            guard.disarm();
-        }
-        let kept = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert!(kept > past + Duration::from_secs(9 * DAY), "disarmed guard must not rewind mtime");
     }
 
     #[tokio::test]
