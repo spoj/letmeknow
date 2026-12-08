@@ -329,7 +329,7 @@ impl TestBackendBuilder {
         config.membership = self.membership;
         config.carrier = self.carrier;
         config.advertise_carrier = self.advertise_carrier;
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(debug_assertions)]
         {
             config.fast_sqlite_for_test = true;
         }
@@ -581,10 +581,10 @@ impl TestBackend {
         let Some(retention_days) = self.retention_days else {
             bail!("membership role is disabled on this TestBackend");
         };
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(debug_assertions)]
         let store = Store::open_fast_for_test(&self.state_dir)
             .context("opening membership store for expiry")?;
-        #[cfg(not(any(test, debug_assertions)))]
+        #[cfg(not(debug_assertions))]
         let store = Store::open(&self.state_dir).context("opening membership store for expiry")?;
         let before = now().saturating_sub(retention_days * DAY_MS);
         store.expire(before)

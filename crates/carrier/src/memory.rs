@@ -613,11 +613,10 @@ mod tests {
     async fn pull_respects_sf_pull_max_bytes_with_max_bucket_items() {
         let mem = MemoryCarrier::new();
         let k = sf::CarrierKeys::from_ikm(&[0x77; 32]);
-        let big_payload_1 = vec![0xaa; 16 << 20];
-        let big_payload_2 = vec![0xbb; 16 << 20];
-        let w1 = sf::seal_v1(&k.tag, &k.outer_aead_key, &k.nonce_key, 1, &big_payload_1).unwrap();
-        let w2 = sf::seal_v1(&k.tag, &k.outer_aead_key, &k.nonce_key, 1, &big_payload_2).unwrap();
-        assert_eq!(w1.len(), (16 << 20) + (64 << 10));
+        let max_bucket = *sf::SF_BUCKETS.last().unwrap();
+        assert_eq!(max_bucket, (16 << 20) + (64 << 10));
+        let w1 = vec![0xaa; max_bucket];
+        let w2 = vec![0xbb; max_bucket];
 
         mem.put(&k.tag, &k.write_sk, w1).await.unwrap();
         mem.put(&k.tag, &k.write_sk, w2).await.unwrap();

@@ -336,7 +336,7 @@ pub struct ServeConfig {
     pub small_drain_timeout: Duration,
     /// Test-only fast SQLite mode (`PRAGMA synchronous = OFF; fullfsync = OFF;` on membership DB).
     /// Absent in release builds so production binaries always enforce full durability.
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(debug_assertions)]
     pub fast_sqlite_for_test: bool,
 }
 
@@ -359,7 +359,7 @@ impl ServeConfig {
             body_timeout: BODY,
             drain_timeout: DRAIN,
             small_drain_timeout: SMALL_DRAIN,
-            #[cfg(any(test, debug_assertions))]
+            #[cfg(debug_assertions)]
             fast_sqlite_for_test: false,
         }
     }
@@ -375,7 +375,7 @@ impl ServeConfig {
     }
 
     fn open_membership_store(&self) -> Result<Store> {
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(debug_assertions)]
         if self.fast_sqlite_for_test {
             return Store::open_fast_for_test(&self.state);
         }
@@ -383,7 +383,7 @@ impl ServeConfig {
     }
 
     fn init_membership_store(&self) -> Result<Store> {
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(debug_assertions)]
         if self.fast_sqlite_for_test {
             return Store::initialize_fast_for_test(&self.state);
         }
@@ -1147,6 +1147,7 @@ mod tests {
         assert_eq!(cfg.small_drain_timeout, SMALL_DRAIN);
         assert_eq!(cfg.h2_idle_timeout, H2_IDLE_TIMEOUT);
         assert_eq!(cfg.max_connections_per_ip, 64);
+        #[cfg(debug_assertions)]
         assert!(!cfg.fast_sqlite_for_test);
     }
 }

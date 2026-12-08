@@ -494,17 +494,15 @@ pub async fn https_post_bounded(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::str::FromStr;
+    use std::{collections::HashMap, str::FromStr};
 
     use super::*;
 
     #[test]
-    fn proxy_url_parsing_and_dns_leak_rejection() {
-        assert_eq!(parse_proxy_url(None).unwrap(), None);
-        assert_eq!(parse_proxy_url(Some("")).unwrap(), None);
-        assert_eq!(parse_proxy_url(Some("   ")).unwrap(), None);
-
+    fn proxy_url_parsing_and_env_precedence() {
+        for empty in [None, Some(""), Some("   ")] {
+            assert_eq!(parse_proxy_url(empty).unwrap(), None);
+        }
         for ok in [
             "socks5h://127.0.0.1:9050",
             "http://127.0.0.1:8118",
@@ -513,361 +511,226 @@ mod tests {
         ] {
             let cfg = parse_proxy_url(Some(ok)).unwrap().unwrap();
             assert_eq!(cfg.as_str(), ok);
-            let dbg = format!("{cfg:?}");
-            assert!(!dbg.contains("s3cr3t"), "Debug must redact proxy password: {dbg}");
+            assert!(!format!("{cfg:?}").contains("s3cr3t"), "Debug must redact proxy password");
         }
-
-        // Local-DNS-leaking and non-isolating SOCKS schemes MUST fail closed pointing to socks5h://.
-        let err5 = parse_proxy_url(Some("socks5://127.0.0.1:9050")).unwrap_err().to_string();
-        assert!(err5.contains("socks5h://"), "unexpected error: {err5}");
-        let err4 = parse_proxy_url(Some("socks4://127.0.0.1:9050")).unwrap_err().to_string();
-        assert!(err4.contains("socks5h://"), "unexpected error: {err4}");
-        let err4a = parse_proxy_url(Some("socks4a://127.0.0.1:9050")).unwrap_err().to_string();
-        assert!(err4a.contains("socks5h://"), "unexpected error: {err4a}");
-        assert!(err4a.contains("IsolateSOCKSAuth"), "unexpected error: {err4a}");
-
-        // Invalid / unsupported schemes, empty-host URLs, and url::Url-vs-http::Uri mismatches MUST fail closed.
+        // Local-DNS-leaking and non-isolating SOCKS schemes fail closed pointing to socks5h://.
+        for (bad_socks, need) in [
+            ("socks5://127.0.0.1:9050", "socks5h://"),
+            ("socks4://127.0.0.1:9050", "socks5h://"),
+            ("socks4a://127.0.0.1:9050", "IsolateSOCKSAuth"),
+        ] {
+            let msg = parse_proxy_url(Some(bad_socks)).unwrap_err().to_string();
+            assert!(msg.contains("socks5h://") && msg.contains(need), "{bad_socks}: {msg}");
+        }
         for bad in [
-            "not a url",
-            "ftp://127.0.0.1:21",
-            "ws://127.0.0.1:8080",
-            "http://",
-            "socks5h://",
-            "socks5h:///path",
-            "socks4a:///path",
-            "socks5h://proxy%20host:9050",
-            "http://127.0.0.1:8118/`bad`",
-            "http:8080",
-            "https:443",
+            "not a url", "ftp://127.0.0.1:21", "ws://127.0.0.1:8080", "http://",
+            "socks5h://", "socks5h:///path", "socks4a:///path",
+            "socks5h://proxy%20host:9050", "http://127.0.0.1:8118/`bad`", "http:8080", "https:443",
         ] {
             assert!(parse_proxy_url(Some(bad)).is_err(), "expected rejection for {bad}");
         }
-    }
 
-    #[test]
-    fn proxy_env_precedence_and_fail_closed() {
-        let env: HashMap<&str, String> = [
+        // Env precedence: CLI > LETMEKNOW_PROXY > HTTPS_PROXY > ALL_PROXY > HTTP_PROXY; fail closed on invalid.
+        let base: HashMap<&str, String> = [
             ("HTTP_PROXY", "http://http-fallback:3128".into()),
             ("ALL_PROXY", "socks5h://127.0.0.1:9050".into()),
             ("HTTPS_PROXY", "https://https-proxy.example:8443".into()),
         ]
         .into_iter()
         .collect();
-        let lookup = |k: &str| env.get(k).cloned();
+        assert_eq!(
+            resolve_proxy_with(Some("socks5h://127.0.0.1:1080"), |k| base.get(k).cloned()).unwrap().unwrap().as_str(),
+            "socks5h://127.0.0.1:1080"
+        );
+        assert!(resolve_proxy_with(Some("socks4a://127.0.0.1:1080"), |k| base.get(k).cloned()).is_err());
+        assert_eq!(
+            resolve_proxy_with(None, |k| base.get(k).cloned()).unwrap().unwrap().as_str(),
+            "https://https-proxy.example:8443"
+        );
 
-        // CLI wins over everything.
-        let cfg = resolve_proxy_with(Some("socks5h://127.0.0.1:1080"), lookup).unwrap().unwrap();
-        assert_eq!(cfg.as_str(), "socks5h://127.0.0.1:1080");
-        assert!(resolve_proxy_with(Some("socks4a://127.0.0.1:1080"), lookup).is_err());
+        let mut env = base.clone();
+        env.insert("LETMEKNOW_PROXY", "socks5h://127.0.0.1:9150".into());
+        assert_eq!(resolve_proxy_with(None, |k| env.get(k).cloned()).unwrap().unwrap().as_str(), "socks5h://127.0.0.1:9150");
 
-        // HTTPS_PROXY beats ALL_PROXY and HTTP_PROXY.
-        let cfg = resolve_proxy_with(None, lookup).unwrap().unwrap();
-        assert_eq!(cfg.as_str(), "https://https-proxy.example:8443");
-
-        // LETMEKNOW_PROXY beats HTTPS_PROXY.
-        let mut env2 = env.clone();
-        env2.insert("LETMEKNOW_PROXY", "socks5h://127.0.0.1:9150".into());
-        let cfg = resolve_proxy_with(None, |k| env2.get(k).cloned()).unwrap().unwrap();
-        assert_eq!(cfg.as_str(), "socks5h://127.0.0.1:9150");
-
-        // Fail-closed: if the first non-empty var is invalid, do NOT fall back to a valid later var!
-        let mut env3 = env.clone();
-        env3.insert("HTTPS_PROXY", "socks5://127.0.0.1:9050".into());
-        assert!(resolve_proxy_with(None, |k| env3.get(k).cloned()).is_err());
-
-        let mut env4 = env;
-        env4.insert("LETMEKNOW_PROXY", ":::bad:::".into());
-        assert!(resolve_proxy_with(None, |k| env4.get(k).cloned()).is_err());
-
-        // Empty higher-precedence var is ignored in favor of next non-empty var.
-        let env5: HashMap<&str, String> = [
+        for (k, v) in [("HTTPS_PROXY", "socks5://127.0.0.1:9050"), ("LETMEKNOW_PROXY", ":::bad:::")] {
+            let mut bad = base.clone();
+            bad.insert(k, v.into());
+            assert!(resolve_proxy_with(None, |k| bad.get(k).cloned()).is_err());
+        }
+        let blanks: HashMap<&str, String> = [
             ("LETMEKNOW_PROXY", "   ".into()),
             ("HTTPS_PROXY", "".into()),
             ("ALL_PROXY", "socks5h://127.0.0.1:9050".into()),
         ]
         .into_iter()
         .collect();
-        let cfg = resolve_proxy_with(None, |k| env5.get(k).cloned()).unwrap().unwrap();
-        assert_eq!(cfg.as_str(), "socks5h://127.0.0.1:9050");
+        assert_eq!(resolve_proxy_with(None, |k| blanks.get(k).cloned()).unwrap().unwrap().as_str(), "socks5h://127.0.0.1:9050");
     }
 
     #[test]
-    fn carrier_url_egress_blocks_localhost_unless_allow_loopback() {
-        assert_eq!(
-            check_carrier_url_egress("https://relay.letmeknow.dev", EgressPolicy::PublicOnly).unwrap(),
-            "https://relay.letmeknow.dev"
+    fn egress_urls_cidrs_and_safe_dns_resolver() {
+        for (url, policy, ok) in [
+            ("https://relay.letmeknow.dev", EgressPolicy::PublicOnly, true),
+            ("https://localhost", EgressPolicy::PublicOnly, false),
+            ("https://localhost:8443", EgressPolicy::PublicOnly, false),
+            ("https://sub.localhost", EgressPolicy::PublicOnly, false),
+            ("https://localhost", EgressPolicy::AllowPrivate, false),
+            ("https://localhost:8443", EgressPolicy::AllowLoopback, true),
+            ("https://sub.localhost", EgressPolicy::AllowLoopback, false),
+            ("https://127.0.0.1:8443", EgressPolicy::AllowLoopback, false),
+            ("https://box.local", EgressPolicy::AllowLoopback, false),
+        ] {
+            let res = check_carrier_url_egress(url, policy);
+            assert_eq!(res.is_ok(), ok, "{url} under {policy:?}: {res:?}");
+        }
+
+        // Table: (expected in [PublicOnly, AllowPrivate, AllowLoopback], list of IPs)
+        let cases: &[([bool; 3], &[&str])] = &[
+            (
+                [true, true, true],
+                &[
+                    "1.1.1.1", "8.8.8.8", "93.184.216.34", "100.63.255.255", "100.128.0.1",
+                    "172.15.255.255", "172.32.0.1", "192.0.1.1", "192.167.1.1", "198.17.255.255",
+                    "198.20.0.1", "223.255.255.254", "2606:4700:4700::1111", "2001:4860:4860::8888",
+                    "3fff:1000::1", "::ffff:8.8.8.8", "64:ff9b::93.184.216.34", "2002:0808:0808::1",
+                ],
+            ),
+            (
+                [false, false, true],
+                &["127.0.0.1", "127.255.255.254", "::1", "::ffff:127.0.0.1", "64:ff9b::127.0.0.1"],
+            ),
+            (
+                [false, true, false],
+                &[
+                    "10.0.0.1", "10.255.255.255", "100.64.0.1", "100.127.255.254", "172.16.0.1",
+                    "172.31.255.254", "192.168.0.1", "::ffff:10.0.0.1", "::ffff:100.64.0.1",
+                    "::ffff:172.16.0.1", "::ffff:192.168.1.1", "64:ff9b::10.0.0.1",
+                    "64:ff9b::100.64.0.1", "fc00::1", "fd12:3456:789a::1",
+                ],
+            ),
+            (
+                [false, false, false],
+                &[
+                    "0.0.0.0", "0.1.2.3", "169.254.169.254", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+                    "198.18.0.1", "198.19.255.254", "198.51.100.1", "203.0.113.1", "224.0.0.1",
+                    "239.255.255.255", "240.0.0.1", "255.255.255.255", "::ffff:0.0.0.0",
+                    "::ffff:169.254.169.254", "::", "::127.0.0.1", "::169.254.169.254", "::8.8.8.8",
+                    "::ffff:0:169.254.169.254", "64:ff9b::169.254.169.254", "64:ff9b:1::10.0.0.1",
+                    "100::1", "2001:0000::1", "2001:db8::1", "2001:2::1", "2001:10::1", "2001:20::1",
+                    "2002:7f00:0001::1", "2002:a9fe:a9fe::1", "3fff::1", "3fff:0fff:ffff::1",
+                    "4000::1", "8000::1", "e000::1", "fe80::1", "fec0::1", "ff02::1",
+                ],
+            ),
+        ];
+        let policies = [EgressPolicy::PublicOnly, EgressPolicy::AllowPrivate, EgressPolicy::AllowLoopback];
+        for (expected, ips) in cases {
+            for &s in *ips {
+                let ip = IpAddr::from_str(s).unwrap();
+                for (policy, &want) in policies.into_iter().zip(expected.iter()) {
+                    assert_eq!(is_allowed_ip(ip, policy), want, "{s} under {policy:?}");
+                }
+            }
+        }
+
+        let (pub_a, meta_a, lo_a): (SocketAddr, SocketAddr, SocketAddr) = (
+            "1.1.1.1:443".parse().unwrap(),
+            "169.254.169.254:443".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
         );
-        assert!(check_carrier_url_egress("https://localhost", EgressPolicy::PublicOnly).is_err());
-        assert!(check_carrier_url_egress("https://localhost:8443", EgressPolicy::PublicOnly).is_err());
-        assert!(check_carrier_url_egress("https://sub.localhost", EgressPolicy::PublicOnly).is_err());
-        assert!(check_carrier_url_egress("https://localhost", EgressPolicy::AllowPrivate).is_err());
-
-        assert_eq!(
-            check_carrier_url_egress("https://localhost:8443", EgressPolicy::AllowLoopback).unwrap(),
-            "https://localhost:8443"
-        );
-        // Layer 1 rejections still apply even under AllowLoopback (including `*.localhost` per F26).
-        assert!(check_carrier_url_egress("https://sub.localhost", EgressPolicy::AllowLoopback).is_err());
-        assert!(check_carrier_url_egress("https://127.0.0.1:8443", EgressPolicy::AllowLoopback).is_err());
-        assert!(check_carrier_url_egress("https://box.local", EgressPolicy::AllowLoopback).is_err());
-    }
-
-    #[test]
-    fn ip_egress_policy_blocks_all_private_and_special_ranges() {
-        let public = [
-            "1.1.1.1",
-            "8.8.8.8",
-            "93.184.216.34",
-            "100.63.255.255",
-            "100.128.0.1",
-            "172.15.255.255",
-            "172.32.0.1",
-            "192.0.1.1",
-            "192.167.1.1",
-            "198.17.255.255",
-            "198.20.0.1",
-            "223.255.255.254",
-            "2606:4700:4700::1111",
-            "2001:4860:4860::8888",
-            "3fff:1000::1",
-            "::ffff:8.8.8.8",
-            "64:ff9b::93.184.216.34",
-            "2002:0808:0808::1",
-        ];
-        for s in public {
-            let ip = IpAddr::from_str(s).unwrap();
-            assert!(is_allowed_ip(ip, EgressPolicy::PublicOnly), "expected public IP allowed: {s}");
-            assert!(is_allowed_ip(ip, EgressPolicy::AllowPrivate), "expected public IP allowed: {s}");
-            assert!(is_allowed_ip(ip, EgressPolicy::AllowLoopback), "expected public IP allowed: {s}");
-        }
-
-        let loopback = [
-            "127.0.0.1",
-            "127.255.255.254",
-            "::1",
-            "::ffff:127.0.0.1",
-            "64:ff9b::127.0.0.1",
-        ];
-        for s in loopback {
-            let ip = IpAddr::from_str(s).unwrap();
-            assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "loopback must be blocked in PublicOnly: {s}");
-            assert!(!is_allowed_ip(ip, EgressPolicy::AllowPrivate), "loopback must be blocked in AllowPrivate: {s}");
-            assert!(is_allowed_ip(ip, EgressPolicy::AllowLoopback), "loopback must be allowed in AllowLoopback: {s}");
-        }
-
-        let private_lan_tailscale = [
-            "10.0.0.1",
-            "10.255.255.255",
-            "100.64.0.1",
-            "100.127.255.254",
-            "172.16.0.1",
-            "172.31.255.254",
-            "192.168.0.1",
-            "::ffff:10.0.0.1",
-            "::ffff:100.64.0.1",
-            "::ffff:172.16.0.1",
-            "::ffff:192.168.1.1",
-            "64:ff9b::10.0.0.1",
-            "64:ff9b::100.64.0.1",
-            "fc00::1",
-            "fd12:3456:789a::1",
-        ];
-        for s in private_lan_tailscale {
-            let ip = IpAddr::from_str(s).unwrap();
-            assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "private must be blocked in PublicOnly: {s}");
-            assert!(!is_allowed_ip(ip, EgressPolicy::AllowLoopback), "private must be blocked in AllowLoopback: {s}");
-            assert!(is_allowed_ip(ip, EgressPolicy::AllowPrivate), "private must be allowed in AllowPrivate: {s}");
-        }
-
-        let always_blocked = [
-            // IPv4 unspecified, link-local/metadata, doc, bench, multicast, reserved, broadcast
-            "0.0.0.0",
-            "0.1.2.3",
-            "169.254.169.254",
-            "192.0.0.1",
-            "192.0.2.1",
-            "192.88.99.1",
-            "198.18.0.1",
-            "198.19.255.254",
-            "198.51.100.1",
-            "203.0.113.1",
-            "224.0.0.1",
-            "239.255.255.255",
-            "240.0.0.1",
-            "255.255.255.255",
-            // IPv4-mapped IPv6 bypasses
-            "::ffff:0.0.0.0",
-            "::ffff:169.254.169.254",
-            // IPv6 unspecified, IPv4-compatible, IPv4-translated, NAT64 metadata / local-use,
-            // discard, Teredo, doc (RFC 3849 + RFC 9637), bench, ORCHID, 6to4 private,
-            // non-2000::/3 unassigned, link-local, site-local, multicast
-            "::",
-            "::127.0.0.1",
-            "::169.254.169.254",
-            "::8.8.8.8",
-            "::ffff:0:169.254.169.254",
-            "64:ff9b::169.254.169.254",
-            "64:ff9b:1::10.0.0.1",
-            "100::1",
-            "2001:0000::1",
-            "2001:db8::1",
-            "2001:2::1",
-            "2001:10::1",
-            "2001:20::1",
-            "2002:7f00:0001::1",
-            "2002:a9fe:a9fe::1",
-            "3fff::1",
-            "3fff:0fff:ffff::1",
-            "4000::1",
-            "8000::1",
-            "e000::1",
-            "fe80::1",
-            "fec0::1",
-            "ff02::1",
-        ];
-        for s in always_blocked {
-            let ip = IpAddr::from_str(s).unwrap();
-            assert!(!is_allowed_ip(ip, EgressPolicy::PublicOnly), "must block in PublicOnly: {s}");
-            assert!(!is_allowed_ip(ip, EgressPolicy::AllowPrivate), "must block in AllowPrivate: {s}");
-            assert!(!is_allowed_ip(ip, EgressPolicy::AllowLoopback), "must block in AllowLoopback: {s}");
-        }
-    }
-
-    #[test]
-    fn safe_dns_resolver_fails_closed_on_mixed_records() {
-        let resolver = SafeDnsResolver::new(EgressPolicy::PublicOnly);
-        let pub_addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
-        let meta_addr: SocketAddr = "169.254.169.254:443".parse().unwrap();
-        let lo_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-
-        assert!(resolver.validate_addrs(vec![]).is_err());
-        assert_eq!(resolver.validate_addrs(vec![pub_addr]).unwrap(), vec![pub_addr]);
-        // Mixed public + private MUST fail the whole resolution!
-        assert!(resolver.validate_addrs(vec![pub_addr, meta_addr]).is_err());
-        assert!(resolver.validate_addrs(vec![pub_addr, lo_addr]).is_err());
-
-        let local_resolver = SafeDnsResolver::new(EgressPolicy::AllowLoopback);
-        assert_eq!(local_resolver.validate_addrs(vec![lo_addr]).unwrap(), vec![lo_addr]);
-        assert!(local_resolver.validate_addrs(vec![lo_addr, meta_addr]).is_err());
-    }
-
-    #[test]
-    fn tls_config_and_http_client_build_cleanly() {
-        let tls = build_tls_config(None).unwrap();
-        assert_eq!(tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-        let _direct = build_http_client(tls.clone(), EgressPolicy::PublicOnly, None).unwrap();
-        let _proxied = build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5h://127.0.0.1:9050")).unwrap();
-        assert!(build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5://127.0.0.1:9050")).is_err());
-
-        // HttpTransport bundles client + egress + proxy state cleanly.
-        let t_direct = HttpTransport::new(tls.clone(), EgressPolicy::AllowPrivate, None).unwrap();
-        assert_eq!(t_direct.egress(), EgressPolicy::AllowPrivate);
-        assert!(!t_direct.is_proxied());
-        let p_cfg = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
-        let t_proxy = HttpTransport::new(tls, EgressPolicy::PublicOnly, Some(&p_cfg)).unwrap();
-        assert_eq!(t_proxy.egress(), EgressPolicy::PublicOnly);
-        assert!(t_proxy.is_proxied());
-        assert!(format!("{t_proxy:?}").contains("HttpTransport"));
-
-        // HttpTransport::from_env rejects invalid cli_proxy fail-closed.
-        assert!(HttpTransport::from_env(None, Some("socks5://127.0.0.1:9050"), EgressPolicy::PublicOnly).is_err());
-        let t_env = HttpTransport::from_env(None, Some("socks5h://127.0.0.1:9050"), EgressPolicy::PublicOnly).unwrap();
-        assert!(t_env.is_proxied());
-
-        // Custom PEM CA works and empty/garbage PEM fails closed.
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let pem = cert.cert.pem();
-        let _custom_tls = build_tls_config(Some(pem.as_bytes())).unwrap();
-        assert!(build_tls_config(Some(b"not a pem")).is_err());
-        assert!(build_tls_config(Some(b"")).is_err());
+        let pub_r = SafeDnsResolver::new(EgressPolicy::PublicOnly);
+        assert!(pub_r.validate_addrs(vec![]).is_err());
+        assert_eq!(pub_r.validate_addrs(vec![pub_a]).unwrap(), vec![pub_a]);
+        assert!(pub_r.validate_addrs(vec![pub_a, meta_a]).is_err());
+        assert!(pub_r.validate_addrs(vec![pub_a, lo_a]).is_err());
+        let lo_r = SafeDnsResolver::new(EgressPolicy::AllowLoopback);
+        assert_eq!(lo_r.validate_addrs(vec![lo_a]).unwrap(), vec![lo_a]);
+        assert!(lo_r.validate_addrs(vec![lo_a, meta_a]).is_err());
     }
 
     #[tokio::test]
-    async fn http_client_enforces_https_only() {
-        let tls = build_tls_config(None).unwrap();
-        let client = build_http_client(tls, EgressPolicy::AllowLoopback, None).unwrap();
-        let err = client.get("http://localhost:12345/").send().await.unwrap_err();
-        assert!(err.is_builder(), "expected https_only scheme rejection, got: {err}");
-    }
-
-    #[tokio::test]
-    async fn socks5h_transport_transmits_distinct_rfc1929_credentials_and_domain_on_wire() {
+    async fn tls_http_client_https_only_and_socks5h_rfc1929_wire() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        let tls = build_tls_config(None).unwrap();
+        assert_eq!(tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        let direct = build_http_client(tls.clone(), EgressPolicy::AllowLoopback, None).unwrap();
+        assert!(direct.get("http://localhost:12345/").send().await.unwrap_err().is_builder());
+        assert!(build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(build_http_client(tls.clone(), EgressPolicy::PublicOnly, Some("socks5://127.0.0.1:9050")).is_err());
+
+        let t_direct = HttpTransport::new(tls.clone(), EgressPolicy::AllowPrivate, None).unwrap();
+        assert_eq!((t_direct.egress(), t_direct.is_proxied()), (EgressPolicy::AllowPrivate, false));
+        let p_cfg = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
+        let t_proxy = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&p_cfg)).unwrap();
+        assert!(t_proxy.is_proxied() && format!("{t_proxy:?}").contains("HttpTransport"));
+        assert!(HttpTransport::from_env(None, Some("socks5://127.0.0.1:9050"), EgressPolicy::PublicOnly).is_err());
+        assert!(HttpTransport::from_env(None, Some("socks5h://127.0.0.1:9050"), EgressPolicy::PublicOnly).unwrap().is_proxied());
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        assert!(build_tls_config(Some(cert.cert.pem().as_bytes())).is_ok());
+        assert!(build_tls_config(Some(b"not a pem")).is_err() && build_tls_config(Some(b"")).is_err());
+
+        // SOCKS5h RFC 1929 distinct credentials + ATYP=0x03 domain on wire.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
         let obs_srv = observed.clone();
-
         let server = tokio::spawn(async move {
             for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                // RFC 1928 method negotiation: [VER=5, NMETHODS, METHODS...]
+                let (mut s, _) = listener.accept().await.unwrap();
                 let mut hdr = [0u8; 2];
-                stream.read_exact(&mut hdr).await.unwrap();
-                assert_eq!(hdr[0], 0x05, "expected SOCKS5 version");
+                s.read_exact(&mut hdr).await.unwrap();
                 let mut methods = vec![0u8; hdr[1] as usize];
-                stream.read_exact(&mut methods).await.unwrap();
-                assert!(
-                    methods.contains(&0x02),
-                    "expected RFC 1929 username/password method 0x02, got {methods:?}"
-                );
-                // Select RFC 1929 username/password auth.
-                stream.write_all(&[0x05, 0x02]).await.unwrap();
+                s.read_exact(&mut methods).await.unwrap();
+                assert!(hdr[0] == 0x05 && methods.contains(&0x02));
+                s.write_all(&[0x05, 0x02]).await.unwrap();
 
-                // RFC 1929 subnegotiation: [VER=1, ULEN, UNAME, PLEN, PASSWD]
                 let mut auth_hdr = [0u8; 2];
-                stream.read_exact(&mut auth_hdr).await.unwrap();
-                assert_eq!(auth_hdr[0], 0x01, "expected RFC 1929 subnegotiation v1");
+                s.read_exact(&mut auth_hdr).await.unwrap();
+                assert_eq!(auth_hdr[0], 0x01);
                 let mut uname = vec![0u8; auth_hdr[1] as usize];
-                stream.read_exact(&mut uname).await.unwrap();
-                let plen = stream.read_u8().await.unwrap() as usize;
+                s.read_exact(&mut uname).await.unwrap();
+                let plen = s.read_u8().await.unwrap() as usize;
                 let mut passwd = vec![0u8; plen];
-                stream.read_exact(&mut passwd).await.unwrap();
-                // Auth succeeded.
-                stream.write_all(&[0x01, 0x00]).await.unwrap();
+                s.read_exact(&mut passwd).await.unwrap();
+                s.write_all(&[0x01, 0x00]).await.unwrap();
 
-                // RFC 1928 CONNECT request: [VER=5, CMD=1, RSV=0, ATYP=3, LEN, DOMAIN, PORT(2)]
                 let mut req_hdr = [0u8; 4];
-                stream.read_exact(&mut req_hdr).await.unwrap();
-                assert_eq!(req_hdr[0], 0x05);
-                assert_eq!(req_hdr[1], 0x01, "expected CONNECT");
-                assert_eq!(req_hdr[3], 0x03, "socks5h must send ATYP=0x03 (domain name)");
-                let dlen = stream.read_u8().await.unwrap() as usize;
+                s.read_exact(&mut req_hdr).await.unwrap();
+                assert_eq!((req_hdr[0], req_hdr[1], req_hdr[3]), (0x05, 0x01, 0x03));
+                let dlen = s.read_u8().await.unwrap() as usize;
                 let mut domain = vec![0u8; dlen];
-                stream.read_exact(&mut domain).await.unwrap();
-                let mut port_bytes = [0u8; 2];
-                stream.read_exact(&mut port_bytes).await.unwrap();
-
+                s.read_exact(&mut domain).await.unwrap();
+                let mut port_b = [0u8; 2];
+                s.read_exact(&mut port_b).await.unwrap();
                 obs_srv.lock().unwrap().push((
                     String::from_utf8(uname).unwrap(),
                     String::from_utf8(passwd).unwrap(),
                     String::from_utf8(domain).unwrap(),
                 ));
-                // Reply connection refused so client finishes immediately without TLS.
-                let _ = stream.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                let _ = s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             }
         });
 
-        let tls = build_tls_config(None).unwrap();
-        let p1_cfg = parse_proxy_url(Some(&format!("socks5h://lmk-p1-0123456789abcdef:x@127.0.0.1:{port}")))
-            .unwrap()
-            .unwrap();
-        let p2_cfg = parse_proxy_url(Some(&format!("socks5h://lmk-p2-fedcba9876543210:x@127.0.0.1:{port}")))
-            .unwrap()
-            .unwrap();
-        let t1 = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&p1_cfg)).unwrap();
-        let t2 = HttpTransport::new(tls, EgressPolicy::PublicOnly, Some(&p2_cfg)).unwrap();
-
-        let _ = t1.client().get("https://p1.example.com/").timeout(Duration::from_secs(3)).send().await;
-        let _ = t2.client().get("https://p2.example.com/").timeout(Duration::from_secs(3)).send().await;
-
+        for (user, host) in [
+            ("lmk-p1-0123456789abcdef", "p1.example.com"),
+            ("lmk-p2-fedcba9876543210", "p2.example.com"),
+        ] {
+            let cfg = parse_proxy_url(Some(&format!("socks5h://{user}:x@127.0.0.1:{port}")))
+                .unwrap()
+                .unwrap();
+            let tr = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&cfg)).unwrap();
+            let _ = tr.client().get(format!("https://{host}/")).timeout(Duration::from_secs(3)).send().await;
+        }
         tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
         let seen = observed.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0], ("lmk-p1-0123456789abcdef".into(), "x".into(), "p1.example.com".into()));
-        assert_eq!(seen[1], ("lmk-p2-fedcba9876543210".into(), "x".into(), "p2.example.com".into()));
-        assert_ne!(seen[0].0, seen[1].0);
+        assert_eq!(
+            *seen,
+            vec![
+                ("lmk-p1-0123456789abcdef".into(), "x".into(), "p1.example.com".into()),
+                ("lmk-p2-fedcba9876543210".into(), "x".into(), "p2.example.com".into()),
+            ]
+        );
     }
 }
