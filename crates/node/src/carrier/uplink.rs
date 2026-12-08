@@ -19,9 +19,8 @@ use super::keys::{
     terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
 };
 use super::store_epoch::GenToken;
-use super::sweep::{EvictTarget, PendingTargetedPull};
+use super::sweep::EvictTarget;
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
-use crate::held::OverflowTarget;
 use crate::reading::EVICT_WAIT_FAST_MS;
 use crate::sending::{OutboxMeta, TERMINAL_LEAVE_RESERVE_MS, TerminalOutboxMeta};
 use crate::{Inner, Work, hex, now, put, resolve_savepoint};
@@ -346,18 +345,6 @@ pub(crate) enum CarrierOp {
     PullCurrent {
         gid: Vec<u8>,
     },
-    /// Targeted pull from `from_cursor` to recover owning authors' overflow-dropped `SavedUnopened` suffix without
-    /// regressing the shared `durable_cursor`.
-    TargetedPull {
-        gid: Vec<u8>,
-        epoch: u64,
-        tag: [u8; 32],
-        outer_aead_key: [u8; 32],
-        carrier_url: String,
-        from_cursor: u64,
-        gen_token: Option<GenToken>,
-        authors: Vec<OverflowTarget>,
-    },
     SyncSubscriptions,
     /// Reads a group's current (and any subsequent) membership log after an epoch advance outside `read_group()`.
     ReadGroup(Vec<u8>),
@@ -490,55 +477,6 @@ impl CarrierManager {
                     drop(guard);
                 });
             }
-            CarrierOp::TargetedPull { gid, epoch, tag, outer_aead_key, carrier_url, from_cursor, gen_token, authors } => {
-                let key = (gid.clone(), epoch);
-                let mono_now = self.mono_ms();
-                {
-                    let mut tp = self.targeted_pulls.lock().unwrap();
-                    if let Some(pending_slot) = tp.in_flight.get_mut(&key) {
-                        // Already running for `(gid, epoch)`: merge earlier cursor & authors instead of dropping!
-                        match pending_slot {
-                            Some(pending) => pending.merge(from_cursor, gen_token, authors),
-                            None => {
-                                *pending_slot = Some(PendingTargetedPull {
-                                    tag,
-                                    outer_aead_key,
-                                    carrier_url,
-                                    from_cursor,
-                                    gen_token,
-                                    authors,
-                                });
-                            }
-                        }
-                        return;
-                    }
-                    if let Some(&(_, next_at)) = tp.cooldowns.get(&key)
-                        && mono_now < next_at
-                    {
-                        return;
-                    }
-                    tp.in_flight.insert(key.clone(), None);
-                }
-                let initial = PendingTargetedPull { tag, outer_aead_key, carrier_url, from_cursor, gen_token, authors };
-                let mgr = self.clone();
-                let inner = inner.clone();
-                let gid_task = gid.clone();
-                self.spawn_group_task(gid, async move {
-                    struct TargetedGuard {
-                        mgr: Arc<CarrierManager>,
-                        key: (Vec<u8>, u64),
-                    }
-                    impl Drop for TargetedGuard {
-                        fn drop(&mut self) {
-                            if let Ok(mut tp) = self.mgr.targeted_pulls.lock() {
-                                tp.in_flight.remove(&self.key);
-                            }
-                        }
-                    }
-                    let _guard = TargetedGuard { mgr: mgr.clone(), key };
-                    mgr.run_targeted_pull(&inner, gid_task, epoch, initial).await;
-                });
-            }
             CarrierOp::SyncSubscriptions => {
                 self.sync_subscriptions(inner);
             }
@@ -566,11 +504,6 @@ impl CarrierManager {
                     let mut pc = self.pull_current.lock().unwrap();
                     pc.in_flight.remove(&gid);
                     pc.cooldowns.remove(&gid);
-                }
-                {
-                    let mut tp = self.targeted_pulls.lock().unwrap();
-                    tp.in_flight.retain(|(g, _), _| g != &gid);
-                    tp.cooldowns.retain(|(g, _), _| g != &gid);
                 }
                 self.epoch_moved_verify_times.lock().unwrap().remove(&gid);
                 self.sync_subscriptions(inner);

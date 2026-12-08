@@ -82,9 +82,6 @@ pub(crate) struct Evict {
     /// `CarrierManager::fence_still_settled(url, &token)` before skipping an epoch so an earlier drain marker is
     /// never reused while a replacement store on `url` is hydrating (Astra R9 H3).
     drained: HashMap<u64, (String, GenToken)>,
-    /// Epochs that suffered a failed `EvictPull` for the active waiting `position`: `epoch -> carrier_url`.
-    /// Cleared on success, `on_epoch_applied()`, position change, or `StoreEpochWipe` for that URL (Astra R9 H2).
-    failed_epochs: HashMap<u64, String>,
     /// Carrier URLs that completed at least one healthy network pull during the active commit `drained_position`
     /// (including clean drains and local-only `CapFull`/`Unresolved` pulls). Prevents local overflow timeouts or
     /// mixed-pass prior-tag-only failures from poisoning `catchup_since[url]` across `on_epoch_applied()` into the
@@ -97,10 +94,6 @@ pub(crate) struct Evict {
     /// Active commit `position` that `drained` and `failed_epochs` belong to (late completions for older positions
     /// are discarded).
     drained_position: Option<u64>,
-    /// Minimum overflow cursor already cleanly pulled during `EvictPull` for `(drained_position, epoch)`:
-    /// `epoch -> (min_cursor, carrier_url)`. Prevents 0 ms `EvictPull` spin loops when `CapFull` recurs at the
-    /// same cursor (Neon H2). Cleared on `on_epoch_applied()`, position change, URL wipe, or `open_all > 0`.
-    overflow_pulled: HashMap<u64, (u64, String)>,
     /// Per-removed-member `final_seq` bounds enforced during pre-removal drain for the currently waiting commit.
     active_final_seqs: BTreeMap<Bytes, u64>,
     /// Bounded local apply/read-error retry timestamp (distinct from carrier retry backoff), honored even after
@@ -175,35 +168,8 @@ impl Evict {
 
     pub(crate) fn invalidate_url(&mut self, url: &str) {
         self.drained.retain(|_, (u, _)| u != url);
-        self.failed_epochs.retain(|_, u| u != url);
         self.healthy_urls.remove(url);
         self.attempted_urls.remove(url);
-        self.overflow_pulled.retain(|_, (_, u)| u != url);
-    }
-
-    pub(crate) fn unmark_drained(&mut self, epoch: u64) {
-        self.drained.remove(&epoch);
-    }
-
-    pub(crate) fn needs_overflow_pull(&self, position: u64, epoch: u64, cursor: u64) -> bool {
-        self.drained_position != Some(position)
-            || self.overflow_pulled.get(&epoch).is_none_or(|&(prev, _)| cursor < prev)
-    }
-
-    pub(crate) fn record_overflow_pulled(&mut self, position: u64, epoch: u64, cursor: u64, url: String) {
-        if self.drained_position == Some(position) {
-            self.overflow_pulled
-                .entry(epoch)
-                .and_modify(|(prev, u)| {
-                    *prev = (*prev).min(cursor);
-                    *u = url.clone();
-                })
-                .or_insert((cursor, url));
-        }
-    }
-
-    pub(crate) fn clear_overflow_pulled(&mut self, epoch: u64) {
-        self.overflow_pulled.remove(&epoch);
     }
 
     pub(crate) fn clear_retry_backoff(&mut self) {
@@ -233,16 +199,12 @@ impl Evict {
         self.drained.get(&epoch).map(|(url, tok)| (url.as_str(), *tok))
     }
 
-    pub(crate) fn has_failed_epoch(&self, position: u64, epoch: u64) -> bool {
-        self.drained_position == Some(position) && self.failed_epochs.contains_key(&epoch)
-    }
-
     #[cfg(test)]
     pub(crate) fn is_drained(&self, position: u64, epoch: u64) -> bool {
         self.drained_entry(position, epoch).is_some()
     }
 
-    /// Returns `true` iff `url` already recorded a pull/eviction failure in `catchup_since`.
+    #[cfg(test)]
     pub(crate) fn has_failed_url(&self, url: &str) -> bool {
         self.catchup_since.get(url).is_some_and(|&(_, had_failure)| had_failure)
     }
@@ -291,10 +253,8 @@ impl Evict {
         }
         if self.drained_position != Some(position) {
             self.drained.clear();
-            self.failed_epochs.clear();
             self.healthy_urls.clear();
             self.attempted_urls.clear();
-            self.overflow_pulled.clear();
             self.clear_local_retry_backoff();
             self.drained_position = Some(position);
         }
@@ -484,21 +444,17 @@ impl Evict {
                 if !transport_failed_urls.contains(&outcome.carrier_url) {
                     self.catchup_since.remove(&outcome.carrier_url);
                 }
-                self.failed_epochs.remove(&outcome.epoch);
                 self.drained.insert(outcome.epoch, (outcome.carrier_url, tok));
                 any_epoch_drained = true;
-            } else {
-                if outcome.transport_failed && !self.healthy_urls.contains(&outcome.carrier_url) {
-                    let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
-                    if !entry.1
-                        && let Some(&attempted_at) = self.attempted_urls.get(&outcome.carrier_url)
-                        && attempted_at > entry.0
-                    {
-                        entry.0 = attempted_at;
-                    }
-                    entry.1 = true;
+            } else if outcome.transport_failed && !self.healthy_urls.contains(&outcome.carrier_url) {
+                let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
+                if !entry.1
+                    && let Some(&attempted_at) = self.attempted_urls.get(&outcome.carrier_url)
+                    && attempted_at > entry.0
+                {
+                    entry.0 = attempted_at;
                 }
-                self.failed_epochs.insert(outcome.epoch, outcome.carrier_url);
+                entry.1 = true;
             }
         }
         any_epoch_drained
@@ -511,9 +467,7 @@ impl Evict {
         self.gate = EvictGate::Idle;
         self.active_final_seqs.clear();
         self.drained.clear();
-        self.failed_epochs.clear();
         self.attempted_urls.clear();
-        self.overflow_pulled.clear();
         self.clear_local_retry_backoff();
         self.drained_position = None;
         let healthy = std::mem::take(&mut self.healthy_urls);
@@ -821,11 +775,9 @@ impl Inner {
         }
         let prior = epoch.saturating_sub(1);
         // Open any already-buffered unopened ciphertexts within window before checking drain/evict status.
-        if self.open_all(st, gid, prior)? > 0 {
-            st.group_mut(gid)?.evict.clear_overflow_pulled(prior);
-        }
-        if has_removals && self.open_all(st, gid, epoch)? > 0 {
-            st.group_mut(gid)?.evict.clear_overflow_pulled(epoch);
+        self.open_all(st, gid, prior)?;
+        if has_removals {
+            self.open_all(st, gid, epoch)?;
         }
         self.deliver_ready(st, gid)?;
 
@@ -840,56 +792,6 @@ impl Inner {
         let mut targets = Vec::new();
         let mut own_outbox_urls: Vec<String> = Vec::new();
         for &ep in &candidate_epochs {
-            let only_authors = if ep == epoch && !self_removed {
-                removed_bounds.cloned()
-            } else {
-                None
-            };
-            let mut extra_retiring = Vec::new();
-            if self_removed {
-                if ep == epoch {
-                    if let Some(prev) = epoch.checked_sub(1) {
-                        extra_retiring.push((prev, None));
-                    }
-                } else {
-                    extra_retiring.push((epoch, None));
-                }
-            } else if has_removals
-                && let Some(bounds) = removed_bounds
-                && !bounds.is_empty()
-            {
-                if ep == epoch {
-                    if let Some(prev) = epoch.checked_sub(1) {
-                        extra_retiring.push((prev, Some(bounds.clone())));
-                    }
-                } else {
-                    extra_retiring.push((epoch, Some(bounds.clone())));
-                }
-            }
-            let overflow_authors: Vec<crate::held::OverflowTarget> = st
-                .group(gid)?
-                .rec
-                .authors
-                .iter()
-                .filter(|a| !a.ended && only_authors.as_ref().is_none_or(|b| b.contains_key(&a.key)))
-                .filter_map(|a| {
-                    a.overflow_retry_cursor.get(&ep).map(|&c| crate::held::OverflowTarget {
-                        key: a.key.clone(),
-                        joined: a.joined,
-                        from_cursor: c,
-                        overflow_gen: a.overflow_gen,
-                    })
-                })
-                .collect();
-            let overflow_cursor = overflow_authors.iter().map(|t| t.from_cursor).min();
-            // Only unmark `ep` drained if we have NOT already completed a clean overflow EvictPull at `<= c`
-            // for `(position, ep)`, breaking the 0 ms CapFull spin loop (Neon H2), and NEVER clearing durable
-            // `overflow_retry_cursor` until a generation-valid pull completes cleanly (Astra H6)!
-            if let Some(c) = overflow_cursor
-                && st.group(gid)?.evict.needs_overflow_pull(position, ep, c)
-            {
-                st.group_mut(gid)?.evict.unmark_drained(ep);
-            }
             // Astra R9 H3: re-verify `fence_still_settled(url, &tok)` before trusting any earlier `drained` marker
             // so a commit/removal can never skip an epoch whose replacement store entered `Hydrating` since that pass.
             let drained_settled = st
@@ -900,18 +802,11 @@ impl Inner {
             if !drained_settled
                 && let Some(ec) = st.group(gid)?.epochs.get(&ep)
             {
-                let from_cursor_token = overflow_cursor
-                    .and_then(|_| self.carrier.store_epoch_gen(&ec.carrier_url).token());
                 targets.push(EvictTarget {
                     epoch: ep,
                     tag: ec.keys.tag,
                     outer_aead_key: ec.keys.outer_aead_key,
                     carrier_url: ec.carrier_url.clone(),
-                    from_cursor: overflow_cursor,
-                    from_cursor_token,
-                    overflow_authors,
-                    only_authors,
-                    extra_retiring,
                 });
             }
             // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
@@ -1422,7 +1317,7 @@ fn sync_memberships_and_evict_lost_in(
     {
         author.ended = true;
         author.ended_at = now;
-        author.overflow_retry_cursor.clear();
+        author.epoch_dropped.clear();
     }
     g.rec.leaves.retain(|(key, joined, _, _)| {
         active_memberships.iter().any(|m| m.key == *key && m.joined == *joined)
@@ -1475,10 +1370,12 @@ fn sync_memberships_and_evict_lost_in(
                     .get(&ep)
                     .and_then(|r| r.ranges().last())
                     .map_or(0, |&(_, last)| last);
-                if max_opened_es == 0 {
-                    continue;
-                }
-                let max_seq_in_ep = base_seq.saturating_add(max_opened_es);
+                let dropped_max = author.epoch_dropped.get(&ep).map_or(0, |&(_, m)| m);
+                let max_seq_in_ep = if max_opened_es > 0 {
+                    base_seq.saturating_add(max_opened_es).max(dropped_max)
+                } else {
+                    dropped_max
+                };
                 let floor = if author.baseline_exact {
                     base_seq.max(author.baseline)
                 } else {
@@ -1486,6 +1383,18 @@ fn sync_memberships_and_evict_lost_in(
                 };
                 if floor < max_seq_in_ep {
                     let holes = Ranges::range(floor + 1, max_seq_in_ep)
+                        .difference(&author.held)
+                        .difference(&author.lost);
+                    newly_lost = newly_lost.union(&holes);
+                }
+            }
+            for (&ep, &(dropped_base, dropped_max)) in author.epoch_dropped.iter().filter(|&(&ep, _)| ep <= ending) {
+                if author.epoch_bases.contains_key(&ep) {
+                    continue;
+                }
+                let floor = dropped_base.max(author.gating_floor(own));
+                if floor < dropped_max {
+                    let holes = Ranges::range(floor + 1, dropped_max)
                         .difference(&author.held)
                         .difference(&author.lost);
                     newly_lost = newly_lost.union(&holes);
@@ -1501,7 +1410,7 @@ fn sync_memberships_and_evict_lost_in(
             author.epoch_bases.clear();
             author.epoch_opened.clear();
             author.epoch_skipped.clear();
-            author.overflow_retry_cursor.clear();
+            author.epoch_dropped.clear();
         }
         return Ok(Vec::new());
     }
@@ -1554,10 +1463,12 @@ fn sync_memberships_and_evict_lost_in(
                 .get(&ep)
                 .and_then(|r| r.ranges().last())
                 .map_or(0, |&(_, last)| last);
-            if max_opened_es == 0 {
-                continue;
-            }
-            let max_seq_in_ep = base_seq.saturating_add(max_opened_es);
+            let dropped_max = author.epoch_dropped.get(&ep).map_or(0, |&(_, m)| m);
+            let max_seq_in_ep = if max_opened_es > 0 {
+                base_seq.saturating_add(max_opened_es).max(dropped_max)
+            } else {
+                dropped_max
+            };
             let floor = if author.baseline_exact {
                 base_seq.max(author.baseline)
             } else {
@@ -1570,12 +1481,24 @@ fn sync_memberships_and_evict_lost_in(
                 newly_lost = newly_lost.union(&holes);
             }
         }
+        for (&ep, &(dropped_base, dropped_max)) in author.epoch_dropped.iter().filter(|&(&ep, _)| ep <= sweep_through) {
+            if author.epoch_bases.contains_key(&ep) {
+                continue;
+            }
+            let floor = dropped_base.max(author.gating_floor(own));
+            if floor < dropped_max {
+                let holes = Ranges::range(floor + 1, dropped_max)
+                    .difference(&author.held)
+                    .difference(&author.lost);
+                newly_lost = newly_lost.union(&holes);
+            }
+        }
 
         // 3. Prune evicted epoch maps.
         author.epoch_bases.retain(|&ep, _| ep > sweep_through);
         author.epoch_opened.retain(|&ep, _| ep > sweep_through);
         author.epoch_skipped.retain(|&ep, _| ep > sweep_through);
-        author.overflow_retry_cursor.retain(|&ep, _| ep > sweep_through);
+        author.epoch_dropped.retain(|&ep, _| ep > sweep_through);
 
         if !newly_lost.is_empty() {
             if author.ended {

@@ -101,9 +101,7 @@ impl State {
                 bump_wait(at.saturating_sub(mono_now));
             }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
-            let has_overflow = g.initial_head_checked
-                && g.rec.authors.iter().any(|a| !a.ended && !a.overflow_retry_cursor.is_empty());
-            if pending || g.deliver_retry_needed || !g.unopened_meta.is_empty() || has_overflow {
+            if pending || g.deliver_retry_needed || !g.unopened_meta.is_empty() {
                 bump_wait(1_000);
             }
             if let Some(wait_ms) = evict_wait(gid, &g.evict) {
@@ -269,7 +267,6 @@ impl Inner {
         } else if ready_at_head && st.groups.get(gid).is_some_and(|g| g.deliver_retry_needed) {
             self.deliver_ready(st, gid)?;
         }
-        self.maybe_trigger_overflow_recovery(st, gid)?;
 
         // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked && at_log_head` so startup and
         //    multi-epoch catch-up never skip gaps and open buffered ciphertext before verifying the final log head.

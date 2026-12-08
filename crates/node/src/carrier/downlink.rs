@@ -127,26 +127,21 @@ struct DecodedPage {
     join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
 }
 
-pub(super) type OverflowMap = HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64>;
-
 pub(super) struct PullResult {
     pub(super) backpressure: bool,
     pub(super) gate_expired: bool,
     pub(super) sweep_started: u64,
     pub(super) token: Option<GenToken>,
-    /// Minimum overflow cursor recorded per `(gid, epoch, author_key, joined)` during this pull pass.
-    pub(super) overflows: OverflowMap,
 }
 
 impl PullResult {
-    pub(super) fn gate_expired(sweep_started: u64, overflows: OverflowMap) -> Self {
-        Self { backpressure: false, gate_expired: true, sweep_started, token: None, overflows }
+    pub(super) fn gate_expired(sweep_started: u64) -> Self {
+        Self { backpressure: false, gate_expired: true, sweep_started, token: None }
     }
 }
 
 struct CommittedPage {
     backpressure_cursors: HashMap<(Vec<u8>, u64), u64>,
-    overflows: OverflowMap,
     storage_error: bool,
     verified_wakeups: Vec<(Vec<u8>, u64)>,
 }
@@ -485,10 +480,8 @@ impl CarrierManager {
         }
     }
 
-    /// Paginated `/sf/1/pull` from persisted `durable_cursor` (or an explicit `start_cursor` when recovering an
-    /// author's overflow-dropped suffix without regressing `durable_cursor`) until `!has_more`, committing each page
-    /// and cursor atomically inside ONE `Step` transaction. Returns `Ok(true)` iff local receive-bucket backpressure
-    /// or a storage error paused cursor advancement before the end of the page.
+    /// Paginated `/sf/1/pull` from persisted `durable_cursor` until `!has_more`, committing each page
+    /// and cursor atomically inside ONE `Step` transaction.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn pull_tag_to_head(
         self: &Arc<Self>,
@@ -500,11 +493,11 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
     ) -> Result<PullResult, CarrierError> {
-        self.pull_tag_from(inner, url, carrier, tag, roles, cursors, per_page_timeout, None).await
+        self.pull_tag_from_inner(inner, url, carrier, tag, roles, cursors, per_page_timeout, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn pull_tag_from(
+    pub(super) async fn pull_tag_from_inner(
         self: &Arc<Self>,
         inner: &Arc<Inner>,
         url: &str,
@@ -513,69 +506,11 @@ impl CarrierManager {
         roles: &[TagRole],
         cursors: &mut WatchCursors,
         per_page_timeout: Option<Duration>,
-        explicit_cursor: Option<(u64, Option<GenToken>)>,
-    ) -> Result<PullResult, CarrierError> {
-        self.pull_tag_from_with_hook(
-            inner,
-            url,
-            carrier,
-            tag,
-            roles,
-            cursors,
-            per_page_timeout,
-            explicit_cursor,
-            || {},
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn pull_tag_from_with_hook<F: FnMut()>(
-        self: &Arc<Self>,
-        inner: &Arc<Inner>,
-        url: &str,
-        carrier: &Arc<dyn EnvelopeCarrier>,
-        tag: [u8; 32],
-        roles: &[TagRole],
-        cursors: &mut WatchCursors,
-        per_page_timeout: Option<Duration>,
-        explicit_cursor: Option<(u64, Option<GenToken>)>,
-        before_sample: F,
-    ) -> Result<PullResult, CarrierError> {
-        self.pull_tag_from_inner(
-            inner,
-            url,
-            carrier,
-            tag,
-            roles,
-            cursors,
-            per_page_timeout,
-            explicit_cursor,
-            None,
-            before_sample,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn pull_tag_from_inner<F: FnMut()>(
-        self: &Arc<Self>,
-        inner: &Arc<Inner>,
-        url: &str,
-        carrier: &Arc<dyn EnvelopeCarrier>,
-        tag: [u8; 32],
-        roles: &[TagRole],
-        cursors: &mut WatchCursors,
-        per_page_timeout: Option<Duration>,
-        explicit_cursor: Option<(u64, Option<GenToken>)>,
         evict_health: Option<(&[u8], u64)>,
-        mut before_sample: F,
     ) -> Result<PullResult, CarrierError> {
         let epoch_gen = self.store_epoch_gen(url);
-        let mut explicit_cursor = explicit_cursor;
         let mut pass_token: Option<GenToken> = None;
         let mut sweep_started = self.mono_ms();
-        let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         loop {
             if self.is_shutdown() {
                 return Ok(PullResult {
@@ -583,7 +518,6 @@ impl CarrierManager {
                     gate_expired: false,
                     sweep_started,
                     token: None,
-                    overflows,
                 });
             }
             if let Some((evict_gid, evict_pos)) = evict_health
@@ -592,46 +526,27 @@ impl CarrierManager {
                     super::sweep::EvictGateState::Remaining(_)
                 )
             {
-                return Ok(PullResult::gate_expired(sweep_started, overflows));
+                return Ok(PullResult::gate_expired(sweep_started));
             }
-            before_sample();
             let Some(token) = epoch_gen.token() else {
                 sleep(Duration::from_millis(10)).await;
                 continue;
             };
             match pass_token {
                 None => {
-                    // Astra H4 + R4-3: compare the explicit cursor's captured `GenToken` directly against the
-                    // exact `token` sampled for this first request (zero gap between validation and sampling!).
-                    // If a wipe intervened before or while sampling `token`, clamp the numeric cursor to `0` so
-                    // an old cursor can NEVER be dispatched on a replacement store.
-                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
-                        if *cur_tok != Some(token) {
-                            *c = 0;
-                        }
-                        *cur_tok = Some(token);
-                    }
                     pass_token = Some(token);
                     sweep_started = self.mono_ms();
                 }
                 Some(prev) if prev != token => {
                     cursors.reset_tag(tag);
-                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
-                        *c = 0;
-                        *cur_tok = Some(token);
-                    }
-                    overflows.clear();
                     pass_token = Some(token);
                     sweep_started = self.mono_ms();
                 }
                 Some(_) => {}
             }
-            let cur_seq = match explicit_cursor {
-                Some((c, _)) => c,
-                None => {
-                    let st = inner.read_state();
-                    cursors.cursor(&st, url, tag, roles)
-                }
+            let cur_seq = {
+                let st = inner.read_state();
+                cursors.cursor(&st, url, tag, roles)
             };
             let cursor = Cursor::from_u64(cur_seq);
             if let Some((evict_gid, evict_pos)) = evict_health {
@@ -654,7 +569,7 @@ impl CarrierManager {
                         && g.evict.is_waiting_at(evict_pos)
                         && !g.evict.timed_out_capped(mono_now, fast_cap)
                 }) else {
-                    return Ok(PullResult::gate_expired(sweep_started, overflows));
+                    return Ok(PullResult::gate_expired(sweep_started));
                 };
                 // Stamp URL attempt ONLY after cursor resolution, under `state -> fast_commits`, using the
                 // fresh post-lookup time sample right before releasing locks and calling `carrier.pull`
@@ -670,12 +585,7 @@ impl CarrierManager {
             };
             if !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
-                if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
-                    *c = 0;
-                    *cur_tok = None;
-                }
                 pass_token = None;
-                overflows.clear();
                 continue;
             }
             let completion = self.complete_carrier_success_with_evict(
@@ -691,17 +601,11 @@ impl CarrierManager {
                     gate_expired: false,
                     sweep_started,
                     token: None,
-                    overflows,
                 });
             }
             if completion.wiped || !epoch_gen.still(&token) {
                 cursors.reset_tag(tag);
-                if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
-                    *c = 0;
-                    *cur_tok = None;
-                }
                 pass_token = None;
-                overflows.clear();
                 continue;
             }
             if let Some((evict_gid, evict_pos)) = evict_health {
@@ -714,11 +618,10 @@ impl CarrierManager {
                     })
                 });
                 if !live_gate {
-                    return Ok(PullResult::gate_expired(sweep_started, overflows));
+                    return Ok(PullResult::gate_expired(sweep_started));
                 }
             }
-            if explicit_cursor.is_none()
-                && completion.recovered
+            if completion.recovered
                 && roles.iter().all(|r| matches!(r, TagRole::GroupEpoch { .. }))
                 && cursors.take_empty_page_skip(&tag)
             {
@@ -726,7 +629,7 @@ impl CarrierManager {
                 continue;
             }
             let next_seq = page.next_cursor.as_u64().unwrap_or(cur_seq);
-            let (outcome, page_overflows) = self.ingest_pull_page_with_evict(
+            let outcome = self.ingest_pull_page_with_evict(
                 inner,
                 url,
                 tag,
@@ -741,34 +644,21 @@ impl CarrierManager {
             match outcome {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
-                    if let Some((ref mut c, ref mut cur_tok)) = explicit_cursor {
-                        *c = 0;
-                        *cur_tok = None;
-                    }
                     pass_token = None;
-                    overflows.clear();
                     continue;
                 }
                 IngestOutcome::GateExpired => {
-                    return Ok(PullResult::gate_expired(sweep_started, overflows));
+                    return Ok(PullResult::gate_expired(sweep_started));
                 }
                 IngestOutcome::Backpressure => {
-                    for (k, c) in page_overflows {
-                        overflows.entry(k).and_modify(|prev| *prev = (*prev).min(c)).or_insert(c);
-                    }
                     return Ok(PullResult {
                         backpressure: true,
                         gate_expired: false,
                         sweep_started,
                         token: None,
-                        overflows,
                     });
                 }
-                IngestOutcome::Ok => {
-                    for (k, c) in page_overflows {
-                        overflows.entry(k).and_modify(|prev| *prev = (*prev).min(c)).or_insert(c);
-                    }
-                }
+                IngestOutcome::Ok => {}
             }
             if !page.has_more || next_seq <= cur_seq {
                 return Ok(PullResult {
@@ -776,11 +666,7 @@ impl CarrierManager {
                     gate_expired: false,
                     sweep_started,
                     token: Some(token),
-                    overflows,
                 });
-            }
-            if let Some((ref mut c, _)) = explicit_cursor {
-                *c = next_seq;
             }
         }
     }
@@ -961,7 +847,6 @@ impl CarrierManager {
         hints: HintCheckResult,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
-        let mut overflows: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), u64> = HashMap::new();
         let mut storage_error = false;
         let mut verified_wakeups: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut ingested_any = false;
@@ -1044,20 +929,14 @@ impl CarrierManager {
             }
             match decoded.payload {
                 DecodedGroupPayload::HeldInline(ciphertext) => {
-                    match inner.take_from_carrier(st, &decoded.gid, ciphertext, Some(decoded.item_cursor)) {
-                        Ok((true, _)) => {
+                    match inner.take_from_carrier(st, &decoded.gid, ciphertext) {
+                        Ok(true) => {
                             // Backpressure: cap durable_cursor strictly before this item so it retries.
                             backpressure_cursors
                                 .entry((decoded.gid, decoded.epoch))
                                 .or_insert(decoded.item_cursor.saturating_sub(1));
                         }
-                        Ok((false, ovf)) => {
-                            if let Some((author_key, joined, from_cursor)) = ovf {
-                                overflows
-                                    .entry((decoded.gid.clone(), decoded.epoch, author_key, joined))
-                                    .and_modify(|prev| *prev = (*prev).min(from_cursor))
-                                    .or_insert(from_cursor);
-                            }
+                        Ok(false) => {
                             ingested_any = true;
                         }
                         Err(err) => {
@@ -1116,7 +995,7 @@ impl CarrierManager {
         if !ingested_any {
             st.quiet = true;
         }
-        CommittedPage { backpressure_cursors, overflows, storage_error, verified_wakeups }
+        CommittedPage { backpressure_cursors, storage_error, verified_wakeups }
     }
 
     /// Phase 3 (outside `Step`): trigger verified `EpochMoved` wakeups, dispatch bounded join requests, update
@@ -1210,7 +1089,7 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         epoch_gen: &StoreEpochGen,
         token: GenToken,
-    ) -> (IngestOutcome, OverflowMap) {
+    ) -> IngestOutcome {
         self.ingest_pull_page_with_evict(inner, url, tag, roles, page, next_seq, cursors, epoch_gen, token, None)
     }
 
@@ -1227,21 +1106,21 @@ impl CarrierManager {
         _epoch_gen: &StoreEpochGen,
         token: GenToken,
         evict_health: Option<(&[u8], u64)>,
-    ) -> (IngestOutcome, OverflowMap) {
+    ) -> IngestOutcome {
         if self.is_shutdown() {
-            return (IngestOutcome::Ok, HashMap::new());
+            return IngestOutcome::Ok;
         }
         let decoded = self.decode_page(tag, roles, page);
         let verified_hints = self.verify_epoch_moved_hints(inner, &decoded.group_items);
 
-        let mut committed = {
+        let committed = {
             if self.is_shutdown() {
-                return (IngestOutcome::Ok, HashMap::new());
+                return IngestOutcome::Ok;
             }
             let mut st = inner.lock();
             if !self.registry.fence_still_settled(url, &token) {
                 st.quiet = true;
-                return (IngestOutcome::Wiped, HashMap::new());
+                return IngestOutcome::Wiped;
             }
             if let Some((evict_gid, evict_pos)) = evict_health {
                 let live_gate = inner.with_fast_cap_read(&st, evict_gid, |st, mono_now, fast_cap| {
@@ -1253,7 +1132,7 @@ impl CarrierManager {
                 });
                 if !live_gate {
                     st.quiet = true;
-                    return (IngestOutcome::GateExpired, HashMap::new());
+                    return IngestOutcome::GateExpired;
                 }
             }
             self.commit_items(
@@ -1267,9 +1146,8 @@ impl CarrierManager {
                 verified_hints,
             )
         };
-        let overflows = std::mem::take(&mut committed.overflows);
 
-        let outcome = self.post_commit(
+        self.post_commit(
             inner,
             tag,
             roles,
@@ -1279,8 +1157,7 @@ impl CarrierManager {
             committed,
             decoded.join_reqs,
             decoded.join_resps,
-        );
-        (outcome, overflows)
+        )
     }
 
     /// Single-flight `WakeupGate` with dirty-flag re-run for hints arriving mid-flight and per-`(gid, epoch)` no-op

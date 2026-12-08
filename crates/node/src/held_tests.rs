@@ -1452,15 +1452,29 @@ async fn r1_astra_m5_neon_l3_opus_l4_control_lost_coalesces_and_finds_retained_h
     }
 }
 
-/// Round 1 Astra H7: Per-author `SavedUnopened` accepts `> 500` items (up to `MAX_AUTHOR_EPOCH_MSGS = 2_000`), and
-/// when the `32 MiB` byte cap overflows on an out-of-window item, records `overflow_retry_cursor` so once the window
-/// advances (`give_up` / eviction) a targeted pull recovers the dropped suffix without stalling other authors.
+/// Per-author `SavedUnopened` accepts `> 500` items (up to `MAX_AUTHOR_EPOCH_MSGS = 2_000`), and when the
+/// `32 MiB` byte cap drops an Ed25519-verified `!in_window` envelope (`CapFull`), `take_from_carrier`:
+/// 1. returns `Ok(false)` (never stalls the shared tag cursor for other authors),
+/// 2. advances `author.known = author.known.max(claim.seq)` and records `author.epoch_dropped` durably in `Rec`,
+/// 3. deterministically emits `Event::Lost` (and populates `Message.missing`) when that epoch is evicted (zero silent loss).
 #[tokio::test(flavor = "multi_thread")]
-async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
-    let (bob, alice, carol, gid) = three().await;
+async fn capfull_out_of_window_drop_advances_known_persists_and_reports_lost_on_eviction() {
+    let net = TestNet::new();
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let (carol, mut carol_rx) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap();
+    let gid = bob.create(net.settings()).unwrap();
+    for joiner in [&alice, &carol] {
+        joiner.join(&bob.invite(&gid.0, INVITE_VALID, Some(&joiner.key().0)).await.unwrap(), None).await.unwrap();
+    }
+    for node in [&bob, &alice, &carol] {
+        node.caught_up(&gid.0).await.unwrap();
+    }
     let ep = carol.epoch(&gid.0).unwrap();
+    let alice_key = alice.key();
+    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
 
-    // 1. Per-author unopened buffer accepts > 500 items (e.g. 600 items, since cap raised to `MAX_AUTHOR_EPOCH_MSGS = 2_000`).
+    // 1. Per-author unopened buffer accepts > 500 items (2000-item per-author cap).
     {
         let mut st = carol.inner.lock();
         for i in 1..=600u64 {
@@ -1472,41 +1486,89 @@ async fn r1_astra_h7_unopened_2000_items_and_byte_cap_overflow_recovery() {
         }
     }
 
-    // 2. Byte-cap (`32 MiB`) overflow records `overflow_retry_cursor` and triggers `CarrierOp::TargetedPull` once the
-    //    author's window advances!
-    let (_id_ovf, ct_ovf) = seal(&alice, &gid, WINDOW + 2, Some((Bytes(vec![0x55; 32]), ep)), "overflow-suffix");
+    // 2. Fill Alice's 32 MiB byte cap and feed an out-of-window Ed25519-verified envelope from Alice.
+    let dropped_seq = WINDOW + 2;
+    let (_id_ovf, ct_ovf) = seal(&alice, &gid, dropped_seq, Some((Bytes(vec![0x55; 32]), ep)), "overflow-suffix");
     {
         let mut st = carol.inner.lock();
         assert_eq!(
-            st.put_unopened(&gid.0, alice.key(), 1, WINDOW + 1, ep, WINDOW + 1, vec![0u8; MAX_UNOPENED_PER_AUTHOR_BYTES])
-                .unwrap(),
+            st.put_unopened(
+                &gid.0,
+                alice_key.clone(),
+                alice_joined,
+                WINDOW + 1,
+                ep,
+                WINDOW + 1,
+                vec![0u8; MAX_UNOPENED_PER_AUTHOR_BYTES],
+            )
+            .unwrap(),
             PutUnopened::Stored
         );
-        let (paused, ovf) = carol.inner.take_from_carrier(&mut st, &gid.0, ct_ovf, Some(42)).unwrap();
+        let paused = carol.inner.take_from_carrier(&mut st, &gid.0, ct_ovf).unwrap();
         assert!(!paused, "byte-cap overflow must not stall the shared tag cursor for other authors");
-        assert_eq!(ovf, Some((alice.key(), 1, 41)));
-        let a = st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap();
-        assert_eq!(a.overflow_retry_cursor.get(&ep), Some(&41), "byte-cap overflow must record item_cursor - 1 for targeted recovery");
+        let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
+        assert_eq!(a.known, dropped_seq, "dropped !in_window CapFull envelope must advance author.known");
+        assert_eq!(a.epoch_dropped.get(&ep), Some(&(0, dropped_seq)));
 
-        // Free space by clearing the 32 MiB blocker (simulating window advance / open_unopened freeing buffer) ->
-        // `maybe_trigger_overflow_recovery` emits `CarrierOp::TargetedPull` starting at cursor `41` (`42 - 1`),
-        // while RETAINING durable `overflow_retry_cursor[ep]` until the pull actually completes cleanly (Astra H6)!
-        st.drop_unopened(&gid.0, &(alice.key(), 1, WINDOW + 1)).unwrap();
-        st.carrier_out.clear();
-        carol.inner.maybe_trigger_overflow_recovery(&mut st, &gid.0).unwrap();
-        assert!(
-            st.carrier_out.iter().any(|op| matches!(
-                op,
-                crate::carrier::CarrierOp::TargetedPull { epoch, from_cursor, .. } if *epoch == ep && *from_cursor == 41
-            )),
-            "must emit TargetedPull from cursor 41 to recover overflow-dropped suffix"
-        );
-        assert_eq!(
-            st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().overflow_retry_cursor.get(&ep),
-            Some(&41),
-            "Astra H6: overflow_retry_cursor must NOT be cleared before TargetedPull succeeds"
-        );
+        // Verify persisted `Rec` in SQLite carries both `known` and `epoch_dropped`.
+        let persisted: crate::Rec = crate::get(&st.provider, &crate::rec_key(&gid.0)).unwrap().unwrap();
+        let pa = persisted.authors.iter().find(|a| a.key == alice_key && a.joined == alice_joined).unwrap();
+        assert_eq!(pa.known, dropped_seq, "author.known must be persisted in Rec");
+        assert_eq!(pa.epoch_dropped.get(&ep), Some(&(0, dropped_seq)));
+
+        // Drop the synthetic placeholder rows so subsequent epoch advances evict `ep` cleanly.
+        let synthetic: Vec<_> = st.group(&gid.0).unwrap().unopened_meta.keys().cloned().collect();
+        for claim in synthetic {
+            st.drop_unopened(&gid.0, &claim).unwrap();
+        }
     }
+    while carol_rx.try_recv().is_ok() {}
+
+    // 3. Advance `ep -> ep + 1 -> ep + 2` so Carol evicts `ep` and deterministically emits `Event::Lost`.
+    for _ in 0..2 {
+        bob.inner.commit(&gid.0, |_, _| Ok(Some(core::Change::default()))).await.unwrap();
+        bob.caught_up(&gid.0).await.unwrap();
+        carol.caught_up(&gid.0).await.unwrap();
+    }
+    let mut saw_lost_event = false;
+    while let Ok(ev) = carol_rx.try_recv() {
+        if let Event::Lost(l) = ev
+            && l.messages.iter().any(|m| m.from.key == alice_key && m.seqs.contains(dropped_seq))
+        {
+            saw_lost_event = true;
+        }
+    }
+    assert!(saw_lost_event, "eviction must emit Event::Lost covering dropped !in_window CapFull seq");
+    {
+        let st = carol.inner.read_state();
+        let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
+        assert!(a.lost.contains(dropped_seq), "eviction must mark dropped seq in author.lost");
+        assert!(!a.epoch_dropped.contains_key(&ep), "evicted epoch must be pruned from epoch_dropped");
+    }
+
+    // 4. Verify a subsequent message from Alice in `ep + 2` reports `dropped_seq` in `Message.missing`.
+    alice.caught_up(&gid.0).await.unwrap();
+    stop_tasks(&carol).await;
+    let (_id_after, ct_after) = seal_with(
+        &alice,
+        &gid,
+        alice_joined,
+        dropped_seq + 1,
+        1,
+        ep,
+        Some((Bytes(vec![0x66; 32]), ep)),
+        "after-evict",
+    );
+    {
+        let mut st = carol.inner.lock();
+        carol.inner.take(&mut st, &gid.0, vec![ct_after]).unwrap();
+    }
+    let msgs = carol.messages(&gid.0).unwrap();
+    let delivered_after = msgs.iter().find(|m| m.seq == dropped_seq + 1).expect("post-eviction message delivered");
+    assert!(
+        delivered_after.missing.iter().any(|s| s.key == alice_key && s.seqs.contains(dropped_seq)),
+        "Message.missing must report the dropped CapFull seq"
+    );
 
     for node in [bob, alice, carol] {
         node.shutdown().await.unwrap();
@@ -1540,7 +1602,7 @@ async fn r2_astra_m4_replayed_buffered_item_does_not_double_charge_quota() {
 
     {
         let mut st = bob.inner.lock();
-        let (bp, _) = bob.inner.take_from_carrier(&mut st, &gid.0, ct_big.clone(), Some(10)).unwrap();
+        let bp = bob.inner.take_from_carrier(&mut st, &gid.0, ct_big.clone()).unwrap();
         assert!(!bp);
         assert!(st.group(&gid.0).unwrap().unopened_meta.contains_key(&(alice_key.clone(), 1, WINDOW + 1)));
 
@@ -1571,7 +1633,7 @@ async fn r2_astra_m4_replayed_buffered_item_does_not_double_charge_quota() {
         .bytes;
     {
         let mut st = bob2.inner.lock();
-        let (bp, _) = bob2.inner.take_from_carrier(&mut st, &gid.0, ct_big, Some(10)).unwrap();
+        let bp = bob2.inner.take_from_carrier(&mut st, &gid.0, ct_big).unwrap();
         assert!(!bp);
         assert!(
             st.record(&gid.0, &id_big.0).unwrap().is_some(),
@@ -1683,85 +1745,6 @@ async fn r2_astra_m5_opus_ln4_control_lost_uses_bounded_list_range_without_readi
     }
 
     for node in [alice, bob] {
-        node.shutdown().await.unwrap();
-    }
-}
-
-/// Round 2 Astra H6 + Opus L-N3: Per-`(author, epoch)` `overflow_retry_cursor` tracks retained epochs `e-1` and `e`
-/// independently, and `reconcile_overflow_cursors` clears ONLY owning authors for the completed epoch without
-/// clobbering other epochs or unrelated authors.
-#[tokio::test(flavor = "multi_thread")]
-async fn r2_astra_h6_opus_ln3_per_epoch_overflow_cursor_and_scoped_reconcile() {
-    let (bob, alice, carol, gid) = three().await;
-    let ep1 = carol.epoch(&gid.0).unwrap();
-    let ep0 = ep1.saturating_sub(1);
-    let alice_key = alice.key();
-    let bob_key = bob.key();
-    let alice_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
-    let bob_joined = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
-
-    {
-        use crate::held::OverflowTarget;
-
-        let mut st = carol.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
-        a.overflow_retry_cursor.insert(ep0, 10);
-        a.overflow_retry_cursor.insert(ep1, 25);
-        a.overflow_gen = 7;
-        let b = g.author_mut(&bob_key.0, bob_joined).unwrap();
-        b.overflow_retry_cursor.insert(ep1, 30);
-        b.overflow_gen = 3;
-
-        let changed = crate::carrier::sweep::reconcile_overflow_cursors(
-            g,
-            &gid.0,
-            ep1,
-            &[OverflowTarget { key: alice_key.clone(), joined: alice_joined, from_cursor: 25, overflow_gen: 7 }],
-            &std::collections::HashMap::new(),
-        );
-        assert!(changed);
-        let a = g.author(&alice_key.0, alice_joined).unwrap();
-        assert_eq!(a.overflow_retry_cursor.get(&ep0), Some(&10), "Astra H6: ep0 cursor must survive ep1 reconcile");
-        assert_eq!(a.overflow_retry_cursor.get(&ep1), None, "completed ep1 cursor for owning author must clear");
-        let b = g.author(&bob_key.0, bob_joined).unwrap();
-        assert_eq!(b.overflow_retry_cursor.get(&ep1), Some(&30), "Opus L-N3: unrelated author's cursor must remain intact");
-
-        let mut re_ovf = std::collections::HashMap::new();
-        re_ovf.insert((gid.0.clone(), ep1, bob_key.clone(), bob_joined), 30);
-        let changed2 = crate::carrier::sweep::reconcile_overflow_cursors(
-            g,
-            &gid.0,
-            ep1,
-            &[OverflowTarget { key: bob_key.clone(), joined: bob_joined, from_cursor: 30, overflow_gen: 3 }],
-            &re_ovf,
-        );
-        assert!(!changed2);
-        assert_eq!(
-            g.author(&bob_key.0, bob_joined).unwrap().overflow_retry_cursor.get(&ep1),
-            Some(&30),
-            "re-overflow at cursor 30 must retain durable overflow_retry_cursor"
-        );
-
-        // Round 3 Opus L7: If a concurrent watcher hits CapFull at the EXACT same cursor while a clean pull is in
-        // flight (bumping `overflow_gen` 3 -> 4), `reconcile_overflow_cursors` MUST NOT erase Bob's overflow marker!
-        g.author_mut(&bob_key.0, bob_joined).unwrap().overflow_gen = 4;
-        let changed3 = crate::carrier::sweep::reconcile_overflow_cursors(
-            g,
-            &gid.0,
-            ep1,
-            &[OverflowTarget { key: bob_key.clone(), joined: bob_joined, from_cursor: 30, overflow_gen: 3 }],
-            &std::collections::HashMap::new(),
-        );
-        assert!(!changed3, "Opus L7: stale overflow_gen must not mutate cursor");
-        assert_eq!(
-            g.author(&bob_key.0, bob_joined).unwrap().overflow_retry_cursor.get(&ep1),
-            Some(&30),
-            "Opus L7: concurrent watcher overflow at same cursor must NOT be erased by clean pull"
-        );
-    }
-
-    for node in [bob, alice, carol] {
         node.shutdown().await.unwrap();
     }
 }

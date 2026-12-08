@@ -621,13 +621,9 @@ impl CarrierManager {
                     Some((gid.clone(), epochs, leave_joined))
                 })
                 .collect();
-            let saved_recs: Vec<_> = affected
+            let saved_leaves: Vec<_> = affected
                 .iter()
-                .filter_map(|(gid, _, _)| {
-                    st.groups
-                        .get(gid)
-                        .map(|g| (gid.clone(), g.rec.leaves.clone(), g.rec.authors.clone()))
-                })
+                .filter_map(|(gid, _, _)| st.groups.get(gid).map(|g| (gid.clone(), g.rec.leaves.clone())))
                 .collect();
 
             let db_res = {
@@ -642,30 +638,15 @@ impl CarrierManager {
                                 for &ep in epochs {
                                     put(provider, &cursor_key(gid, ep, url), &0u64)?;
                                 }
-                                if let Some(g) = groups.get_mut(gid) {
-                                    let mut rec_dirty = false;
-                                    // Unified carrier wipe reset (Astra H4 + Opus L6): clear every author's
-                                    // `overflow_retry_cursor` for epochs hosted on `url` atomically with `cursor_key = 0`
-                                    // so a replacement store with lower item IDs is never declared drained prematurely.
-                                    for author in &mut g.rec.authors {
-                                        for &ep in epochs {
-                                            if author.overflow_retry_cursor.remove(&ep).is_some() {
-                                                author.overflow_gen = author.overflow_gen.wrapping_add(1);
-                                                rec_dirty = true;
-                                            }
-                                        }
-                                    }
-                                    if let Some(joined) = leave_joined {
-                                        let before = g.rec.leaves.len();
-                                        g.rec.leaves.retain(|(by, at, _, _)| !(by.0 == me && *at == *joined));
-                                        if g.rec.leaves.len() != before {
-                                            rec_dirty = true;
-                                        }
-                                        wake_duties.push(gid.clone());
-                                    }
-                                    if rec_dirty {
+                                if let Some(g) = groups.get_mut(gid)
+                                    && let Some(joined) = leave_joined
+                                {
+                                    let before = g.rec.leaves.len();
+                                    g.rec.leaves.retain(|(by, at, _, _)| !(by.0 == me && *at == *joined));
+                                    if g.rec.leaves.len() != before {
                                         put(provider, &rec_key(gid), &g.rec)?;
                                     }
+                                    wake_duties.push(gid.clone());
                                 }
                             }
                             Ok(wake_duties)
@@ -681,21 +662,6 @@ impl CarrierManager {
                     for (gid, _, _) in &affected {
                         let _ = st.rearm_for_url(gid, url, Rearm::StoreEpochWipe, allow_expensive_reenqueue);
                     }
-                    // Drop any queued pre-wipe `PendingTargetedPull` targeting `url` so stale numeric cursors
-                    // from the wiped store are never dispatched against the replacement store (Astra H4).
-                    {
-                        let mut tp = self.targeted_pulls.lock().unwrap();
-                        for slot in tp.in_flight.values_mut() {
-                            if slot.as_ref().is_some_and(|p| p.carrier_url == url) {
-                                *slot = None;
-                            }
-                        }
-                        for (gid, epochs, _) in &affected {
-                            for &ep in epochs {
-                                tp.cooldowns.remove(&(gid.clone(), ep));
-                            }
-                        }
-                    }
                     for gid in wake_duties {
                         inner.work.send(Work::Duties(gid)).ok();
                     }
@@ -707,10 +673,9 @@ impl CarrierManager {
                     None
                 }
                 Err(err) => {
-                    for (gid, leaves, authors) in saved_recs {
+                    for (gid, leaves) in saved_leaves {
                         if let Some(g) = st.groups.get_mut(&gid) {
                             g.rec.leaves = leaves;
-                            g.rec.authors = authors;
                         }
                     }
                     tracing::warn!("store-epoch reset savepoint for {url} failed; will retry on next RPC: {err:#}");
@@ -745,11 +710,9 @@ impl CarrierManager {
                     RearmOutcome::NotAffected => {}
                     RearmOutcome::Rearmed => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);
-                        self.targeted_pulls.lock().unwrap().cooldowns.retain(|(g, _), _| g != &gid);
                     }
                     RearmOutcome::AdvanceWaiting => {
                         self.pull_current.lock().unwrap().cooldowns.remove(&gid);
-                        self.targeted_pulls.lock().unwrap().cooldowns.retain(|(g, _), _| g != &gid);
                         let _ = inner.advance_and_follow(&mut st, &gid);
                     }
                 }

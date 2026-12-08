@@ -3,15 +3,6 @@ max-threads = 1
 
 [[profile.default.overrides]]
 filter = '''
-test(=carrier::tests::r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_pre_wipe) |
-test(=reading::tests::r3_astra_h3_opus_l5_evict_quiescence_recovers_over_32mib_overflow_suffix) |
-test(=reading::tests::r4_astra_r4_2_shared_buffer_overflow_keeps_evict_retryable_and_recovers) |
-test(=reading::tests::r5_astra_h2_self_removal_drains_surviving_sender_overflow_suffix) |
-test(=reading::tests::r6_astra_h2_self_removal_auto_quiesces_prior_epoch_buffer_for_current_overflow) |
-test(=reading::tests::r7_neon_m1_astra_h2_peer_removal_quiesces_prior_epoch_for_current_overflow) |
-test(=reading::tests::r7_neon_m1_astra_h2_peer_removal_quiesces_current_epoch_for_prior_overflow) |
-test(=reading::tests::r8_astra_h2_failed_prior_carrier_quiesces_prior_buffer_and_recovers_healthy_current_row) |
-test(=reading::tests::r9_astra_h2_same_url_failed_prior_tag_quiesces_prior_buffer_and_recovers_current_row) |
-test(=reading::tests::r10_m3_unresolved_capfull_on_healthy_carrier_never_poisons_catchup_since)
+test(=carrier::tests::r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_pre_wipe)
 '''
 test-group = "heavy-disk"

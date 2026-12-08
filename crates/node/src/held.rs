@@ -18,7 +18,7 @@ use lmk_proto::ranges::Ranges;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::carrier::{CarrierOp, parse_quota_key, quota_key, quota_prefix};
+use crate::carrier::{parse_quota_key, quota_key, quota_prefix};
 use crate::{Event, G, Inner, Lost, LostOf, Member, Message, Rule, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
 /// How far past a membership's lowest wanted `epoch_seq` ciphertexts are opened as they come: openmls opens none more
@@ -94,14 +94,10 @@ pub(crate) struct Author {
     pub ended: bool,
     /// When it ended here, in milliseconds.
     pub ended_at: u64,
-    /// Earliest cursor per retained epoch where an authenticated out-of-window message of this author was dropped due
-    /// to the per-author `SavedUnopened` cap; triggers a targeted pull once the author's buffer frees space.
+    /// Per-epoch `(min_base_seq, max_seq)` of Ed25519-verified out-of-window envelopes dropped on `CapFull`,
+    /// so epoch eviction deterministically reports dropped sequences in `Event::Lost` / `Message.missing`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub overflow_retry_cursor: BTreeMap<u64, u64>,
-    /// Monotonic in-memory generation bumped on every `CapFull` overflow hit (or wipe reset) so a clean targeted/evict
-    /// pull cannot erase an overflow marker that a concurrent watcher recorded at the same cursor (Opus L7).
-    #[serde(skip)]
-    pub overflow_gen: u64,
+    pub epoch_dropped: BTreeMap<u64, (u64, u64)>,
     /// Highest seq known from author-authenticated evidence ONLY (never mutated by third-party `dep`s).
     pub known: u64,
     /// Per-epoch `(base_seq, prior_epoch)` established by opened messages of this author in `epoch`,
@@ -666,18 +662,6 @@ impl State {
 mod tests;
 
 type OpenedHeld = Option<(Vec<u8>, u64)>;
-/// `(author_key, joined, from_cursor)` recorded when an out-of-window item hits per-author `SavedUnopened` cap.
-pub(crate) type OverflowAuthor = (Bytes, u64, u64);
-
-/// Dispatch-time snapshot of an author's overflow recovery obligation for a retained epoch, carrying both the cursor
-/// and the author's `overflow_gen` so `reconcile_overflow_cursors` never erases a newer concurrent overflow (Opus L7).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OverflowTarget {
-    pub key: Bytes,
-    pub joined: u64,
-    pub from_cursor: u64,
-    pub overflow_gen: u64,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum TakeResult {
@@ -753,6 +737,18 @@ pub(crate) fn purge_held_above_final_seqs_in(
         // after `apply()` clears `evict.active_final_seqs`.
         let above = Ranges::range(max_seq.saturating_add(1), u64::MAX);
         for author in g.rec.authors.iter_mut().filter(|a| !a.ended && a.key == *author_key) {
+            if !author.epoch_dropped.is_empty() {
+                let before = author.epoch_dropped.clone();
+                author.epoch_dropped.retain(|_, (b, m)| {
+                    if *m > max_seq {
+                        *m = max_seq;
+                    }
+                    *m > *b
+                });
+                if author.epoch_dropped != before {
+                    changed = true;
+                }
+            }
             let undelivered_excess = author.held.difference(&author.delivered).intersection(&above);
             if undelivered_excess.is_empty() {
                 continue;
@@ -783,57 +779,54 @@ impl Inner {
     #[cfg(test)]
     pub(crate) fn take(&self, st: &mut State, gid: &[u8], ciphertexts: Vec<Vec<u8>>) -> Result<()> {
         for ciphertext in ciphertexts {
-            let _ = self.take_one_checked(st, gid, ciphertext, None)?;
+            let _ = self.take_one_checked(st, gid, ciphertext)?;
         }
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
         Ok(())
     }
 
-    /// Takes a single held ciphertext pulled from a carrier page; returns `Ok((backpressure, overflow))` where
-    /// `backpressure` is `true` iff local receive-bucket backpressure prevented buffering a valid in-window message
-    /// (so `durable_cursor` must not advance past it) and `overflow` is `Some((author, joined, from_cursor))` if an
-    /// out-of-window item hit `PutUnopened::CapFull`, or `Err(err)` ONLY on a storage failure.
+    /// Takes a single held ciphertext pulled from a carrier page; returns `Ok(true)` iff local receive-bucket
+    /// backpressure prevented buffering a valid in-window message (so `durable_cursor` must not advance past it),
+    /// or `Err(err)` ONLY on a storage failure.
     pub(crate) fn take_from_carrier(
         &self,
         st: &mut State,
         gid: &[u8],
         ciphertext: Vec<u8>,
-        item_cursor: Option<u64>,
-    ) -> Result<(bool, Option<OverflowAuthor>)> {
-        let (status, _opened, overflow) = self.take_one_checked(st, gid, ciphertext, item_cursor)?;
+    ) -> Result<bool> {
+        let (status, _opened) = self.take_one_checked(st, gid, ciphertext)?;
         self.open_unopened(st, gid)?;
         self.deliver_ready(st, gid)?;
-        Ok((status == TakeResult::Backpressure, overflow))
+        Ok(status == TakeResult::Backpressure)
     }
 
     #[cfg(test)]
     fn take_one(&self, st: &mut State, gid: &[u8], ciphertext: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
-        let (status, opened, _) = self.take_one_checked(st, gid, ciphertext, None)?;
+        let (status, opened) = self.take_one_checked(st, gid, ciphertext)?;
         Ok(if status == TakeResult::Done { opened } else { None })
     }
 
     /// Takes one publish-once ciphertext with O(1) pre-crypto filtering, joiner-safe admission, `final_seqs`
     /// enforcement, persisted per-`(author, joined, epoch)` quotas (with explicit control headroom above chat caps,
-    /// charged ONLY when durably accepted), per-epoch `epoch_seq` windowing, and overflow recovery tracking.
+    /// charged ONLY when durably accepted), and per-epoch `epoch_seq` windowing.
     fn take_one_checked(
         &self,
         st: &mut State,
         gid: &[u8],
         ciphertext: Vec<u8>,
-        item_cursor: Option<u64>,
-    ) -> Result<(TakeResult, OpenedHeld, Option<OverflowAuthor>)> {
+    ) -> Result<(TakeResult, OpenedHeld)> {
         let mono_now = st.mono_ms();
         if ciphertext.len() > MAX_MESSAGE {
-            return Ok((TakeResult::Done, None, None));
+            return Ok((TakeResult::Done, None));
         }
         let hash: [u8; 32] = Sha256::digest(&ciphertext).into();
         if st.group(gid)?.seen.contains(&hash) {
-            return Ok((TakeResult::Done, None, None));
+            return Ok((TakeResult::Done, None));
         }
         // O(1) pre-crypto framing & AAD `Claim` inspection before Ed25519 signature verification.
         let Ok(unverified) = core::claim_unverified(&ciphertext) else {
-            return Ok((TakeResult::Done, None, None));
+            return Ok((TakeResult::Done, None));
         };
         let total_max_msgs = MAX_AUTHOR_EPOCH_MSGS.saturating_add(CONTROL_EPOCH_HEADROOM_SEQS);
         let total_max_bytes = MAX_AUTHOR_EPOCH_BYTES.saturating_add(CONTROL_EPOCH_HEADROOM_BYTES);
@@ -841,28 +834,28 @@ impl Inner {
             let g = st.group(gid)?;
             let current = g.mls.epoch();
             if unverified.epoch > current || unverified.epoch + 1 < current {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             if unverified.epoch < g.rec.since {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             let Some(author) = g.author(&unverified.key.0, unverified.joined) else {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             };
             if author.ended {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             // Joiner admission rule: only reject `seq <= author.baseline` when `baseline_exact == true`.
             if author.baseline_exact && unverified.seq <= author.baseline {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             // Pre-removal drain enforcement (`final_seqs`): reject removed member msgs above `final_seq`.
             if g.evict.exceeds_final_seq(&unverified.key.0, unverified.seq) {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             // Publish-once: ignore messages we already hold or permanently lost.
             if author.held.contains(unverified.seq) || author.lost.contains(unverified.seq) {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
             let already_buffered = g
                 .unopened_meta
@@ -873,19 +866,19 @@ impl Inner {
                     q.msgs >= total_max_msgs || q.bytes.saturating_add(ciphertext.len()) > total_max_bytes
                 });
             if flood_capped {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             }
         }
 
         // Verify author Ed25519 SEALING v2 signature (0 ms cooldown on invalid sig; zero quota charged).
         let Ok(claim) = core::claim(gid, &ciphertext) else {
-            return Ok((TakeResult::Done, None, None));
+            return Ok((TakeResult::Done, None));
         };
 
         let (lowest_es, waiting) = {
             let g = st.group(gid)?;
             let Some(author) = g.author(&claim.key.0, claim.joined) else {
-                return Ok((TakeResult::Done, None, None));
+                return Ok((TakeResult::Done, None));
             };
             (author.lowest_epoch_seq(claim.epoch), g.evict.is_waiting())
         };
@@ -923,34 +916,44 @@ impl Inner {
             match put_res {
                 PutUnopened::Stored | PutUnopened::AlreadyBuffered => {
                     remember(&mut st.group_mut(gid)?.seen, hash);
-                    return Ok((TakeResult::Done, None, None));
+                    return Ok((TakeResult::Done, None));
                 }
                 PutUnopened::CapFull => {
                     if in_window {
-                        return Ok((TakeResult::Backpressure, None, None));
+                        return Ok((TakeResult::Backpressure, None));
                     }
-                    // Out-of-window item hit the per-author cap: record per-(author, epoch) `overflow_retry_cursor`
-                    // durably so a targeted pull recovers the dropped suffix once space frees up without stalling
-                    // other authors or competing across retained epochs (Astra H6).
-                    let mut recorded_overflow = None;
-                    if let Some(cursor) = item_cursor {
-                        let from_cursor = cursor.saturating_sub(1);
-                        recorded_overflow = Some((claim.key.clone(), claim.joined, from_cursor));
+                    // Out-of-window item hit the per-author cap: drop it, but advance `author.known` (and
+                    // per-epoch dropped watermark) from the already Ed25519-verified `claim` and persist `Rec`
+                    // so eviction deterministically reports the gap in `Event::Lost` / `Message.missing`.
+                    let dirty = {
                         let g = st.group_mut(gid)?;
-                        if let Some(author) = g.rec.authors.iter_mut().find(|a| a.key == claim.key && a.joined == claim.joined) {
-                            author.overflow_gen = author.overflow_gen.wrapping_add(1);
-                            let prev = author.overflow_retry_cursor.get(&claim.epoch).copied();
-                            let next = prev.map_or(from_cursor, |c| c.min(from_cursor));
-                            if prev != Some(next) {
-                                author.overflow_retry_cursor.insert(claim.epoch, next);
-                                // Clear any earlier `overflow_pulled` mark for `claim.epoch` so a brand-new or
-                                // strictly earlier overflow recorded while waiting on another target reopens drain.
-                                g.evict.clear_overflow_pulled(claim.epoch);
-                                st.save(gid)?;
+                        if let Some(author) =
+                            g.rec.authors.iter_mut().find(|a| a.key == claim.key && a.joined == claim.joined)
+                        {
+                            let mut changed = false;
+                            if claim.seq > author.known {
+                                author.known = claim.seq;
+                                changed = true;
                             }
+                            let base = claim.seq - claim.epoch_seq;
+                            let prev = author.epoch_dropped.get(&claim.epoch).copied();
+                            let next = match prev {
+                                Some((b, m)) => (b.min(base), m.max(claim.seq)),
+                                None => (base, claim.seq),
+                            };
+                            if prev != Some(next) {
+                                author.epoch_dropped.insert(claim.epoch, next);
+                                changed = true;
+                            }
+                            changed
+                        } else {
+                            false
                         }
+                    };
+                    if dirty {
+                        st.save(gid)?;
                     }
-                    return Ok((TakeResult::Done, None, recorded_overflow));
+                    return Ok((TakeResult::Done, None));
                 }
             }
         }
@@ -970,68 +973,7 @@ impl Inner {
         };
         let opened = self.open_one_internal(st, gid, open_ct, buffered_claim.as_ref())?;
         remember(&mut st.group_mut(gid)?.seen, hash);
-        Ok((TakeResult::Done, opened, None))
-    }
-
-    /// Emits `CarrierOp::TargetedPull` for any retained epoch where an active author recorded an
-    /// `overflow_retry_cursor` and its `SavedUnopened` buffer has since freed room.
-    /// NEVER clears `overflow_retry_cursor` before a generation-valid pull completes cleanly (Astra H6).
-    pub(crate) fn maybe_trigger_overflow_recovery(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        let mut by_epoch: BTreeMap<u64, (u64, Vec<OverflowTarget>)> = BTreeMap::new();
-        {
-            let g = st.group(gid)?;
-            if !g.mls.active() || !g.initial_head_checked {
-                return Ok(());
-            }
-            for author in &g.rec.authors {
-                if author.ended || author.overflow_retry_cursor.is_empty() {
-                    continue;
-                }
-                let mut items = 0usize;
-                let mut bytes = 0usize;
-                for ((k, j, _), (_, _, sz)) in &g.unopened_meta {
-                    if *k == author.key && *j == author.joined {
-                        items += 1;
-                        bytes = bytes.saturating_add(*sz);
-                    }
-                }
-                if items > MAX_UNOPENED_PER_AUTHOR_ITEMS / 2 || bytes > MAX_UNOPENED_PER_AUTHOR_BYTES / 2 {
-                    continue;
-                }
-                for (&ep, &from_cursor) in &author.overflow_retry_cursor {
-                    if !g.epochs.contains_key(&ep) {
-                        continue;
-                    }
-                    let entry = by_epoch.entry(ep).or_insert((from_cursor, Vec::new()));
-                    entry.0 = entry.0.min(from_cursor);
-                    entry.1.push(OverflowTarget {
-                        key: author.key.clone(),
-                        joined: author.joined,
-                        from_cursor,
-                        overflow_gen: author.overflow_gen,
-                    });
-                }
-            }
-        }
-        if by_epoch.is_empty() {
-            return Ok(());
-        }
-        for (ep, (from_cursor, authors)) in by_epoch {
-            if let Some(ec) = st.group(gid)?.epochs.get(&ep).cloned() {
-                let gen_token = self.carrier.store_epoch_gen(&ec.carrier_url).token();
-                st.carrier_out.push(CarrierOp::TargetedPull {
-                    gid: gid.to_vec(),
-                    epoch: ep,
-                    tag: ec.keys.tag,
-                    outer_aead_key: ec.keys.outer_aead_key,
-                    carrier_url: ec.carrier_url,
-                    from_cursor,
-                    gen_token,
-                    authors,
-                });
-            }
-        }
-        Ok(())
+        Ok((TakeResult::Done, opened))
     }
 
     /// Opens the SQLite-persisted unopened ciphertexts that are now in order within their per-epoch `epoch_seq`
@@ -1059,7 +1001,6 @@ impl Inner {
         for claim in stale {
             st.drop_unopened(gid, &claim)?;
         }
-        let mut opened_any = false;
         loop {
             let mono_now = st.mono_ms();
             let next_claim = {
@@ -1090,12 +1031,7 @@ impl Inner {
                 st.drop_unopened(gid, &claim)?;
                 continue;
             };
-            if self.open_one_internal(st, gid, saved.ciphertext.0, Some(&claim))?.is_some() {
-                opened_any = true;
-            }
-        }
-        if opened_any {
-            self.maybe_trigger_overflow_recovery(st, gid)?;
+            let _ = self.open_one_internal(st, gid, saved.ciphertext.0, Some(&claim))?;
         }
         Ok(())
     }
@@ -1760,7 +1696,6 @@ impl Inner {
         }
         // Unblock any `SavedUnopened` entries whose `epoch_seq` is now within `lowest_epoch_seq + WINDOW`.
         self.open_unopened(st, gid)?;
-        self.maybe_trigger_overflow_recovery(st, gid)?;
         self.deliver_ready(st, gid)
     }
 }

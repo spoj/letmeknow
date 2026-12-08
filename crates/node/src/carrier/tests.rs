@@ -617,7 +617,7 @@ async fn f15_backpressure_does_not_advance_durable_cursor() {
     let mut eph = WatchCursors::default();
     let epoch_gen = bob.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
-    let (outcome, _) = bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &page, 5, &mut eph, &epoch_gen, token);
+    let outcome = bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &page, 5, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure);
     let saved_cursor = get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, epoch, &url)).unwrap().unwrap_or(0);
     assert!(saved_cursor < 5, "durable_cursor must NOT advance to 5 past backpressured item (got {saved_cursor})");
@@ -1102,7 +1102,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let mut eph = WatchCursors::default();
     let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let token = epoch_gen.token().unwrap();
-    let (outcome, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &page, 10, &mut eph, &epoch_gen, token);
+    let outcome = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &page, 10, &mut eph, &epoch_gen, token);
     assert_eq!(outcome, IngestOutcome::Backpressure, "semaphore saturation must report Backpressure");
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(2));
     assert_eq!(alice.inner.join_req_times.lock().unwrap().count(&(gid.0.clone(), invite_hash)), 2);
@@ -1121,7 +1121,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
         has_more: false,
         store_epoch: None,
     };
-    let (outcome2, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &retry_page, 10, &mut eph, &epoch_gen, token);
+    let outcome2 = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &retry_page, 10, &mut eph, &epoch_gen, token);
     assert_eq!(outcome2, IngestOutcome::Ok);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(10));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1139,7 +1139,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
         has_more: false,
         store_epoch: None,
     };
-    let (outcome3, _) = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &rl_page, 12, &mut eph, &epoch_gen, token);
+    let outcome3 = alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &rl_page, 12, &mut eph, &epoch_gen, token);
     assert_eq!(outcome3, IngestOutcome::Backpressure);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(10));
     assert_eq!(alice.inner.carrier.join_handler_sem.available_permits(), MAX_CONCURRENT_JOIN_HANDLERS);
@@ -4039,147 +4039,6 @@ async fn r2_astra_low1_sqlite_io_backoff_persists_across_scan_until_progress() {
     alice.shutdown().await.unwrap();
 }
 
-/// Round 3 Astra H4 + Opus L6: A store-epoch wipe for `url` MUST atomically clear every author's
-/// `overflow_retry_cursor` for epochs hosted on `url`, invalidate `Evict::overflow_pulled`, drop queued
-/// pre-wipe `PendingTargetedPull` targets, and generation-fence any pre-wipe `EvictTarget` cursor so a
-/// replacement store with lower item IDs (e.g. seq 1 vs old cursor 10,000) is fully drained!
-#[tokio::test(flavor = "multi_thread")]
-async fn r3_astra_h4_opus_l6_wipe_clears_overflow_cursors_and_queued_targets() {
-    use super::sweep::{EvictTarget, PendingTargetedPull};
-    use crate::held::OverflowTarget;
-
-    let net = TestNet::new();
-    let url = format!("https://{}", net.domain);
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
-    bob.caught_up(&gid.0).await.unwrap();
-
-    // Pause Bob's background tasks while keeping `carrier` active so we control the wipe + EvictPull precisely.
-    let tasks: Vec<_> = bob.inner.tasks.lock().unwrap().drain(..).collect();
-    for t in &tasks {
-        t.abort();
-    }
-    for t in tasks {
-        let _ = t.await;
-    }
-
-    let ep = bob.epoch(&gid.0).unwrap();
-    let ec = bob.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
-    let alice_key = alice.key();
-    let alice_joined = bob.inner.read_state().group(&gid.0).unwrap().mls.joined(&alice_key.0).unwrap();
-
-    // 1. Seed old-store `overflow_retry_cursor = 10_000`, a queued `PendingTargetedPull`, and a pre-wipe
-    //    `EvictTarget` captured at old generation `tok_before_wipe`!
-    let tok_before_wipe = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
-    let pre_wipe_evict_target = EvictTarget {
-        epoch: ep,
-        tag: ec.keys.tag,
-        outer_aead_key: ec.keys.outer_aead_key,
-        carrier_url: url.clone(),
-        from_cursor: Some(10_000),
-        from_cursor_token: Some(tok_before_wipe),
-        overflow_authors: vec![OverflowTarget {
-            key: alice_key.clone(),
-            joined: alice_joined,
-            from_cursor: 10_000,
-            overflow_gen: 1,
-        }],
-        only_authors: None,
-        extra_retiring: Vec::new(),
-    };
-    {
-        let mut st = bob.inner.lock();
-        let g = st.group_mut(&gid.0).unwrap();
-        let a = g.author_mut(&alice_key.0, alice_joined).unwrap();
-        a.overflow_retry_cursor.insert(ep, 10_000);
-        a.overflow_gen = 1;
-        st.save(&gid.0).unwrap();
-    }
-    {
-        let mut tp = bob.inner.carrier.targeted_pulls.lock().unwrap();
-        tp.in_flight.insert(
-            (gid.0.clone(), ep),
-            Some(PendingTargetedPull {
-                tag: ec.keys.tag,
-                outer_aead_key: ec.keys.outer_aead_key,
-                carrier_url: url.clone(),
-                from_cursor: 10_000,
-                gen_token: Some(tok_before_wipe),
-                authors: vec![OverflowTarget {
-                    key: alice_key.clone(),
-                    joined: alice_joined,
-                    from_cursor: 10_000,
-                    overflow_gen: 1,
-                }],
-            }),
-        );
-    }
-
-    // 2. Wipe the carrier store (new store starts item IDs from 1, way below old cursor 10,000!)
-    //    and have Alice send a message that lands at item ID 1 on the replacement store.
-    net.carrier.wipe();
-    let msg_id = alice
-        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "post-wipe-seq-1" }), None)
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), async {
-        while !alice.only_here(&gid.0).unwrap().is_empty() {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("Alice's post-wipe message must upload to replacement store");
-
-    // 3. Trigger unified store-epoch wipe reset on Bob for `url`.
-    assert!(bob.inner.carrier.on_store_epoch_changed(&bob.inner, &url, "replacement-store-epoch-2"));
-
-    // Verify wipe atomically cleared `overflow_retry_cursor` AND dropped queued `PendingTargetedPull`!
-    {
-        let st = bob.inner.read_state();
-        let a = st.group(&gid.0).unwrap().author(&alice_key.0, alice_joined).unwrap();
-        assert!(
-            !a.overflow_retry_cursor.contains_key(&ep),
-            "Astra H4 / Opus L6: store wipe must clear author.overflow_retry_cursor for epochs using url"
-        );
-        let tp = bob.inner.carrier.targeted_pulls.lock().unwrap();
-        assert!(
-            tp.in_flight.get(&(gid.0.clone(), ep)).is_some_and(Option::is_none),
-            "Astra H4: store wipe must drop queued PendingTargetedPull targets for url"
-        );
-    }
-
-    // 4. Even if the PRE-WIPE `EvictTarget` (with `from_cursor = Some(10_000)` and `tok_before_wipe`) is dispatched
-    //    now, `pull_tag_from` MUST generation-fence it to cursor 0 and drain item ID 1 from the replacement store!
-    let mut cursors = WatchCursors::default();
-    let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
-    let carrier_handle = bob.inner.carrier.get_carrier(&url).unwrap();
-    let _ = bob
-        .inner
-        .carrier
-        .pull_tag_from(
-            &bob.inner,
-            &url,
-            &carrier_handle,
-            pre_wipe_evict_target.tag,
-            &roles,
-            &mut cursors,
-            Some(Duration::from_secs(5)),
-            pre_wipe_evict_target.from_cursor.map(|c| (c, pre_wipe_evict_target.from_cursor_token)),
-        )
-        .await
-        .unwrap();
-    assert!(
-        bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id),
-        "Astra H4: pre-wipe EvictTarget with cursor 10_000 must clamp to 0 after wipe and drain item ID 1"
-    );
-
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-}
-
 /// Round 3 Astra H5 + Opus L1:
 /// Filling a tag to `120 MiB` (cap `128 MiB`), queueing an oversized (`~10 MiB` -> `16 MiB` bucket) row and a
 /// small (`1 KiB`) row in epoch `e`, and rotating to `e + 1` MUST fail ONLY the oversized row (`FailPastTagFull`),
@@ -4396,132 +4255,6 @@ async fn r3_opus_l3_neon_l2_overtaking_cap_triggers_self_rotate() {
         fault.put_count.load(Ordering::SeqCst),
         puts_before,
         "Opus L3: row >= MAX_SAME_EPOCH_OVERTAKE ahead of pre-startup held row must NOT upload in the same epoch"
-    );
-
-    alice.shutdown().await.unwrap();
-}
-
-/// Round 4 Astra R4-3: `pull_tag_from` MUST compare the explicit cursor's captured `GenToken` directly against the
-/// exact `GenToken` sampled for the first `carrier.pull` request. Even if a wipe begins BEFORE `pull_tag_from`
-/// samples its first token (simulating a wipe between cursor validation and first-request token sampling), the
-/// replacement store MUST be queried at cursor `0` — NEVER with the stale numeric cursor `10_000`!
-#[tokio::test(flavor = "multi_thread")]
-async fn r4_astra_r4_3_explicit_cursor_compared_with_first_request_token() {
-    use super::downlink::TagRole;
-    use super::store_epoch::WatchCursors;
-
-    struct RecordingPullCarrier {
-        seen_cursors: std::sync::Mutex<Vec<u64>>,
-    }
-    impl EnvelopeCarrier for RecordingPullCarrier {
-        fn put_signed<'a>(
-            &'a self,
-            _tag: &'a [u8; 32],
-            _write_pk: &'a [u8; 32],
-            _put_sig: &'a [u8; 64],
-            _wire: Vec<u8>,
-        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-            Box::pin(async { Ok(Some("ep-B".to_owned())) })
-        }
-        fn pull<'a>(
-            &'a self,
-            _tag: &'a [u8; 32],
-            cursor: &'a Cursor,
-            _limit: usize,
-        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
-            let next = cursor.clone();
-            self.seen_cursors.lock().unwrap().push(cursor.as_u64().unwrap_or(u64::MAX));
-            Box::pin(async move {
-                Ok(PullPage {
-                    items: Vec::new(),
-                    next_cursor: next,
-                    has_more: false,
-                    store_epoch: Some("ep-B".to_owned()),
-                })
-            })
-        }
-        fn watch<'a>(
-            &'a self,
-            _tags: &'a [([u8; 32], Cursor)],
-            _timeout: Duration,
-        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
-            Box::pin(async { Ok(WatchResult { ready: Vec::new(), store_epoch: Some("ep-B".to_owned()) }) })
-        }
-    }
-
-    let net = TestNet::new();
-    let url = "https://r4-3-cursor-fence.example".to_owned();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
-    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
-    for t in &tasks {
-        t.abort();
-    }
-    for t in tasks {
-        let _ = t.await;
-    }
-
-    let mgr = &alice.inner.carrier;
-    let epoch_gen = mgr.store_epoch_gen(&url);
-    let tok_old = epoch_gen.token().unwrap();
-    let rec = Arc::new(RecordingPullCarrier { seen_cursors: std::sync::Mutex::new(Vec::new()) });
-    let rec_dyn: Arc<dyn EnvelopeCarrier> = rec.clone();
-    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&0].clone();
-    let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: 0, outer_aead_key: ec.keys.outer_aead_key }];
-
-    // 1. Fire the wipe *after* `pull_tag_from_with_hook` enters (while `tok_old` was STILL valid at function entry!)
-    //    and right *before* the first `epoch_gen.token()` sample: any pre-loop `epoch_gen.still(&tok_old)` check
-    //    would have seen `true` and kept cursor `10_000`, whereas comparing `*cur_tok != Some(token)` against the
-    //    first sampled request token clamps `10_000 -> 0`!
-    let mut wiped_once = false;
-    let mut cursors = WatchCursors::default();
-    let res = mgr
-        .pull_tag_from_with_hook(
-            &alice.inner,
-            &url,
-            &rec_dyn,
-            ec.keys.tag,
-            &roles,
-            &mut cursors,
-            Some(Duration::from_secs(5)),
-            Some((10_000, Some(tok_old))),
-            || {
-                if !wiped_once {
-                    wiped_once = true;
-                    assert!(epoch_gen.still(&tok_old), "tok_old must still be valid at entry before wipe fires");
-                    drop(epoch_gen.begin_reset());
-                }
-            },
-        )
-        .await
-        .unwrap();
-    assert!(res.token.is_some());
-    assert_eq!(
-        *rec.seen_cursors.lock().unwrap(),
-        vec![0u64],
-        "Astra R4-3: wipe between entry and first request token sample MUST clamp 10_000 -> 0"
-    );
-
-    // 2. Also verify a `None` explicit-cursor token (`Some((10_000, None))`) clamps to `0` even when no wipe is active.
-    rec.seen_cursors.lock().unwrap().clear();
-    let res2 = mgr
-        .pull_tag_from(
-            &alice.inner,
-            &url,
-            &rec_dyn,
-            ec.keys.tag,
-            &roles,
-            &mut cursors,
-            Some(Duration::from_secs(5)),
-            Some((10_000, None)),
-        )
-        .await
-        .unwrap();
-    assert!(res2.token.is_some());
-    assert_eq!(
-        *rec.seen_cursors.lock().unwrap(),
-        vec![0u64],
-        "Astra R4-3: explicit cursor without token must clamp to 0"
     );
 
     alice.shutdown().await.unwrap();
@@ -4866,252 +4599,6 @@ async fn r4_astra_r4_5_hydration_fences_conflicting_observation() {
         get::<String>(&alice.inner.read_state().provider, &store_epoch_key(url_d)).unwrap().as_deref(),
         Some("ep-B")
     );
-
-    alice.shutdown().await.unwrap();
-}
-
-/// Round 5 Astra Med #3: While a clean `EvictPull` starting at cursor `40` is in flight, a concurrent pull observes
-/// a newly appended item at cursor `50` and records `CapFull` (`overflow_retry_cursor = 50`, bumping `overflow_gen`
-/// or introducing a different matching author's overflow). `run_evict_pull` MUST NOT mark the epoch drained or
-/// record `overflow_pulled` at `40`, keeping eviction retryable so cursor `50`'s suffix is NEVER discarded!
-#[tokio::test(flavor = "multi_thread")]
-async fn r5_astra_m3_clean_evict_pull_does_not_supersede_concurrent_newer_overflow() {
-    use super::sweep::EvictTarget;
-    use crate::held::{Author, OverflowTarget};
-    use crate::reading::ArmOutcome;
-
-    struct GatedCleanPullCarrier {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-    impl EnvelopeCarrier for GatedCleanPullCarrier {
-        fn put_signed<'a>(
-            &'a self,
-            _tag: &'a [u8; 32],
-            _write_pk: &'a [u8; 32],
-            _put_sig: &'a [u8; 64],
-            _wire: Vec<u8>,
-        ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-            Box::pin(async { Ok(Some("ep-A".to_owned())) })
-        }
-        fn pull<'a>(
-            &'a self,
-            _tag: &'a [u8; 32],
-            cursor: &'a Cursor,
-            _limit: usize,
-        ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
-            let next = cursor.clone();
-            let entered = self.entered.clone();
-            let release = self.release.clone();
-            Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
-                Ok(PullPage {
-                    items: Vec::new(),
-                    next_cursor: next,
-                    has_more: false,
-                    store_epoch: Some("ep-A".to_owned()),
-                })
-            })
-        }
-        fn watch<'a>(
-            &'a self,
-            _tags: &'a [([u8; 32], Cursor)],
-            _timeout: Duration,
-        ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
-            Box::pin(async { Ok(WatchResult { ready: Vec::new(), store_epoch: Some("ep-A".to_owned()) }) })
-        }
-    }
-
-    let net = TestNet::new();
-    let url = "https://r5-m3-concurrent-ovf.example".to_owned();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let gated = Arc::new(GatedCleanPullCarrier { entered: entered.clone(), release: release.clone() });
-
-    let mut cfg = net.config(1);
-    let orig_carriers = cfg.carriers.clone();
-    let url_cl = url.clone();
-    let gated_cl = gated.clone();
-    cfg.carriers = Arc::new(move |u: &str| {
-        if u == url_cl {
-            Ok(gated_cl.clone())
-        } else {
-            (orig_carriers)(u)
-        }
-    });
-
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
-    let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
-    for t in &tasks {
-        t.abort();
-    }
-    for t in tasks {
-        let _ = t.await;
-    }
-
-    let ep = 0u64;
-    let pos = 1u64;
-    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
-    let author_a_key = Bytes(vec![0xA1; 32]);
-    let author_b_key = Bytes(vec![0xB2; 32]);
-
-    // Pre-hydrate `url` so `complete_carrier_success` sees `Known("ep-A")`.
-    let tok0 = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
-    let _ = alice.inner.carrier.complete_carrier_success(&alice.inner, &url, Some("ep-A".to_owned()), tok0);
-
-    // Subcase A: Same author receives a newer `CapFull` overflow at cursor `50` (bumping `overflow_gen`) while
-    // `EvictPull` starting at cursor `40` is in flight and gets a clean terminal page!
-    {
-        let mut st = alice.inner.lock();
-        let mono_now = st.mono_ms();
-        let g = st.group_mut(&gid.0).unwrap();
-        let mut a = Author::new(author_a_key.clone(), 0, 0, true);
-        a.overflow_retry_cursor.insert(ep, 40);
-        a.overflow_gen = 1;
-        g.rec.authors.push(a);
-        let b = Author::new(author_b_key.clone(), 0, 0, true);
-        g.rec.authors.push(b);
-        assert!(matches!(g.evict.arm(mono_now, 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
-        st.save(&gid.0).unwrap();
-    }
-
-    let target_a = EvictTarget {
-        epoch: ep,
-        tag: ec.keys.tag,
-        outer_aead_key: ec.keys.outer_aead_key,
-        carrier_url: url.clone(),
-        from_cursor: Some(40),
-        from_cursor_token: alice.inner.carrier.store_epoch_gen(&url).token(),
-        overflow_authors: vec![OverflowTarget {
-            key: author_a_key.clone(),
-            joined: 0,
-            from_cursor: 40,
-            overflow_gen: 1,
-        }],
-        only_authors: None,
-        extra_retiring: Vec::new(),
-    };
-
-    let pull_task_a = {
-        let mgr = alice.inner.carrier.clone();
-        let inner = alice.inner.clone();
-        let gid = gid.0.clone();
-        tokio::spawn(async move {
-            mgr.run_evict_pull(&inner, gid, pos, vec![target_a]).await;
-        })
-    };
-
-    // Wait until `EvictPull` is actively inside `carrier.pull(cursor=40)`.
-    timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
-    // Concurrent pull observes newly appended cursor `50` for the same author and records `CapFull`!
-    {
-        let mut st = alice.inner.lock();
-        let a = st.group_mut(&gid.0).unwrap().author_mut(&author_a_key.0, 0).unwrap();
-        a.overflow_gen = a.overflow_gen.wrapping_add(1);
-        a.overflow_retry_cursor.insert(ep, 50);
-        st.save(&gid.0).unwrap();
-    }
-    release.notify_one();
-    timeout(Duration::from_secs(5), pull_task_a).await.unwrap().unwrap();
-
-    {
-        let st = alice.inner.read_state();
-        let g = st.group(&gid.0).unwrap();
-        assert!(
-            !g.evict.is_drained(pos, ep),
-            "Astra R5 Med #3(a): clean pull from cursor 40 must NOT mark epoch drained when concurrent cursor-50 overflow landed"
-        );
-        assert!(
-            g.evict.needs_overflow_pull(pos, ep, 50),
-            "Astra R5 Med #3(a): overflow_pulled must NOT record cursor 40 as covering concurrent cursor 50"
-        );
-        assert_eq!(
-            g.author(&author_a_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
-            Some(&50),
-            "Astra R5 Med #3(a): concurrent cursor-50 marker must be preserved"
-        );
-        assert!(g.evict.is_waiting_at(pos), "Astra R5 Med #3(a): evict gate must remain waiting for retry");
-        assert!(g.evict.next_wakeup().is_some(), "Astra R5 Med #3(a): retry backoff wakeup must be armed");
-    }
-
-    // Subcase B: Different matching author `author_b` records a concurrent `CapFull` overflow at cursor `50`
-    // while `author_a`'s clean pull from cursor `40` is in flight -> `author_a` clears, `author_b`'s cursor `50`
-    // keeps `ep` undrained and retryable!
-    {
-        let mut st = alice.inner.lock();
-        let mono_now = st.mono_ms();
-        let g = st.group_mut(&gid.0).unwrap();
-        g.evict.clear_gate();
-        let a = g.author_mut(&author_a_key.0, 0).unwrap();
-        a.overflow_retry_cursor.insert(ep, 40);
-        a.overflow_gen = 5;
-        assert!(matches!(g.evict.arm(mono_now, 30_000, pos, std::slice::from_ref(&url), &[]), ArmOutcome::Emit));
-        st.save(&gid.0).unwrap();
-    }
-
-    let target_b = EvictTarget {
-        epoch: ep,
-        tag: ec.keys.tag,
-        outer_aead_key: ec.keys.outer_aead_key,
-        carrier_url: url.clone(),
-        from_cursor: Some(40),
-        from_cursor_token: alice.inner.carrier.store_epoch_gen(&url).token(),
-        overflow_authors: vec![OverflowTarget {
-            key: author_a_key.clone(),
-            joined: 0,
-            from_cursor: 40,
-            overflow_gen: 5,
-        }],
-        only_authors: None,
-        extra_retiring: Vec::new(),
-    };
-
-    let pull_task_b = {
-        let mgr = alice.inner.carrier.clone();
-        let inner = alice.inner.clone();
-        let gid = gid.0.clone();
-        tokio::spawn(async move {
-            mgr.run_evict_pull(&inner, gid, pos, vec![target_b]).await;
-        })
-    };
-
-    timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
-    {
-        let mut st = alice.inner.lock();
-        let b = st.group_mut(&gid.0).unwrap().author_mut(&author_b_key.0, 0).unwrap();
-        b.overflow_gen = b.overflow_gen.wrapping_add(1);
-        b.overflow_retry_cursor.insert(ep, 50);
-        st.save(&gid.0).unwrap();
-    }
-    release.notify_one();
-    timeout(Duration::from_secs(5), pull_task_b).await.unwrap().unwrap();
-
-    {
-        let st = alice.inner.read_state();
-        let g = st.group(&gid.0).unwrap();
-        assert_eq!(
-            g.author(&author_a_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
-            None,
-            "author_a's reconciled cursor 40 should clear cleanly"
-        );
-        assert_eq!(
-            g.author(&author_b_key.0, 0).unwrap().overflow_retry_cursor.get(&ep),
-            Some(&50),
-            "Astra R5 Med #3(b): different author's concurrent cursor-50 overflow must remain intact"
-        );
-        assert!(
-            !g.evict.is_drained(pos, ep),
-            "Astra R5 Med #3(b): epoch must NOT be marked drained while author_b has cursor-50 overflow"
-        );
-        assert!(
-            g.evict.needs_overflow_pull(pos, ep, 50),
-            "Astra R5 Med #3(b): overflow_pulled must NOT cover different author's cursor 50"
-        );
-        assert!(g.evict.is_waiting_at(pos), "Astra R5 Med #3(a): evict gate must remain waiting for retry");
-        assert!(g.evict.next_wakeup().is_some(), "Astra R5 Med #3(a): retry backoff wakeup must be armed");
-    }
 
     alice.shutdown().await.unwrap();
 }
@@ -5851,22 +5338,12 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
             tag: ec_cur.keys.tag,
             outer_aead_key: ec_cur.keys.outer_aead_key,
             carrier_url: race_url.clone(),
-            from_cursor: None,
-            from_cursor_token: None,
-            overflow_authors: Vec::new(),
-            only_authors: None,
-            extra_retiring: Vec::new(),
         },
         EvictTarget {
             epoch: ep_prev,
             tag: ec_prev.keys.tag,
             outer_aead_key: ec_prev.keys.outer_aead_key,
             carrier_url: race_url.clone(),
-            from_cursor: None,
-            from_cursor_token: None,
-            overflow_authors: Vec::new(),
-            only_authors: None,
-            extra_retiring: Vec::new(),
         },
     ];
     let tok_before_hydrating = mgr.store_epoch_gen(&race_url).token().unwrap();
@@ -5956,11 +5433,6 @@ async fn r8_astra_h3_evict_pull_headerless_empty_paused_during_hydration_does_no
             tag: ec_cur.keys.tag,
             outer_aead_key: ec_cur.keys.outer_aead_key,
             carrier_url: race_url.clone(),
-            from_cursor: None,
-            from_cursor_token: None,
-            overflow_authors: Vec::new(),
-            only_authors: None,
-            extra_retiring: Vec::new(),
         }],
     )
     .await;
@@ -6245,11 +5717,6 @@ async fn r9_astra_h3_earlier_drained_marker_invalidated_when_url_enters_hydratin
                 tag: ec_cur.keys.tag,
                 outer_aead_key: ec_cur.keys.outer_aead_key,
                 carrier_url: url_1.clone(),
-                from_cursor: None,
-                from_cursor_token: None,
-                overflow_authors: Vec::new(),
-                only_authors: None,
-                extra_retiring: Vec::new(),
             }],
         )
         .await;
@@ -7061,22 +6528,12 @@ async fn v0285_evict_pull_gate_expiry_drops_pending_preserves_page1_and_other_ur
             tag: ec.keys.tag,
             outer_aead_key: ec.keys.outer_aead_key,
             carrier_url: url_1.clone(),
-            from_cursor: None,
-            from_cursor_token: None,
-            overflow_authors: Vec::new(),
-            only_authors: None,
-            extra_retiring: Vec::new(),
         },
         EvictTarget {
             epoch: ep + 1,
             tag: [0x99; 32],
             outer_aead_key: [0x88; 32],
             carrier_url: url_2.clone(),
-            from_cursor: None,
-            from_cursor_token: None,
-            overflow_authors: Vec::new(),
-            only_authors: None,
-            extra_retiring: Vec::new(),
         },
     ];
 
@@ -7233,11 +6690,6 @@ async fn v0285_evict_pull_mid_request_fast_commit_tightening_cancels_without_bre
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     }];
     let mgr = alice.inner.carrier.clone();
     let inner_cl = alice.inner.clone();
@@ -7604,11 +7056,6 @@ async fn v0285_evict_pull_settled_response_past_deadline_marks_url_healthy_and_f
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     }];
     alice.inner.carrier.run_evict_pull(&alice.inner, gid.0.clone(), pos, targets).await;
 
@@ -7761,11 +7208,6 @@ async fn v0285_evict_pull_error_after_gate_end_leaves_breaker_clean() {
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.to_owned(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
 
     // 1. Transport error after gate end on `Closed` breaker -> failures stay 0.
@@ -8564,11 +8006,6 @@ async fn v0285_evict_pull_without_store_epoch_token_charges_zero_attempts_and_pr
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     let worker = tokio::spawn({
         let carrier = alice.inner.carrier.clone();
@@ -8647,11 +8084,6 @@ async fn v0285_evict_pull_without_store_epoch_token_charges_zero_attempts_and_pr
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     alice
         .inner
@@ -8866,11 +8298,6 @@ async fn v0285_evict_pull_late_half_open_recovery_preserves_next_commit_budget()
         tag: ec_evict.keys.tag,
         outer_aead_key: ec_evict.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     let worker = tokio::spawn({
         let carrier = bob.inner.carrier.clone();
@@ -9025,11 +8452,6 @@ async fn v0285_evict_pull_error_fence_atomic_under_barrier() {
         tag: ec.keys.tag,
         outer_aead_key: ec.keys.outer_aead_key,
         carrier_url: url.to_owned(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
 
     // Part A: Commit application + newer success happens right after pull returns Err (gated by barrier).
@@ -9715,11 +9137,6 @@ async fn v0285_evict_pull_settled_success_credits_health_atomically_against_poll
         tag: ec_evict.keys.tag,
         outer_aead_key: ec_evict.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     bob.inner.carrier.run_evict_pull(&bob.inner, gid.0.clone(), evict_pos, vec![target]).await;
     *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = None;
@@ -10093,11 +9510,6 @@ async fn v0285_expired_gate_repeated_local_advance_errors_honor_local_backoff() 
         tag: ec_evict.keys.tag,
         outer_aead_key: ec_evict.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     let worker = tokio::spawn({
         let carrier = bob.inner.carrier.clone();
@@ -10374,11 +9786,6 @@ async fn v0285_evict_pull_persist_first_settlement_credits_health_atomically_aga
         tag: ec_evict.keys.tag,
         outer_aead_key: ec_evict.keys.outer_aead_key,
         carrier_url: url.clone(),
-        from_cursor: None,
-        from_cursor_token: None,
-        overflow_authors: Vec::new(),
-        only_authors: None,
-        extra_retiring: Vec::new(),
     };
     bob.inner.carrier.run_evict_pull(&bob.inner, gid.0.clone(), evict_pos, vec![target]).await;
     *bob.inner.carrier.evict_success_fence_hook.lock().unwrap() = None;

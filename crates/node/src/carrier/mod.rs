@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use breaker::{AttemptGuard, ServerRegistry};
 use downlink::{UrlSubscriptions, WakeupState};
 use store_epoch::StoreEpochGen;
-use sweep::{PullCurrentState, TargetedPullState};
+use sweep::PullCurrentState;
 use uplink::{OutboxWorkerState, TerminalOutboxState};
 
 use crate::Inner;
@@ -171,8 +171,6 @@ pub(crate) struct CarrierManager {
     wakeup: Mutex<WakeupState>,
     /// Single-flight + retry cooldown gate for `CarrierOp::PullCurrent`.
     pull_current: Mutex<PullCurrentState>,
-    /// Single-flight + merge + retry cooldown gate for `CarrierOp::TargetedPull` (per `(gid, epoch)`).
-    targeted_pulls: Mutex<TargetedPullState>,
     /// Concurrency bound on inbound `handle_join_request` tasks.
     join_handler_sem: Arc<Semaphore>,
     /// Per-group sliding-window timestamps for `EpochMoved` signature verification rate limiting.
@@ -218,7 +216,6 @@ impl CarrierManager {
             terminal_outbox: Mutex::default(),
             wakeup: Mutex::default(),
             pull_current: Mutex::default(),
-            targeted_pulls: Mutex::default(),
             join_handler_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOIN_HANDLERS)),
             epoch_moved_verify_times: Mutex::new(SlidingWindowLimiter::new(60_000, EPOCH_MOVED_VERIFY_PER_MIN)),
             group_tasks: Mutex::default(),
