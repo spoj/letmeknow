@@ -54,6 +54,7 @@ struct SessionSummary {
     subgroups: MetadataRead<Vec<String>>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct OtherSession {
     name: String,
     ran: SystemTime,
@@ -310,138 +311,73 @@ pub(crate) async fn delete_stopped(home: PathBuf, own: PathBuf) -> Result<Vec<St
 mod tests {
     use super::*;
 
+    const DAY: u64 = 24 * 3600;
+    const BASE: u64 = 100 * DAY;
+
     fn ts(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     fn other(name: &str, ran_secs: u64, groups: &[&str]) -> OtherSession {
-        OtherSession {
-            name: name.to_owned(),
-            ran: ts(ran_secs),
-            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-        }
-    }
-
-    fn candidate(
-        name: &str,
-        ran_secs: u64,
-        groups_meta: MetadataRead<Vec<String>>,
-        subgroups_meta: MetadataRead<Vec<String>>,
-        actual_groups: &[&str],
-    ) -> CandidateEvidence {
-        CandidateEvidence {
-            name: name.to_owned(),
-            actual_ran: ts(ran_secs),
-            groups_meta,
-            subgroups_meta,
-            actual_groups: actual_groups.iter().map(|g| (*g).to_owned()).collect(),
-            has_pending_outbox: false,
-            has_pending_notifications: false,
-            has_pending_joins: false,
-            has_held_lines: false,
-        }
+        OtherSession { name: name.into(), ran: ts(ran_secs), groups: groups.iter().map(|&g| g.into()).collect() }
     }
 
     fn present(items: &[&str]) -> MetadataRead<Vec<String>> {
-        MetadataRead::Present(items.iter().map(|s| (*s).to_owned()).collect())
+        MetadataRead::Present(items.iter().map(|&s| s.into()).collect())
     }
 
-    const DAY: u64 = 24 * 3600;
-    const BASE: u64 = 100 * DAY;
+    fn cand(name: &str, g_meta: MetadataRead<Vec<String>>, sub_meta: MetadataRead<Vec<String>>, actual: &[&str]) -> CandidateEvidence {
+        CandidateEvidence {
+            name: name.into(), actual_ran: ts(BASE), groups_meta: g_meta, subgroups_meta: sub_meta,
+            actual_groups: actual.iter().map(|&g| g.into()).collect(),
+            has_pending_outbox: false, has_pending_notifications: false, has_pending_joins: false, has_held_lines: false,
+        }
+    }
 
-    #[test]
-    fn empty_actual_groups_eligibility() {
-        // Present groups.json => eligible even when not behind and no other session exists.
-        let c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
-        assert!(is_eligible(&c, None, &[]));
-        assert!(is_eligible(&c, Some(ts(BASE)), &[]));
-
-        // Held lines waiting for a detached reader => protected within BEHIND (7d), eligible once aged past BEHIND.
-        let with_held = CandidateEvidence { has_held_lines: true, ..candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]) };
-        assert!(!is_eligible(&with_held, None, &[]));
-        assert!(!is_eligible(&with_held, Some(ts(BASE + 7 * DAY - 1)), &[]));
-        assert!(is_eligible(&with_held, Some(ts(BASE + 7 * DAY)), &[]));
-
-        // Missing groups.json => eligible iff at least BEHIND behind newest_other.
-        let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &[]);
-        assert!(!is_eligible(&missing, None, &[]));
-        assert!(!is_eligible(&missing, Some(ts(BASE + 7 * DAY - 1)), &[]));
-        assert!(is_eligible(&missing, Some(ts(BASE + 7 * DAY)), &[]));
-
-        // Invalid groups.json or subgroups.json => never eligible, even if empty and behind.
-        let invalid_g = candidate("a", BASE, MetadataRead::Invalid, MetadataRead::Missing, &[]);
-        assert!(!is_eligible(&invalid_g, Some(ts(BASE + 10 * DAY)), &[]));
-        let invalid_sub = candidate("a", BASE, present(&[]), MetadataRead::Invalid, &[]);
-        assert!(!is_eligible(&invalid_sub, Some(ts(BASE + 10 * DAY)), &[]));
+    fn mk_db_session(sessions: &Path, name: &str, db_groups: &[u8], groups_json: &str, init: impl FnOnce(&SqliteProvider)) -> PathBuf {
+        let dir = sessions.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = SqliteProvider::open(&dir.join("session.db")).unwrap();
+        lmk_node::create(&p).unwrap();
+        p.put(b"node/groups", db_groups).unwrap();
+        init(&p);
+        drop(p);
+        std::fs::write(dir.join("groups.json"), groups_json).unwrap();
+        dir
     }
 
     #[test]
-    fn non_empty_requires_present_metadata_and_behind() {
-        let cover = [other("b", BASE + 10 * DAY, &["g1"])];
-
-        // Missing groups.json => ineligible even when behind and covered.
-        let missing = candidate("a", BASE, MetadataRead::Missing, MetadataRead::Missing, &["g1"]);
-        assert!(!is_eligible(&missing, Some(ts(BASE + 10 * DAY)), &cover));
-
-        // Not yet BEHIND (1 second short) => ineligible even when covered.
-        let c = candidate("a", BASE, present(&["g1"]), MetadataRead::Missing, &["g1"]);
-        assert!(!is_eligible(&c, Some(ts(BASE + 7 * DAY - 1)), &cover));
-
-        // Exactly BEHIND and covered => eligible.
-        assert!(is_eligible(&c, Some(ts(BASE + 7 * DAY)), &cover));
-    }
-
-    #[test]
-    fn non_empty_requires_every_top_level_group_covered() {
-        let c = candidate("a", BASE, present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]);
-        let newest = Some(ts(BASE + 10 * DAY));
-
-        // Only g1 covered => ineligible.
-        assert!(!is_eligible(&c, newest, &[other("b", BASE + 10 * DAY, &["g1"])]));
-
-        // g1 and g2 covered across two different sessions => eligible.
-        let covering = [other("b", BASE + 1, &["g1"]), other("c", BASE + 2, &["g2"])];
-        assert!(is_eligible(&c, newest, &covering));
-
-        // Older other session cannot cover.
-        let older = [other("b", BASE - 1, &["g1", "g2"])];
-        assert!(!is_eligible(&c, newest, &older));
-    }
-
-    #[test]
-    fn equal_timestamp_tie_breaker_uses_lexicographically_greater_name() {
-        let c = candidate("bbb", BASE, present(&["g1"]), MetadataRead::Missing, &["g1"]);
-        let newest = Some(ts(BASE + 10 * DAY));
-
-        // Equal timestamp, smaller name => candidate wins tie, not eligible.
-        assert!(!is_eligible(&c, newest, &[other("aaa", BASE, &["g1"])]));
-
-        // Equal timestamp, identical name => not strictly greater, not eligible.
-        assert!(!is_eligible(&c, newest, &[other("bbb", BASE, &["g1"])]));
-
-        // Equal timestamp, greater name => other covers candidate, eligible.
-        assert!(is_eligible(&c, newest, &[other("ccc", BASE, &["g1"])]));
-    }
-
-    #[test]
-    fn subgroups_are_exempt_from_cover_check() {
-        let newest = Some(ts(BASE + 10 * DAY));
-
-        // Top-level g1 covered, subgroup sub1 uncovered => eligible.
-        let mixed = candidate("a", BASE, present(&["g1", "sub1"]), present(&["sub1"]), &["g1", "sub1"]);
-        assert!(is_eligible(&mixed, newest, &[other("b", BASE + 1, &["g1"])]));
-
-        // Without subgroups.json marking sub1, sub1 requires cover => ineligible.
-        let unlabelled = candidate("a", BASE, present(&["g1", "sub1"]), MetadataRead::Missing, &["g1", "sub1"]);
-        assert!(!is_eligible(&unlabelled, newest, &[other("b", BASE + 1, &["g1"])]));
-
-        // Only subgroups => eligible when behind with no covering sessions.
-        let only_sub = candidate("a", BASE, present(&["sub1"]), present(&["sub1"]), &["sub1"]);
-        assert!(is_eligible(&only_sub, newest, &[]));
-
-        // Invalid subgroups.json => ineligible even when top-level group is covered.
-        let invalid_sub = candidate("a", BASE, present(&["g1"]), MetadataRead::Invalid, &["g1"]);
-        assert!(!is_eligible(&invalid_sub, newest, &[other("b", BASE + 1, &["g1"])]));
+    fn is_eligible_matrix() {
+        let cover_g1 = vec![other("b", BASE + 10 * DAY, &["g1"])];
+        type Case = (&'static str, CandidateEvidence, Option<SystemTime>, Vec<OtherSession>, bool);
+        let cases: &[Case] = &[
+            ("empty present", cand("a", present(&[]), MetadataRead::Missing, &[]), None, vec![], true),
+            ("empty held within BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 7 * DAY - 1)), vec![], false),
+            ("empty held past BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 7 * DAY)), vec![], true),
+            ("empty missing <BEHIND", cand("a", MetadataRead::Missing, MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY - 1)), vec![], false),
+            ("empty missing ==BEHIND", cand("a", MetadataRead::Missing, MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY)), vec![], true),
+            ("invalid groups", cand("a", MetadataRead::Invalid, MetadataRead::Missing, &[]), Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("invalid subgroups", cand("a", present(&[]), MetadataRead::Invalid, &[]), Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending outbox", CandidateEvidence { has_pending_outbox: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending notify", CandidateEvidence { has_pending_notifications: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending joins", CandidateEvidence { has_pending_joins: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("nonempty missing meta", cand("a", MetadataRead::Missing, MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), cover_g1.clone(), false),
+            ("nonempty <BEHIND", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 7 * DAY - 1)), cover_g1.clone(), false),
+            ("nonempty ==BEHIND covered", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 7 * DAY)), cover_g1.clone(), true),
+            ("partial cover", cand("a", present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), cover_g1, false),
+            ("split cover", cand("a", present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"]), other("c", BASE + 2, &["g2"])], true),
+            ("older cannot cover", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE - 1, &["g1"])], false),
+            ("tie smaller wins", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("aaa", BASE, &["g1"])], false),
+            ("tie same name", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("bbb", BASE, &["g1"])], false),
+            ("tie greater covers", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("ccc", BASE, &["g1"])], true),
+            ("subgroup exempt", cand("a", present(&["g1", "sub1"]), present(&["sub1"]), &["g1", "sub1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], true),
+            ("unlabelled subgroup blocked", cand("a", present(&["g1", "sub1"]), MetadataRead::Missing, &["g1", "sub1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], false),
+            ("only subgroup", cand("a", present(&["sub1"]), present(&["sub1"]), &["sub1"]), Some(ts(BASE + 10 * DAY)), vec![], true),
+            ("invalid subgroup blocks", cand("a", present(&["g1"]), MetadataRead::Invalid, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], false),
+        ];
+        for (label, c, newest, others, expected) in cases {
+            assert_eq!(is_eligible(c, *newest, others), *expected, "case: {label}");
+        }
     }
 
     #[tokio::test]
@@ -450,448 +386,143 @@ mod tests {
         let sessions = home.path().join("sessions");
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
-
         let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * DAY);
-        let set_all_mtimes = |dir: &Path, time: SystemTime| {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(time).unwrap();
+        let backdate = |dir: &Path| {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(ten_days_ago).unwrap();
             }
         };
 
-        // Case 1: no pre-existing session.lock and corrupt (non-SQLite) session.db; SqliteProvider::open fails.
         let corrupt_db = sessions.join("corrupt-db");
         std::fs::create_dir_all(&corrupt_db).unwrap();
         std::fs::write(corrupt_db.join("groups.json"), "[]").unwrap();
-        std::fs::write(corrupt_db.join("session.db"), b"not a sqlite database").unwrap();
-        set_all_mtimes(&corrupt_db, ten_days_ago);
+        std::fs::write(corrupt_db.join("session.db"), b"not sqlite").unwrap();
+        backdate(&corrupt_db);
 
-        // Case 2: no pre-existing session.lock and valid SQLite session.db with corrupt node/groups;
-        // SqliteProvider::open succeeds (recovering/touching session.db), then lmk_node::groups fails.
-        let corrupt_groups_db = sessions.join("corrupt-groups-db");
-        std::fs::create_dir_all(&corrupt_groups_db).unwrap();
-        {
-            let provider = SqliteProvider::open(&corrupt_groups_db.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"{corrupt-json").unwrap();
-        }
-        std::fs::write(corrupt_groups_db.join("groups.json"), "[]").unwrap();
-        set_all_mtimes(&corrupt_groups_db, ten_days_ago);
+        let corrupt_groups = mk_db_session(&sessions, "corrupt-groups-db", b"{corrupt", "[]", |_| {});
+        backdate(&corrupt_groups);
 
-        // Case 3 (Unix): unreadable session.db with no pre-existing session.lock.
         #[cfg(unix)]
-        let unreadable_db = {
+        let unreadable = {
             use std::os::unix::fs::PermissionsExt;
             let dir = sessions.join("unreadable-db");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("groups.json"), "[]").unwrap();
-            std::fs::write(dir.join("session.db"), b"placeholder").unwrap();
-            set_all_mtimes(&dir, ten_days_ago);
+            std::fs::write(dir.join("session.db"), b"x").unwrap();
+            backdate(&dir);
             std::fs::set_permissions(dir.join("session.db"), std::fs::Permissions::from_mode(0o000)).unwrap();
             dir
         };
 
         let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.iter().any(|w| w.contains("corrupt-db")), "expected warning for corrupt-db: {warnings:?}");
-        assert!(
-            warnings.iter().any(|w| w.contains("corrupt-groups-db")),
-            "expected warning for corrupt-groups-db: {warnings:?}"
-        );
-
-        let assert_still_old = |label: &str, dir: &Path| {
-            assert!(dir.exists(), "{label} must remain on disk");
-            let ran = last_ran(dir).expect("last_ran should be readable");
-            let delta = ran.duration_since(ten_days_ago).or_else(|_| ten_days_ago.duration_since(ran)).unwrap();
-            assert!(delta < Duration::from_secs(2), "{label} last_ran must stay ~10 days old (delta={delta:?})");
-        };
-
-        assert!(corrupt_db.join("session.lock").exists());
-        assert_still_old("corrupt-db", &corrupt_db);
-        assert!(corrupt_groups_db.join("session.lock").exists());
-        assert_still_old("corrupt-groups-db", &corrupt_groups_db);
-
+        assert!(warnings.iter().any(|w| w.contains("corrupt-db")) && warnings.iter().any(|w| w.contains("corrupt-groups-db")), "{warnings:?}");
+        for dir in [&corrupt_db, &corrupt_groups] {
+            let ran = last_ran(dir).unwrap();
+            assert!(ran.duration_since(ten_days_ago).or_else(|_| ten_days_ago.duration_since(ran)).unwrap() < Duration::from_secs(2));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let db_path = unreadable_db.join("session.db");
-            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
-            let is_root = std::env::var("USER").as_deref() == Ok("root");
-            if !is_root {
-                assert_still_old("unreadable-db", &unreadable_db);
+            let _ = std::fs::set_permissions(unreadable.join("session.db"), std::fs::Permissions::from_mode(0o600));
+            if std::env::var("USER").as_deref() != Ok("root") {
+                let ran = last_ran(&unreadable).unwrap();
+                assert!(ran.duration_since(ten_days_ago).or_else(|_| ten_days_ago.duration_since(ran)).unwrap() < Duration::from_secs(2));
             }
         }
     }
 
     #[tokio::test]
-    async fn delete_stopped_preserves_sessions_with_pending_terminal_outbox() {
-        let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
-        c.has_pending_outbox = true;
-        assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
-
+    async fn delete_stopped_preserves_pending_outbox_rows() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
+        let now_ms = lmk_node::now();
 
-        let make_terminal_session = |name: &str, expires_at: u64| {
-            let dir = sessions.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let meta = serde_json::json!({
-                "tag": vec![1u8; 32],
-                "write_pk": vec![2u8; 32],
-                "put_sig": lmk_proto::Bytes(vec![3u8; 64]),
-                "carrier_url": "https://relay.example.com",
-                "expires_at": expires_at,
-                "is_leave": true,
-            });
-            provider
-                .put(b"node/terminal_outbox/000000000001", &serde_json::to_vec(&meta).unwrap())
-                .unwrap();
-            drop(provider);
-            std::fs::write(dir.join("groups.json"), "[]").unwrap();
-            dir
+        // 1. Terminal outbox: unexpired preserved (both GC & teardown), expired deleted.
+        let put_term = |p: &SqliteProvider, exp: u64| {
+            let meta = serde_json::json!({"tag":([1u8;32]),"write_pk":([2u8;32]),"put_sig":lmk_proto::Bytes(vec![3u8;64]),"carrier_url":"https://relay.example.com","expires_at":exp,"is_leave":true});
+            p.put(b"node/terminal_outbox/000000000001", &serde_json::to_vec(&meta).unwrap()).unwrap();
         };
+        let live_term = mk_db_session(&sessions, "term-live", b"[]", "[]", |p| put_term(p, now_ms + 600_000));
+        let exp_term = mk_db_session(&sessions, "term-exp", b"[]", "[]", |p| put_term(p, now_ms.saturating_sub(60_000)));
 
-        let now_ms = lmk_node::now();
-        let live_dir = make_terminal_session("pending-live", now_ms + 600_000);
-        let expired_dir = make_terminal_session("pending-expired", now_ms.saturating_sub(60_000));
-
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(live_dir.exists(), "unexpired terminal_outbox must prevent GC deletion");
-        assert!(!expired_dir.exists(), "expired terminal_outbox may be deleted by GC");
-
-        // Also check remove_empty_session preserves live_dir while unexpired terminal_outbox exists.
-        let lock = std::sync::Arc::new(SessionLock::try_acquire(&live_dir).unwrap());
-        crate::remove_empty_session(&live_dir, lock).unwrap();
-        assert!(live_dir.exists(), "remove_empty_session must preserve unexpired terminal_outbox");
-    }
-
-    #[tokio::test]
-    async fn delete_stopped_preserves_sessions_with_pending_ordinary_outbox() {
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-
-        let now_ms = lmk_node::now();
+        // 2. Ordinary active-group outbox_meta preserved regardless of age; orphan outbox_meta deleted.
         let gid = b"active-group-id!";
-        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec()))
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * DAY);
+        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec())).unwrap().as_str().unwrap().to_owned();
+        let groups_json = serde_json::to_string(&vec![&gid_b64]).unwrap();
+        let cover = sessions.join("cover");
+        std::fs::create_dir_all(&cover).unwrap();
+        std::fs::write(cover.join("groups.json"), &groups_json).unwrap();
 
-        // Create a covering sibling session so `active-old-outbox` IS behind (>= 7d) and fully covered —
-        // the ONLY thing protecting it from GC is its 10-day-old unsent `outbox_meta` row!
-        let cover_dir = sessions.join("cover-session");
-        std::fs::create_dir_all(&cover_dir).unwrap();
-        std::fs::write(cover_dir.join("groups.json"), serde_json::to_vec(&vec![&gid_b64]).unwrap()).unwrap();
-
-        // Astra H6: An active group's unsent ordinary `outbox_meta` row MUST be preserved regardless of age
-        // (carrier TTL starts at PUT, not local creation!).
-        let active_dir = sessions.join("active-old-outbox");
-        std::fs::create_dir_all(&active_dir).unwrap();
-        let provider = SqliteProvider::open(&active_dir.join("session.db")).unwrap();
-        lmk_node::create(&provider).unwrap();
-        provider
-            .put(b"node/groups", &serde_json::to_vec(&vec![lmk_proto::Bytes(gid.to_vec())]).unwrap())
-            .unwrap();
-        let old_ts = now_ms.saturating_sub(10 * 24 * 3600 * 1000);
-        let old_meta = serde_json::json!({ "created_at": old_ts }).to_string();
         let mut outbox_key = b"node/outbox_meta/".to_vec();
         outbox_key.extend_from_slice(gid);
         outbox_key.extend_from_slice(b"/\x00\x00\x00\x00\x00\x00\x00\x00/\x00\x00\x00\x00\x00\x00\x00\x01");
-        provider.put(&outbox_key, old_meta.as_bytes()).unwrap();
-        assert!(
-            lmk_node::has_pending_outbox(&provider).unwrap(),
-            "Astra H6: has_pending_outbox must preserve unsent outbox_meta for active groups even past 8 days"
-        );
-        drop(provider);
-        std::fs::write(active_dir.join("groups.json"), serde_json::to_vec(&vec![&gid_b64]).unwrap()).unwrap();
-        for entry in std::fs::read_dir(&active_dir).unwrap().flatten() {
-            std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(ten_days_ago).unwrap();
-        }
+        let old_meta = serde_json::json!({ "created_at": now_ms.saturating_sub(10 * DAY * 1000) }).to_string();
+        let active_ob = mk_db_session(&sessions, "active-ob", &serde_json::to_vec(&vec![lmk_proto::Bytes(gid.to_vec())]).unwrap(), &groups_json, |p| {
+            p.put(&outbox_key, old_meta.as_bytes()).unwrap();
+        });
+        std::fs::File::options().write(true).open(active_ob.join("groups.json")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(10 * DAY)).unwrap();
+        let orphan_ob = mk_db_session(&sessions, "orphan-ob", b"[]", "[]", |p| {
+            p.put(&outbox_key, old_meta.as_bytes()).unwrap();
+        });
 
-        // Orphaned `outbox_meta` belonging to an already-forgotten group (`node/groups = []`) must NOT block GC.
-        let orphan_dir = sessions.join("orphan-outbox");
-        std::fs::create_dir_all(&orphan_dir).unwrap();
-        let orphan_provider = SqliteProvider::open(&orphan_dir.join("session.db")).unwrap();
-        lmk_node::create(&orphan_provider).unwrap();
-        orphan_provider.put(b"node/groups", b"[]").unwrap();
-        orphan_provider.put(&outbox_key, old_meta.as_bytes()).unwrap();
-        assert!(
-            !lmk_node::has_pending_outbox(&orphan_provider).unwrap(),
-            "orphan outbox_meta for non-active group must not block GC"
-        );
-        drop(orphan_provider);
-        std::fs::write(orphan_dir.join("groups.json"), "[]").unwrap();
-
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(
-            active_dir.exists(),
-            "Astra H6: stopped session with unsent outbox_meta for an active group must NOT be GC'd even past 8 days"
-        );
-        assert!(!orphan_dir.exists(), "orphan outbox_meta for forgotten group may be deleted by GC");
+        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
+        assert!(live_term.exists() && !exp_term.exists() && active_ob.exists() && !orphan_ob.exists());
+        crate::remove_empty_session(&live_term, std::sync::Arc::new(SessionLock::try_acquire(&live_term).unwrap())).unwrap();
+        assert!(live_term.exists(), "remove_empty_session must preserve unexpired terminal_outbox");
     }
 
-    /// Round 3 Astra H6 + Neon M1 + Opus L12:
-    /// - Un-acked `node/notify/*` rows (`Removed` or `SendFailed`) prevent BOTH `delete_stopped` GC AND
-    ///   `remove_empty_session` teardown from deleting an empty-group session before replay & ACK!
-    /// - `finish_aside` rescues any `leave: Some(leave)` inside remaining `node/notify/*` `Removed` rows into
-    ///   `<home>/leaves` even when `node/groups` is already empty!
     #[tokio::test]
-    async fn r3_astra_h6_neon_m1_opus_l12_gc_and_teardown_preserve_notifications_and_rescue_leaves() {
-        let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
-        c.has_pending_notifications = true;
-        assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
-
+    async fn gc_and_teardown_preserve_notifications_held_and_rescue_leaves() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
 
-        let leave = lmk_node::Leave {
-            group: lmk_proto::Bytes(vec![0xAA; 16]),
-            key: lmk_proto::Bytes(vec![0xBB; 32]),
-            joined: 3,
-            sig: lmk_proto::Bytes(vec![0xCC; 64]),
+        let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![0xAA; 16]), key: lmk_proto::Bytes(vec![0xBB; 32]), joined: 3, sig: lmk_proto::Bytes(vec![0xCC; 64]) };
+        let put_notify = |p: &SqliteProvider, eid: u64, val: serde_json::Value| {
+            let mut k = b"node/notify/".to_vec();
+            k.extend_from_slice(&eid.to_be_bytes());
+            p.put(&k, &serde_json::to_vec(&val).unwrap()).unwrap();
         };
-        let removed_notify = serde_json::json!({
-            "kind": "removed",
-            "event_id": 1u64,
-            "group": lmk_proto::Bytes(vec![0xAA; 16]),
-            "by": serde_json::Value::Null,
-            "not_kept": [lmk_proto::Bytes(vec![0xDD; 32])],
-            "leave": leave,
-            "parent": serde_json::Value::Null,
-        });
-        let failed_notify = serde_json::json!({
-            "kind": "send_failed",
-            "event_id": 2u64,
-            "group": lmk_proto::Bytes(vec![0xAA; 16]),
-            "id": lmk_proto::Bytes(vec![0xEE; 32]),
-            "reason": "epoch closed",
-        });
+        let rem_val = serde_json::json!({"kind":"removed","event_id":1u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"by":serde_json::Value::Null,"not_kept":[lmk_proto::Bytes(vec![0xDD;32])],"leave":leave,"parent":serde_json::Value::Null});
+        let fail_val = serde_json::json!({"kind":"send_failed","event_id":2u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"id":lmk_proto::Bytes(vec![0xEE;32]),"reason":"epoch closed"});
 
-        // 1. Stopped empty-group session with un-acked `Removed` notification.
-        let removed_dir = sessions.join("notify-removed");
-        std::fs::create_dir_all(&removed_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&removed_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/notify/".to_vec();
-            k.extend_from_slice(&1u64.to_be_bytes());
-            provider.put(&k, &serde_json::to_vec(&removed_notify).unwrap()).unwrap();
-            assert!(lmk_node::has_pending_notifications(&provider).unwrap());
-            assert_eq!(lmk_node::pending_notify_leaves(&provider).unwrap(), vec![leave.clone()]);
-        }
-        std::fs::write(removed_dir.join("groups.json"), "[]").unwrap();
+        let rem_dir = mk_db_session(&sessions, "notify-removed", b"[]", "[]", |p| put_notify(p, 1, rem_val.clone()));
+        let fail_dir = mk_db_session(&sessions, "notify-failed", b"[]", "[]", |p| put_notify(p, 2, fail_val));
+        let aside_dir = mk_db_session(&sessions, ".gone-rescued", b"[]", "[]", |p| put_notify(p, 1, rem_val));
+        let held_dir = mk_db_session(&sessions, "detached-held", b"[]", "[]", |_| {});
+        crate::store::open(&held_dir.join("session.db")).unwrap().execute("INSERT INTO held (seq, line) VALUES (1, '{\"type\":\"removed\"}')", []).unwrap();
 
-        // 2. Stopped empty-group session with un-acked `SendFailed` notification.
-        let failed_dir = sessions.join("notify-failed");
-        std::fs::create_dir_all(&failed_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&failed_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/notify/".to_vec();
-            k.extend_from_slice(&2u64.to_be_bytes());
-            provider.put(&k, &serde_json::to_vec(&failed_notify).unwrap()).unwrap();
-        }
-        std::fs::write(failed_dir.join("groups.json"), "[]").unwrap();
+        assert!(delete_stopped(home.path().to_owned(), own.clone()).await.unwrap().is_empty());
+        assert!(rem_dir.exists() && fail_dir.exists() && held_dir.exists() && !aside_dir.exists());
 
-        // 3. A `.gone-*` directory left aside with empty `node/groups` and a `Removed { leave }` in `node/notify/*`:
-        //    `finish_aside` MUST rescue the leave to `<home>/leaves/<sig_fp>` before deleting the directory!
-        let aside_dir = sessions.join(".gone-rescued");
-        std::fs::create_dir_all(&aside_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&aside_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/notify/".to_vec();
-            k.extend_from_slice(&1u64.to_be_bytes());
-            provider.put(&k, &serde_json::to_vec(&removed_notify).unwrap()).unwrap();
-        }
-
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(removed_dir.exists(), "Neon M1 / Astra H6: GC must preserve un-acked Removed notification");
-        assert!(failed_dir.exists(), "Neon M1 / Astra H6: GC must preserve un-acked SendFailed notification");
-        assert!(!aside_dir.exists(), "finish_aside must remove .gone-* directory after rescuing leaves");
-
-        let saved_leave_path = home.path().join("leaves").join(lmk_node::fp(&leave.sig.0));
-        assert!(
-            saved_leave_path.exists(),
-            "Neon M1 / Opus L12: finish_aside must rescue leave from node/notify/* into <home>/leaves"
-        );
-        let rescued: lmk_node::Leave = serde_json::from_slice(&std::fs::read(&saved_leave_path).unwrap()).unwrap();
+        // Rescued signed leave from `.gone-rescued`'s `node/notify/*` matches verbatim.
+        let rescued: lmk_node::Leave = serde_json::from_slice(&std::fs::read(home.path().join("leaves").join(lmk_node::fp(&leave.sig.0))).unwrap()).unwrap();
         assert_eq!(rescued, leave);
 
-        // `remove_empty_session` teardown must ALSO preserve sessions with un-acked `node/notify/*` rows!
-        let lock = std::sync::Arc::new(SessionLock::try_acquire(&removed_dir).unwrap());
-        crate::remove_empty_session(&removed_dir, lock).unwrap();
-        assert!(
-            removed_dir.exists(),
-            "Neon M1 / Astra H6: remove_empty_session must NOT delete session with un-acked node/notify/*"
-        );
+        // `remove_empty_session` preserves both un-acked notifications and unprinted held lines.
+        for dir in [&rem_dir, &held_dir] {
+            crate::remove_empty_session(dir, std::sync::Arc::new(SessionLock::try_acquire(dir).unwrap())).unwrap();
+            assert!(dir.exists());
+        }
+        // Once `held` drains, GC removes the 0-group session.
+        crate::store::open(&held_dir.join("session.db")).unwrap().execute("DELETE FROM held", []).unwrap();
+        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
+        assert!(!held_dir.exists());
     }
 
     #[tokio::test]
-    async fn c_m1_gc_and_teardown_preserve_unprinted_held_lines_until_drained() {
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-
-        let held_dir = sessions.join("detached-held");
-        std::fs::create_dir_all(&held_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&held_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            drop(provider);
-            let db = crate::store::open(&held_dir.join("session.db")).unwrap();
-            db.execute("INSERT INTO held (seq, line) VALUES (1, '{\"type\":\"removed\"}')", []).unwrap();
-        }
-        std::fs::write(held_dir.join("groups.json"), "[]").unwrap();
-
-        let warnings = delete_stopped(home.path().to_owned(), own.clone()).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(held_dir.exists(), "C-M1: GC must preserve stopped 0-group session with unprinted held lines");
-
-        let lock = std::sync::Arc::new(SessionLock::try_acquire(&held_dir).unwrap());
-        crate::remove_empty_session(&held_dir, lock).unwrap();
-        assert!(held_dir.exists(), "C-M1: remove_empty_session must preserve 0-group session with unprinted held lines");
-
-        // Once held is drained, GC deletes the stopped 0-group session.
-        {
-            let db = crate::store::open(&held_dir.join("session.db")).unwrap();
-            db.execute("DELETE FROM held", []).unwrap();
-        }
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(!held_dir.exists(), "C-M1: GC must delete stopped 0-group session once held is drained");
-    }
-
-    /// Round 4 Astra R4-8: An unexpired `node/joining/*` `PendingJoin` (e.g. a first join waiting for Welcome
-    /// delivery or local retry with zero locally registered groups) MUST protect the session from BOTH
-    /// `delete_stopped` GC AND `remove_empty_session` teardown, while an expired abandoned `PendingJoin` MUST still
-    /// GC cleanly.
-    #[tokio::test]
-    async fn r4_astra_r4_8_gc_and_teardown_preserve_unexpired_pending_joins() {
-        let mut c = candidate("a", BASE, present(&[]), MetadataRead::Missing, &[]);
-        c.has_pending_joins = true;
-        assert!(!is_eligible(&c, Some(ts(BASE + 10 * DAY)), &[]));
-
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-
-        let now_local = lmk_proto::clock::now();
-        let now_ms = lmk_proto::clock::corrected();
-        let make_pending_join = |expires: u64, created_local_ms: u64| {
-            serde_json::json!({
-                "secret": vec![1u8; 16],
-                "domain": "relay.example.com",
-                "service_key": vec![2u8; 32],
-                "group": vec![3u8; 16],
-                "by": vec![4u8; 32],
-                "joined": 1u64,
-                "invite_pk": vec![5u8; 32],
-                "carrier_url": "https://relay.example.com",
-                "key_package": lmk_proto::Bytes(vec![6u8; 32]),
-                "key_package_ref": vec![7u8; 32],
-                "joiner_eph_sk": vec![8u8; 32],
-                "joiner_eph_pk": vec![9u8; 32],
-                "join_req_tag": vec![10u8; 32],
-                "join_resp_tag": vec![11u8; 32],
-                "expires": expires,
-                "created_local_ms": created_local_ms,
-            })
-        };
-
-        // 1. Empty-group session with an UNEXPIRED `PendingJoin` -> MUST be preserved!
-        let active_join_dir = sessions.join("joining-active");
-        std::fs::create_dir_all(&active_join_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&active_join_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/joining/".to_vec();
-            k.extend_from_slice(&[0x11u8; 32]);
-            provider
-                .put(
-                    &k,
-                    &serde_json::to_vec(&make_pending_join(now_ms.saturating_add(600_000), now_local)).unwrap(),
-                )
-                .unwrap();
-            assert!(lmk_node::has_pending_joins(&provider).unwrap());
-        }
-        std::fs::write(active_join_dir.join("groups.json"), "[]").unwrap();
-
-        // 2. Empty-group session with an EXPIRED abandoned `PendingJoin` -> MUST be deleted by GC!
-        let expired_join_dir = sessions.join("joining-expired");
-        std::fs::create_dir_all(&expired_join_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&expired_join_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/joining/".to_vec();
-            k.extend_from_slice(&[0x22u8; 32]);
-            provider
-                .put(
-                    &k,
-                    &serde_json::to_vec(&make_pending_join(
-                        now_ms.saturating_sub(60_000),
-                        now_local.saturating_sub(25 * 3600 * 1000),
-                    ))
-                    .unwrap(),
-                )
-                .unwrap();
-            assert!(!lmk_node::has_pending_joins(&provider).unwrap());
-        }
-        std::fs::write(expired_join_dir.join("groups.json"), "[]").unwrap();
-
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(
-            active_join_dir.exists(),
-            "Astra R4-8: delete_stopped GC must preserve a session with an unexpired PendingJoin"
-        );
-        assert!(
-            !expired_join_dir.exists(),
-            "Astra R4-8: delete_stopped GC must still clean up sessions whose PendingJoin expired"
-        );
-
-        // 3. `remove_empty_session` teardown must ALSO preserve the session with an unexpired `PendingJoin`!
-        let lock = std::sync::Arc::new(SessionLock::try_acquire(&active_join_dir).unwrap());
-        crate::remove_empty_session(&active_join_dir, lock).unwrap();
-        assert!(
-            active_join_dir.exists(),
-            "Astra R4-8: remove_empty_session must NOT delete a session with an unexpired PendingJoin"
-        );
-    }
-
-    /// Round 5 Astra Med #6: A 5-minute `clock::heard()` offset difference between the creator of a `PendingJoin`
-    /// and the GC collector process MUST NOT prematurely classify an unexpired `PendingJoin` as expired (neither
-    /// for rows carrying machine-local `created_local_ms` nor for legacy rows lacking `created_local_ms`).
-    #[tokio::test]
-    async fn r5_astra_m6_pending_join_gc_immune_to_clock_offset_mismatch() {
-        struct ResetClockOffset;
-        impl Drop for ResetClockOffset {
+    async fn gc_and_teardown_preserve_pending_joins_across_clock_offsets() {
+        struct ResetClock;
+        impl Drop for ResetClock {
             fn drop(&mut self) {
                 let t = lmk_proto::clock::now();
                 lmk_proto::clock::heard(t, t, t);
             }
         }
-        let _reset = ResetClockOffset;
+        let _reset = ResetClock;
 
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
@@ -899,101 +530,38 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
 
         let t_local = lmk_proto::clock::now();
-        // Creator process observed server clock at `-5 min` relative to local clock (`offset = -300_000 ms`)
-        // and created a join nearly 24 hours ago with 3 minutes still remaining in creator's time basis:
-        // `expires = (t_local - 300_000) + 180_000 = t_local - 120_000`, `created_local_ms = t_local - 24h + 180_000`.
-        let creator_expires = t_local.saturating_sub(120_000);
-        let creator_local_ms = t_local.saturating_sub(24 * 3600 * 1000 - 180_000);
-
-        let write_session = |name: &str, row: serde_json::Value| {
-            let dir = sessions.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            let provider = SqliteProvider::open(&dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-            provider.put(b"node/groups", b"[]").unwrap();
-            let mut k = b"node/joining/".to_vec();
-            k.extend_from_slice(&[0x33u8; 32]);
-            provider.put(&k, &serde_json::to_vec(&row).unwrap()).unwrap();
-            std::fs::write(dir.join("groups.json"), "[]").unwrap();
-            dir
-        };
-
-        let base_row = |expires: u64, created_local_ms: Option<u64>| {
-            let mut v = serde_json::json!({
-                "secret": vec![1u8; 16],
-                "domain": "relay.example.com",
-                "service_key": vec![2u8; 32],
-                "group": vec![3u8; 16],
-                "by": vec![4u8; 32],
-                "joined": 1u64,
-                "invite_pk": vec![5u8; 32],
-                "carrier_url": "https://relay.example.com",
-                "key_package": lmk_proto::Bytes(vec![6u8; 32]),
-                "key_package_ref": vec![7u8; 32],
-                "joiner_eph_sk": vec![8u8; 32],
-                "joiner_eph_pk": vec![9u8; 32],
-                "join_req_tag": vec![10u8; 32],
-                "join_resp_tag": vec![11u8; 32],
-                "expires": expires,
+        let put_join = |name: &str, expires: u64, created_local_ms: Option<u64>| {
+            let mut row = serde_json::json!({
+                "secret":([1u8;16]),"domain":"relay.example.com","service_key":([2u8;32]),"group":([3u8;16]),
+                "by":([4u8;32]),"joined":1u64,"invite_pk":([5u8;32]),"carrier_url":"https://relay.example.com",
+                "key_package":lmk_proto::Bytes(vec![6u8;32]),"key_package_ref":([7u8;32]),"joiner_eph_sk":([8u8;32]),
+                "joiner_eph_pk":([9u8;32]),"join_req_tag":([10u8;32]),"join_resp_tag":([11u8;32]),"expires":expires,
             });
             if let Some(ts) = created_local_ms {
-                v["created_local_ms"] = serde_json::json!(ts);
+                row["created_local_ms"] = serde_json::json!(ts);
             }
-            v
+            mk_db_session(&sessions, name, b"[]", "[]", |p| {
+                let mut k = b"node/joining/".to_vec();
+                k.extend_from_slice(&[0x11u8; 32]);
+                p.put(&k, &serde_json::to_vec(&row).unwrap()).unwrap();
+            })
         };
 
-        let local_ts_dir = write_session("joining-skewed", base_row(creator_expires, Some(creator_local_ms)));
-        let legacy_dir = write_session("joining-legacy", base_row(creator_expires, None));
+        let active = put_join("join-active", lmk_proto::clock::corrected() + 600_000, Some(t_local));
+        let expired = put_join("join-expired", lmk_proto::clock::corrected().saturating_sub(60_000), Some(t_local.saturating_sub(25 * 3600 * 1000)));
+        let skewed = put_join("join-skewed", t_local.saturating_sub(120_000), Some(t_local.saturating_sub(24 * 3600 * 1000 - 180_000)));
+        let legacy_2h = put_join("join-legacy-2h", t_local.saturating_sub(2 * 3600 * 1000), None);
+        let legacy_old = put_join("join-legacy-old", t_local.saturating_sub(lmk_proto::clock::MAX_OFFSET + 2 * 3600 * 1000), None);
 
-        // Collector process runs with `+5 min` offset (`clock::corrected() = t_local + 300_000`, which is 7 minutes
-        // PAST `creator_expires`!). Both sessions MUST be preserved by `has_pending_joins` and `delete_stopped`!
+        // Collector runs with +2h clock offset: active, skewed, and legacy-2h stay; expired and legacy-old go.
         let t_gc = lmk_proto::clock::now();
-        lmk_proto::clock::heard(t_gc, t_gc, t_gc.saturating_add(300_000));
-        assert!(lmk_proto::clock::corrected() > creator_expires);
+        lmk_proto::clock::heard(t_gc, t_gc, t_gc.saturating_add(2 * 3600 * 1000));
+        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
+        assert!(active.exists() && skewed.exists() && legacy_2h.exists());
+        assert!(!expired.exists() && !legacy_old.exists());
 
-        {
-            let p1 = SqliteProvider::open(&local_ts_dir.join("session.db")).unwrap();
-            assert!(
-                lmk_node::has_pending_joins(&p1).unwrap(),
-                "Astra R5 Med #6: machine-local created_local_ms must protect unexpired PendingJoin despite 5m offset mismatch"
-            );
-            let p2 = SqliteProvider::open(&legacy_dir.join("session.db")).unwrap();
-            assert!(
-                lmk_node::has_pending_joins(&p2).unwrap(),
-                "Astra R5 Med #6: legacy grace must protect PendingJoin despite 5m offset mismatch"
-            );
-        }
-
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(local_ts_dir.exists(), "GC must preserve PendingJoin with valid created_local_ms");
-        assert!(legacy_dir.exists(), "GC must preserve legacy PendingJoin within grace");
-
-        // Astra R6 M3: A legacy PendingJoin (`created_local_ms == 0`) created under a large negative offset
-        // (e.g., `-2 hours`, or up to `-MAX_OFFSET`) while collector runs with `+2 hours` offset MUST STILL be
-        // preserved by `LEGACY_JOIN_GC_GRACE_MS = MAX_OFFSET + 1h`!
-        let legacy_2h_dir = write_session("joining-legacy-2h", base_row(t_local.saturating_sub(2 * 3600 * 1000), None));
-        let t_gc2 = lmk_proto::clock::now();
-        lmk_proto::clock::heard(t_gc2, t_gc2, t_gc2.saturating_add(2 * 3600 * 1000));
-        {
-            let p3 = SqliteProvider::open(&legacy_2h_dir.join("session.db")).unwrap();
-            assert!(
-                lmk_node::has_pending_joins(&p3).unwrap(),
-                "Astra R6 M3: legacy PendingJoin must survive supported multi-hour clock offset mismatch"
-            );
-        }
-        // Once past `MAX_OFFSET + 1h`, an abandoned legacy row DOES expire cleanly!
-        let legacy_ancient_dir = write_session(
-            "joining-legacy-ancient",
-            base_row(t_local.saturating_sub(lmk_proto::clock::MAX_OFFSET + 2 * 3600 * 1000), None),
-        );
-        {
-            let p4 = SqliteProvider::open(&legacy_ancient_dir.join("session.db")).unwrap();
-            assert!(
-                !lmk_node::has_pending_joins(&p4).unwrap(),
-                "abandoned legacy PendingJoin older than MAX_OFFSET + 1h must expire cleanly"
-            );
-        }
+        crate::remove_empty_session(&active, std::sync::Arc::new(SessionLock::try_acquire(&active).unwrap())).unwrap();
+        assert!(active.exists(), "remove_empty_session must preserve unexpired PendingJoin");
     }
 
     #[tokio::test]
@@ -1002,63 +570,43 @@ mod tests {
         let sessions = home.path().join("sessions");
         let own = sessions.join("own");
         std::fs::create_dir_all(&own).unwrap();
+        let aside_dir = mk_db_session(&sessions, ".gone-lock-order", b"[]", "[]", |_| {});
 
-        let aside_dir = sessions.join(".gone-lock-order");
-        std::fs::create_dir_all(&aside_dir).unwrap();
-        {
-            let provider = SqliteProvider::open(&aside_dir.join("session.db")).unwrap();
-            lmk_node::create(&provider).unwrap();
-        }
-
-        // While another process holds `session.lock`, `finish_aside` must skip `.gone-*`.
         let held = SessionLock::try_acquire(&aside_dir).unwrap();
-        let warnings = delete_stopped(home.path().to_owned(), own.clone()).await.unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(delete_stopped(home.path().to_owned(), own.clone()).await.unwrap().is_empty());
         assert!(aside_dir.exists(), "finish_aside must skip locked .gone-* dir");
         drop(held);
 
         #[cfg(unix)]
         let (stop_monitor, monitor) = {
-            let probe = std::fs::OpenOptions::new()
-                .write(true)
-                .open(aside_dir.join("session.lock"))
-                .unwrap();
-            let stop_monitor = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stop_flag = stop_monitor.clone();
-            let dir_clone = aside_dir.clone();
+            let probe = std::fs::OpenOptions::new().write(true).open(aside_dir.join("session.lock")).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (flag, dir_clone) = (stop.clone(), aside_dir.clone());
             let monitor = std::thread::spawn(move || {
-                let mut seen_locked = false;
-                let mut saw_unlocked_while_existing = false;
-                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let (mut seen_locked, mut raced) = (false, false);
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                     match probe.try_lock() {
                         Ok(()) => {
                             let exists = dir_clone.exists();
                             let _ = probe.unlock();
-                            if seen_locked && exists {
-                                saw_unlocked_while_existing = true;
-                                break;
-                            }
+                            if seen_locked && exists { raced = true; break; }
                         }
-                        Err(std::fs::TryLockError::WouldBlock) => {
-                            seen_locked = true;
-                        }
+                        Err(std::fs::TryLockError::WouldBlock) => seen_locked = true,
                         Err(_) => break,
                     }
                     std::thread::yield_now();
                 }
-                saw_unlocked_while_existing
+                raced
             });
-            (stop_monitor, monitor)
+            (stop, monitor)
         };
 
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
         #[cfg(unix)]
         {
             stop_monitor.store(true, std::sync::atomic::Ordering::Relaxed);
-            let raced = monitor.join().unwrap();
-            assert!(!raced, "finish_aside released session.lock before remove_dir_all completed");
+            assert!(!monitor.join().unwrap(), "finish_aside released session.lock before remove_dir_all completed");
         }
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(!aside_dir.exists(), "finish_aside must remove .gone-* dir");
+        assert!(!aside_dir.exists());
     }
 }

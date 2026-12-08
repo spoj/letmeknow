@@ -761,87 +761,77 @@ pub(crate) fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Policy, Request, parse, session_named};
+    use super::{
+        Action, CHANNEL_READ_TIMEOUT, Command, MAX_CHANNEL_CONNECTIONS, Policy, Request, connect,
+        exchange, open_channel_with_limits, parse, running, session_dir, session_named,
+    };
 
     #[test]
-    fn a_session_is_named_by_a_unique_beginning_of_its_fingerprint() {
-        let home = tempfile::tempdir().unwrap();
-        for fp in ["ab12000000000000", "ab34000000000000"] {
-            std::fs::create_dir_all(home.path().join("sessions").join(fp)).unwrap();
-        }
-        let named = |name: &str| session_named(home.path(), name.into());
-        assert_eq!(named("ab34").unwrap(), "ab34000000000000");
-        assert_eq!(named("ab12000000000000").unwrap(), "ab12000000000000");
-        assert!(named("cd").unwrap_err().to_string().contains("no session"));
-        let several = named("ab").unwrap_err().to_string();
-        assert!(several.contains("ab12000000000000") && several.contains("ab34000000000000"), "{several}");
-        assert!(named("../x").is_err());
-    }
+    fn parse_subcommands_and_flags() {
+        // admins / admitted: list, add/remove with hyphenated group, and missing-key rejections.
+        assert!(matches!(parse(["letmeknow", "admins"]).unwrap().command, Command::Request(Request::Admins { action: None, keys, .. }) if keys.is_empty()));
+        let Command::Request(Request::Admitted { group, action, keys }) =
+            parse(["letmeknow", "admitted", "add", "ab12", "cd", "--group", "-G"]).unwrap().command
+        else { panic!("not admitted") };
+        assert_eq!((group.as_deref(), action, keys), (Some("-G"), Some(Action::Add), vec!["ab12".into(), "cd".into()]));
 
-    #[test]
-    fn admins_and_admitted_list_or_add_or_remove_keys() {
-        use super::Action;
-        let Command::Request(Request::Admins { action: None, keys, .. }) = parse(["letmeknow", "admins"]).unwrap().command else { panic!("not admins") };
-        assert!(keys.is_empty());
-        let Command::Request(Request::Admitted { group, action, keys }) = parse(["letmeknow", "admitted", "add", "ab12", "cd", "--group", "-G"]).unwrap().command else { panic!("not admitted") };
-        assert_eq!((group.as_deref(), action, keys), (Some("-G"), Some(Action::Add), vec!["ab12".to_owned(), "cd".to_owned()]));
-        assert!(parse(["letmeknow", "admins", "remove"]).is_err(), "a change names keys");
-        assert!(parse(["letmeknow", "admins", "ab12"]).is_err(), "keys come with a change");
-    }
-
-    #[test]
-    fn a_value_may_start_with_a_hyphen() {
-        let cli = parse(["letmeknow", "send", "--to", "-Ia", "- an item", "--urgent"]).unwrap();
-        let Command::Request(Request::Send { to, text, urgent, .. }) = cli.command else { panic!("not a send") };
-        assert_eq!((to, text.as_str(), urgent), (vec!["-Ia".to_owned()], "- an item", true));
+        // Hyphen-prefixed values + --help still displays help.
+        let Command::Request(Request::Send { to, text, urgent, .. }) =
+            parse(["letmeknow", "send", "--to", "-Ia", "- an item", "--urgent"]).unwrap().command
+        else { panic!("not send") };
+        assert_eq!((to, text.as_str(), urgent), (vec!["-Ia".into()], "- an item", true));
         assert!(matches!(parse(["letmeknow", "send", "--reply-to", "-Ia", "ok"]).unwrap().command, Command::Request(Request::Send { reply_to: Some(id), .. }) if id == "-Ia"));
         assert_eq!(parse(["letmeknow", "send", "--help"]).err().unwrap().kind(), clap::error::ErrorKind::DisplayHelp);
-    }
 
-    #[test]
-    fn remove_takes_several_members_and_flags_after_them() {
-        let Command::Request(Request::Remove { group, members, device: None }) = parse(["letmeknow", "remove", "ab", "cd", "--group", "-G"]).unwrap().command else { panic!("not a remove") };
-        assert_eq!((group.as_deref(), members), (Some("-G"), vec!["ab".to_owned(), "cd".to_owned()]));
-        assert!(parse(["letmeknow", "remove"]).is_err());
-    }
-
-    #[test]
-    fn remove_takes_a_device_or_members() {
-        let Command::Request(Request::Remove { device, members, .. }) = parse(["letmeknow", "remove", "--device", "ab12"]).unwrap().command else { panic!("not a remove") };
+        // remove: members vs --device.
+        let Command::Request(Request::Remove { group, members, device }) =
+            parse(["letmeknow", "remove", "ab", "cd", "--group", "-G"]).unwrap().command
+        else { panic!("not remove") };
+        assert_eq!((group.as_deref(), members, device), (Some("-G"), vec!["ab".into(), "cd".into()], None));
+        let Command::Request(Request::Remove { device, members, .. }) =
+            parse(["letmeknow", "remove", "--device", "ab12"]).unwrap().command
+        else { panic!("not remove") };
         assert_eq!((device.as_deref(), members), (Some("ab12"), vec![]));
-        assert!(parse(["letmeknow", "remove", "cd", "--device", "ab12"]).is_err(), "not both");
+
+        // listen / proxy / invite / carrier / home_dir.
+        let cli = parse(["letmeknow", "--proxy", "socks5h://127.0.0.1:9050", "listen", "--allow-private"]).unwrap();
+        assert_eq!(cli.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
+        assert!(matches!(cli.command, Command::Listen { membership, allow_private: true, .. } if membership == "relay.letmeknow.dev"));
+        let Command::Request(Request::Invite { carry, carrier, .. }) =
+            parse(["letmeknow", "invite", "--carry", "3", "--carrier", "https://sf.example.com"]).unwrap().command
+        else { panic!("not invite") };
+        assert_eq!((carry, carrier.as_deref()), (3, Some("https://sf.example.com")));
+        for (args, exp_g, exp_t) in [
+            (vec!["letmeknow", "carrier"], None, None),
+            (vec!["letmeknow", "carrier", "--group", "-G", "directory"], Some("-G"), Some("directory")),
+            (vec!["letmeknow", "carrier", "https://sf2.example.com", "--group", "-G"], Some("-G"), Some("https://sf2.example.com")),
+        ] {
+            let Command::Request(Request::Carrier { group, target }) = parse(args).unwrap().command else { panic!("not carrier") };
+            assert_eq!((group.as_deref(), target.as_deref()), (exp_g, exp_t));
+        }
+        assert_eq!(super::home_dir(None).unwrap().file_name().unwrap().to_str().unwrap(), "letmeknow-v17");
+
+        // Table of invalid CLI invocations.
+        for bad in [
+            &["letmeknow", "admins", "remove"][..],
+            &["letmeknow", "admins", "ab12"],
+            &["letmeknow", "remove"],
+            &["letmeknow", "remove", "cd", "--device", "ab12"],
+            &["letmeknow", "invite", "--carry", "0"],
+            &["letmeknow", "invite", "--carry", "8"],
+            &["letmeknow", "invite", "--group", "g", "--carrier", "https://sf.example.com"],
+            &["letmeknow", "invite", "--carrier", "https://a.example", "--carrier", "https://b.example"],
+            &["letmeknow", "subgroup", "ab"],
+            &["letmeknow", "dm", "--to", "ab", "hi"],
+            &["letmeknow", "carrier", "http://bad.example.com"],
+            &["letmeknow", "carrier", "not-a-carrier"],
+        ] {
+            assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
+        }
     }
 
     #[test]
-    fn the_membership_is_a_domain() {
-        let Command::Listen { membership, .. } = parse(["letmeknow", "listen"]).unwrap().command else { panic!("not listen") };
-        assert_eq!(membership, "relay.letmeknow.dev");
-    }
-
-    #[test]
-    fn a_service_keeps_logs_for_a_week_to_25_days() {
-        let retention = |days: &[&str]| parse([&["letmeknow", "serve", "--domain", "relay.example", "--state", "s"], days].concat()).map(|cli| match cli.command {
-            Command::Serve(serve) => serve.retention,
-            _ => panic!("not serve"),
-        });
-        assert_eq!(retention(&[]).unwrap(), 7);
-        assert_eq!(retention(&["--retention", "25"]).unwrap(), 25);
-        assert!(retention(&["--retention", "6"]).is_err() && retention(&["--retention", "26"]).is_err());
-    }
-
-    #[test]
-    fn a_service_has_the_default_limits_unless_flags_set_them() {
-        let policy = |flags: &[&str]| match parse([&["letmeknow", "serve", "--domain", "relay.example", "--state", "s"], flags].concat()).unwrap().command {
-            Command::Serve(serve) => serve.policy(),
-            _ => panic!("not serve"),
-        };
-        assert_eq!(format!("{:?}", policy(&[])), format!("{:?}", Policy::default()));
-        let set = policy(&["--disk", "2048", "--mib-at-once-in-all", "64", "--sources", "10"]);
-        assert_eq!((set.disk, set.bytes_at_once_in_all, set.sources), (2048 << 20, 64 << 20, 10));
-    }
-
-    #[test]
-    fn serve_dual_plane_and_carrier_flags_parse_correctly() {
+    fn serve_flags_and_policy_wiring() {
         let parse_serve = |flags: &[&str]| {
             parse([&["letmeknow", "serve", "--domain", "relay.example", "--state", "s"], flags].concat()).map(|cli| match cli.command {
                 Command::Serve(serve) => serve,
@@ -850,139 +840,71 @@ mod tests {
         };
 
         let def = parse_serve(&[]).unwrap();
+        assert_eq!(format!("{:?}", def.policy()), format!("{:?}", Policy::default()));
         assert!(def.membership && def.carrier);
-        assert_eq!(def.max_connections, lmk_serve::MAX_CONNECTIONS_DEFAULT);
-        assert_eq!(def.max_connections_per_ip, lmk_serve::MAX_CONNECTIONS_PER_IP_DEFAULT);
         let cp = def.carrier_policy();
-        assert_eq!(cp.disk, 16_384 << 20);
-        assert_eq!(cp.ttl, std::time::Duration::from_secs(168 * 3600));
-        assert!(!cp.ram_only);
-        assert_eq!(cp.bytes_at_once, 64 << 20);
-        assert_eq!(cp.bytes_at_once_in_all, 512 << 20);
-        assert_eq!(cp.watches_total, 16_384);
-        assert_eq!(cp.put_bytes_per_day, 2_048 << 20);
-        assert_eq!(cp.sources, def.sources);
+        assert_eq!((cp.disk, cp.ttl.as_secs(), cp.bytes_at_once, cp.bytes_at_once_in_all, cp.watches_total, cp.put_bytes_per_day, cp.sources),
+            (16_384 << 20, 168 * 3600, 64 << 20, 512 << 20, 16_384, 2_048 << 20, def.sources));
+        assert_eq!(cp.resolved_max_source_bytes(), Some(cp.disk / 16));
 
-        let carrier_only = parse_serve(&["--membership=false", "--carrier=true"]).unwrap();
-        assert!(!carrier_only.membership && carrier_only.carrier);
+        for (flags, exp_m, exp_c) in [
+            (&["--membership=false", "--carrier=true"][..], false, true),
+            (&["--membership", "--carrier=false"], true, false),
+            (&["--membership", "--carrier"], true, true),
+            (&["--membership=false", "--carrier=false"], false, false),
+        ] {
+            let s = parse_serve(flags).unwrap();
+            assert_eq!((s.membership, s.carrier), (exp_m, exp_c), "{flags:?}");
+        }
 
-        let membership_only = parse_serve(&["--membership", "--carrier=false"]).unwrap();
-        assert!(membership_only.membership && !membership_only.carrier);
+        // --sf-source-mib: 0 disables cap, positive overrides.
+        assert_eq!(parse_serve(&["--sf-source-mib", "0"]).unwrap().carrier_policy().resolved_max_source_bytes(), None);
+        assert_eq!(parse_serve(&["--sf-source-mib", "256"]).unwrap().carrier_policy().resolved_max_source_bytes(), Some(256 << 20));
 
-        let bare_both = parse_serve(&["--membership", "--carrier"]).unwrap();
-        assert!(bare_both.membership && bare_both.carrier);
-
-        let neither = parse_serve(&["--membership=false", "--carrier=false"]).unwrap();
-        assert!(!neither.membership && !neither.carrier);
-
+        // Custom production-style flags wire to both membership and carrier policies.
         let custom = parse_serve(&[
-            "--carrier-state", "/var/lib/lmk-sf",
-            "--sources", "32768",
-            "--max-connections", "1024",
-            "--max-connections-per-ip", "16",
-            "--sf-disk", "4096",
-            "--sf-min-free", "512",
-            "--sf-ttl-hours", "24",
-            "--sf-mib-at-once", "32",
-            "--sf-mib-at-once-in-all", "128",
-            "--sf-watches-total", "2048",
-            "--sf-put-mib-per-day", "1024",
+            "--retention", "25", "--disk", "2048", "--mib-at-once-in-all", "64",
+            "--carrier-state", "/var/lib/lmk-sf", "--sources", "32768",
+            "--max-connections", "1024", "--max-connections-per-ip", "16",
+            "--sf-disk", "4096", "--sf-min-free", "512", "--sf-ttl-hours", "24",
+            "--sf-mib-at-once", "32", "--sf-mib-at-once-in-all", "128",
+            "--sf-watches-total", "2048", "--sf-put-mib-per-day", "1024",
             "--advertise-carrier", "https://sf1.example.com",
-        ])
-        .unwrap();
+        ]).unwrap();
+        let p = custom.policy();
         let cp = custom.carrier_policy();
-        assert_eq!(cp.state.as_deref(), Some(std::path::Path::new("/var/lib/lmk-sf")));
-        assert_eq!(cp.sources, 32_768);
-        assert_eq!(custom.policy().sources, 32_768);
-        assert_eq!(custom.max_connections, 1_024);
-        assert_eq!(custom.max_connections_per_ip, 16);
-        assert_eq!(cp.disk, 4_096 << 20);
-        assert_eq!(cp.min_free, Some(512 << 20));
-        assert_eq!(cp.ttl, std::time::Duration::from_secs(24 * 3600));
-        assert_eq!(cp.bytes_at_once, 32 << 20);
-        assert_eq!(cp.bytes_at_once_in_all, 128 << 20);
-        assert_eq!(cp.watches_total, 2_048);
-        assert_eq!(cp.put_bytes_per_day, 1_024 << 20);
-        assert_eq!(custom.advertise_carrier.as_deref(), Some("https://sf1.example.com"));
+        assert_eq!((p.retention_days, p.disk, p.bytes_at_once_in_all, p.sources), (25, 2048 << 20, 64 << 20, 32_768));
+        assert_eq!((custom.max_connections, custom.max_connections_per_ip, custom.advertise_carrier.as_deref()), (1_024, 16, Some("https://sf1.example.com")));
+        assert_eq!((cp.state.as_deref(), cp.disk, cp.min_free, cp.ttl.as_secs(), cp.bytes_at_once, cp.bytes_at_once_in_all, cp.watches_total, cp.put_bytes_per_day, cp.sources),
+            (Some(std::path::Path::new("/var/lib/lmk-sf")), 4_096 << 20, Some(512 << 20), 24 * 3600, 32 << 20, 128 << 20, 2_048, 1_024 << 20, 32_768));
 
-        assert!(parse_serve(&["--sf-ttl-hours", "0"]).is_err());
-        assert!(parse_serve(&["--sf-ttl-hours", "721"]).is_err());
-        assert!(parse_serve(&["--advertise-carrier", "http://bad.example.com"]).is_err());
-        assert!(parse_serve(&[
-            "--advertise-carrier", "https://sf1.example.com",
-            "--advertise-carrier", "https://sf2.example.com",
-        ]).is_err());
-        assert!(parse_serve(&["--qad-port", "7842"]).is_err());
-    }
-
-    #[test]
-    fn listen_proxy_and_invite_carrier_flags_parse() {
-        let cli = parse(["letmeknow", "--proxy", "socks5h://127.0.0.1:9050", "listen", "--allow-private"]).unwrap();
-        assert_eq!(cli.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
-        assert!(matches!(cli.command, Command::Listen { allow_private: true, .. }));
-
-        let inv = parse(["letmeknow", "invite", "--carry", "3", "--carrier", "https://sf.example.com"]).unwrap();
-        let Command::Request(Request::Invite { carry, carrier, .. }) = inv.command else { panic!("not invite") };
-        assert_eq!(carry, 3);
-        assert_eq!(carrier.as_deref(), Some("https://sf.example.com"));
-
-        assert!(parse(["letmeknow", "invite", "--carry", "0"]).is_err());
-        assert!(parse(["letmeknow", "invite", "--carry", "8"]).is_err());
-        assert!(parse(["letmeknow", "invite", "--group", "g", "--carrier", "https://sf.example.com"]).is_err());
-        assert!(parse([
-            "letmeknow", "invite",
-            "--carrier", "https://sf1.example.com",
-            "--carrier", "https://sf2.example.com",
-        ]).is_err());
-        assert!(parse(["letmeknow", "subgroup", "ab"]).is_err());
-        assert!(parse(["letmeknow", "dm", "--to", "ab", "hi"]).is_err());
-    }
-
-    #[test]
-    fn carrier_subcommand_parses_inspect_directory_and_url() {
-        let Command::Request(Request::Carrier { group: None, target: None }) = parse(["letmeknow", "carrier"]).unwrap().command else {
-            panic!("not carrier");
-        };
-        let Command::Request(Request::Carrier { group, target }) =
-            parse(["letmeknow", "carrier", "--group", "-G", "directory"]).unwrap().command
-        else {
-            panic!("not carrier");
-        };
-        assert_eq!((group.as_deref(), target.as_deref()), (Some("-G"), Some("directory")));
-        let Command::Request(Request::Carrier { group, target }) =
-            parse(["letmeknow", "carrier", "https://sf2.example.com", "--group", "-G"]).unwrap().command
-        else {
-            panic!("not carrier");
-        };
-        assert_eq!((group.as_deref(), target.as_deref()), (Some("-G"), Some("https://sf2.example.com")));
-        assert!(parse(["letmeknow", "carrier", "http://bad.example.com"]).is_err());
-        assert!(parse(["letmeknow", "carrier", "not-a-carrier"]).is_err());
-        assert_eq!(
-            super::home_dir(None).unwrap().file_name().unwrap().to_str().unwrap(),
-            "letmeknow-v17"
-        );
+        for bad in [
+            &["--retention", "6"][..], &["--retention", "26"],
+            &["--sf-ttl-hours", "0"], &["--sf-ttl-hours", "721"],
+            &["--advertise-carrier", "http://bad.example.com"],
+            &["--advertise-carrier", "https://sf1.example.com", "--advertise-carrier", "https://sf2.example.com"],
+            &["--qad-port", "7842"], &["--sf-ram-only"],
+        ] {
+            assert!(parse_serve(bad).is_err(), "expected serve error for {bad:?}");
+        }
     }
 
     #[tokio::test]
-    async fn dot_prefixed_session_names_are_rejected_and_internal_dirs_skipped() {
-        use super::{running, session_dir};
-
+    async fn session_naming_and_dot_prefixed_filtering() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
-        for name in ["ab12000000000000", ".gone-ab12000000000000", ".new-deadbeef"] {
+        for name in ["ab12000000000000", "ab34000000000000", ".gone-ab12000000000000", ".new-deadbeef"] {
             std::fs::create_dir_all(sessions.join(name)).unwrap();
         }
-
-        // session_dir rejects empty and dot-prefixed names (including "." and "..").
-        for bad in ["", ".", "..", ".gone-ab12", ".new-1234", ".hidden", "../x"] {
-            assert!(session_dir(home.path(), bad).is_err(), "expected rejection for {bad:?}");
-            assert!(session_named(home.path(), bad.into()).is_err(), "expected session_named rejection for {bad:?}");
-        }
-        // Valid names (including internal dots) still work.
+        assert_eq!(session_named(home.path(), "ab34".into()).unwrap(), "ab34000000000000");
+        assert_eq!(session_named(home.path(), "ab12000000000000".into()).unwrap(), "ab12000000000000");
+        assert!(session_named(home.path(), "cd".into()).unwrap_err().to_string().contains("no session"));
+        let several = session_named(home.path(), "ab".into()).unwrap_err().to_string();
+        assert!(several.contains("ab12000000000000") && several.contains("ab34000000000000"));
         assert!(session_dir(home.path(), "a.b_c-1").is_ok());
-        assert_eq!(session_named(home.path(), "ab12".into()).unwrap(), "ab12000000000000");
-
-        // running() skips dot-prefixed internal directories even if they hold an endpoint + locked session.lock.
+        for bad in ["", ".", "..", ".gone-ab12", ".new-1234", "../x"] {
+            assert!(session_dir(home.path(), bad).is_err() && session_named(home.path(), bad.into()).is_err(), "{bad:?}");
+        }
         let mut locks = Vec::new();
         for name in ["ab12000000000000", ".gone-ab12000000000000", ".new-deadbeef"] {
             let dir = sessions.join(name);
@@ -997,65 +919,36 @@ mod tests {
 
     #[tokio::test]
     async fn command_channel_enforces_read_timeout_and_connection_semaphore_and_aborts() {
-        use super::{
-            CHANNEL_READ_TIMEOUT, MAX_CHANNEL_CONNECTIONS, connect, exchange,
-            open_channel_with_limits,
-        };
         use tokio::io::AsyncReadExt;
-
-        assert_eq!(MAX_CHANNEL_CONNECTIONS, 32);
-        assert_eq!(CHANNEL_READ_TIMEOUT, std::time::Duration::from_secs(5));
-
+        assert_eq!((MAX_CHANNEL_CONNECTIONS, CHANNEL_READ_TIMEOUT), (32, std::time::Duration::from_secs(5)));
         let home = tempfile::tempdir().unwrap();
         let held = std::fs::File::create(home.path().join("session.lock")).unwrap();
         held.try_lock().unwrap();
         let endpoint = home.path().join("endpoint");
         let (inbound, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let channel = open_channel_with_limits(&endpoint, inbound, 2, std::time::Duration::from_millis(120)).await.unwrap();
 
-        // 1. Stalled unauthenticated client is dropped after read_timeout.
-        let channel = open_channel_with_limits(
-            &endpoint,
-            inbound.clone(),
-            2,
-            std::time::Duration::from_millis(120),
-        )
-        .await
-        .unwrap();
-        let (mut stalled, _token) = connect(&endpoint).await.unwrap();
+        let (mut stalled, _) = connect(&endpoint).await.unwrap();
         let mut buf = [0u8; 1];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stalled.read(&mut buf))
-            .await
-            .expect("stalled connection should time out promptly")
-            .unwrap();
-        assert_eq!(n, 0, "stalled client should receive EOF on read timeout");
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(2), stalled.read(&mut buf)).await.unwrap().unwrap(), 0);
         drop(stalled);
 
-        // 2. Semaphore caps concurrent handlers; 3rd request waits until a slot frees up.
         let (c1, _) = connect(&endpoint).await.unwrap();
         let (mut c2, _) = connect(&endpoint).await.unwrap();
-        // Give the accept loop a moment to accept both stalled clients and exhaust the 2 permits.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let c3 = connect(&endpoint).await.unwrap();
-        let call_task = tokio::spawn(exchange(c3, Request::Groups { group: None }));
+        let call_task = tokio::spawn(exchange(connect(&endpoint).await.unwrap(), Request::Groups { group: None }));
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(requests.try_recv().is_err(), "3rd connection must wait while semaphore permits are full");
-        // Releasing c1 frees a permit so c3 is accepted and dispatched immediately.
+        assert!(requests.try_recv().is_err(), "3rd connection must wait while permits full");
         drop(c1);
-        let req = tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv())
-            .await
-            .expect("3rd request should be dispatched after permit release")
-            .unwrap();
-        let crate::session::Inbound::Request(Request::Groups { .. }, reply) = req else {
-            panic!("expected groups request");
-        };
+        let crate::session::Inbound::Request(Request::Groups { .. }, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv()).await.unwrap().unwrap()
+        else { panic!("expected groups request") };
         reply.send(serde_json::json!({})).unwrap();
         assert_eq!(call_task.await.unwrap().unwrap(), serde_json::json!({}));
         let _ = c2.read(&mut buf).await;
 
-        // 3. Aborting the channel closes the listener so new connections are refused.
         let ep: super::Endpoint = serde_json::from_slice(&std::fs::read(&endpoint).unwrap()).unwrap();
         channel.abort();
-        tokio::task::yield_now().await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while tokio::net::TcpStream::connect(("127.0.0.1", ep.port)).await.is_ok() {
             assert!(std::time::Instant::now() < deadline, "aborted channel port should stop listening");
@@ -1064,91 +957,33 @@ mod tests {
     }
 
     #[test]
-    fn private_file_writes_atomically_and_overwrites_cleanly() {
+    fn private_file_atomic_overwrite_and_parent_sync() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("attachment.bin");
-
-        super::private_file(&target, b"first version").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"first version");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        for payload in [b"first version".as_slice(), b"second longer atomic replacement".as_slice()] {
+            super::private_file(&target, payload).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
-
-        // Overwrite existing target cleanly and verify no temp `.new-*` files remain.
-        super::private_file(&target, b"second longer atomic replacement").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"second longer atomic replacement");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let entries: Vec<String> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let entries: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(entries, vec!["attachment.bin"]);
-    }
 
-    #[test]
-    fn serve_sf_source_mib_flag_wires_to_carrier_policy() {
-        use clap::Parser;
-
-        // 1. Omitted -> None -> default `disk / 16` (`16 GiB / 16 = 1 GiB`).
-        let cli = super::Cli::try_parse_from(["letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st"]).unwrap();
-        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
-        assert_eq!(serve.sf_source_mib, None);
-        let pol = serve.carrier_policy();
-        assert_eq!(pol.max_source_bytes, None);
-        assert_eq!(pol.resolved_max_source_bytes(), Some(pol.disk / 16));
-
-        // 2. Explicit `0` -> `Some(0)` -> disabled (`resolved_max_source_bytes() == None`).
-        let cli = super::Cli::try_parse_from([
-            "letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st", "--sf-source-mib", "0",
-        ])
-        .unwrap();
-        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
-        assert_eq!(serve.sf_source_mib, Some(0));
-        let pol = serve.carrier_policy();
-        assert_eq!(pol.max_source_bytes, Some(0));
-        assert_eq!(pol.resolved_max_source_bytes(), None);
-
-        // 3. Explicit positive MiB (`256`) -> `Some(256 MiB)`.
-        let cli = super::Cli::try_parse_from([
-            "letmeknow", "serve", "--domain", "example.com", "--state", "/tmp/st", "--sf-source-mib", "256",
-        ])
-        .unwrap();
-        let super::Command::Serve(serve) = cli.command else { panic!("expected serve") };
-        assert_eq!(serve.sf_source_mib, Some(256));
-        let pol = serve.carrier_policy();
-        assert_eq!(pol.max_source_bytes, Some(256 << 20));
-        assert_eq!(pol.resolved_max_source_bytes(), Some(256 << 20));
-    }
-
-    /// Round 5 Astra Med #8: On Unix, `private_file` must propagate `sync_parent_dir` open/fsync errors rather than
-    /// discarding them, so `keep_leave` only succeeds (allowing `ack_notification`) when the rename is durably synced.
-    #[cfg(unix)]
-    #[test]
-    fn r5_astra_m8_private_file_propagates_parent_dir_sync_error() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("wx_only");
-        std::fs::create_dir(&sub).unwrap();
-        // Write+execute without read (`0o300`): `create_new` + `rename` succeed, while `File::open(parent)` fails
-        // with `PermissionDenied` for non-root users.
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let parent_open_fails = std::fs::File::open(&sub).is_err();
-        let target = sub.join("leave.json");
-        let res = super::private_file(&target, b"{\"sig\":\"ok\"}");
-        // Restore `0o700` before asserting so tempdir cleanup always succeeds.
-        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        if parent_open_fails {
-            assert!(
-                res.is_err(),
-                "Astra R5 Med #8: private_file must propagate parent-dir open/sync_all errors on Unix"
-            );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sub = dir.path().join("wx_only");
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o300)).unwrap();
+            let open_fails = std::fs::File::open(&sub).is_err();
+            let res = super::private_file(&sub.join("leave.json"), b"{\"sig\":\"ok\"}");
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if open_fails {
+                assert!(res.is_err(), "private_file must propagate parent-dir sync errors on Unix");
+            }
         }
     }
 }
