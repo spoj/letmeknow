@@ -15,10 +15,6 @@ if json.load(open(sys.argv[1]))["domain"] != sys.argv[2]:
     sys.exit("selected artifact targets a different backend domain")
 PY
 ssh "$host" 'set -eu
-  if systemctl is-active --quiet litestream || systemctl is-enabled --quiet litestream; then
-    echo "stop and disable Litestream at the reviewed cutover first" >&2
-    exit 1
-  fi
   id letmeknow >/dev/null
   test -s /var/lib/letmeknow/membership.ready
 '
@@ -32,11 +28,7 @@ cleanup_attempt() {
     set -eu
     bin=/usr/local/bin/letmeknow
     unit=/etc/systemd/system/letmeknow.service
-    bin_bk="${bin}.prev.${attempt}"
-    unit_bk="${unit}.prev.${attempt}"
-    rm -f "${bin}.new" "${unit}.new" \
-      "$bin_bk" "${bin_bk}.tmp" "${bin_bk}.replaced" \
-      "$unit_bk" "${unit_bk}.tmp" "${unit_bk}.replaced"
+    rm -f "${bin}.new" "${unit}.new" "${bin}.prev.${attempt}" "${unit}.prev.${attempt}"
   ' || true
 }
 
@@ -49,17 +41,15 @@ rollback() {
     bin_bk="${bin}.prev.${attempt}"
     unit_bk="${unit}.prev.${attempt}"
     restored=0
-    if [ -f "${bin_bk}.replaced" ] && [ -f "$bin_bk" ]; then
+    if [ -f "$bin_bk" ]; then
       mv -f "$bin_bk" "$bin"
       restored=1
     fi
-    if [ -f "${unit_bk}.replaced" ] && [ -f "$unit_bk" ]; then
+    if [ -f "$unit_bk" ]; then
       mv -f "$unit_bk" "$unit"
       restored=1
     fi
-    rm -f "${bin}.new" "${unit}.new" \
-      "$bin_bk" "${bin_bk}.tmp" "${bin_bk}.replaced" \
-      "$unit_bk" "${unit_bk}.tmp" "${unit_bk}.replaced"
+    rm -f "${bin}.new" "${unit}.new"
     if [ "$restored" -eq 1 ]; then
       systemctl daemon-reload
       systemctl restart letmeknow
@@ -71,26 +61,19 @@ if ! ssh "$host" "attempt='$attempt'"'
   set -eu
   bin=/usr/local/bin/letmeknow
   unit=/etc/systemd/system/letmeknow.service
-  bin_bk="${bin}.prev.${attempt}"
-  unit_bk="${unit}.prev.${attempt}"
+  swap() {
+    if [ -f "$2" ]; then
+      ln "$2" "$3"
+    fi
+    if ! mv -f "$1" "$2"; then
+      rm -f "$3"
+      return 1
+    fi
+  }
   chmod 755 "${bin}.new"
   chmod 644 "${unit}.new"
-  if [ -f "$bin" ]; then
-    cp -p "$bin" "${bin_bk}.tmp"
-  fi
-  if [ -f "$unit" ]; then
-    cp -p "$unit" "${unit_bk}.tmp"
-  fi
-  if [ -f "${bin_bk}.tmp" ]; then
-    mv -f "${bin_bk}.tmp" "$bin_bk"
-  fi
-  if [ -f "${unit_bk}.tmp" ]; then
-    mv -f "${unit_bk}.tmp" "$unit_bk"
-  fi
-  mv -f "${bin}.new" "$bin"
-  : > "${bin_bk}.replaced"
-  mv -f "${unit}.new" "$unit"
-  : > "${unit_bk}.replaced"
+  swap "${bin}.new" "$bin" "${bin}.prev.${attempt}"
+  swap "${unit}.new" "$unit" "${unit}.prev.${attempt}"
   systemctl daemon-reload
   systemctl enable letmeknow
   systemctl restart letmeknow

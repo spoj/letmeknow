@@ -92,8 +92,8 @@ elif name == "gh":
         dest.mkdir(parents=True, exist_ok=True)
         assert artifact == "archive-x86_64-unknown-linux-musl"
         shutil.copy(os.environ["MOCK_ARCHIVE"], dest / f"letmeknow-{os.environ['RELEASE_TAG']}-x86_64-unknown-linux-musl.tar.gz")
-elif name == "ssh" and "litestream" in sys.argv[-1]:
-    prelude = 'systemctl() { [ "$MOCK_LITESTREAM" = "$1" ]; }; id() { return 0; }; test() { return 0; }; '
+elif name == "ssh" and "membership.ready" in sys.argv[-1]:
+    prelude = 'id() { return 0; }; test() { [ "${MOCK_READY:-1}" = "1" ]; }; '
     sys.exit(subprocess.run(["sh", "-c", prelude + sys.argv[-1]]).returncode)
 elif name == "ssh" and "systemctl enable letmeknow" in sys.argv[-1]:
     if os.environ.get("MOCK_INSTALL_FAIL") == "1":
@@ -143,27 +143,26 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
             info.mode = 0o755 if name.endswith("/letmeknow") else 0o644
             tar.addfile(info, io.BytesIO(data))
     cases = [
-        ("failed publication", {"conclusion": "failure"}, SHA, "disabled", False),
-        ("incomplete publication", {"status": "in_progress"}, SHA, "disabled", False),
-        ("copied workflow named release", {"workflow_id": 18, "path": ".github/workflows/copy.yml"}, SHA, "disabled", False),
-        ("renamed canonical display label", {"name": "publish binaries"}, SHA, "disabled", True),
-        ("wrong event", {"event": "workflow_dispatch"}, SHA, "disabled", False),
-        ("wrong tag", {"head_branch": "v0.15.1"}, SHA, "disabled", False),
-        ("wrong SHA", {"head_sha": "c" * 40}, SHA, "disabled", False),
-        ("wrong repository", {"repository": {"full_name": "elsewhere/letmeknow"}}, SHA, "disabled", False),
-        ("fork source", {"head_repository": {"full_name": "elsewhere/letmeknow"}}, SHA, "disabled", False),
-        ("moved tag", {}, "d" * 40, "disabled", False),
-        ("active replication", {}, SHA, "is-active", True),
-        ("enabled replication", {}, SHA, "is-enabled", True),
-        ("reviewed release", {}, SHA, "disabled", True),
-        ("backend unreachable", {}, SHA, "disabled", True),
-        ("backend runs another version", {}, SHA, "disabled", True),
-        ("carrier watch 404", {}, SHA, "disabled", True),
-        ("carrier role disabled", {}, SHA, "disabled", True),
-        ("service failed to start", {}, SHA, "disabled", True),
-        ("wrong installation domain", {}, SHA, "disabled", True),
+        ("failed publication", {"conclusion": "failure"}, SHA, False),
+        ("incomplete publication", {"status": "in_progress"}, SHA, False),
+        ("copied workflow named release", {"workflow_id": 18, "path": ".github/workflows/copy.yml"}, SHA, False),
+        ("renamed canonical display label", {"name": "publish binaries"}, SHA, True),
+        ("wrong event", {"event": "workflow_dispatch"}, SHA, False),
+        ("wrong tag", {"head_branch": "v0.15.1"}, SHA, False),
+        ("wrong SHA", {"head_sha": "c" * 40}, SHA, False),
+        ("wrong repository", {"repository": {"full_name": "elsewhere/letmeknow"}}, SHA, False),
+        ("fork source", {"head_repository": {"full_name": "elsewhere/letmeknow"}}, SHA, False),
+        ("moved tag", {}, "d" * 40, False),
+        ("missing membership.ready", {}, SHA, True),
+        ("reviewed release", {}, SHA, True),
+        ("backend unreachable", {}, SHA, True),
+        ("backend runs another version", {}, SHA, True),
+        ("carrier watch 404", {}, SHA, True),
+        ("carrier role disabled", {}, SHA, True),
+        ("service failed to start", {}, SHA, True),
+        ("wrong installation domain", {}, SHA, True),
     ]
-    for index, (name, changes, tag_sha, litestream, accepted) in enumerate(cases):
+    for index, (name, changes, tag_sha, accepted) in enumerate(cases):
         selected = {**copy.deepcopy(RUN), **changes}
         metadata = {
             f"repos/{REPO}/actions/workflows/release.yml": {"id": 17, "path": ".github/workflows/release.yml"},
@@ -183,9 +182,10 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
             "carrier role disabled": "no_carrier_role",
             "service failed to start": "install_fail",
         }.get(name, "ok")
+        ready = name != "missing membership.ready"
         env = {**os.environ, "PATH": str(tmp) + os.pathsep + os.environ["PATH"],
                "MOCK_LOG": str(log), "MOCK_ARCHIVE": str(archive),
-               "MOCK_METADATA": json.dumps(metadata), "MOCK_LITESTREAM": litestream, "MOCK_PROBE": probe,
+               "MOCK_METADATA": json.dumps(metadata), "MOCK_READY": "1" if ready else "0", "MOCK_PROBE": probe,
                "MOCK_WATCH_CODE": "404" if probe == "watch_404" else "400",
                "MOCK_CARRIER_ROLE": "0" if probe == "no_carrier_role" else "1",
                "MOCK_INSTALL_FAIL": "1" if probe == "install_fail" else "0",
@@ -193,7 +193,7 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
         domain = "wrong.example.com" if name == "wrong installation domain" else "relay.example.com"
         command = ["sh", str(ROOT / "deploy/deploy.sh"), "mock-host", domain, REPO, "123", TAG, SHA]
         result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=10)
-        preflight = accepted and litestream == "disabled" and name != "wrong installation domain"
+        preflight = accepted and ready and name != "wrong installation domain"
         ok = preflight and probe == "ok"
         assert (result.returncode == 0) == ok, (name, result.stdout, result.stderr)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
@@ -214,9 +214,9 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
             assert install_attempt and rollback_attempt and install_attempt.group(1) == rollback_attempt.group(1), (
                 install_cmd, rollback_cmd
             )
-            assert 'if [ -f "${bin_bk}.replaced" ] && [ -f "$bin_bk" ]; then' in rollback_cmd, rollback_cmd
+            assert 'if [ -f "$bin_bk" ]; then' in rollback_cmd, rollback_cmd
             assert 'mv -f "$bin_bk" "$bin"' in rollback_cmd, rollback_cmd
-            assert 'if [ -f "${unit_bk}.replaced" ] && [ -f "$unit_bk" ]; then' in rollback_cmd, rollback_cmd
+            assert 'if [ -f "$unit_bk" ]; then' in rollback_cmd, rollback_cmd
             assert 'mv -f "$unit_bk" "$unit"' in rollback_cmd, rollback_cmd
             assert 'if [ "$restored" -eq 1 ]; then' in rollback_cmd, rollback_cmd
             assert "systemctl restart letmeknow" in rollback_cmd, rollback_cmd
@@ -244,32 +244,25 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
                 "set -eu",
                 "bin=/usr/local/bin/letmeknow",
                 "unit=/etc/systemd/system/letmeknow.service",
-                'bin_bk="${bin}.prev.${attempt}"',
-                'unit_bk="${unit}.prev.${attempt}"',
+                "swap() {",
+                'if [ -f "$2" ]; then',
+                'ln "$2" "$3"',
+                "fi",
+                'if ! mv -f "$1" "$2"; then',
+                'rm -f "$3"',
+                "return 1",
+                "fi",
+                "}",
                 'chmod 755 "${bin}.new"',
                 'chmod 644 "${unit}.new"',
-                'if [ -f "$bin" ]; then',
-                'cp -p "$bin" "${bin_bk}.tmp"',
-                "fi",
-                'if [ -f "$unit" ]; then',
-                'cp -p "$unit" "${unit_bk}.tmp"',
-                "fi",
-                'if [ -f "${bin_bk}.tmp" ]; then',
-                'mv -f "${bin_bk}.tmp" "$bin_bk"',
-                "fi",
-                'if [ -f "${unit_bk}.tmp" ]; then',
-                'mv -f "${unit_bk}.tmp" "$unit_bk"',
-                "fi",
-                'mv -f "${bin}.new" "$bin"',
-                ': > "${bin_bk}.replaced"',
-                'mv -f "${unit}.new" "$unit"',
-                ': > "${unit_bk}.replaced"',
+                'swap "${bin}.new" "$bin" "${bin}.prev.${attempt}"',
+                'swap "${unit}.new" "$unit" "${unit}.prev.${attempt}"',
                 "systemctl daemon-reload",
                 "systemctl enable letmeknow",
                 "systemctl restart letmeknow",
                 "systemctl is-active --quiet letmeknow",
             ], install
-            assert 'rm -f "${bin}.new" "${unit}.new"' in cleanup[-1], cleanup
+            assert 'rm -f "${bin}.new" "${unit}.new" "${bin}.prev.${attempt}" "${unit}.prev.${attempt}"' in cleanup[-1], cleanup
             assert calls.index(probes[0]) > calls.index(install)
             assert calls.index(cleanup) > calls.index(probes[-1])
         print(f"ok - {name}, deployment={ok}")
@@ -277,6 +270,8 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
     # Real-filesystem rollback behavior tests executing the actual install/rollback/cleanup shell bodies
     # from deploy/deploy.sh against a sandboxed temp directory.
     deploy_src = (ROOT / "deploy/deploy.sh").read_text()
+    assert "litestream" not in deploy_src, "dead litestream check should be removed"
+
     def extract_ssh_script(anchor):
         idx = deploy_src.index(anchor)
         m = re.search(r'"attempt=\'\$attempt\'"\'\n(.*?)\n\s*\'', deploy_src[idx:], re.S)
@@ -287,34 +282,38 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
     rollback_body = extract_ssh_script('rollback() {')
     cleanup_body = extract_ssh_script('cleanup_attempt() {')
 
+    def seed_fs(name, *, include_unit_new=True, stale_prev=False):
+        root = tmp / name
+        (root / "usr/local/bin").mkdir(parents=True)
+        (root / "etc/systemd/system").mkdir(parents=True)
+        (root / "usr/local/bin/letmeknow").write_text("running-bin")
+        (root / "usr/local/bin/letmeknow.new").write_text("new-bin")
+        (root / "etc/systemd/system/letmeknow.service").write_text("running-unit")
+        if include_unit_new:
+            (root / "etc/systemd/system/letmeknow.service.new").write_text("new-unit")
+        if stale_prev:
+            (root / "usr/local/bin/letmeknow.prev").write_text("stale-bin")
+            (root / "etc/systemd/system/letmeknow.service.prev").write_text("stale-unit")
+        return root
+
     def run_remote(body, root, attempt, extra_prelude=""):
         bin_dir = root / "usr/local/bin"
         unit_dir = root / "etc/systemd/system"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        unit_dir.mkdir(parents=True, exist_ok=True)
         patched = (
             body
             .replace("bin=/usr/local/bin/letmeknow", f"bin={bin_dir / 'letmeknow'}")
             .replace("unit=/etc/systemd/system/letmeknow.service", f"unit={unit_dir / 'letmeknow.service'}")
         )
         sc_log = root / "systemctl.log"
-        prelude = (
-            f"attempt='{attempt}'\n"
-            f'systemctl() {{ echo "$*" >> "{sc_log}"; }}\n'
-            + extra_prelude
-        )
+        prelude = f"attempt='{attempt}'\nsystemctl() {{ echo \"$*\" >> \"{sc_log}\"; }}\n{extra_prelude}"
         return subprocess.run(["sh", "-c", prelude + patched], capture_output=True, text=True, timeout=10)
 
+    def assert_no_prev(root):
+        assert not list((root / "usr/local/bin").glob("*.prev.*"))
+        assert not list((root / "etc/systemd/system").glob("*.prev.*"))
+
     # Case A: stale .prev files exist + failure before swap (missing staged unit at second chmod).
-    case_a = tmp / "fs-pre-swap-fail"
-    (case_a / "usr/local/bin").mkdir(parents=True)
-    (case_a / "etc/systemd/system").mkdir(parents=True)
-    (case_a / "usr/local/bin/letmeknow").write_text("running-bin")
-    (case_a / "usr/local/bin/letmeknow.prev").write_text("stale-bin")
-    (case_a / "usr/local/bin/letmeknow.new").write_text("new-bin")
-    (case_a / "etc/systemd/system/letmeknow.service").write_text("running-unit")
-    (case_a / "etc/systemd/system/letmeknow.service.prev").write_text("stale-unit")
-    # Deliberately omit letmeknow.service.new so second chmod fails before backup/swap.
+    case_a = seed_fs("fs-pre-swap-fail", include_unit_new=False, stale_prev=True)
     assert run_remote(install_body, case_a, "aaaa1111bbbb2222").returncode != 0
     assert run_remote(rollback_body, case_a, "aaaa1111bbbb2222").returncode == 0
     assert (case_a / "usr/local/bin/letmeknow").read_text() == "running-bin"
@@ -323,32 +322,28 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
     assert not (case_a / "systemctl.log").exists(), "pre-swap failure must not restart service"
     print("ok - rollback ignores stale .prev and skips restart on pre-swap chmod failure")
 
-    # Case B: failure during cp -p (incomplete backup) leaves running targets untouched and cleans .tmp.
-    case_b = tmp / "fs-cp-fail"
-    (case_b / "usr/local/bin").mkdir(parents=True)
-    (case_b / "etc/systemd/system").mkdir(parents=True)
-    (case_b / "usr/local/bin/letmeknow").write_text("running-bin")
-    (case_b / "usr/local/bin/letmeknow.new").write_text("new-bin")
-    (case_b / "etc/systemd/system/letmeknow.service").write_text("running-unit")
-    (case_b / "etc/systemd/system/letmeknow.service.new").write_text("new-unit")
-    fail_second_cp = 'cp() { case "$3" in *service.prev*) echo partial > "$3"; return 1;; *) command cp "$@";; esac; }\n'
-    assert run_remote(install_body, case_b, "bbbb2222cccc3333", fail_second_cp).returncode != 0
-    assert run_remote(rollback_body, case_b, "bbbb2222cccc3333").returncode == 0
-    assert (case_b / "usr/local/bin/letmeknow").read_text() == "running-bin"
-    assert (case_b / "etc/systemd/system/letmeknow.service").read_text() == "running-unit"
-    assert not list((case_b / "usr/local/bin").glob("*.prev.*"))
-    assert not list((case_b / "etc/systemd/system").glob("*.prev.*"))
-    assert not (case_b / "systemctl.log").exists(), "failed cp must not restart service"
-    print("ok - rollback ignores incomplete backup on cp failure and cleans temp files")
+    # Case B: failure on first-target backup (ln) or mv leaves running targets untouched with no restart.
+    case_b1 = seed_fs("fs-ln-fail")
+    fail_bin_ln = 'ln() { return 1; }\n'
+    assert run_remote(install_body, case_b1, "bbbb2222cccc3333", fail_bin_ln).returncode != 0
+    assert run_remote(rollback_body, case_b1, "bbbb2222cccc3333").returncode == 0
+    assert (case_b1 / "usr/local/bin/letmeknow").read_text() == "running-bin"
+    assert (case_b1 / "etc/systemd/system/letmeknow.service").read_text() == "running-unit"
+    assert_no_prev(case_b1)
+    assert not (case_b1 / "systemctl.log").exists(), "failed ln must not restart service"
+
+    case_b2 = seed_fs("fs-bin-mv-fail")
+    fail_bin_mv = 'mv() { case "$2" in *letmeknow.new) return 1;; *) command mv "$@";; esac; }\n'
+    assert run_remote(install_body, case_b2, "bbbb2222cccc4444", fail_bin_mv).returncode != 0
+    assert run_remote(rollback_body, case_b2, "bbbb2222cccc4444").returncode == 0
+    assert (case_b2 / "usr/local/bin/letmeknow").read_text() == "running-bin"
+    assert (case_b2 / "etc/systemd/system/letmeknow.service").read_text() == "running-unit"
+    assert_no_prev(case_b2)
+    assert not (case_b2 / "systemctl.log").exists(), "failed first mv must not restart service"
+    print("ok - rollback skips restart and cleans backup on pre-commit ln/mv failure")
 
     # Case C: failure after bin swap but before unit swap restores ONLY bin and restarts service.
-    case_c = tmp / "fs-partial-swap-fail"
-    (case_c / "usr/local/bin").mkdir(parents=True)
-    (case_c / "etc/systemd/system").mkdir(parents=True)
-    (case_c / "usr/local/bin/letmeknow").write_text("running-bin")
-    (case_c / "usr/local/bin/letmeknow.new").write_text("new-bin")
-    (case_c / "etc/systemd/system/letmeknow.service").write_text("running-unit")
-    (case_c / "etc/systemd/system/letmeknow.service.new").write_text("new-unit")
+    case_c = seed_fs("fs-partial-swap-fail")
     fail_unit_mv = 'mv() { case "$2" in *service.new) return 1;; *) command mv "$@";; esac; }\n'
     assert run_remote(install_body, case_c, "cccc3333dddd4444", fail_unit_mv).returncode != 0
     assert (case_c / "usr/local/bin/letmeknow").read_text() == "new-bin"
@@ -356,41 +351,26 @@ with tempfile.TemporaryDirectory(prefix="lmk-deploy-test-") as directory:
     assert run_remote(rollback_body, case_c, "cccc3333dddd4444").returncode == 0
     assert (case_c / "usr/local/bin/letmeknow").read_text() == "running-bin"
     assert (case_c / "etc/systemd/system/letmeknow.service").read_text() == "running-unit"
-    assert not list((case_c / "usr/local/bin").glob("*.prev.*"))
-    assert not list((case_c / "etc/systemd/system").glob("*.prev.*"))
+    assert_no_prev(case_c)
     assert "restart letmeknow" in (case_c / "systemctl.log").read_text()
     print("ok - rollback restores only replaced bin on partial swap failure")
 
     # Case D: post-swap verification failure restores both targets; successful deploy cleans up attempt backups.
-    case_d = tmp / "fs-post-swap-fail"
-    (case_d / "usr/local/bin").mkdir(parents=True)
-    (case_d / "etc/systemd/system").mkdir(parents=True)
-    (case_d / "usr/local/bin/letmeknow").write_text("running-bin")
-    (case_d / "usr/local/bin/letmeknow.new").write_text("new-bin")
-    (case_d / "etc/systemd/system/letmeknow.service").write_text("running-unit")
-    (case_d / "etc/systemd/system/letmeknow.service.new").write_text("new-unit")
+    case_d = seed_fs("fs-post-swap-fail")
     assert run_remote(install_body, case_d, "dddd4444eeee5555").returncode == 0
     assert (case_d / "usr/local/bin/letmeknow").read_text() == "new-bin"
     assert (case_d / "etc/systemd/system/letmeknow.service").read_text() == "new-unit"
     assert run_remote(rollback_body, case_d, "dddd4444eeee5555").returncode == 0
     assert (case_d / "usr/local/bin/letmeknow").read_text() == "running-bin"
     assert (case_d / "etc/systemd/system/letmeknow.service").read_text() == "running-unit"
-    assert not list((case_d / "usr/local/bin").glob("*.prev.*"))
-    assert not list((case_d / "etc/systemd/system").glob("*.prev.*"))
+    assert_no_prev(case_d)
 
-    case_e = tmp / "fs-success-cleanup"
-    (case_e / "usr/local/bin").mkdir(parents=True)
-    (case_e / "etc/systemd/system").mkdir(parents=True)
-    (case_e / "usr/local/bin/letmeknow").write_text("running-bin")
-    (case_e / "usr/local/bin/letmeknow.new").write_text("new-bin")
-    (case_e / "etc/systemd/system/letmeknow.service").write_text("running-unit")
-    (case_e / "etc/systemd/system/letmeknow.service.new").write_text("new-unit")
+    case_e = seed_fs("fs-success-cleanup")
     assert run_remote(install_body, case_e, "eeee5555ffff6666").returncode == 0
     assert run_remote(cleanup_body, case_e, "eeee5555ffff6666").returncode == 0
     assert (case_e / "usr/local/bin/letmeknow").read_text() == "new-bin"
     assert (case_e / "etc/systemd/system/letmeknow.service").read_text() == "new-unit"
-    assert not list((case_e / "usr/local/bin").glob("*.prev.*"))
-    assert not list((case_e / "etc/systemd/system").glob("*.prev.*"))
+    assert_no_prev(case_e)
     print("ok - post-swap rollback restores both targets and success cleans up per-attempt backups")
 
     # Rollback safety: deploy/check-backend.py against a v0.26.7-style backend.json without `carriers`
