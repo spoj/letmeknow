@@ -1,21 +1,269 @@
-//! In-process test infrastructure: real `lmk-membership` service + `MemoryCarrier` registry, zero TCP/TLS/iroh.
+//! In-process test infrastructure: real `lmk-membership` service + reusable `MockCarrier` / `MemoryCarrier`
+//! registry, zero TCP/TLS/iroh.
+
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use lmk_carrier::{EnvelopeCarrier, MemoryCarrier};
+use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
+use lmk_core::provider::SqliteProvider;
 use lmk_membership::client::{Post, Resolve, ResolvedDirectory};
 use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
 use lmk_proto::Bytes;
 use lmk_proto::directory::Directory;
 use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, UPDATE};
+use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::{CarrierFactory, Config};
+use crate::carrier::outbox_meta_prefix;
+use crate::{CarrierFactory, Config, Event, INVITE_VALID, Node};
 
-#[allow(dead_code)]
+pub(crate) type PutHook = Arc<dyn Fn(&[u8; 32], &[u8]) -> Option<CarrierError> + Send + Sync>;
+pub(crate) type PullHook =
+    Arc<dyn Fn(&[u8; 32], &Cursor, usize) -> Option<Result<PullPage, CarrierError>> + Send + Sync>;
+pub(crate) type AsyncPutHook =
+    Arc<dyn Fn([u8; 32], Vec<u8>) -> BoxFuture<'static, Option<Result<Option<String>, CarrierError>>> + Send + Sync>;
+pub(crate) type AsyncPullHook =
+    Arc<dyn Fn([u8; 32], Cursor, usize) -> BoxFuture<'static, Option<Result<PullPage, CarrierError>>> + Send + Sync>;
+pub(crate) type PutLog = Arc<Mutex<Vec<([u8; 32], Vec<u8>)>>>;
+
+/// Reusable fault-, delay-, gate-, and hook-injecting wrapper around `MemoryCarrier` replacing ad-hoc test mocks.
+#[derive(Clone)]
+pub(crate) struct MockCarrier {
+    pub inner: MemoryCarrier,
+    pub offline: Arc<AtomicBool>,
+    pub block_puts: Arc<AtomicBool>,
+    pub block_reads: Arc<AtomicBool>,
+    pub unblocked: Arc<Notify>,
+    pub fail_puts: Arc<AtomicUsize>,
+    pub fail_pulls: Arc<AtomicUsize>,
+    pub fail_watches: Arc<AtomicUsize>,
+    pub error_kind: Arc<Mutex<CarrierError>>,
+    pub put_delay: Arc<Mutex<Duration>>,
+    pub pull_delay: Arc<Mutex<Duration>>,
+    pub put_count: Arc<AtomicUsize>,
+    pub pull_count: Arc<AtomicUsize>,
+    pub watch_timeouts: Arc<Mutex<Vec<Duration>>>,
+    pub watch_hold_nonzero: Arc<AtomicBool>,
+    pub watch_release: Arc<Notify>,
+    pub strip_store_epoch: Arc<AtomicBool>,
+    pub pull_page_cap: Arc<AtomicUsize>,
+    pub put_hook: Arc<Mutex<Option<PutHook>>>,
+    pub pull_hook: Arc<Mutex<Option<PullHook>>>,
+    pub async_put_hook: Arc<Mutex<Option<AsyncPutHook>>>,
+    pub async_pull_hook: Arc<Mutex<Option<AsyncPullHook>>>,
+    pub put_log: PutLog,
+}
+
+impl MockCarrier {
+    pub fn new() -> Self {
+        Self::wrap(MemoryCarrier::new())
+    }
+
+    pub fn wrap(inner: MemoryCarrier) -> Self {
+        Self {
+            inner,
+            offline: Arc::new(AtomicBool::new(false)),
+            block_puts: Arc::new(AtomicBool::new(false)),
+            block_reads: Arc::new(AtomicBool::new(false)),
+            unblocked: Arc::new(Notify::new()),
+            fail_puts: Arc::new(AtomicUsize::new(0)),
+            fail_pulls: Arc::new(AtomicUsize::new(0)),
+            fail_watches: Arc::new(AtomicUsize::new(0)),
+            error_kind: Arc::new(Mutex::new(CarrierError::Transport("injected fault".into()))),
+            put_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            pull_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            put_count: Arc::new(AtomicUsize::new(0)),
+            pull_count: Arc::new(AtomicUsize::new(0)),
+            watch_timeouts: Arc::new(Mutex::new(Vec::new())),
+            watch_hold_nonzero: Arc::new(AtomicBool::new(false)),
+            watch_release: Arc::new(Notify::new()),
+            strip_store_epoch: Arc::new(AtomicBool::new(false)),
+            pull_page_cap: Arc::new(AtomicUsize::new(0)),
+            put_hook: Arc::new(Mutex::new(None)),
+            pull_hook: Arc::new(Mutex::new(None)),
+            async_put_hook: Arc::new(Mutex::new(None)),
+            async_pull_hook: Arc::new(Mutex::new(None)),
+            put_log: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn set_offline(&self, v: bool) {
+        self.offline.store(v, Ordering::SeqCst);
+    }
+
+    pub fn set_blocked(&self, v: bool) {
+        self.block_puts.store(v, Ordering::SeqCst);
+        self.block_reads.store(v, Ordering::SeqCst);
+        if !v {
+            self.unblocked.notify_waiters();
+        }
+    }
+
+    pub fn set_puts_blocked(&self, v: bool) {
+        self.block_puts.store(v, Ordering::SeqCst);
+        if !v {
+            self.unblocked.notify_waiters();
+        }
+    }
+
+    pub fn set_error(&self, err: CarrierError) {
+        *self.error_kind.lock().unwrap() = err;
+    }
+
+    pub fn set_put_hook(&self, hook: Option<PutHook>) {
+        *self.put_hook.lock().unwrap() = hook;
+    }
+
+    pub fn set_pull_hook(&self, hook: Option<PullHook>) {
+        *self.pull_hook.lock().unwrap() = hook;
+    }
+
+    pub fn set_async_put_hook(&self, hook: Option<AsyncPutHook>) {
+        *self.async_put_hook.lock().unwrap() = hook;
+    }
+
+    pub fn set_async_pull_hook(&self, hook: Option<AsyncPullHook>) {
+        *self.async_pull_hook.lock().unwrap() = hook;
+    }
+
+    fn consume_fault(counter: &AtomicUsize) -> bool {
+        counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
+    }
+
+    async fn wait_unblocked(flag: &AtomicBool, notify: &Notify) {
+        while flag.load(Ordering::SeqCst) {
+            notify.notified().await;
+        }
+    }
+}
+
+impl EnvelopeCarrier for MockCarrier {
+    fn put_signed<'a>(
+        &'a self,
+        tag: &'a [u8; 32],
+        write_pk: &'a [u8; 32],
+        put_sig: &'a [u8; 64],
+        wire: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
+        Box::pin(async move {
+            Self::wait_unblocked(&self.block_puts, &self.unblocked).await;
+            self.put_count.fetch_add(1, Ordering::SeqCst);
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(CarrierError::Transport("carrier offline".into()));
+            }
+            let delay = *self.put_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let async_hook = self.async_put_hook.lock().unwrap().clone();
+            if let Some(hook) = async_hook
+                && let Some(res) = hook(*tag, wire.clone()).await
+            {
+                return res;
+            }
+            let sync_hook = self.put_hook.lock().unwrap().clone();
+            if let Some(hook) = sync_hook
+                && let Some(err) = hook(tag, &wire)
+            {
+                return Err(err);
+            }
+            if Self::consume_fault(&self.fail_puts) {
+                return Err(self.error_kind.lock().unwrap().clone());
+            }
+            self.put_log.lock().unwrap().push((*tag, wire.clone()));
+            let mut ep = self.inner.put_signed(tag, write_pk, put_sig, wire).await?;
+            if self.strip_store_epoch.load(Ordering::SeqCst) {
+                ep = None;
+            }
+            Ok(ep)
+        })
+    }
+
+    fn pull<'a>(
+        &'a self,
+        tag: &'a [u8; 32],
+        cursor: &'a Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
+        Box::pin(async move {
+            Self::wait_unblocked(&self.block_reads, &self.unblocked).await;
+            self.pull_count.fetch_add(1, Ordering::SeqCst);
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(CarrierError::Transport("carrier offline".into()));
+            }
+            let delay = *self.pull_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let async_hook = self.async_pull_hook.lock().unwrap().clone();
+            if let Some(hook) = async_hook
+                && let Some(res) = hook(*tag, cursor.clone(), limit).await
+            {
+                return res;
+            }
+            let sync_hook = self.pull_hook.lock().unwrap().clone();
+            if let Some(hook) = sync_hook
+                && let Some(res) = hook(tag, cursor, limit)
+            {
+                return res;
+            }
+            if Self::consume_fault(&self.fail_pulls) {
+                return Err(self.error_kind.lock().unwrap().clone());
+            }
+            let cap = self.pull_page_cap.load(Ordering::SeqCst);
+            let effective = if cap > 0 { limit.min(cap) } else { limit };
+            let mut page = self.inner.pull(tag, cursor, effective).await?;
+            if self.strip_store_epoch.load(Ordering::SeqCst) {
+                page.store_epoch = None;
+            }
+            Ok(page)
+        })
+    }
+
+    fn watch<'a>(
+        &'a self,
+        tags: &'a [([u8; 32], Cursor)],
+        timeout_dur: Duration,
+    ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+        Box::pin(async move {
+            Self::wait_unblocked(&self.block_reads, &self.unblocked).await;
+            self.watch_timeouts.lock().unwrap().push(timeout_dur);
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(CarrierError::Transport("carrier offline".into()));
+            }
+            if !timeout_dur.is_zero() && self.watch_hold_nonzero.load(Ordering::SeqCst) {
+                self.watch_release.notified().await;
+            }
+            if Self::consume_fault(&self.fail_watches) {
+                return Err(self.error_kind.lock().unwrap().clone());
+            }
+            let mut res = self.inner.watch(tags, timeout_dur).await?;
+            if self.strip_store_epoch.load(Ordering::SeqCst) {
+                res.store_epoch = None;
+            }
+            Ok(res)
+        })
+    }
+}
+
+pub(crate) fn mock_factory(map: Arc<Mutex<HashMap<String, MockCarrier>>>) -> CarrierFactory {
+    Arc::new(move |url: &str| {
+        map.lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .map(|c| Arc::new(c) as Arc<dyn EnvelopeCarrier>)
+            .ok_or_else(|| anyhow::anyhow!("egress blocked for {url}"))
+    })
+}
+
 pub(crate) struct TestNet {
     pub domain: String,
     pub service: Service,
@@ -53,7 +301,10 @@ impl TestNet {
         }
     }
 
-    #[allow(dead_code)]
+    pub fn default_url(&self) -> String {
+        format!("https://{}", self.domain)
+    }
+
     pub fn add_carrier(&self, url: &str) -> MemoryCarrier {
         let c = MemoryCarrier::new();
         self.carriers.lock().unwrap().insert(url.to_owned(), c.clone());
@@ -72,6 +323,20 @@ impl TestNet {
                     .admit(IpAddr::V4(Ipv4Addr::LOCALHOST), parsed, body.len())
                     .ok_or_else(|| anyhow::anyhow!("service unavailable"))?;
                 membership.post(parsed, &admission, &body).await
+            })
+        })
+    }
+
+    pub fn post_gated(&self, blocked: Arc<AtomicBool>) -> Post {
+        let base = self.post();
+        Arc::new(move |domain, route, body| {
+            let base = base.clone();
+            let flag = blocked.clone();
+            Box::pin(async move {
+                if flag.load(Ordering::SeqCst) {
+                    anyhow::bail!("simulated Plane 1 block");
+                }
+                base(domain, route, body).await
             })
         })
     }
@@ -109,6 +374,26 @@ impl TestNet {
         }
     }
 
+    pub fn config_with_mock(&self, device_seed: u8, mock: MockCarrier) -> Config {
+        let mut cfg = self.config(device_seed);
+        let default_url = self.default_url();
+        let carriers = self.carriers.clone();
+        cfg.carriers = Arc::new(move |url: &str| {
+            if url == default_url {
+                Ok(Arc::new(mock.clone()) as Arc<dyn EnvelopeCarrier>)
+            } else {
+                carriers
+                    .lock()
+                    .unwrap()
+                    .get(url)
+                    .cloned()
+                    .map(|c| Arc::new(c) as Arc<dyn EnvelopeCarrier>)
+                    .ok_or_else(|| anyhow::anyhow!("no test carrier registered for {url}"))
+            }
+        });
+        cfg
+    }
+
     pub fn settings(&self) -> Settings {
         Settings {
             protocol: PROTOCOL,
@@ -121,6 +406,44 @@ impl TestNet {
             subgroup: None,
         }
     }
+
+    pub async fn start_mem(&self, seed: u8) -> (Node, UnboundedReceiver<Event>) {
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), self.config(seed)).await.unwrap()
+    }
+
+    pub async fn join_pair(&self, a: &Node, b: &Node) -> Bytes {
+        let gid = a.create(self.settings()).unwrap();
+        b.join(&a.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        a.caught_up(&gid.0).await.unwrap();
+        b.caught_up(&gid.0).await.unwrap();
+        gid
+    }
+}
+
+pub(crate) async fn stop_node_tasks(node: &Node) {
+    node.inner.carrier.shutdown_and_wait().await;
+    let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    node.inner.carrier.shutdown_and_wait().await;
+}
+
+pub(crate) fn outbox_empty(node: &Node, gid: &[u8]) -> bool {
+    node.inner.read_state().provider.list_prefix(&outbox_meta_prefix(gid)).unwrap().is_empty()
+}
+
+pub(crate) async fn eventually(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(limit, async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
 }
 
 fn unlimited() -> Policy {

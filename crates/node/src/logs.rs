@@ -260,11 +260,6 @@ impl State {
     /// Marks `gid`'s current log verified at head (and initial startup `/heads` check complete if still false),
     /// wakes any waiting durable outbox workers on first check, and triggers `SyncSubscriptions`. Returns `true`
     /// iff either `initial_head_checked` or `at_log_head` transitioned `false -> true`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn mark_initial_head_checked(&mut self, gid: &[u8]) -> bool {
-        self.mark_initial_head_checked_at(gid, None).unwrap_or(false)
-    }
-
     pub(crate) fn mark_initial_head_checked_at(&mut self, gid: &[u8], asked: Option<Instant>) -> Result<bool> {
         if !self.at_head(gid) {
             return Ok(false);

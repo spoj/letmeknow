@@ -1138,72 +1138,31 @@ mod tests {
     /// hits `logged_commit() -> re_reply_admitted()`, and admits the joiner cleanly!
     #[tokio::test(flavor = "multi_thread")]
     async fn n3_dropped_admitted_put_recovers_on_live_inviter_via_random_nonce_pending_join_retry() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier};
         use lmk_core::provider::SqliteProvider;
-        use crate::test_support::TestNet;
-
-        #[derive(Clone)]
-        struct DropFirstAdmittedCarrier {
-            inner: MemoryCarrier,
-            join_req_tag: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
-            join_req_puts: Arc<AtomicUsize>,
-            drop_first_resp: Arc<AtomicBool>,
-        }
-
-        impl EnvelopeCarrier for DropFirstAdmittedCarrier {
-            fn put_signed<'a>(
-                &'a self,
-                tag: &'a [u8; 32],
-                pk: &'a [u8; 32],
-                sig: &'a [u8; 64],
-                wire: Vec<u8>,
-            ) -> BoxFuture<'a, Result<Option<String>, CarrierError>> {
-                Box::pin(async move {
-                    let is_req = self.join_req_tag.lock().unwrap().is_some_and(|t| t == *tag);
-                    if !is_req
-                        && self.join_req_puts.load(Ordering::SeqCst) >= 1
-                        && self.drop_first_resp.swap(false, Ordering::SeqCst)
-                    {
-                        // Drop Alice's first one-shot `Admitted` PUT on `join_resp_tag`!
-                        return Err(CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()));
-                    }
-                    let res = self.inner.put_signed(tag, pk, sig, wire).await?;
-                    if is_req {
-                        self.join_req_puts.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Ok(res)
-                })
-            }
-
-            fn pull<'a>(&'a self, tag: &'a [u8; 32], cursor: &'a Cursor, limit: usize) -> BoxFuture<'a, Result<PullPage, CarrierError>> {
-                self.inner.pull(tag, cursor, limit)
-            }
-
-            fn watch<'a>(&'a self, tags: &'a [([u8; 32], Cursor)], timeout: Duration) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
-                self.inner.watch(tags, timeout)
-            }
-        }
+        use crate::test_support::{MockCarrier, TestNet};
 
         let net = TestNet::new();
-        let req_tag_slot = Arc::new(std::sync::Mutex::new(None));
-        let req_puts = Arc::new(AtomicUsize::new(0));
+        let mock = MockCarrier::wrap(net.carrier.clone());
+        let req_tag_slot: Arc<std::sync::Mutex<Option<[u8; 32]>>> = Arc::new(std::sync::Mutex::new(None));
         let drop_first_resp = Arc::new(AtomicBool::new(true));
-        let wrapped = DropFirstAdmittedCarrier {
-            inner: net.carrier.clone(),
-            join_req_tag: req_tag_slot.clone(),
-            join_req_puts: req_puts.clone(),
-            drop_first_resp: drop_first_resp.clone(),
-        };
-        let carrier_factory: crate::CarrierFactory = Arc::new(move |_| Ok(Arc::new(wrapped.clone())));
+        {
+            let tag_slot = req_tag_slot.clone();
+            let drop_flag = drop_first_resp.clone();
+            let put_log = mock.put_log.clone();
+            mock.set_put_hook(Some(Arc::new(move |tag, _| {
+                let req_tag = (*tag_slot.lock().unwrap())?;
+                let saw_req = put_log.lock().unwrap().iter().any(|(t, _)| *t == req_tag);
+                if *tag != req_tag && saw_req && drop_flag.swap(false, Ordering::SeqCst) {
+                    return Some(CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()));
+                }
+                None
+            })));
+        }
 
-        let mut alice_cfg = net.config(1);
-        alice_cfg.carriers = carrier_factory.clone();
-        let mut bob_cfg = net.config(2);
-        bob_cfg.carriers = carrier_factory;
-
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
+        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config_with_mock(1, mock.clone())).await.unwrap().0;
+        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config_with_mock(2, mock)).await.unwrap().0;
 
         let gid = alice.create(net.settings()).unwrap();
         let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();

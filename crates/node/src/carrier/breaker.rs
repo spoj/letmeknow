@@ -397,11 +397,6 @@ impl ServerRegistry {
     }
 
     #[cfg(test)]
-    pub(super) fn clear_rate_limit_for_test(&self, url: &str) {
-        self.inner.lock().unwrap().entry_mut(url).rate_limited_until = 0;
-    }
-
-    #[cfg(test)]
     pub(super) fn breaker_failures_for_test(&self, url: &str) -> Option<u32> {
         match self.inner.lock().unwrap().servers.get(url) {
             None => Some(0),
