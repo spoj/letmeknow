@@ -188,15 +188,24 @@ where
     })
 }
 
+async fn sleep_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn ready_resp(resp: http::Result<Response<BoxBody>>) -> Answer {
+    Box::pin(std::future::ready(resp.map_err(Into::into)))
+}
+
 #[derive(Debug)]
 struct StreamTimedOut;
-
 impl fmt::Display for StreamTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("response stream timed out")
     }
 }
-
 impl std::error::Error for StreamTimedOut {}
 
 /// Per-stream timeout-enforcing response body holding its in-flight [`Admission`] guard until drop.
@@ -739,20 +748,6 @@ pub async fn serve_with_shutdown(
                     loop {
                         let h1_at = *h1_draining.borrow_and_update();
                         let h2_idle_at = *h2_idle_rx.borrow_and_update();
-
-                        let h1_expired = async {
-                            match h1_at {
-                                Some(at) => sleep_until(at).await,
-                                None => std::future::pending().await,
-                            }
-                        };
-                        let h2_idle_expired = async {
-                            match h2_idle_at {
-                                Some(at) => sleep_until(at).await,
-                                None => std::future::pending().await,
-                            }
-                        };
-
                         tokio::select! {
                             biased;
                             _ = &mut connection => return,
@@ -762,12 +757,12 @@ pub async fn serve_with_shutdown(
                             }
                             Ok(()) = h1_draining.changed() => {}
                             Ok(()) = h2_idle_rx.changed() => {}
-                            _ = h1_expired => {
+                            _ = sleep_opt(h1_at) => {
                                 if h1_draining.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
                                     return;
                                 }
                             }
-                            _ = h2_idle_expired => {
+                            _ = sleep_opt(h2_idle_at) => {
                                 if h2_idle_rx.borrow_and_update().is_some_and(|at| Instant::now() >= at) {
                                     connection.as_mut().graceful_shutdown();
                                     let _ = timeout(H2_GRACEFUL_CLOSE_WAIT, &mut connection).await;
@@ -869,16 +864,10 @@ where
             tokio::pin!(fut);
             loop {
                 let deadline = *rx.borrow_and_update();
-                let expired = async {
-                    match deadline {
-                        Some(at) => sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                };
                 tokio::select! {
                     biased;
                     _ = &mut fut => return,
-                    _ = expired => return,
+                    _ = sleep_opt(deadline) => return,
                     changed = rx.changed() => {
                         if changed.is_err() {
                             let _ = timeout(small_drain, &mut fut).await;
@@ -1068,67 +1057,32 @@ impl HyperService<Request<Incoming>> for Site {
     fn call(&self, req: Request<Incoming>) -> Answer {
         let path = req.uri().path();
         let timeouts = self.timeouts;
+        let not_found = || ready_resp(respond(StatusCode::NOT_FOUND).body(full_body("not found")));
         if path.starts_with("/membership/") {
-            let Some(service) = self.membership.clone() else {
-                return Box::pin(std::future::ready(
-                    respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
-                        .map_err(Into::into),
-                ));
-            };
-            let route = Route::parse(path);
-            let peer = self.peer;
+            let Some(service) = self.membership.clone() else { return not_found() };
+            let (route, peer) = (Route::parse(path), self.peer);
             return Box::pin(async move {
-                answer_membership(route, service, peer, timeouts, req)
-                    .await
-                    .map_err(Into::into)
+                answer_membership(route, service, peer, timeouts, req).await.map_err(Into::into)
             });
         }
         if path.starts_with("/sf/1/") {
-            let Some(carrier) = self.carrier.clone() else {
-                return Box::pin(std::future::ready(
-                    respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
-                        .map_err(Into::into),
-                ));
-            };
+            let Some(carrier) = self.carrier.clone() else { return not_found() };
             let peer = self.peer;
-            return Box::pin(async move {
-                carrier.handle(peer, req).await.map_err(Into::into)
-            });
+            return Box::pin(async move { carrier.handle(peer, req).await.map_err(Into::into) });
         }
         match path {
             "/ping" | "/.well-known/letmeknow.json" | "/health"
                 if !matches!(*req.method(), Method::GET | Method::HEAD) =>
             {
-                Box::pin(std::future::ready(
-                    respond(StatusCode::METHOD_NOT_ALLOWED)
-                        .header(header::ALLOW, "GET, HEAD")
-                        .body(full_body(""))
-                        .map_err(Into::into),
-                ))
+                ready_resp(respond(StatusCode::METHOD_NOT_ALLOWED).header(header::ALLOW, "GET, HEAD").body(full_body("")))
             }
-            "/ping" => Box::pin(std::future::ready(
-                respond(StatusCode::OK)
-                    .body(full_body(""))
-                    .map_err(Into::into),
-            )),
+            "/ping" => ready_resp(respond(StatusCode::OK).body(full_body(""))),
             "/.well-known/letmeknow.json" => match self.directory.clone() {
-                Some(dir) => Box::pin(std::future::ready(json(dir).map_err(Into::into))),
-                None => Box::pin(std::future::ready(
-                    respond(StatusCode::NOT_FOUND)
-                        .body(full_body("not found"))
-                        .map_err(Into::into),
-                )),
+                Some(dir) => ready_resp(json(dir)),
+                None => not_found(),
             },
-            "/health" => Box::pin(std::future::ready(
-                json(self.health.clone()).map_err(Into::into),
-            )),
-            _ => Box::pin(std::future::ready(
-                respond(StatusCode::NOT_FOUND)
-                    .body(full_body("not found"))
-                    .map_err(Into::into),
-            )),
+            "/health" => ready_resp(json(self.health.clone())),
+            _ => not_found(),
         }
     }
 }

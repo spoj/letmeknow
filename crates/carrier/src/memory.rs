@@ -52,6 +52,26 @@ impl State {
     fn store_epoch(&self) -> String {
         format!("{:016x}", self.epoch_counter)
     }
+
+    fn insert_item(&mut self, tag: &[u8; 32], sha256: [u8; 32], wire: Vec<u8>) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let bucket = self.tags.entry(*tag).or_default();
+        bucket.head_seq = seq;
+        bucket.dedup.insert(sha256, seq);
+        bucket.items.push(StoredItem { seq, sha256, wire });
+        seq
+    }
+
+    fn ready_tags(&self, parsed: &[([u8; 32], u64)]) -> Vec<([u8; 32], Cursor)> {
+        parsed
+            .iter()
+            .filter_map(|&(tag, after)| {
+                let head = self.tags.get(&tag).map_or(0, |b| b.head_seq);
+                (head > after).then_some((tag, Cursor::from_u64(head)))
+            })
+            .collect()
+    }
 }
 
 struct Inner {
@@ -209,17 +229,9 @@ impl MemoryCarrier {
         let (seq, epoch, inserted) = {
             let mut st = self.inner.state.lock().unwrap();
             let epoch = st.store_epoch();
-            let existing = st.tags.get(tag).and_then(|b| b.dedup.get(&sha256).copied());
-            if let Some(seq) = existing {
-                (seq, epoch, false)
-            } else {
-                let seq = st.next_seq;
-                st.next_seq += 1;
-                let bucket = st.tags.entry(*tag).or_default();
-                bucket.head_seq = seq;
-                bucket.dedup.insert(sha256, seq);
-                bucket.items.push(StoredItem { seq, sha256, wire });
-                (seq, epoch, true)
+            match st.tags.get(tag).and_then(|b| b.dedup.get(&sha256).copied()) {
+                Some(seq) => (seq, epoch, false),
+                None => (st.insert_item(tag, sha256, wire), epoch, true),
             }
         };
         if inserted {
@@ -236,10 +248,7 @@ impl MemoryCarrier {
         wire: Vec<u8>,
     ) -> Result<Option<String>, CarrierError> {
         if !sf::is_valid_bucket(wire.len()) {
-            return Err(CarrierError::Protocol(format!(
-                "envelope length {} is not a valid S&F bucket",
-                wire.len()
-            )));
+            return Err(CarrierError::Protocol(format!("envelope length {} is not a valid S&F bucket", wire.len())));
         }
         let sha256: [u8; 32] = Sha256::digest(&wire).into();
         if !sf::verify_put(write_pk, tag, &sha256, put_sig) {
@@ -262,12 +271,7 @@ impl MemoryCarrier {
                     retry_after: Some(Duration::from_secs(60)),
                 });
             } else {
-                let seq = st.next_seq;
-                st.next_seq += 1;
-                let bucket = st.tags.entry(*tag).or_default();
-                bucket.head_seq = seq;
-                bucket.dedup.insert(sha256, seq);
-                bucket.items.push(StoredItem { seq, sha256, wire });
+                st.insert_item(tag, sha256, wire);
                 (epoch, true)
             }
         };
@@ -381,22 +385,13 @@ impl MemoryCarrier {
                 if st.offline {
                     return Err(CarrierError::Transport("memory carrier offline".into()));
                 }
-                let ready: Vec<([u8; 32], Cursor)> = parsed
-                    .iter()
-                    .filter_map(|&(tag, after)| {
-                        let head = st.tags.get(&tag).map_or(0, |b| b.head_seq);
-                        (head > after).then_some((tag, Cursor::from_u64(head)))
-                    })
-                    .collect();
+                let ready = st.ready_tags(&parsed);
                 if !ready.is_empty()
                     || st.epoch_counter != initial_epoch
                     || capped_timeout.is_zero()
                     || Instant::now() >= deadline
                 {
-                    return Ok(WatchResult {
-                        ready,
-                        store_epoch: Some(st.store_epoch()),
-                    });
+                    return Ok(WatchResult { ready, store_epoch: Some(st.store_epoch()) });
                 }
             }
 
@@ -407,17 +402,7 @@ impl MemoryCarrier {
                     if st.offline {
                         return Err(CarrierError::Transport("memory carrier offline".into()));
                     }
-                    let ready = parsed
-                        .iter()
-                        .filter_map(|&(tag, after)| {
-                            let head = st.tags.get(&tag).map_or(0, |b| b.head_seq);
-                            (head > after).then_some((tag, Cursor::from_u64(head)))
-                        })
-                        .collect();
-                    return Ok(WatchResult {
-                        ready,
-                        store_epoch: Some(st.store_epoch()),
-                    });
+                    return Ok(WatchResult { ready: st.ready_tags(&parsed), store_epoch: Some(st.store_epoch()) });
                 }
             }
         }
@@ -457,233 +442,103 @@ impl EnvelopeCarrier for MemoryCarrier {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn put_dedup_global_seq_and_paged_pull() {
-        let mem = MemoryCarrier::new();
-        let k1 = sf::CarrierKeys::from_ikm(&[0x01; 32]);
-        let k2 = sf::CarrierKeys::from_ikm(&[0x02; 32]);
+    fn seal(k: &sf::CarrierKeys, kind: u8, msg: &[u8]) -> Vec<u8> {
+        sf::seal_v1(&k.tag, &k.outer_aead_key, &k.nonce_key, kind, msg).unwrap()
+    }
 
-        let w1 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m1").unwrap();
-        let w2 = sf::seal_v1(&k2.tag, &k2.outer_aead_key, &k2.nonce_key, 1, b"m2").unwrap();
-        let w3 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m3").unwrap();
+    #[tokio::test]
+    async fn put_dedup_paged_pull_max_bucket_and_watch_wakeup() {
+        let mem = MemoryCarrier::new();
+        let (k1, k2) = (sf::CarrierKeys::from_ikm(&[0x01; 32]), sf::CarrierKeys::from_ikm(&[0x02; 32]));
+        let (w1, w2, w3) = (seal(&k1, 1, b"m1"), seal(&k2, 1, b"m2"), seal(&k1, 1, b"m3"));
 
         let e0 = mem.store_epoch();
         let (pk1, sig1) = sf::put_signature_bytes(&k1.write_sk, &k1.tag, &w1);
         assert_eq!(mem.put_signed(&k1.tag, &pk1, &sig1, w1.clone()).await.unwrap(), Some(e0.clone()));
-        // Idempotent duplicate on same tag (via `put` wrapper) does not increment seq or item_count.
-        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0.clone()));
+        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0));
         assert_eq!(mem.item_count(), 1);
-        // Tampered precomputed signature is rejected 403.
         let mut bad_sig = sig1;
         bad_sig[0] ^= 1;
-        assert!(matches!(
-            mem.put_signed(&k1.tag, &pk1, &bad_sig, w1.clone()).await,
-            Err(CarrierError::Rejected(403, _))
-        ));
+        assert!(matches!(mem.put_signed(&k1.tag, &pk1, &bad_sig, w1.clone()).await, Err(CarrierError::Rejected(403, _))));
+        assert!(matches!(mem.put(&k1.tag, &k2.write_sk, w1.clone()).await, Err(CarrierError::Rejected(403, _))));
 
-        // Interleaved tag bumps global monotonic seq: k2 gets seq 2, k1's second message gets seq 3.
-        mem.put(&k2.tag, &k2.write_sk, w2.clone()).await.unwrap();
+        mem.put(&k2.tag, &k2.write_sk, w2).await.unwrap();
         mem.put(&k1.tag, &k1.write_sk, w3.clone()).await.unwrap();
-        assert_eq!(mem.item_count(), 3);
-        assert_eq!(mem.tag_item_count(&k1.tag), 2);
+        assert_eq!((mem.item_count(), mem.tag_item_count(&k1.tag)), (3, 2));
 
         let p1 = mem.pull(&k1.tag, &Cursor::empty(), 1).await.unwrap();
-        assert!(p1.has_more);
-        assert_eq!(p1.items.len(), 1);
-        assert_eq!(p1.items[0].cursor, Cursor::from_u64(1));
-        assert_eq!(p1.items[0].wire, w1);
-        assert_eq!(p1.next_cursor, Cursor::from_u64(1));
-
+        assert!(p1.has_more && p1.items.len() == 1 && p1.items[0].cursor == Cursor::from_u64(1) && p1.items[0].wire == w1 && p1.next_cursor == Cursor::from_u64(1));
         let p2 = mem.pull(&k1.tag, &p1.next_cursor, 10).await.unwrap();
-        assert!(!p2.has_more);
-        assert_eq!(p2.items.len(), 1);
-        assert_eq!(p2.items[0].cursor, Cursor::from_u64(3));
-        assert_eq!(p2.items[0].wire, w3);
-        assert_eq!(p2.next_cursor, Cursor::from_u64(3));
+        assert!(!p2.has_more && p2.items.len() == 1 && p2.items[0].cursor == Cursor::from_u64(3) && p2.items[0].wire == w3 && p2.next_cursor == Cursor::from_u64(3));
 
-        // Wrong signing key is rejected 403.
-        assert!(matches!(
-            mem.put(&k1.tag, &k2.write_sk, w1).await,
-            Err(CarrierError::Rejected(403, _))
-        ));
-    }
-
-    #[tokio::test]
-    async fn watch_wakes_on_put_and_respects_timeout() {
-        let mem = MemoryCarrier::new();
-        let k1 = sf::CarrierKeys::from_ikm(&[0x11; 32]);
-        let k2 = sf::CarrierKeys::from_ikm(&[0x22; 32]);
-
-        // Timeout with no arrivals returns empty ready list.
-        let res = mem
-            .watch(&[(k1.tag, Cursor::empty())], Duration::from_millis(30))
-            .await
-            .unwrap();
-        assert!(res.ready.is_empty());
-
-        // Spawn watcher across 2 tags, then put on tag 2.
-        let mem_w = mem.clone();
-        let t1 = k1.tag;
-        let t2 = k2.tag;
-        let handle = tokio::spawn(async move {
-            mem_w
-                .watch(&[(t1, Cursor::empty()), (t2, Cursor::empty())], Duration::from_secs(5))
-                .await
-        });
+        // Watch timeout & live wake.
+        let k3 = sf::CarrierKeys::from_ikm(&[0x11; 32]);
+        assert!(mem.watch(&[(k3.tag, Cursor::empty())], Duration::from_millis(30)).await.unwrap().ready.is_empty());
+        let (mw, t1, t3) = (mem.clone(), k1.tag, k3.tag);
+        let h = tokio::spawn(async move { mw.watch(&[(t1, Cursor::from_u64(3)), (t3, Cursor::empty())], Duration::from_secs(5)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let w = sf::seal_v1(&k2.tag, &k2.outer_aead_key, &k2.nonce_key, 2, b"wake").unwrap();
-        mem.put(&k2.tag, &k2.write_sk, w).await.unwrap();
+        mem.put(&k3.tag, &k3.write_sk, seal(&k3, 2, b"wake")).await.unwrap();
+        assert_eq!(h.await.unwrap().unwrap().ready, vec![(k3.tag, Cursor::from_u64(4))]);
 
-        let woke = handle.await.unwrap().unwrap();
-        assert_eq!(woke.ready, vec![(k2.tag, Cursor::from_u64(1))]);
+        // Max-bucket pull pagination respects SF_PULL_MAX_BYTES.
+        let km = sf::CarrierKeys::from_ikm(&[0x77; 32]);
+        let max_b = *sf::SF_BUCKETS.last().unwrap();
+        assert_eq!(max_b, (16 << 20) + (64 << 10));
+        mem.put(&km.tag, &km.write_sk, vec![0xaa; max_b]).await.unwrap();
+        mem.put(&km.tag, &km.write_sk, vec![0xbb; max_b]).await.unwrap();
+        let mp1 = mem.pull(&km.tag, &Cursor::empty(), 10).await.unwrap();
+        let mp2 = mem.pull(&km.tag, &mp1.next_cursor, 10).await.unwrap();
+        assert!(mp1.has_more && mp1.items.len() == 1 && !mp2.has_more && mp2.items.len() == 1);
     }
 
     #[tokio::test]
-    async fn wipe_eviction_and_offline_fault_injection() {
+    async fn wipe_eviction_offline_and_storage_full_fault_injection() {
         let mem = MemoryCarrier::new();
-        let k = sf::CarrierKeys::from_ikm(&[0x55; 32]);
-        let w1 = sf::seal_v1(&k.tag, &k.outer_aead_key, &k.nonce_key, 1, b"a").unwrap();
-        let w2 = sf::seal_v1(&k.tag, &k.outer_aead_key, &k.nonce_key, 1, b"b").unwrap();
+        let (k, k2) = (sf::CarrierKeys::from_ikm(&[0x55; 32]), sf::CarrierKeys::from_ikm(&[0x82; 32]));
+        let (w1, w2, w3) = (seal(&k, 1, b"a"), seal(&k, 1, b"b"), seal(&k2, 1, b"c"));
 
         let epoch1 = mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap().unwrap();
         mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap();
-        assert_eq!(mem.item_count(), 2);
+        assert_eq!((mem.evict_tag(&k.tag), mem.item_count()), (2, 0));
+        let ae = mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap();
+        assert!(ae.items.is_empty() && ae.next_cursor == Cursor::from_u64(2) && ae.store_epoch.as_deref() == Some(epoch1.as_str()));
 
-        // Evict tag keeps head_seq and store_epoch intact.
-        assert_eq!(mem.evict_tag(&k.tag), 2);
-        assert_eq!(mem.item_count(), 0);
-        let after_evict = mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap();
-        assert!(after_evict.items.is_empty());
-        assert_eq!(after_evict.next_cursor, Cursor::from_u64(2));
-        assert_eq!(after_evict.store_epoch.as_deref(), Some(epoch1.as_str()));
-
-        // Re-upload succeeds after eviction (dedup cleared with evicted items) with seq 3.
         mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap();
-        let p = mem.pull(&k.tag, &Cursor::from_u64(2), 10).await.unwrap();
-        assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0].cursor, Cursor::from_u64(3));
+        assert_eq!(mem.pull(&k.tag, &Cursor::from_u64(2), 10).await.unwrap().items[0].cursor, Cursor::from_u64(3));
 
-        // Wipe wakes an active watcher immediately even when `ready` is empty (store_epoch rotated).
-        let mem_wipe = mem.clone();
-        let tag_wipe = k.tag;
-        let wipe_watch = tokio::spawn(async move {
-            mem_wipe
-                .watch(&[(tag_wipe, Cursor::from_u64(3))], Duration::from_secs(25))
-                .await
-        });
+        // Wipe wakes active watcher immediately on store_epoch rotation and resets seq to 1.
+        let (mw, tw) = (mem.clone(), k.tag);
+        let wipe_watch = tokio::spawn(async move { mw.watch(&[(tw, Cursor::from_u64(3))], Duration::from_secs(25)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        // Wipe clears everything, resets seq to 1, rotates store_epoch.
         let epoch2 = mem.wipe();
-        let woke_on_wipe = tokio::time::timeout(Duration::from_secs(2), wipe_watch)
-            .await
-            .expect("watch must wake immediately on store_epoch rotation")
-            .unwrap()
-            .unwrap();
-        assert!(woke_on_wipe.ready.is_empty());
-        assert_eq!(woke_on_wipe.store_epoch.as_deref(), Some(epoch2.as_str()));
-        assert_ne!(epoch1, epoch2);
-        assert_eq!(mem.item_count(), 0);
-        assert_eq!(mem.put(&k.tag, &k.write_sk, w1).await.unwrap(), Some(epoch2));
-        let p = mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap();
-        assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0].cursor, Cursor::from_u64(1));
+        let woke = tokio::time::timeout(Duration::from_secs(2), wipe_watch).await.expect("wipe wake").unwrap().unwrap();
+        assert!(woke.ready.is_empty() && woke.store_epoch.as_deref() == Some(epoch2.as_str()) && epoch1 != epoch2 && mem.item_count() == 0);
+        assert_eq!(mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap(), Some(epoch2));
+        assert_eq!(mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap().items[0].cursor, Cursor::from_u64(1));
 
-        // Offline wakes active watchers with Transport error.
-        let mem_w = mem.clone();
-        let tag = k.tag;
-        let handle = tokio::spawn(async move {
-            mem_w
-                .watch(&[(tag, Cursor::from_u64(1))], Duration::from_secs(5))
-                .await
-        });
+        // Offline wakes watcher with Transport error.
+        let (mw, tw) = (mem.clone(), k.tag);
+        let off_watch = tokio::spawn(async move { mw.watch(&[(tw, Cursor::from_u64(1))], Duration::from_secs(5)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         mem.set_offline(true);
-        assert!(mem.is_offline());
-        assert!(matches!(handle.await.unwrap(), Err(CarrierError::Transport(_))));
-        assert!(matches!(
-            mem.pull(&k.tag, &Cursor::empty(), 10).await,
-            Err(CarrierError::Transport(_))
-        ));
-
+        assert!(mem.is_offline() && matches!(off_watch.await.unwrap(), Err(CarrierError::Transport(_))) && matches!(mem.pull(&k.tag, &Cursor::empty(), 10).await, Err(CarrierError::Transport(_))));
         mem.set_offline(false);
-        assert!(mem.pull(&k.tag, &Cursor::empty(), 10).await.is_ok());
-    }
 
-    #[tokio::test]
-    async fn pull_respects_sf_pull_max_bytes_with_max_bucket_items() {
-        let mem = MemoryCarrier::new();
-        let k = sf::CarrierKeys::from_ikm(&[0x77; 32]);
-        let max_bucket = *sf::SF_BUCKETS.last().unwrap();
-        assert_eq!(max_bucket, (16 << 20) + (64 << 10));
-        let w1 = vec![0xaa; max_bucket];
-        let w2 = vec![0xbb; max_bucket];
+        // Tag-scoped vs Other-scoped 507 StorageFull keep dedup/other tags/reads alive.
+        mem.set_tag_full(&k.tag, true);
+        let err = mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap_err();
+        assert_eq!(err, CarrierError::StorageFull { scope: StorageFullScope::Tag, retry_after: Some(Duration::from_secs(60)) });
+        assert!(!err.is_breaker_trip() && err.is_tag_full());
+        assert!(mem.put(&k.tag, &k.write_sk, w1).await.is_ok() && mem.put(&k2.tag, &k2.write_sk, w3).await.is_ok());
+        assert_eq!(mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
+        assert_eq!(mem.watch(&[(k2.tag, Cursor::empty())], Duration::from_millis(50)).await.unwrap().ready.len(), 1);
 
-        mem.put(&k.tag, &k.write_sk, w1).await.unwrap();
-        mem.put(&k.tag, &k.write_sk, w2).await.unwrap();
-
-        // Both items together exceed SF_PULL_MAX_BYTES (16 MiB + 128 KiB), so pull returns 1 with has_more=true.
-        let p1 = mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap();
-        assert_eq!(p1.items.len(), 1);
-        assert!(p1.has_more);
-        assert_eq!(p1.next_cursor, Cursor::from_u64(1));
-
-        let p2 = mem.pull(&k.tag, &p1.next_cursor, 10).await.unwrap();
-        assert_eq!(p2.items.len(), 1);
-        assert!(!p2.has_more);
-        assert_eq!(p2.next_cursor, Cursor::from_u64(2));
-    }
-
-    #[tokio::test]
-    async fn storage_full_fault_injection_distinguishes_tag_and_other_and_keeps_reads_alive() {
-        let mem = MemoryCarrier::new();
-        let k1 = sf::CarrierKeys::from_ikm(&[0x81; 32]);
-        let k2 = sf::CarrierKeys::from_ikm(&[0x82; 32]);
-        let w1 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m1").unwrap();
-        let w2 = sf::seal_v1(&k1.tag, &k1.outer_aead_key, &k1.nonce_key, 1, b"m2").unwrap();
-        let w3 = sf::seal_v1(&k2.tag, &k2.outer_aead_key, &k2.nonce_key, 1, b"m3").unwrap();
-
-        mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap();
-
-        // Mark only k1's tag full: new PUT to k1 fails with Tag scope; dedup, k2 PUT, pull, and watch succeed.
-        mem.set_tag_full(&k1.tag, true);
-        let err = mem.put(&k1.tag, &k1.write_sk, w2.clone()).await.unwrap_err();
-        assert_eq!(
-            err,
-            CarrierError::StorageFull {
-                scope: StorageFullScope::Tag,
-                retry_after: Some(Duration::from_secs(60)),
-            }
-        );
-        assert!(!err.is_breaker_trip());
-        assert!(err.is_tag_full());
-        assert!(mem.put(&k1.tag, &k1.write_sk, w1).await.is_ok());
-        assert!(mem.put(&k2.tag, &k2.write_sk, w3.clone()).await.is_ok());
-        assert_eq!(mem.pull(&k1.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
-        assert_eq!(
-            mem.watch(&[(k2.tag, Cursor::empty())], Duration::from_millis(50))
-                .await
-                .unwrap()
-                .ready
-                .len(),
-            1
-        );
-
-        // Global Other-scoped storage full rejects new PUTs on all tags, keeps reads alive.
-        mem.set_tag_full(&k1.tag, false);
+        mem.set_tag_full(&k.tag, false);
         mem.set_storage_full(Some(StorageFullScope::Other), Some(Duration::from_secs(30)));
-        let err = mem.put(&k1.tag, &k1.write_sk, w2.clone()).await.unwrap_err();
-        assert_eq!(
-            err,
-            CarrierError::StorageFull {
-                scope: StorageFullScope::Other,
-                retry_after: Some(Duration::from_secs(30)),
-            }
-        );
-        assert!(!err.is_breaker_trip());
-        assert!(!err.is_tag_full());
-        assert_eq!(mem.pull(&k2.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
-
+        let err = mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap_err();
+        assert_eq!(err, CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(30)) });
+        assert!(!err.is_breaker_trip() && !err.is_tag_full() && mem.pull(&k2.tag, &Cursor::empty(), 10).await.unwrap().items.len() == 1);
         mem.set_storage_full(None, None);
-        assert!(mem.put(&k1.tag, &k1.write_sk, w2).await.is_ok());
+        assert!(mem.put(&k.tag, &k.write_sk, w2).await.is_ok());
     }
 }

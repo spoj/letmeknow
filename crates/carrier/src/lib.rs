@@ -249,7 +249,7 @@ mod tests {
         assert!(CarrierError::Rejected(410, "gone".into()).is_breaker_trip());
         assert!(CarrierError::Rejected(502, "bad gateway".into()).is_breaker_trip());
 
-        // Opus N2: 507 StorageFull (both Tag and Other) MUST NEVER trip the per-URL breaker.
+        // 507 StorageFull (both Tag and Other) must never trip the per-URL breaker.
         let sf_tag = CarrierError::StorageFull {
             scope: StorageFullScope::Tag,
             retry_after: Some(Duration::from_secs(60)),

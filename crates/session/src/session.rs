@@ -126,6 +126,17 @@ pub struct Session {
     running: JoinSet<Answered>,
 }
 
+fn in_immediate_tx(db: &Connection, f: impl FnOnce() -> rusqlite::Result<()>) -> Result<()> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    match f() {
+        Ok(()) => Ok(db.execute_batch("COMMIT")?),
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(err.into())
+        }
+    }
+}
+
 fn b64(bytes: &[u8]) -> String {
     serde_json::to_value(Bytes(bytes.to_vec())).expect("JSON").as_str().expect("a string").to_owned()
 }
@@ -196,7 +207,7 @@ impl Session {
         for gid in session.node.groups() {
             // What was delivered and not shown, as when the session stopped before logging it or could not save its file.
             // Only skip if the group was concurrently forgotten during startup (its unshown finals are carried in
-            // `Event::Removed`); propagate genuine SQLite/storage read errors for active groups (Opus R12 L1 / Astra R12 M1).
+            // `Event::Removed`); propagate genuine SQLite/storage read errors for active groups.
             let messages = match session.node.messages(&gid.0) {
                 Ok(messages) => messages,
                 Err(_) if !session.node.groups().contains(&gid) => continue,
@@ -485,20 +496,12 @@ impl Session {
                 }
             }
             if !drop_seqs.is_empty() {
-                self.db.execute_batch("BEGIN IMMEDIATE")?;
-                let res = (|| -> rusqlite::Result<()> {
+                in_immediate_tx(&self.db, || {
                     for seq in drop_seqs {
                         delete.execute([seq])?;
                     }
                     Ok(())
-                })();
-                match res {
-                    Ok(()) => self.db.execute_batch("COMMIT")?,
-                    Err(err) => {
-                        let _ = self.db.execute_batch("ROLLBACK");
-                        return Err(err.into());
-                    }
-                }
+                })?;
             }
             if count < HELD_PRUNE_BATCH as usize {
                 break;
@@ -973,21 +976,13 @@ impl Session {
             }
         }
         if !expired_ids.is_empty() {
-            self.db.execute_batch("BEGIN IMMEDIATE")?;
-            let res = (|| -> rusqlite::Result<()> {
+            in_immediate_tx(&self.db, || {
                 let mut del = self.db.prepare("DELETE FROM taken WHERE id = ?1")?;
                 for id in expired_ids {
                     del.execute([id])?;
                 }
                 Ok(())
-            })();
-            match res {
-                Ok(()) => self.db.execute_batch("COMMIT")?,
-                Err(err) => {
-                    let _ = self.db.execute_batch("ROLLBACK");
-                    return Err(err.into());
-                }
-            }
+            })?;
         }
         for dir in empty_dirs {
             let _ = std::fs::remove_dir(dir);

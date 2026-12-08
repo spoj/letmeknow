@@ -442,7 +442,7 @@ pub fn new_session(home: &Path) -> Result<PathBuf> {
 pub(crate) fn keep_leave(dir: &Path, leave: &lmk_node::Leave) -> Result<()> {
     cli::private_dir(dir)?;
     cli::private_file(&dir.join(lmk_node::fp(&leave.sig.0)), &serde_json::to_vec(leave)?)?;
-    // Astra R7 M5: unconditionally fsync `<home>` (`dir.parent()`) even when `dir` already existed so a concurrent
+    // Unconditionally fsync `<home>` (`dir.parent()`) even when `dir` already existed so a concurrent
     // session observing `leaves` right after another session's `mkdir` never ACKs `Event::Removed` before `<home>`
     // itself durably references `leaves`.
     cli::sync_parent_dir(dir)?;

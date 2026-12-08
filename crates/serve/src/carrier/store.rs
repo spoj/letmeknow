@@ -165,33 +165,27 @@ impl fmt::Display for PutError {
 
 impl std::error::Error for PutError {}
 
+fn is_sqlite_disk_full(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::DiskFull)
+}
+
 impl From<rusqlite::Error> for PutError {
     fn from(err: rusqlite::Error) -> Self {
-        if matches!(
-            err,
-            rusqlite::Error::SqliteFailure(e, _) if e.code == ErrorCode::DiskFull
-        ) {
-            return PutError::StorageFull {
-                scope: FullScope::Disk,
-            };
+        if is_sqlite_disk_full(&err) {
+            PutError::StorageFull { scope: FullScope::Disk }
+        } else {
+            PutError::Db(err.into())
         }
-        PutError::Db(err.into())
     }
 }
 
 impl From<anyhow::Error> for PutError {
     fn from(err: anyhow::Error) -> Self {
-        if err.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DiskFull
-            )
-        }) {
-            return PutError::StorageFull {
-                scope: FullScope::Disk,
-            };
+        if err.chain().any(|c| c.downcast_ref::<rusqlite::Error>().is_some_and(is_sqlite_disk_full)) {
+            PutError::StorageFull { scope: FullScope::Disk }
+        } else {
+            PutError::Db(err)
         }
-        PutError::Db(err)
     }
 }
 
@@ -1234,36 +1228,21 @@ impl MailboxStore {
         report.gc_tags = wtx.gc_idle_tags(idle_cutoff)?;
         wtx.commit(&mut state.totals)?;
 
-        match &self.backing {
-            Backing::Memory => {
-                let freelist: i64 =
-                    state.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-                if freelist > FREELIST_VACUUM_THRESHOLD {
-                    run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
-                    report.vacuumed = true;
+        let wal_truncate = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        };
+        let is_disk = matches!(self.backing, Backing::Disk { .. });
+        if is_disk {
+            report.checkpoint_busy = wal_truncate(&state.conn)?;
+        }
+        if !is_disk || report.checkpoint_busy == 0 {
+            let freelist: i64 = state.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            if freelist > FREELIST_VACUUM_THRESHOLD {
+                run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
+                if is_disk {
+                    report.checkpoint_busy = wal_truncate(&state.conn)?;
                 }
-            }
-            Backing::Disk { .. } => {
-                let (busy, _, _): (i64, i64, i64) = state.conn.query_row(
-                    "PRAGMA wal_checkpoint(TRUNCATE)",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                report.checkpoint_busy = busy;
-                if busy == 0 {
-                    let freelist: i64 =
-                        state.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-                    if freelist > FREELIST_VACUUM_THRESHOLD {
-                        run_incremental_vacuum(&state.conn, INCREMENTAL_VACUUM_PAGES)?;
-                        let (busy2, _, _): (i64, i64, i64) = state.conn.query_row(
-                            "PRAGMA wal_checkpoint(TRUNCATE)",
-                            [],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?;
-                        report.checkpoint_busy = busy2;
-                        report.vacuumed = true;
-                    }
-                }
+                report.vacuumed = true;
             }
         }
 

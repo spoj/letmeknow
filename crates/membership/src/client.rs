@@ -48,8 +48,8 @@ impl ResolvedDirectory {
     }
 
     /// Marks a directory fetched from the live network whose HTTP request started at `started_at_ms`
-    /// (machine-local wall clock captured BEFORE sending the GET, so a delayed response generated while an old
-    /// carrier was current can never postdate its retirement, Astra R8 M6).
+    /// (machine-local wall clock captured before sending the GET, so a delayed response generated while an old
+    /// carrier was current can never postdate its retirement).
     pub fn live_at(dir: Directory, started_at_ms: u64) -> Self {
         Self { dir, verified_at: started_at_ms.max(1), source: DirectorySource::Live }
     }

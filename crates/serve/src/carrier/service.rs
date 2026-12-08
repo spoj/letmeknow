@@ -16,7 +16,6 @@ use std::{
 use anyhow::Result;
 use ed25519_dalek::VerifyingKey;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Limited};
 use hyper::body::{Bytes, Incoming};
 use lmk_membership::quota::{AdmitError, InFlightGate, Quota, Source};
 use lmk_proto::{
@@ -37,8 +36,7 @@ use tokio::{
 };
 
 use crate::{
-    BoxBody, ReadError, StreamBody, arm_h2_small_drain, clear_stream_deadline, full_body,
-    read_limited_body,
+    BoxBody, StreamBody, arm_h2_small_drain, clear_stream_deadline, full_body, read_limited_body,
     carrier::{
         store::{
             FullScope, MailboxStore, PullEncoded, PutError, SF_DISK_DEFAULT, SF_RAM_DISK_DEFAULT,
@@ -352,22 +350,6 @@ impl CarrierService {
         &self.0.store
     }
 
-    pub fn store_epoch_hex(&self) -> &str {
-        self.0.store.store_epoch_hex()
-    }
-
-    pub fn in_flight_bytes(&self) -> u64 {
-        self.0.in_flight.in_flight_bytes()
-    }
-
-    pub fn in_flight_requests(&self) -> u64 {
-        self.0.in_flight.in_flight_requests()
-    }
-
-    pub fn active_watches(&self) -> u64 {
-        self.0.watch_gate.in_flight_requests()
-    }
-
     /// Aborts the background maintenance task and runs a final truncating SQLite WAL checkpoint.
     pub async fn shutdown(&self) {
         self.0._maintainer.lock().unwrap().take();
@@ -487,21 +469,17 @@ impl CarrierService {
             return self.empty_response(StatusCode::BAD_REQUEST);
         }
 
+        let verify = move |bytes: Bytes| {
+            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+            (digest, verify_put(&pk, &tag, &digest, &sig), bytes)
+        };
         let (sha256, valid, body_bytes) = if body_bytes.len() > VERIFY_OFFLOAD_THRESHOLD {
-            match tokio::task::spawn_blocking(move || {
-                let digest: [u8; 32] = Sha256::digest(&body_bytes).into();
-                let ok = verify_put(&pk, &tag, &digest, &sig);
-                (digest, ok, body_bytes)
-            })
-            .await
-            {
+            match tokio::task::spawn_blocking(move || verify(body_bytes)).await {
                 Ok(res) => res,
                 Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
             }
         } else {
-            let digest: [u8; 32] = Sha256::digest(&body_bytes).into();
-            let ok = verify_put(&pk, &tag, &digest, &sig);
-            (digest, ok, body_bytes)
+            verify(body_bytes)
         };
 
         if !valid {
@@ -577,11 +555,17 @@ impl CarrierService {
         };
 
         clear_stream_deadline();
-        let body_bytes =
-            match read_limited(req.into_body(), SF_MAX_PULL_REQ_BYTES, SF_PULL_REQ_TIMEOUT).await {
-                Ok(bytes) => bytes,
-                Err(err) => return self.empty_response(err.into()),
-            };
+        let body_bytes = match read_limited_body(
+            req.into_body(),
+            SF_MAX_PULL_REQ_BYTES,
+            SF_PULL_REQ_TIMEOUT,
+            SF_PULL_REQ_TIMEOUT,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return self.empty_response(err.into()),
+        };
 
         let PullQuery { tag, after, limit } = match PullQuery::parse(&body_bytes) {
             Ok(query) => query,
@@ -653,9 +637,10 @@ impl CarrierService {
         }
 
         clear_stream_deadline();
-        let body_bytes = match read_limited(
+        let body_bytes = match read_limited_body(
             req.into_body(),
             SF_MAX_WATCH_REQ_BYTES,
+            self.0.policy.watch_body_timeout,
             self.0.policy.watch_body_timeout,
         )
         .await
@@ -895,24 +880,6 @@ impl WatchSet {
     }
 }
 
-async fn read_limited(
-    body: Incoming,
-    max_bytes: usize,
-    limit_timeout: Duration,
-) -> Result<Bytes, ReadError> {
-    match timeout(limit_timeout, Limited::new(body, max_bytes).collect()).await {
-        Err(_) => Err(ReadError::Timeout),
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(err)) => {
-            if err.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-                Err(ReadError::TooLarge)
-            } else {
-                Err(ReadError::Other)
-            }
-        }
-    }
-}
-
 fn decode_strict_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N * 2 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
@@ -1038,6 +1005,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handle_pull_try_resize_holds_slot_and_releases_on_503() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use http_body_util::BodyExt;
         use lmk_proto::sf::{PullRequest, decode_pull_response};
 
         let policy = CarrierPolicy {
@@ -1063,7 +1031,7 @@ mod tests {
         .unwrap();
         let (resp_task, client_conn, server_task) =
             start_pull_request(service.clone(), peer, pull_body.clone(), 16 << 10).await;
-        while service.in_flight_requests() < 2 {
+        while service.0.in_flight.in_flight_requests() < 2 {
             tokio::task::yield_now().await;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -1082,7 +1050,7 @@ mod tests {
         drop(read_permits);
         let resp = resp_task.await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(service.in_flight_bytes() >= (1 << 20));
+        assert!(service.0.in_flight.in_flight_bytes() >= (1 << 20));
         stop.store(true, Ordering::SeqCst);
         contender.await.unwrap();
         assert_eq!(steals.load(Ordering::SeqCst), 0);
@@ -1093,7 +1061,7 @@ mod tests {
         client_conn.await.unwrap();
         server_task.await.unwrap();
         drop(held);
-        assert_eq!((service.in_flight_requests(), service.in_flight_bytes()), (0, 0));
+        assert_eq!((service.0.in_flight.in_flight_requests(), service.0.in_flight.in_flight_bytes()), (0, 0));
 
         // 2. If headroom shrinks while waiting on read_work, try_resize returns 503 without leaking.
         let peer2 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
@@ -1112,7 +1080,7 @@ mod tests {
         client_conn.await.unwrap();
         server_task.await.unwrap();
         drop(hog);
-        assert_eq!((service.in_flight_requests(), service.in_flight_bytes(), service.0.in_flight.tracked_sources()), (0, 0, 0));
+        assert_eq!((service.0.in_flight.in_flight_requests(), service.0.in_flight.in_flight_bytes(), service.0.in_flight.tracked_sources()), (0, 0, 0));
         service.shutdown().await;
     }
 }

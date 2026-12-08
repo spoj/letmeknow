@@ -390,48 +390,44 @@ mod tests {
     }
 
     #[test]
-    fn a_group_log_goes_by_its_first_entry() {
+    fn expiry_lifecycle_and_first_entry_timestamps() {
         let (_dir, path) = state();
         let store = Store::initialize_fast_for_test(&path).unwrap();
-        let group = store.log(&[1; 32]);
-        on(100);
-        store.append(&group, &[Bytes(vec![1])]).unwrap();
-        on(110);
-        store.append(&group, &[Bytes(vec![2])]).unwrap();
-        assert!(!store.expire(100 * DAY_MS + 1).unwrap());
-        assert_eq!(store.read(&group, 0).unwrap_err().downcast_ref::<Expired>().unwrap().0, group.reference);
-    }
 
-    #[test]
-    fn an_expired_log_answers_expired() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
-        let log = store.log(&[7; 32]);
+        // First entry records the log and fixes its expiry timestamp; empty append is refused.
+        let g1 = store.log(&[1; 32]);
+        on(10);
+        assert!(store.append(&g1, &[]).unwrap_err().is::<Refused>(), "an append of nothing");
+        assert!(!store.records(&g1).unwrap(), "a log never appended to is not recorded");
+        on(13);
+        store.append(&g1, &[Bytes(b"commit".to_vec())]).unwrap();
+        on(15);
+        store.append(&g1, &[Bytes(b"another".to_vec())]).unwrap();
+        let first_at: u64 = store.db.lock().unwrap().query_row("SELECT at FROM anchors WHERE reference=?", [g1.reference], |r| r.get(0)).unwrap();
+        assert_eq!(first_at, 13 * DAY_MS);
+        assert!(!store.expire(13 * DAY_MS + 1).unwrap());
+        assert_eq!(store.read(&g1, 0).unwrap_err().downcast_ref::<Expired>().unwrap().0, g1.reference);
+
+        // Expired log moves from `anchors` -> `expired`, answers Expired on read/append/moved,
+        // remains Expired for EXPIRED_DAYS and while doomed entries drain, then is forgotten.
+        let (_d2, p2) = state();
+        let store = Store::initialize_fast_for_test(&p2).unwrap();
+        let (log, other) = (store.log(&[7; 32]), store.log(&[8; 32]));
         on(10);
         store.append(&log, &[Bytes(vec![1])]).unwrap();
         on(11);
         store.expire(11 * DAY_MS).unwrap();
-        let db = store.db.lock().unwrap();
-        assert_eq!(db.query_row("SELECT count(*) FROM anchors", [], |r| r.get::<_, u64>(0)).unwrap(), 0);
-        assert_eq!(db.query_row("SELECT reference FROM expired", [], |r| r.get::<_, [u8; 32]>(0)).unwrap(), log.reference);
-        drop(db);
+        {
+            let db = store.db.lock().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM anchors", [], |r| r.get::<_, u64>(0)).unwrap(), 0);
+            assert_eq!(db.query_row("SELECT reference FROM expired", [], |r| r.get::<_, [u8; 32]>(0)).unwrap(), log.reference);
+        }
         assert_eq!(store.read(&log, 0).unwrap_err().downcast_ref::<Expired>().unwrap().0, log.reference);
         assert_eq!(store.append(&log, &[Bytes(vec![2])]).unwrap_err().downcast_ref::<Expired>().unwrap().0, log.reference);
-        assert_eq!(store.moved(&[(log.clone(), 0), (store.log(&[8; 32]), 0)]).unwrap(), (vec![], vec![log.reference]));
-        assert_eq!(store.moved(&[(store.log(&[8; 32]), 0)]).unwrap(), (vec![], vec![]));
-        assert_eq!(store.moved(&[(store.log(&[8; 32]), 1)]).unwrap().0.len(), 1);
-    }
+        assert_eq!(store.moved(&[(log.clone(), 0), (other.clone(), 0)]).unwrap(), (vec![], vec![log.reference]));
+        assert_eq!(store.moved(&[(other.clone(), 0)]).unwrap(), (vec![], vec![]));
+        assert_eq!(store.moved(&[(other, 1)]).unwrap().0.len(), 1);
 
-    /// A log that went answers so for `EXPIRED_DAYS`, and is forgotten after, once its entries are deleted.
-    #[test]
-    fn an_expired_log_is_forgotten_after_expired_days() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
-        let log = store.log(&[7; 32]);
-        on(10);
-        store.append(&log, &[Bytes(vec![1])]).unwrap();
-        on(11);
-        store.expire(11 * DAY_MS).unwrap();
         on(11 + membership::EXPIRED_DAYS);
         store.expire(0).unwrap();
         assert!(store.read(&log, 0).unwrap_err().is::<Expired>(), "for `EXPIRED_DAYS`");
@@ -441,25 +437,6 @@ mod tests {
         assert!(store.read(&log, 0).unwrap_err().is::<Expired>(), "while its entries are deleted");
         store.expire(0).unwrap();
         assert_eq!(store.read(&log, 0).unwrap().head.length, 0, "forgotten");
-    }
-
-    fn first_at(store: &Store, log: &Log) -> u64 {
-        store.db.lock().unwrap().query_row("SELECT at FROM anchors WHERE reference=?", [log.reference], |r| r.get(0)).unwrap()
-    }
-
-    #[test]
-    fn a_first_entry_records_a_log_and_its_time() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
-        let group = store.log(&[1; 32]);
-        on(10);
-        assert!(store.append(&group, &[]).unwrap_err().is::<Refused>(), "an append of nothing");
-        assert!(!store.records(&group).unwrap(), "a log never appended to is not recorded");
-        on(13);
-        store.append(&group, &[Bytes(b"commit".to_vec())]).unwrap();
-        on(15);
-        store.append(&group, &[Bytes(b"another".to_vec())]).unwrap();
-        assert_eq!(first_at(&store, &group), 13 * DAY_MS, "its first entry sets the time");
     }
 
     #[test]
@@ -523,25 +500,20 @@ mod tests {
             if !more { break; }
         }
         assert!(passes >= 5, "{passes}");
-        assert_eq!(count("SELECT count(*) FROM records"), 0);
-        assert_eq!(count("SELECT count(*) FROM doomed"), 0);
-        assert_eq!(count("SELECT count(*) FROM expired"), 5);
+        assert_eq!((count("SELECT count(*) FROM records"), count("SELECT count(*) FROM doomed"), count("SELECT count(*) FROM expired")), (0, 0, 5));
     }
 
     #[test]
     fn lost_or_mismatched_state_never_initializes() {
         let (_dir, missing) = state();
-        assert!(Store::open(&missing).is_err());
-        assert!(!missing.exists());
+        assert!(Store::open(&missing).is_err() && !missing.exists());
         for lost in ["membership.key", "membership.db", "membership.ready"] {
             let (_dir, path) = state();
             let store = Store::initialize(&path).unwrap();
             store.append(&store.log(&[7; 32]), &[Bytes(vec![1])]).unwrap();
             drop(store);
             fs::remove_file(path.join(lost)).unwrap();
-            assert!(Store::open(&path).is_err());
-            assert!(Store::initialize(&path).is_err());
-            assert!(!path.join(lost).exists());
+            assert!(Store::open(&path).is_err() && Store::initialize(&path).is_err() && !path.join(lost).exists());
         }
         for fault in ["empty", "authority", "format"] {
             let (_dir, path) = state();
@@ -555,68 +527,46 @@ mod tests {
                 db.execute_batch(if fault == "format" { "UPDATE metadata SET format=999" } else { "UPDATE metadata SET authority=zeroblob(32)" }).unwrap();
             }
             let before = fs::read(&db_path).unwrap();
-            assert!(Store::open(&path).is_err());
-            assert_eq!(fs::read(&db_path).unwrap(), before);
+            assert!(Store::open(&path).is_err() && fs::read(&db_path).unwrap() == before);
         }
     }
 
     #[test]
-    fn append_size_limits_are_transactional() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
-        let d = store.log(&[7; 32]);
-        assert!(store.append(&d, &vec![Bytes(vec![1]); membership::APPEND_ROWS+1]).is_err());
-        assert!(store.append(&d, &[Bytes(vec![1; membership::MAX_ENTRY+1])]).is_err());
-        assert!(store.append(&d, &vec![Bytes(vec![1; membership::MAX_ENTRY]); 3]).is_err());
-        store.append(&d, &[Bytes(vec![1])]).unwrap();
-        assert_eq!(store.read(&d, 0).unwrap().head.length, 1);
-        drop(store);
-    }
-
-    #[test]
-    fn disk_budget_counts_pages_in_use_and_wal_before_insert() {
+    fn limits_disk_budget_heads_and_page_bounds() {
         let (_dir, path) = state();
         let mut store = Store::initialize_fast_for_test(&path).unwrap();
-        let d = store.log(&[7; 32]);
-        store.append(&d, &[Bytes(vec![1])]).unwrap();
-        let before = used(&store.db.lock().unwrap(), &store.wal).unwrap();
-        store.disk = before + 99;
-        assert_eq!(store.append(&d, &[Bytes(vec![2; 100])]).unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Quota);
-        assert_eq!(store.read(&d, 0).unwrap().head.length, 1);
-        store.disk = before + 100;
-        store.append(&d, &[Bytes(vec![2; 100])]).unwrap();
-        assert_eq!(store.read(&d, 0).unwrap().head.length, 2);
-        drop(store);
-    }
-
-    #[test]
-    fn heads_name_only_the_logs_whose_length_differs() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
         let (a, b) = (store.log(&[1; 32]), store.log(&[2; 32]));
+
+        // Transactional append size limits.
+        assert!(store.append(&a, &vec![Bytes(vec![1]); membership::APPEND_ROWS + 1]).is_err());
+        assert!(store.append(&a, &[Bytes(vec![1; membership::MAX_ENTRY + 1])]).is_err());
+        assert!(store.append(&a, &vec![Bytes(vec![1; membership::MAX_ENTRY]); 3]).is_err());
         store.append(&a, &[Bytes(vec![1])]).unwrap();
         assert_eq!((store.read(&a, 0).unwrap().head.length, store.read(&b, 0).unwrap().head.length), (1, 0));
-        let (moved, expired) = store.moved(&[(a.clone(), 0), (a.clone(), 1), (b, 0)]).unwrap();
-        assert!(expired.is_empty());
-        assert_eq!(moved.len(), 1);
-        assert_eq!((moved[0].log_ref, moved[0].length), (a.reference, 1));
-        drop(store);
-    }
 
-    #[test]
-    fn pages_are_bounded() {
-        let (_dir, path) = state();
-        let store = Store::initialize_fast_for_test(&path).unwrap();
-        let d = store.log(&[7; 32]);
-        for _ in 0..17 { store.append(&d, &vec![Bytes(vec![1]); membership::APPEND_ROWS]).unwrap(); }
-        assert_eq!(store.read(&d, 0).unwrap().entries.len(), membership::PAGE_ROWS);
-        let d = store.log(&[8; 32]);
+        // Heads return only logs whose length differs.
+        let (moved, expired) = store.moved(&[(a.clone(), 0), (a.clone(), 1), (b, 0)]).unwrap();
+        assert!(expired.is_empty() && moved.len() == 1 && (moved[0].log_ref, moved[0].length) == (a.reference, 1));
+
+        // Disk budget counts pages in use + WAL before insert.
+        let before = used(&store.db.lock().unwrap(), &store.wal).unwrap();
+        store.disk = before + 99;
+        assert_eq!(store.append(&a, &[Bytes(vec![2; 100])]).unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Quota);
+        assert_eq!(store.read(&a, 0).unwrap().head.length, 1);
+        store.disk = before + 100;
+        store.append(&a, &[Bytes(vec![2; 100])]).unwrap();
+        assert_eq!(store.read(&a, 0).unwrap().head.length, 2);
+
+        // Pages are bounded by row count and encoded body size.
+        store.disk = u64::MAX;
+        let (c, d) = (store.log(&[7; 32]), store.log(&[8; 32]));
+        for _ in 0..17 { store.append(&c, &vec![Bytes(vec![1]); membership::APPEND_ROWS]).unwrap(); }
+        assert_eq!(store.read(&c, 0).unwrap().entries.len(), membership::PAGE_ROWS);
         for _ in 0..3 { store.append(&d, &[Bytes(vec![3; membership::MAX_ENTRY])]).unwrap(); }
         let page = store.read(&d, 0).unwrap();
         assert_eq!(page.entries.len(), 2);
         assert!(serde_json::to_vec(&membership::Answer::Ok(&page)).unwrap().len() < membership::MAX_BODY);
         assert_eq!(store.read(&d, 2).unwrap().entries.len(), 1);
-        drop(store);
     }
 
     #[test]
