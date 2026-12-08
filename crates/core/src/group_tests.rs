@@ -25,10 +25,9 @@ pub(crate) fn settings() -> Settings {
         carry: 7,
         update: lmk_proto::group::UPDATE,
         membership: service(DOMAIN),
-        carrier: Some(Carrier::Directory),
+        carrier: Carrier::Directory,
         admins: vec![],
         admitted: vec![],
-        subgroup: None,
     }
 }
 
@@ -326,7 +325,7 @@ impl World {
         let mut settings = self.m[by].g().settings();
         edit(&mut settings);
         let carrier = match &settings.carrier {
-            Some(Carrier::Mailbox { url, .. }) => url.clone(),
+            Carrier::Mailbox { url, .. } => url.clone(),
             _ => self.m[by].carrier(),
         };
         let commit = self.m[by].commit(Change { carrier, settings: Some(settings), ..Change::default() });
@@ -1132,9 +1131,9 @@ fn create_and_join_validate_leaves_admins_and_settings() {
 
     // 3. Invalid carrier, carry, or Mailbox URL mismatch built past `rules()` is refused by joiner.
     for (bad_s, expected) in [
-        (Settings { carrier: None, ..settings() }, "must set a carrier"),
+        (Settings { carrier: Carrier::Newer(serde_json::json!({"future": true})), ..settings() }, "unsupported carrier kind"),
         (Settings { carry: 0, ..settings() }, "settings carry 0"),
-        (Settings { carrier: Some(Carrier::Mailbox { url: "https://other-mb.example".into(), rest: Default::default() }), ..settings() }, "does not match Mailbox settings"),
+        (Settings { carrier: Carrier::Mailbox { url: "https://other-mb.example".into(), rest: Default::default() }, ..settings() }, "does not match Mailbox settings"),
     ] {
         let mut w = World::new(&["A", "B"]);
         w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
@@ -1369,36 +1368,6 @@ fn a_storage_failure_while_judging_is_no_verdict() {
 }
 
 #[test]
-fn subgroup_settings_lock_roster_and_are_immutable() {
-    let mut w = World::new(&["A", "B", "C"]);
-    let (a, b) = (Bytes(w.m[0].session.key().to_vec()), Bytes(w.m[1].session.key().to_vec()));
-    let mut members = vec![a.clone(), b];
-    members.sort();
-    let parent = Bytes(vec![7; 16]);
-
-    for bad in [
-        Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members: vec![members[1].clone(), members[0].clone()] }), ..settings() },
-        Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members: vec![a] }), ..settings() },
-        Settings { carrier: Some(Carrier::Directory), subgroup: Some(Subgroup { parent: parent.clone(), members: members.clone() }), ..settings() },
-    ] {
-        assert!(Group::create(&w.m[0].provider, &w.m[0].session, &bad, DEFAULT_CARRIER).is_err());
-    }
-    let sub_settings = Settings { carrier: None, subgroup: Some(Subgroup { parent, members }), ..settings() };
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &sub_settings, DEFAULT_CARRIER).unwrap());
-    w.add(0, 1, &[0]);
-    w.agree(&[0, 1]);
-
-    let (kp_c, carrier) = (w.key_package(2), w.m[0].carrier());
-    assert!(refused(&mut w.m[0], Change { carrier: carrier.clone(), add: vec![kp_c], invite: Some(invite()), ..Change::default() }).contains("subgroup"));
-    let widened = Settings { subgroup: None, ..sub_settings };
-    let with_carrier = Settings { carrier: Some(Carrier::Directory), ..w.m[0].gr().settings() };
-    let a = &mut w.m[0];
-    assert!(a.group.as_mut().unwrap().commit(&a.provider, &a.session, Change { carrier: carrier.clone(), settings: Some(widened), ..Change::default() }).is_err());
-    assert!(a.group.as_mut().unwrap().commit(&a.provider, &a.session, Change { carrier, settings: Some(with_carrier), ..Change::default() }).is_err());
-    w.agree(&[0, 1]);
-}
-
-#[test]
 fn settings_carrier_and_carry_bounds_are_enforced() {
     let mut w = World::new(&["A", "B"]);
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 0, ..settings() }, DEFAULT_CARRIER).is_err());
@@ -1407,15 +1376,14 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MAX_CARRY, ..settings() }, DEFAULT_CARRIER).is_ok());
 
     for bad_carrier in [
-        None,
-        Some(Carrier::Newer(serde_json::json!({"future": true}))),
-        Some(Carrier::Mailbox { url: "".into(), rest: Default::default() }),
-        Some(Carrier::Mailbox { url: "https://box.local".into(), rest: Default::default() }),
-        Some(Carrier::Mailbox { url: "https://127.0.0.1".into(), rest: Default::default() }),
+        Carrier::Newer(serde_json::json!({"future": true})),
+        Carrier::Mailbox { url: "".into(), rest: Default::default() },
+        Carrier::Mailbox { url: "https://box.local".into(), rest: Default::default() },
+        Carrier::Mailbox { url: "https://127.0.0.1".into(), rest: Default::default() },
     ] {
         assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carrier: bad_carrier, ..settings() }, DEFAULT_CARRIER).is_err());
     }
-    let mailbox_cfg = Settings { carrier: Some(Carrier::Mailbox { url: "https://sf1.example:8443".into(), rest: Default::default() }), ..settings() };
+    let mailbox_cfg = Settings { carrier: Carrier::Mailbox { url: "https://sf1.example:8443".into(), rest: Default::default() }, ..settings() };
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &mailbox_cfg, DEFAULT_CARRIER).is_err());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &mailbox_cfg, "https://sf1.example:8443").is_ok());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), "https://box.local").is_err());
@@ -1425,9 +1393,9 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     let mb_url = "https://sf1.example:8443".to_owned();
     let mailbox = Carrier::Mailbox { url: mb_url.clone(), rest: Default::default() };
     let mut next = w.m[0].g().settings();
-    next.carrier = Some(mailbox.clone());
+    next.carrier = mailbox.clone();
     assert!(refused(&mut w.m[1], Change { carrier: mb_url.clone(), settings: Some(next.clone()), ..Change::default() }).contains("no admin"));
-    let invalid = Settings { carrier: Some(Carrier::Mailbox { url: "https://meta.internal".into(), rest: Default::default() }), ..next.clone() };
+    let invalid = Settings { carrier: Carrier::Mailbox { url: "https://meta.internal".into(), rest: Default::default() }, ..next.clone() };
     assert!(refused(&mut w.m[0], Change { carrier: "https://meta.internal".into(), settings: Some(invalid), ..Change::default() }).contains("reserved suffix"));
     assert!(refused(&mut w.m[0], Change { carrier: DEFAULT_CARRIER.into(), settings: Some(next.clone()), ..Change::default() }).contains("does not match Mailbox"));
     let commit = w.m[0].commit(Change { carrier: mb_url.clone(), settings: Some(next), ..Change::default() });
@@ -1435,7 +1403,7 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     for r in w.read(&[0, 1]) {
         assert_eq!(r[0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
     }
-    assert_eq!((w.m[0].g().settings().carrier, w.m[1].g().settings().carrier), (Some(mailbox.clone()), Some(mailbox)));
+    assert_eq!((w.m[0].g().settings().carrier, w.m[1].g().settings().carrier), (mailbox.clone(), mailbox));
     assert_eq!((w.m[0].carrier(), w.m[1].carrier()), (mb_url.clone(), mb_url.clone()));
     assert!(refused(&mut w.m[0], Change { carrier: DEFAULT_CARRIER.into(), ..Change::default() }).contains("does not match Mailbox"));
     let upd = w.m[0].commit(Change { carrier: mb_url, ..Change::default() });
@@ -1610,13 +1578,13 @@ fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
 }
 
 #[test]
-fn non_admin_cannot_move_carrier_on_directory_or_subgroup() {
+fn non_admin_cannot_move_carrier_on_directory() {
     let mut w = World::new(&["A", "B"]);
     w.m[1].on(Some(&device(1)));
     w.found(0, &[1]);
     let (current, evil, next_url) = (w.m[1].carrier(), "https://evil.example".to_owned(), "https://sf2.example".to_owned());
     assert!(refused(&mut w.m[1], Change { carrier: evil.clone(), ..Change::default() }).contains("only an admin moves the carrier"));
-    w.refused_past_rules(1, Aad { carrier: evil.clone(), ..Aad::default() }, |b| b, &[0], "only an admin moves the carrier");
+    w.refused_past_rules(1, Aad { carrier: evil, ..Aad::default() }, |b| b, &[0], "only an admin moves the carrier");
     w.read(&[1]);
     let keep = w.m[1].commit(Change { carrier: current, ..Change::default() });
     w.post(keep.entry);
@@ -1626,31 +1594,8 @@ fn non_admin_cannot_move_carrier_on_directory_or_subgroup() {
     for r in w.read(&[0, 1]) {
         assert_eq!(r[0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
     }
-    assert_eq!((w.m[0].carrier(), w.m[1].carrier()), (next_url.clone(), next_url.clone()));
+    assert_eq!((w.m[0].carrier(), w.m[1].carrier()), (next_url.clone(), next_url));
     w.agree(&[0, 1]);
-
-    // Subgroup non-admin carrier lock.
-    let mut sub_w = World::new(&["A", "B"]);
-    sub_w.m[0].on(None);
-    sub_w.m[1].on(None);
-    let a_key = Bytes(sub_w.m[0].session.key().to_vec());
-    let mut declared = vec![a_key.clone(), Bytes(sub_w.m[1].session.key().to_vec())];
-    declared.sort();
-    let sub_s = Settings { carrier: None, subgroup: Some(Subgroup { parent: Bytes(vec![9; 16]), members: declared }), ..settings() };
-    sub_w.m[0].group = Some(Group::create(&sub_w.m[0].provider, &sub_w.m[0].session, &sub_s, DEFAULT_CARRIER).unwrap());
-    sub_w.add(0, 1, &[0]);
-    sub_w.settle(0, |s| s.admins = vec![a_key], &[0, 1]);
-    assert!(refused(&mut sub_w.m[1], Change { carrier: evil.clone(), ..Change::default() }).contains("only an admin moves the carrier"));
-    sub_w.refused_past_rules(1, Aad { carrier: evil, ..Aad::default() }, |b| b, &[0], "only an admin moves the carrier");
-    sub_w.read(&[1]);
-    let keep = sub_w.m[1].commit_update();
-    sub_w.post(keep.entry);
-    sub_w.read(&[0, 1]);
-    let moved = sub_w.m[0].commit(Change { carrier: next_url.clone(), ..Change::default() });
-    sub_w.post(moved.entry);
-    assert_eq!(sub_w.read(&[0, 1])[0][0].0, Verdict::Commit { has_removals: false, self_removed: false, carrier_changed: true, removed_keys: vec![], final_seqs: vec![] });
-    assert_eq!((sub_w.m[0].carrier(), sub_w.m[1].carrier()), (next_url.clone(), next_url));
-    sub_w.agree(&[0, 1]);
 }
 
 #[test]
@@ -1752,5 +1697,48 @@ fn multi_add_with_surviving_keypackage_leaf_classifies_joined_epochs_and_rejects
         let (entry, adm) = stage_raw_add(&mut w3.m[0], &[&pkg_c, &pkg_d], ended, adm_added, aad_added, DEFAULT_CARRIER, DEFAULT_CARRIER, true, |b| b);
         let pkg = if who == 2 { &pkg_c } else { &pkg_d };
         assert!(join_error(&w3.m[who], &entry, &adm, pkg).contains(expected), "{expected}");
+    }
+}
+
+/// Mandatory `0.28.5` (`PROTOCOL = 17`) wire-compatibility test: `Settings` JSON (`SETTINGS_EXTENSION`) and CBOR
+/// (`ciborium`) bytes are byte-for-byte identical to `0.28.5` for both `Carrier::Directory` and `Carrier::Mailbox`.
+#[test]
+fn settings_v0285_json_and_cbor_wire_compat_golden() {
+    const GOLDEN_DIR_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+    const GOLDEN_DIR_CBOR_HEX: &str = "a76870726f746f636f6c1165636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572696469726563746f72796661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
+    const GOLDEN_MB_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+    const GOLDEN_MB_CBOR_HEX: &str = "a76870726f746f636f6c1165636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572a1676d61696c626f78bf6375726c7268747470733a2f2f73662e6578616d706c65ff6661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
+
+    let dir = Settings {
+        protocol: PROTOCOL,
+        carry: 7,
+        update: lmk_proto::group::UPDATE,
+        membership: Service::Serve {
+            key: Bytes(vec![1; 32]),
+            domain: "relay.example.com".into(),
+            rest: Default::default(),
+        },
+        carrier: Carrier::Directory,
+        admins: vec![Bytes(vec![2; 32])],
+        admitted: vec![Bytes(vec![3; 32])],
+    };
+    let mb = Settings {
+        carrier: Carrier::Mailbox { url: "https://sf.example".into(), rest: Default::default() },
+        ..dir.clone()
+    };
+    for (s, exp_json, exp_cbor_hex) in [
+        (&dir, GOLDEN_DIR_JSON, GOLDEN_DIR_CBOR_HEX),
+        (&mb, GOLDEN_MB_JSON, GOLDEN_MB_CBOR_HEX),
+    ] {
+        // Exact MLS `SETTINGS_EXTENSION` JSON bytes match 0.28.5.
+        let ext = context_extensions(s).unwrap();
+        assert_eq!(ext.unknown(SETTINGS_EXTENSION).unwrap().0, exp_json.as_bytes());
+        assert_eq!(settings_of(&ext).unwrap(), *s);
+        // Exact CBOR bytes match 0.28.5 and round-trip cleanly.
+        let mut cbor = Vec::new();
+        ciborium::into_writer(s, &mut cbor).unwrap();
+        let hex: String = cbor.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, exp_cbor_hex);
+        assert_eq!(ciborium::from_reader::<Settings, _>(cbor.as_slice()).unwrap(), *s);
     }
 }

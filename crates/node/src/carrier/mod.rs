@@ -27,7 +27,7 @@ use breaker::{AttemptGuard, ServerRegistry};
 use downlink::{UrlSubscriptions, WakeupState};
 use store_epoch::StoreEpochGen;
 use sweep::PullCurrentState;
-use uplink::{OutboxWorkerState, TerminalOutboxState};
+use uplink::OutboxWorkerState;
 
 use crate::Inner;
 
@@ -37,8 +37,7 @@ pub(crate) use keys::{
     outbox_meta_all_prefix, outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix,
     outbox_wire_key, outbox_wire_prefix, parse_dir_carrier_key, parse_outbox_meta_key,
     parse_quota_key, parse_store_epoch_key, quota_key, quota_prefix, send_failed_key,
-    send_failed_prefix, sig64, store_epoch_prefix, terminal_outbox_id, terminal_outbox_key,
-    terminal_outbox_prefix, terminal_outbox_wire_key,
+    send_failed_prefix, sig64, store_epoch_prefix,
 };
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use store_epoch::GenToken;
@@ -136,7 +135,7 @@ pub(crate) fn url_seed(url: &str) -> u64 {
 ///
 /// 1. Outer lock: `Inner::state` (acquired via `Inner::lock()`).
 /// 2. Leaf locks on `CarrierManager`: `{registry::servers, handles, subscriptions, watchers, outbox_workers,
-///    terminal_outbox, wakeup, pull_current, epoch_moved_verify_times, group_tasks, tasks}`.
+///    wakeup, pull_current, group_tasks, tasks}`.
 ///
 /// Rules:
 /// - `Inner::state` may acquire a leaf lock (e.g., `servers`, `outbox_workers`, `pull_current`).
@@ -159,21 +158,16 @@ pub(crate) struct CarrierManager {
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
     /// SQLite-authoritative outbox workers, one per `(gid, carrier_url)`.
     outbox_workers: Mutex<HashMap<(Vec<u8>, String), OutboxWorkerState>>,
-    /// Single-flight node-scoped worker draining durable `node/terminal_outbox/*` rows.
-    terminal_outbox: Mutex<TerminalOutboxState>,
     /// Single-flight + no-op backoff gate for `EpochMoved` wakeups.
     wakeup: Mutex<WakeupState>,
     /// Single-flight + retry cooldown gate for `CarrierOp::PullCurrent`.
     pull_current: Mutex<PullCurrentState>,
     /// Concurrency bound on inbound `handle_join_request` tasks.
     join_handler_sem: Arc<Semaphore>,
-    /// Per-group non-terminal tasks (aborted on `ForgetGroup` and on `shutdown`).
+    /// Per-group tasks (aborted on `ForgetGroup` and on `shutdown`).
     group_tasks: Mutex<HashMap<Vec<u8>, Vec<JoinHandle<()>>>>,
     /// Group-independent background tasks spawned by `CarrierManager` (aborted on shutdown).
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Counts SQLite I/O error backoff entries in `terminal_outbox_loop` for deterministic backoff tests.
-    #[cfg(test)]
-    pub(crate) terminal_io_errors: std::sync::atomic::AtomicUsize,
     /// Test-only spawn fence: prevents any new carrier background tasks/watchers/outbox workers from spawning.
     #[cfg(test)]
     pub(crate) block_spawns: AtomicBool,
@@ -197,14 +191,11 @@ impl CarrierManager {
             subscriptions: Mutex::default(),
             watchers: Mutex::default(),
             outbox_workers: Mutex::default(),
-            terminal_outbox: Mutex::default(),
             wakeup: Mutex::default(),
             pull_current: Mutex::default(),
             join_handler_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOIN_HANDLERS)),
             group_tasks: Mutex::default(),
             tasks: Mutex::default(),
-            #[cfg(test)]
-            terminal_io_errors: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             block_spawns: AtomicBool::new(false),
         }
@@ -255,15 +246,6 @@ impl CarrierManager {
             w.notify.notify_waiters();
             w.handle.abort();
             handles.push(w.handle);
-        }
-        {
-            let mut term = self.terminal_outbox.lock().unwrap();
-            term.notify.notify_waiters();
-            if let Some(h) = term.handle.take() {
-                h.abort();
-                handles.push(h);
-            }
-            term.worker_id = None;
         }
         for (_, group_handles) in self.group_tasks.lock().unwrap().drain() {
             for h in group_handles {

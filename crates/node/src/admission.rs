@@ -194,7 +194,7 @@ impl Node {
         let dir_target = {
             let st = self.inner.read_state();
             let g = st.group(gid)?;
-            if matches!(st.effective_carrier(gid), Some(Carrier::Directory) | None)
+            if matches!(st.effective_carrier(gid), Some(Carrier::Directory))
                 && let Service::Serve { domain, key, .. } = g.mls.settings().membership
                 && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
             {
@@ -247,8 +247,8 @@ impl Node {
             let default_url = directory::carrier_url(&domain);
             let is_mailbox = match st.effective_carrier(gid) {
                 Some(Carrier::Mailbox { .. }) => true,
-                Some(Carrier::Directory) | None => false,
-                Some(Carrier::Newer(_)) => bail!("unsupported carrier"),
+                Some(Carrier::Directory) => false,
+                Some(Carrier::Newer(_)) | None => bail!("unsupported carrier"),
             };
             let link_carrier = if is_mailbox || active_url != default_url {
                 Some(active_url.clone())
@@ -693,7 +693,7 @@ impl Inner {
             st.pending_joins.remove(&secret_hash);
             st.joining_retry.remove(&secret_hash);
             st.scrub = true;
-            let uses_directory = matches!(st.effective_carrier(&pending.group), Some(Carrier::Directory) | None);
+            let uses_directory = matches!(st.effective_carrier(&pending.group), Some(Carrier::Directory));
             return Ok((pending.group.to_vec(), uses_directory));
         }
         let mono_order = st.mono.order();
@@ -774,7 +774,7 @@ impl Inner {
             }
         };
 
-        let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
+        let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory));
         st.pending_joins.remove(&secret_hash);
         st.joining_retry.remove(&secret_hash);
         st.scrub = true;
@@ -1150,11 +1150,11 @@ mod tests {
         {
             let tag_slot = req_tag_slot.clone();
             let drop_flag = drop_first_resp.clone();
-            let put_log = mock.put_log.clone();
-            mock.set_put_hook(Some(Arc::new(move |tag, _| {
+            mock.set_put_hook(Some(Arc::new(move |tag, wire| {
                 let req_tag = (*tag_slot.lock().unwrap())?;
-                let saw_req = put_log.lock().unwrap().iter().any(|(t, _)| *t == req_tag);
-                if *tag != req_tag && saw_req && drop_flag.swap(false, Ordering::SeqCst) {
+                // Only `SfJoinRequest` (`tag == req_tag`) and `SfJoinResponse` (`tag == resp_tag != req_tag`) use v2
+                // envelopes (`wire[0] == 2`), so this never accidentally drops `EpochMoved`/`Intro` v1 envelopes.
+                if wire.first() == Some(&2) && *tag != req_tag && drop_flag.swap(false, Ordering::SeqCst) {
                     return Some(CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()));
                 }
                 None

@@ -176,18 +176,6 @@ pub(crate) fn outbox_wire_key(gid: &[u8], epoch: u64, seq: u64) -> Vec<u8> {
     [outbox_wire_prefix(gid).as_slice(), &epoch.to_be_bytes(), b"/", &seq.to_be_bytes()].concat()
 }
 
-pub(crate) fn terminal_outbox_prefix() -> &'static [u8] {
-    b"node/terminal_outbox/"
-}
-
-pub(crate) fn terminal_outbox_key(id: &[u8]) -> Vec<u8> {
-    [terminal_outbox_prefix(), id].concat()
-}
-
-pub(crate) fn terminal_outbox_wire_key(id: &[u8]) -> Vec<u8> {
-    [b"node/terminal_outbox_wire/".as_slice(), id].concat()
-}
-
 pub(crate) fn send_failed_prefix(gid: &[u8]) -> Vec<u8> {
     [b"node/send_failed/".as_slice(), gid, b"/"].concat()
 }
@@ -216,18 +204,6 @@ pub(crate) fn notify_msg_key(event_id: u64, idx: u64) -> Vec<u8> {
     [notify_msg_prefix(event_id).as_slice(), &idx.to_be_bytes()].concat()
 }
 
-pub(crate) fn terminal_outbox_id(batch: u64, index: u32) -> [u8; 12] {
-    let mut id = [0u8; 12];
-    id[..8].copy_from_slice(&batch.to_be_bytes());
-    id[8..].copy_from_slice(&index.to_be_bytes());
-    id
-}
-
-pub(crate) fn parse_terminal_outbox_key(key: &[u8]) -> Option<Vec<u8>> {
-    let rest = key.strip_prefix(terminal_outbox_prefix())?;
-    (!rest.is_empty()).then(|| rest.to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,11 +227,6 @@ mod tests {
         assert_eq!(parse_outbox_meta_key(&omk), Some((gid.to_vec(), 7, 19)));
         assert_eq!(parse_outbox_meta_key(b"node/outbox_meta/short"), None);
         assert_eq!(parse_outbox_meta_key(&outbox_meta_key(b"", 1, 1)), None);
-
-        let tid = terminal_outbox_id(1234, 5);
-        let tk = terminal_outbox_key(&tid);
-        assert_eq!(parse_terminal_outbox_key(&tk), Some(tid.to_vec()));
-        assert_eq!(parse_terminal_outbox_key(b"node/terminal_outbox/"), None);
 
         let svc_key = [0x42u8; 32];
         let dk = dir_carrier_key("relay.example.com:8443", &svc_key);

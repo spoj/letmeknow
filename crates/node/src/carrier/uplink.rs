@@ -1,8 +1,7 @@
-//! Typed outbox retry lanes (`Backoff`, `OutboxLane`, `IntroLane`), unified single-URL outbound carrier operations
+//! Typed outbox retry lanes (`Backoff`, `OutboxLane`), unified single-URL outbound carrier operations
 //! (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), SQLite-authoritative `(gid, carrier_url)` outbox
-//! workers, durable group-independent `node/terminal_outbox/*` drainer, and single-URL `put_signed_once`.
+//! workers, and single-URL `put_signed_once`.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,27 +10,20 @@ use ed25519_dalek::SigningKey;
 use lmk_carrier::{CarrierError, StorageFullScope};
 use lmk_proto::sf;
 use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
-use super::keys::{
-    outbox_meta_prefix, outbox_wire_key, parse_terminal_outbox_key,
-    terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
-};
+use super::keys::{outbox_meta_prefix, outbox_wire_key};
 use super::store_epoch::GenToken;
 use super::sweep::EvictTarget;
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
 use crate::reading::EVICT_WAIT_MS;
-use crate::sending::{OutboxMeta, TERMINAL_LEAVE_RESERVE_MS, TerminalOutboxMeta};
-use crate::{Inner, Work, hex, now, put, resolve_savepoint};
+use crate::sending::OutboxMeta;
+use crate::{Inner, Work, hex};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
 const DB_IO_RETRY_SLEEP: Duration = Duration::from_secs(2);
-/// Bounded concurrent destinations in `terminal_outbox_loop`: 4 general slots + 4 additional slots reserved for
-/// unattempted or reserve-window `Control::Leave` rows so slow destinations never starve healthy Leaves (Astra H11).
-const TERMINAL_MAX_CONCURRENT_GENERAL: usize = 4;
-const TERMINAL_MAX_CONCURRENT_TOTAL: usize = 8;
 
 static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -193,10 +185,6 @@ pub(crate) enum CarrierOp {
     },
     /// Wakes all outbox workers for `gid` (e.g. after `initial_head_checked` or epoch advance).
     NotifyOutboxWorkers(Vec<u8>),
-    /// Synchronously aborts all `(gid, url)` outbox workers before `ForgetGroup` (used by terminal leave).
-    AbortOutboxWorkers(Vec<u8>),
-    /// Ensures the node-scoped durable `node/terminal_outbox/*` drainer is running.
-    DrainTerminalOutbox,
     /// One-shot carrier upload with explicit abort scope and completion callback.
     Upload {
         upload: Box<Upload>,
@@ -223,26 +211,6 @@ pub(super) struct OutboxWorkerState {
     pub(super) dirty: bool,
     pub(super) notify: Arc<Notify>,
     pub(super) handle: JoinHandle<()>,
-}
-
-/// Single-flight node-scoped worker draining `node/terminal_outbox/*`, owned by a monotonic `worker_id` so an
-/// exiting worker can never clear a successor's ownership slot (Astra M8).
-pub(super) struct TerminalOutboxState {
-    pub(super) worker_id: Option<u64>,
-    pub(super) dirty: bool,
-    pub(super) notify: Arc<Notify>,
-    pub(super) handle: Option<JoinHandle<()>>,
-}
-
-impl Default for TerminalOutboxState {
-    fn default() -> Self {
-        TerminalOutboxState {
-            worker_id: None,
-            dirty: false,
-            notify: Arc::new(Notify::new()),
-            handle: None,
-        }
-    }
 }
 
 impl CarrierManager {
@@ -282,12 +250,6 @@ impl CarrierManager {
             }
             CarrierOp::NotifyOutboxWorkers(gid) => {
                 self.notify_outbox_workers_for_group(&gid);
-            }
-            CarrierOp::AbortOutboxWorkers(gid) => {
-                self.abort_outbox_workers(&gid);
-            }
-            CarrierOp::DrainTerminalOutbox => {
-                self.drain_terminal_outbox(inner);
             }
             CarrierOp::Upload { upload, then } => {
                 self.spawn_upload(inner, *upload, then);
@@ -407,10 +369,6 @@ impl CarrierManager {
                 w.notify.notify_one();
             }
         }
-    }
-
-    pub(super) fn notify_terminal_outbox(&self) {
-        self.terminal_outbox.lock().unwrap().notify.notify_one();
     }
 
     /// Ensures one SQLite-authoritative outbox worker exists for `(gid, carrier_url)`.
@@ -710,490 +668,6 @@ impl CarrierManager {
                         _ = sleep(Duration::from_millis(wait_ms)) => {}
                         _ = notified => {}
                     }
-                }
-            }
-        }
-    }
-
-    /// Spawns (or wakes) the single-flight node-scoped worker draining `node/terminal_outbox/*`.
-    /// Survives `ForgetGroup` and crashes; dispatches concurrently across destinations while preserving per-destination
-    /// predecessor order and reserving dispatch slots for unattempted `Control::Leave` rows (Astra H11 + M8).
-    pub(crate) fn drain_terminal_outbox(self: &Arc<Self>, inner: &Arc<Inner>) {
-        if self.is_shutdown() {
-            return;
-        }
-        let mut term = self.terminal_outbox.lock().unwrap();
-        if self.is_shutdown() || self.spawns_blocked() {
-            return;
-        }
-        if term.worker_id.is_some() && term.handle.as_ref().is_some_and(|h| !h.is_finished()) {
-            term.dirty = true;
-            term.notify.notify_one();
-            return;
-        }
-        let worker_id = NEXT_OUTBOX_WORKER_ID.fetch_add(1, Ordering::Relaxed);
-        term.worker_id = Some(worker_id);
-        term.dirty = false;
-        let notify = term.notify.clone();
-        let mgr = self.clone();
-        let inner = inner.clone();
-        term.handle = Some(tokio::spawn(async move {
-            mgr.terminal_outbox_loop(inner, worker_id, notify).await;
-        }));
-    }
-
-    fn record_terminal_io_err(&self, io_retry_at: &mut u64) {
-        #[cfg(test)]
-        self.terminal_io_errors.fetch_add(1, Ordering::SeqCst);
-        *io_retry_at = self.mono_ms().saturating_add(DB_IO_RETRY_SLEEP.as_millis() as u64);
-    }
-
-    async fn terminal_outbox_loop(self: Arc<Self>, inner: Arc<Inner>, worker_id: u64, notify: Arc<Notify>) {
-        struct TermGuard {
-            mgr: Arc<CarrierManager>,
-            worker_id: u64,
-        }
-        impl Drop for TermGuard {
-            fn drop(&mut self) {
-                if let Ok(mut term) = self.mgr.terminal_outbox.lock()
-                    && term.worker_id == Some(self.worker_id)
-                {
-                    term.worker_id = None;
-                    term.handle = None;
-                }
-            }
-        }
-        struct LiveTermRow {
-            row_id: Vec<u8>,
-            meta: TerminalOutboxMeta,
-            batch: u64,
-            ready_at: u64,
-            effective_reserve_at: u64,
-        }
-        struct TermTaskDone {
-            url: String,
-            row_id: Vec<u8>,
-            io_err: bool,
-            progressed: bool,
-        }
-
-        let delete_rows = |rows: &[(Vec<u8>, Option<Vec<u8>>)]| -> anyhow::Result<()> {
-            let mut st = inner.lock();
-            st.quiet = true;
-            let sp = st.provider.begin_savepoint()?;
-            let res = (|| -> anyhow::Result<()> {
-                for (raw_key, parsed_id) in rows {
-                    st.provider.delete(raw_key)?;
-                    if let Some(id) = parsed_id {
-                        st.provider.delete(&terminal_outbox_wire_key(id))?;
-                    }
-                }
-                Ok(())
-            })();
-            resolve_savepoint(sp, "deleting terminal outbox rows", res)?;
-            st.scrub = true;
-            Ok(())
-        };
-
-        let _guard = TermGuard { mgr: self.clone(), worker_id };
-        let mut io_retry_at: u64 = 0;
-        let mut in_flight: JoinSet<TermTaskDone> = JoinSet::new();
-        let mut in_flight_urls: HashSet<String> = HashSet::new();
-        let mut in_flight_rows: HashSet<Vec<u8>> = HashSet::new();
-
-        let apply_done = |done: TermTaskDone,
-                          in_flight_urls: &mut HashSet<String>,
-                          in_flight_rows: &mut HashSet<Vec<u8>>,
-                          io_retry_at: &mut u64| {
-            in_flight_urls.remove(&done.url);
-            in_flight_rows.remove(&done.row_id);
-            if done.io_err {
-                self.record_terminal_io_err(io_retry_at);
-            } else if done.progressed {
-                *io_retry_at = 0;
-            }
-        };
-
-        loop {
-            if self.is_shutdown() {
-                in_flight.abort_all();
-                return;
-            }
-            while let Some(res) = in_flight.try_join_next() {
-                if let Ok(done) = res {
-                    apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_retry_at);
-                }
-            }
-            let mono_now = self.mono_ms();
-            if mono_now < io_retry_at {
-                let wait = Duration::from_millis(io_retry_at - mono_now);
-                if in_flight.is_empty() {
-                    sleep(wait).await;
-                } else {
-                    tokio::select! {
-                        Some(res) = in_flight.join_next() => {
-                            if let Ok(done) = res {
-                                apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_retry_at);
-                            }
-                        }
-                        _ = sleep(wait) => {}
-                    }
-                }
-                continue;
-            }
-
-            let scan_res = {
-                let st = inner.read_state();
-                st.provider.list_prefix(terminal_outbox_prefix())
-            };
-            let rows = match scan_res {
-                Ok(rows) => rows,
-                Err(err) => {
-                    tracing::warn!("reading terminal_outbox failed: {err:#}");
-                    self.record_terminal_io_err(&mut io_retry_at);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-            };
-            if rows.is_empty() {
-                if !in_flight.is_empty() {
-                    if let Some(Ok(done)) = in_flight.join_next().await {
-                        apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_retry_at);
-                    }
-                    continue;
-                }
-                io_retry_at = 0;
-                let mut term = self.terminal_outbox.lock().unwrap();
-                if term.worker_id == Some(worker_id) {
-                    if term.dirty {
-                        term.dirty = false;
-                        continue;
-                    }
-                    term.worker_id = None;
-                    term.handle = None;
-                }
-                return;
-            }
-
-            let now_ms = now();
-            let mut to_drop: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-            let mut live: Vec<LiveTermRow> = Vec::new();
-            for (raw_key, val) in rows {
-                let Some(row_id) = parse_terminal_outbox_key(&raw_key) else {
-                    to_drop.push((raw_key, None));
-                    continue;
-                };
-                if in_flight_rows.contains(&row_id) {
-                    // Still include in `live`? No — its `carrier_url` is already in `in_flight_urls`, so no second
-                    // row for the same destination can be dispatched while it runs.
-                    continue;
-                }
-                let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&val) else {
-                    to_drop.push((raw_key, Some(row_id)));
-                    continue;
-                };
-                if now_ms >= meta.expires_at {
-                    to_drop.push((raw_key, Some(row_id)));
-                    continue;
-                }
-                let batch = if meta.batch != 0 {
-                    meta.batch
-                } else if row_id.len() >= 8 {
-                    u64::from_be_bytes(row_id[..8].try_into().unwrap())
-                } else {
-                    0
-                };
-                let url_wait = self.next_open_wait(&meta.carrier_url).unwrap_or(0);
-                let ready_at = meta.next_attempt_at.max(now_ms.saturating_add(url_wait));
-                let effective_reserve_at = if meta.leave_reserve_at > 0 {
-                    meta.leave_reserve_at
-                } else {
-                    meta.expires_at.saturating_sub(TERMINAL_LEAVE_RESERVE_MS)
-                };
-                live.push(LiveTermRow { row_id, meta, batch, ready_at, effective_reserve_at });
-            }
-
-            if !to_drop.is_empty() {
-                if let Err(err) = delete_rows(&to_drop) {
-                    tracing::warn!("cleaning expired terminal_outbox rows failed: {err:#}");
-                    self.record_terminal_io_err(&mut io_retry_at);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                io_retry_at = 0;
-            }
-
-            // Spawn bounded concurrent per-destination tasks (at most 1 in-flight per destination URL to preserve
-            // predecessor order within a destination; slots 4..8 reserved for unattempted / tail-window Leaves).
-            let mut had_sqlite_err = false;
-            while in_flight.len() < TERMINAL_MAX_CONCURRENT_TOTAL {
-                let leave_reserve_slot_only = in_flight.len() >= TERMINAL_MAX_CONCURRENT_GENERAL;
-                let eligible_url = |r: &LiveTermRow| !in_flight_urls.contains(&r.meta.carrier_url);
-                let blocked_pred = |i: usize, r: &LiveTermRow| {
-                    // Neon L1: do NOT filter by `p.ready_at <= now_ms` so a same-batch, same-URL predecessor gets
-                    // its intended 2 attempts (`attempt < 2`) before Leave jumps ahead outside the tail reserve window.
-                    live[..i].iter().any(|p| {
-                        !p.meta.is_leave
-                            && p.batch == r.batch
-                            && p.meta.carrier_url == r.meta.carrier_url
-                            && p.meta.attempt < 2
-                    })
-                };
-
-                let chosen_idx = live
-                    .iter()
-                    .position(|r| {
-                        eligible_url(r)
-                            && r.ready_at <= now_ms
-                            && r.meta.is_leave
-                            && now_ms >= r.effective_reserve_at
-                            && r.meta.attempt == 0
-                    })
-                    .or_else(|| {
-                        live.iter().position(|r| {
-                            eligible_url(r)
-                                && r.ready_at <= now_ms
-                                && r.meta.is_leave
-                                && now_ms >= r.effective_reserve_at
-                        })
-                    })
-                    .or_else(|| {
-                        live.iter().enumerate().find_map(|(i, r)| {
-                            (eligible_url(r)
-                                && r.ready_at <= now_ms
-                                && r.meta.is_leave
-                                && r.meta.attempt == 0
-                                && !blocked_pred(i, r))
-                            .then_some(i)
-                        })
-                    })
-                    .or_else(|| {
-                        if leave_reserve_slot_only {
-                            return None;
-                        }
-                        live.iter().enumerate().find_map(|(i, r)| {
-                            (eligible_url(r)
-                                && r.ready_at <= now_ms
-                                && r.meta.is_leave
-                                && !blocked_pred(i, r))
-                            .then_some(i)
-                        })
-                    })
-                    .or_else(|| {
-                        if leave_reserve_slot_only {
-                            return None;
-                        }
-                        // Never pick a Leave here: Leaves are governed strictly by the predecessor-ordered and
-                        // tail-reserve arms above (Neon L1).
-                        live.iter().position(|r| eligible_url(r) && r.ready_at <= now_ms && !r.meta.is_leave)
-                    });
-
-                let Some(idx) = chosen_idx else {
-                    break;
-                };
-                let LiveTermRow { row_id, mut meta, .. } = live.remove(idx);
-                let wire_res = {
-                    let st = inner.read_state();
-                    st.provider.get(&terminal_outbox_wire_key(&row_id))
-                };
-                let wire = match wire_res {
-                    Ok(Some(wire)) => wire,
-                    Ok(None) => {
-                        if let Err(err) = delete_rows(&[(terminal_outbox_key(&row_id), None)]) {
-                            tracing::warn!("cleaning dangling terminal_outbox row failed: {err:#}");
-                            self.record_terminal_io_err(&mut io_retry_at);
-                            had_sqlite_err = true;
-                            break;
-                        }
-                        io_retry_at = 0;
-                        continue;
-                    }
-                    Err(err) => {
-                        tracing::warn!("reading terminal_outbox_wire failed: {err:#}");
-                        self.record_terminal_io_err(&mut io_retry_at);
-                        had_sqlite_err = true;
-                        break;
-                    }
-                };
-
-                let dest_url = meta.carrier_url.clone();
-                in_flight_urls.insert(dest_url.clone());
-                in_flight_rows.insert(row_id.clone());
-
-                let mgr = self.clone();
-                let inner_task = inner.clone();
-                in_flight.spawn(async move {
-                    let mut idx_seed = 0u64;
-                    for b in row_id.iter().take(8) {
-                        idx_seed = (idx_seed << 8) | u64::from(*b);
-                    }
-                    let outcome = mgr
-                        .put_signed_once(&inner_task, &meta.carrier_url, &meta.tag, &meta.write_pk, &meta.put_sig, wire)
-                        .await;
-                    if mgr.is_shutdown() {
-                        return TermTaskDone { url: dest_url, row_id, io_err: false, progressed: false };
-                    }
-                    match outcome {
-                        PutOutcome::Ok(token) => {
-                            let retire_res = {
-                                let mut st = inner_task.lock();
-                                st.quiet = true;
-                                if !mgr.registry.fence_still_settled(&meta.carrier_url, &token) {
-                                    Ok(false)
-                                } else {
-                                    let out = {
-                                        let sp = st.provider.begin_savepoint();
-                                        match sp {
-                                            Ok(sp) => {
-                                                let res = (|| -> anyhow::Result<bool> {
-                                                    st.provider.delete(&terminal_outbox_key(&row_id))?;
-                                                    st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
-                                                    Ok(true)
-                                                })();
-                                                resolve_savepoint(sp, "retiring terminal outbox row", res)
-                                            }
-                                            Err(err) => Err(err),
-                                        }
-                                    };
-                                    if matches!(out, Ok(true)) {
-                                        st.scrub = true;
-                                    }
-                                    out
-                                }
-                            };
-                            match retire_res {
-                                Ok(progressed) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed },
-                                Err(err) => {
-                                    tracing::warn!("retiring terminal_outbox row failed: {err:#}");
-                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
-                                }
-                            }
-                        }
-                        PutOutcome::SemanticRejected(_) => {
-                            let del_res = {
-                                let mut st = inner_task.lock();
-                                st.quiet = true;
-                                let out = {
-                                    let sp = st.provider.begin_savepoint();
-                                    match sp {
-                                        Ok(sp) => {
-                                            let res = (|| -> anyhow::Result<()> {
-                                                st.provider.delete(&terminal_outbox_key(&row_id))?;
-                                                st.provider.delete(&terminal_outbox_wire_key(&row_id))?;
-                                                Ok(())
-                                            })();
-                                            resolve_savepoint(sp, "deleting rejected terminal outbox row", res)
-                                        }
-                                        Err(err) => Err(err),
-                                    }
-                                };
-                                if out.is_ok() {
-                                    st.scrub = true;
-                                }
-                                out
-                            };
-                            match del_res {
-                                Ok(()) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed: true },
-                                Err(err) => {
-                                    tracing::warn!("deleting rejected terminal_outbox row failed: {err:#}");
-                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
-                                }
-                            }
-                        }
-                        PutOutcome::AdmissionWait | PutOutcome::Retry | PutOutcome::StorageFull { .. } => {
-                            let wait_ms = match outcome {
-                                PutOutcome::StorageFull { retry_after: Some(d), .. } => {
-                                    d.as_millis().clamp(10, OUTBOX_RETRY_MAX_MS as u128) as u64
-                                }
-                                _ => mgr.outbox_retry_wait_ms(&meta.carrier_url, 0, idx_seed, meta.attempt),
-                            };
-                            meta.attempt = meta.attempt.saturating_add(1);
-                            meta.next_attempt_at = now().saturating_add(wait_ms);
-                            let save_res = {
-                                let mut st = inner_task.lock();
-                                st.quiet = true;
-                                let key = terminal_outbox_key(&row_id);
-                                match st.provider.get(&key) {
-                                    Ok(Some(_)) => put(&st.provider, &key, &meta),
-                                    Ok(None) => Ok(()),
-                                    Err(err) => Err(err),
-                                }
-                            };
-                            match save_res {
-                                Ok(()) => TermTaskDone { url: dest_url, row_id, io_err: false, progressed: true },
-                                Err(err) => {
-                                    tracing::warn!("persisting terminal_outbox retry backoff failed: {err:#}");
-                                    TermTaskDone { url: dest_url, row_id, io_err: true, progressed: false }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            if had_sqlite_err {
-                tokio::task::yield_now().await;
-                continue;
-            }
-
-            // Compute next future wakeup for remaining non-in-flight live rows (never schedule a 1 ms spin for rows
-            // that are already ready and only waiting on a general slot or blocked by a same-batch predecessor).
-            let now_after_spawn = now();
-            let mut wake_at: Option<u64> = None;
-            for (i, r) in live.iter().enumerate() {
-                if in_flight_urls.contains(&r.meta.carrier_url) {
-                    continue;
-                }
-                let mut bump = |at: u64| {
-                    if at > now_after_spawn {
-                        wake_at = Some(wake_at.map_or(at, |cur| cur.min(at)));
-                    }
-                };
-                bump(r.meta.expires_at);
-                if r.ready_at > now_after_spawn {
-                    bump(r.ready_at);
-                }
-                let pred_blocked = r.meta.is_leave
-                    && live[..i].iter().any(|p| {
-                        !p.meta.is_leave
-                            && p.batch == r.batch
-                            && p.meta.carrier_url == r.meta.carrier_url
-                            && p.meta.attempt < 2
-                    });
-                if pred_blocked && r.effective_reserve_at > now_after_spawn {
-                    bump(r.effective_reserve_at);
-                }
-            }
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if in_flight.is_empty() {
-                let sleep_ms = wake_at
-                    .map(|at| at.saturating_sub(now()).clamp(1, OUTBOX_RETRY_MAX_MS))
-                    .unwrap_or(1_000);
-                tokio::select! {
-                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
-                    _ = notified => {}
-                }
-            } else if let Some(at) = wake_at {
-                let sleep_ms = at.saturating_sub(now()).clamp(1, OUTBOX_RETRY_MAX_MS);
-                tokio::select! {
-                    Some(res) = in_flight.join_next() => {
-                        if let Ok(done) = res {
-                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_retry_at);
-                        }
-                    }
-                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
-                    _ = notified => {}
-                }
-            } else {
-                tokio::select! {
-                    Some(res) = in_flight.join_next() => {
-                        if let Ok(done) = res {
-                            apply_done(done, &mut in_flight_urls, &mut in_flight_rows, &mut io_retry_at);
-                        }
-                    }
-                    _ = notified => {}
                 }
             }
         }

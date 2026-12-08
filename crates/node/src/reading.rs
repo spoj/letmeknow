@@ -3,7 +3,7 @@
 //! `EvictPull` (and waits for own pending outbox rows of the evicting epoch within the same bound, sharing per-URL
 //! `catchup_since` across consecutive failing commits). Applying a commit runs `drain_evicting_epoch` and deterministic
 //! `Lost` detection on `e_evicted = ending.checked_sub(1)`, updates memberships & consensus-bound single carrier keys,
-//! evicts stale outbox rows with `Event::SendFailed`, wakes child subgroups on removals or `carrier_changed`, and bumps
+//! evicts stale outbox rows with `Event::SendFailed`, and bumps `Rec.committed`.
 //! `Intro.shown`/`Intro.version` at head so silent readers stay fresh in `last_seen`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -939,13 +939,6 @@ impl Inner {
                 member: Member::from(member),
                 by: committed.by.clone(),
             });
-        }
-        if !removed.is_empty() || carrier_changed {
-            for (child, other) in &st.groups {
-                if other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid) {
-                    self.work.send(Work::Duties(child.clone())).ok();
-                }
-            }
         }
         st.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
 

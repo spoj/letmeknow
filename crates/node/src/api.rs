@@ -89,10 +89,9 @@ impl Node {
             .collect())
     }
 
-    /// A new group (or subgroup when `settings.subgroup.is_some()`) with this session its only member.
+    /// A new group with this session its only member.
     ///
     /// Resolves the initial consensus-bound single carrier URL:
-    /// - Subgroup: inherits its parent group's current `g.mls.carrier()`.
     /// - `Carrier::Mailbox { url }`: uses `url`.
     /// - `Carrier::Directory`: uses persisted verified `dir_carrier` for `domain`, or `Directory::builtin` (when
     ///   matching `lmk_proto::links::DOMAIN`), or `https://<domain>`.
@@ -100,42 +99,31 @@ impl Node {
         let (gid, uses_directory) = {
             let mut st = self.inner.lock();
             let st = &mut *st;
-            let initial_carrier = if let Some(sub) = &settings.subgroup {
-                st.groups
-                    .get(&sub.parent.0)
-                    .filter(|p| p.mls.active())
-                    .context("parent group is not active")?
-                    .mls
-                    .carrier()
-                    .to_owned()
-            } else {
-                match &settings.carrier {
-                    Some(Carrier::Mailbox { url, .. }) => url.clone(),
-                    Some(Carrier::Directory) => {
-                        let Service::Serve { domain, key, .. } = &settings.membership else {
-                            bail!("unsupported membership service authority");
-                        };
-                        let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
-                        if let Some(key_arr) = key_arr
-                            && let Some(dc) = st.dir_carriers.get(&(domain.clone(), key_arr))
-                        {
-                            dc.url.clone()
-                        } else if domain == lmk_proto::links::DOMAIN {
-                            Directory::builtin().carrier(domain)
-                        } else {
-                            directory::carrier_url(domain)
-                        }
+            let initial_carrier = match &settings.carrier {
+                Carrier::Mailbox { url, .. } => url.clone(),
+                Carrier::Directory => {
+                    let Service::Serve { domain, key, .. } = &settings.membership else {
+                        bail!("unsupported membership service authority");
+                    };
+                    let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
+                    if let Some(key_arr) = key_arr
+                        && let Some(dc) = st.dir_carriers.get(&(domain.clone(), key_arr))
+                    {
+                        dc.url.clone()
+                    } else if domain == lmk_proto::links::DOMAIN {
+                        Directory::builtin().carrier(domain)
+                    } else {
+                        directory::carrier_url(domain)
                     }
-                    Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
-                    None => bail!("a top-level group must set a carrier"),
                 }
+                Carrier::Newer(_) => bail!("unsupported carrier kind"),
             };
             let now = now();
             let gid = st.add_group_atomic(
                 |provider, session| Group::create(provider, session, &settings, &initial_carrier),
                 Rec { updated: now, created: now, ..Rec::default() },
             )?;
-            let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory) | None);
+            let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory));
             (gid, uses_directory)
         };
         if uses_directory {
@@ -165,17 +153,13 @@ impl Node {
         Ok(self.inner.commit(gid, change).await?.is_some())
     }
 
-    /// Sets a top-level group's carrier mode and active consensus-bound carrier URL, as an admin.
+    /// Sets a group's carrier mode and active consensus-bound carrier URL, as an admin.
     /// When `target` is `Carrier::Directory`, actively resolves `/.well-known/letmeknow.json` first (persisting with
     /// fresh `verified_at` and failing clearly if unreachable and uncached) and commits whenever either
     /// `settings.carrier` or the resolved consensus carrier URL differs from the group's current epoch.
     pub async fn set_carrier(&self, gid: &[u8], target: Carrier) -> Result<bool> {
         self.ensure_admin(gid)?;
         let settings = self.settings(gid)?;
-        ensure!(
-            settings.subgroup.is_none(),
-            "a subgroup inherits its parent group's carrier; change the parent group's carrier instead"
-        );
         let (target, desired_url) = match target {
             Carrier::Mailbox { url, rest } => {
                 let canonical = lmk_proto::carrier::check_carrier_url(&url)?;
@@ -194,7 +178,7 @@ impl Node {
         let change = move |st: &State, g: &G| {
             ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let mut next_settings = g.mls.settings();
-            next_settings.carrier = Some(target.clone());
+            next_settings.carrier = target.clone();
             let settings_changed = next_settings != g.mls.settings();
             let url_changed = desired_url != g.mls.carrier();
             if !settings_changed && !url_changed {

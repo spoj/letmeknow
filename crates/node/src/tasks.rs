@@ -17,9 +17,9 @@ use tokio::sync::mpsc;
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
 use crate::carrier::{
     CarrierManager, CarrierOp, SlidingWindowLimiter, notify_prefix, outbox_meta_all_prefix,
-    parse_outbox_meta_key, parse_store_epoch_key, store_epoch_prefix, terminal_outbox_prefix,
+    parse_outbox_meta_key, parse_store_epoch_key, store_epoch_prefix,
 };
-use crate::sending::{OutboxMeta, PersistedNotification, TerminalOutboxMeta};
+use crate::sending::{OutboxMeta, PersistedNotification};
 use crate::{Config, Event, G, Inner, Leave, MonoClock, Node, Rec, State, Work, get, hex, logs, now, rec_key};
 
 impl Node {
@@ -96,20 +96,6 @@ pub fn leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
     Ok(leaves)
 }
 
-/// Returns `true` if `provider` still holds any unexpired `node/terminal_outbox/*` row (used by `lmk-session` GC to
-/// avoid deleting a stopped session whose terminal `Control::Leave` has not finished uploading).
-pub fn has_pending_terminal_outbox(provider: &SqliteProvider) -> Result<bool> {
-    let now_ms = now();
-    for (_, value) in provider.list_prefix(terminal_outbox_prefix())? {
-        if let Ok(meta) = serde_json::from_slice::<TerminalOutboxMeta>(&value)
-            && now_ms < meta.expires_at
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Returns `true` if `provider` still holds any durable un-acked `node/notify/*` notification
 /// (`Event::Removed` or `Event::SendFailed`) waiting for replay and `Node::ack_notification`.
 pub fn has_pending_notifications(provider: &SqliteProvider) -> Result<bool> {
@@ -163,15 +149,11 @@ pub fn pending_notify_leaves(provider: &SqliteProvider) -> Result<Vec<Leave>> {
     Ok(out)
 }
 
-/// Returns `true` if `provider` still holds any unexpired `node/terminal_outbox/*` row OR any ordinary
-/// `node/outbox_meta/<gid>/<epoch>/<seq>` row belonging to a still-active group in `node/groups` (used by
-/// `lmk-session` GC and teardown so a stopped session with still-sendable queued outbound messages is never
-/// deleted before explicit retirement — carrier TTL begins at PUT, not local creation — while orphan rows from
-/// already-forgotten groups and expired terminal outbox rows do not retain secrets forever).
+/// Returns `true` if `provider` still holds any `node/outbox_meta/<gid>/<epoch>/<seq>` row belonging to a
+/// still-active group in `node/groups` (used by `lmk-session` GC and teardown so a stopped session with still-sendable
+/// queued outbound messages is never deleted before explicit retirement, while orphan rows from already-forgotten
+/// groups do not retain secrets forever).
 pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
-    if has_pending_terminal_outbox(provider)? {
-        return Ok(true);
-    }
     let active_groups: HashSet<Vec<u8>> = groups(provider)?.into_iter().map(|g| g.0).collect();
     if active_groups.is_empty() {
         return Ok(false);
@@ -224,7 +206,6 @@ impl State {
             joining_retry: HashMap::new(),
             startup_outbox_workers: Vec::new(),
             pre_startup_outbox: HashSet::new(),
-            has_startup_terminal_outbox: false,
             notifications_replayed: false,
             emitted_notify_ids: HashSet::new(),
             quiet: false,
@@ -259,7 +240,6 @@ impl State {
                 state.startup_outbox_workers.push((gid, meta.carrier_url));
             }
         }
-        state.has_startup_terminal_outbox = !state.provider.list_prefix(terminal_outbox_prefix())?.is_empty();
         // Eagerly preload persisted `node/carrier/store_epoch/<sha256(url)>` rows so carrier URLs skip lazy hydration.
         let mut preloaded_store_epochs = HashMap::new();
         for (raw_key, value) in state.provider.list_prefix(store_epoch_prefix())? {
@@ -304,26 +284,22 @@ impl Inner {
     ) {
         self.spawn(self.clone().drive(work));
         self.spawn(self.clone().send_out(outbox));
-        let (startup_workers, has_terminal, group_works) = {
+        let (startup_workers, group_works) = {
             let mut st = self.lock_state();
             let workers = std::mem::take(&mut st.startup_outbox_workers);
-            let terminal = std::mem::take(&mut st.has_startup_terminal_outbox);
             let works: Vec<Work> = st
                 .groups
                 .iter()
                 .filter(|(_, g)| !g.mls.active())
                 .map(|(gid, _)| Work::Gone(gid.clone()))
                 .collect();
-            (workers, terminal, works)
+            (workers, works)
         };
         for work_item in group_works {
             self.work.send(work_item).ok();
         }
         for (gid, carrier_url) in startup_workers {
             self.carrier.ensure_outbox_worker(self, gid, carrier_url);
-        }
-        if has_terminal {
-            self.carrier.drain_terminal_outbox(self);
         }
         self.spawn(self.clone().resume());
         self.spawn(self.clone().polling());
@@ -382,9 +358,6 @@ impl Inner {
             }
             if let Err(error) = st.resume_pending_joins() {
                 tracing::debug!("resuming pending joins: {error:#}");
-            }
-            if st.provider.list_prefix(terminal_outbox_prefix()).is_ok_and(|rows| !rows.is_empty()) {
-                st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
             }
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }

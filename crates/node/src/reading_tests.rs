@@ -890,7 +890,7 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), mk_cfg(3, c_arc.clone())).await.unwrap().0;
         let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), mk_cfg(4, sh_arc)).await.unwrap().0;
 
-        let gid = alice.create(Settings { carrier: Some(Carrier::Mailbox { url: url.clone(), rest: Default::default() }), ..net.settings() }).unwrap();
+        let gid = alice.create(Settings { carrier: Carrier::Mailbox { url: url.clone(), rest: Default::default() }, ..net.settings() }).unwrap();
         for p in [&bob, &carol, &dave] { p.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap(); }
         for n in [&alice, &bob, &carol, &dave] { n.caught_up(&gid.0).await.unwrap(); }
         let ep_prev = carol.epoch(&gid.0).unwrap();

@@ -431,7 +431,6 @@ impl CarrierManager {
             return false;
         }
         self.notify_outbox_workers_for_url(url);
-        self.notify_terminal_outbox();
         true
     }
 
@@ -458,6 +457,5 @@ impl CarrierManager {
             let _ = st.reenqueue_pending_joins_for_url(url);
         }
         self.notify_outbox_workers_for_url(url);
-        self.notify_terminal_outbox();
     }
 }

@@ -22,12 +22,12 @@ use lmk_membership::service::{Policy, Route, Service as Membership};
 use lmk_membership::store::Store;
 use lmk_node::{
     CarrierFactory, Config, Event, INVITE_VALID, Node, SendError, has_pending_notifications,
-    has_pending_terminal_outbox, http_carriers,
+    http_carriers,
 };
 use lmk_proto::{Answer, Bytes};
 use lmk_proto::clock::corrected;
 use lmk_proto::directory::Directory;
-use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, Subgroup, UPDATE};
+use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, UPDATE};
 use lmk_proto::links::Invite;
 use lmk_proto::membership::{Answer as MembershipAnswer, Refusal, refusal_message};
 use lmk_proto::peer::MAX_INTRO;
@@ -261,10 +261,9 @@ impl World {
             carry: 7,
             update: UPDATE,
             membership: self.service.clone(),
-            carrier: Some(carrier),
+            carrier,
             admins: vec![],
             admitted: vec![],
-            subgroup: None,
         }
     }
 
@@ -545,7 +544,7 @@ async fn single_url_mailbox_and_dead_carrier_admin_failover() {
 
     // Live failover url1 -> url2.
     let cfg2 = Carrier::Mailbox { url: url2.into(), rest: Default::default() };
-    alice.node.change_settings(&gid.0, |s| s.carrier = Some(cfg2.clone())).await.unwrap();
+    alice.node.change_settings(&gid.0, |s| s.carrier = cfg2.clone()).await.unwrap();
     bob.node.caught_up(&gid.0).await.unwrap();
     assert_eq!((alice.node.carrier(&gid.0).unwrap(), bob.node.carrier(&gid.0).unwrap()), (url2.into(), url2.into()));
     let m2 = alice.node.send(&gid.0, &msg("on-sf2"), None).await.unwrap();
@@ -556,11 +555,11 @@ async fn single_url_mailbox_and_dead_carrier_admin_failover() {
     c2.set_offline(true);
     let started = Instant::now();
     let cfg3 = Carrier::Mailbox { url: url3.into(), rest: Default::default() };
-    let alice_fut = alice.node.change_settings(&gid.0, |s| s.carrier = Some(cfg3.clone()));
+    let alice_fut = alice.node.change_settings(&gid.0, |s| s.carrier = cfg3.clone());
     let bob_fut = async {
         loop {
             bob.node.caught_up(&gid.0).await?;
-            if bob.node.settings(&gid.0)?.carrier == Some(cfg3.clone()) {
+            if bob.node.settings(&gid.0)?.carrier == cfg3 {
                 return Ok::<(), anyhow::Error>(());
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -792,10 +791,9 @@ async fn f14_split_host_directory_full_node_lifecycle() {
         carry: 7,
         update: UPDATE,
         membership: hub.service(),
-        carrier: Some(Carrier::Directory),
+        carrier: Carrier::Directory,
         admins: vec![],
         admitted: vec![],
-        subgroup: None,
     };
     let (alice, mut alice_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap();
     let (bob, mut bob_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap();
@@ -1470,144 +1468,35 @@ async fn v028_04_and_10_final_seqs_silence_and_send_after_expire() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn v028_11_subgroup_adopts_parent_carrier_failover_cleanly() {
+async fn v028_13_ordinary_leave_stale_recovery() {
     let world = World::new();
-    let url1 = "https://sub-old.v028.example";
-    let url2 = "https://sub-new.v028.example";
-    let c1 = world.add_carrier(url1);
-    let c2 = world.add_carrier(url2);
-
     let alice = world.mem(1).await;
-    let mut bob = world.mem(2).await;
-    alice.node.set_evict_wait_ms(300);
-    bob.node.set_evict_wait_ms(300);
+    let bob = world.mem(2).await;
+    let carol = world.mem(3).await;
+    for n in [&alice.node, &bob.node, &carol.node] {
+        n.set_evict_wait_ms(300);
+    }
+    let (ak, bk, ck) = (alice.node.key(), bob.node.key(), carol.node.key());
+    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
+    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.node.change_settings(&gid.0, |s| s.admins.push(bk.clone())).await.unwrap();
+    for s in [&alice, &bob, &carol] {
+        s.node.caught_up(&gid.0).await.unwrap();
+    }
 
-    let parent = alice.node.create(world.settings(Carrier::Mailbox { url: url1.into(), rest: Default::default() })).unwrap();
-    bob.node.join(&alice.node.invite(&parent.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&parent.0).await.unwrap();
-    bob.node.caught_up(&parent.0).await.unwrap();
+    world.carrier.set_put_hook(Some(Arc::new(|_, _| {
+        Some(CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) })
+    })));
+    assert!(alice.node.leave(&gid.0).unwrap().is_some());
+    let d1 = Bytes(SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes().to_vec());
+    bob.node.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+    bob.node.remove(&gid.0, from_ref(&ck)).await.unwrap();
+    alice.node.caught_up(&gid.0).await.unwrap();
 
-    let mut members = vec![alice.node.key(), bob.node.key()];
-    members.sort();
-    let sub = alice
-        .node
-        .create(Settings {
-            carrier: None,
-            subgroup: Some(Subgroup { parent: parent.clone(), members }),
-            ..world.settings(Carrier::Directory)
-        })
-        .unwrap();
-    bob.node.join(&alice.node.invite(&sub.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&sub.0).await.unwrap();
-    bob.node.caught_up(&sub.0).await.unwrap();
-
-    c1.set_offline(true);
-    let cfg2 = Carrier::Mailbox { url: url2.into(), rest: Default::default() };
-    let af = alice.node.change_settings(&parent.0, |s| s.carrier = Some(cfg2.clone()));
-    let bf = async {
-        loop {
-            bob.node.caught_up(&parent.0).await?;
-            if bob.node.carrier(&parent.0)? == url2 {
-                return Ok::<(), anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    let (r1, r2) = tokio::join!(af, bf);
-    r1.unwrap();
-    r2.unwrap();
-
-    eventually("Alice subgroup adopts url2", || alice.node.carrier(&sub.0).ok().as_deref() == Some(url2)).await;
-    eventually("Bob subgroup adopts url2", || bob.node.carrier(&sub.0).ok().as_deref() == Some(url2)).await;
-    alice.node.send(&sub.0, &msg("sub-on-new-carrier"), None).await.unwrap();
-    wait_message(&mut bob.events, "sub-on-new-carrier").await;
-    assert!(c2.inner.item_count() >= 1);
+    world.carrier.set_put_hook(None);
+    eventually("Bob removes Alice", || !bob.node.members(&gid.0).unwrap().iter().any(|m| m.key == ak)).await;
+    eventually("Alice forgets group", || !alice.node.groups().contains(&gid)).await;
     alice.node.shutdown().await.unwrap();
     bob.node.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn v028_13_terminal_outbox_crash_recovery_and_ordinary_leave_stale_recovery() {
-    // Part A: Terminal subgroup leave durable `node/terminal_outbox/*` crash recovery.
-    {
-        let world = World::new();
-        let dir = tempfile::tempdir().unwrap();
-        let alice_db = dir.path().join("alice.db");
-        let alice = world.stored(&alice_db, 1).await;
-        let bob = world.mem(2).await;
-        let carol = world.mem(3).await;
-        let (ak, bk, ck) = (alice.node.key(), bob.node.key(), carol.node.key());
-        let parent = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-        bob.node.join(&alice.node.invite(&parent.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.node.join(&alice.node.invite(&parent.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.node.change_settings(&parent.0, |s| s.admins.push(bk.clone())).await.unwrap();
-        for s in [&alice, &bob, &carol] {
-            s.node.caught_up(&parent.0).await.unwrap();
-        }
-        let mut members = vec![ak.clone(), bk.clone(), ck.clone()];
-        members.sort();
-        let sub = alice
-            .node
-            .create(Settings { carrier: None, subgroup: Some(Subgroup { parent: parent.clone(), members }), ..world.settings(Carrier::Directory) })
-            .unwrap();
-        bob.node.join(&alice.node.invite(&sub.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.node.join(&alice.node.invite(&sub.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        for s in [&alice, &bob, &carol] {
-            s.node.caught_up(&sub.0).await.unwrap();
-        }
-
-        world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("block".into())))));
-        bob.node.remove(&parent.0, from_ref(&ak)).await.unwrap();
-        let _ = alice.node.caught_up(&parent.0).await;
-        eventually("Alice forgets parent & sub", || !alice.node.groups().contains(&parent) && !alice.node.groups().contains(&sub)).await;
-        alice.node.shutdown().await.unwrap();
-        assert!(has_pending_terminal_outbox(&SqliteProvider::open(&alice_db).unwrap()).unwrap());
-
-        let before = world.carrier.inner.item_count();
-        world.carrier.set_put_hook(None);
-        let alice = world.stored(&alice_db, 1).await;
-        eventually("terminal Leave uploaded", || world.carrier.inner.item_count() > before).await;
-        eventually("Bob removes Alice from sub", || {
-            bob.node.left(&sub.0, &ak.0).unwrap_or(false) || !bob.node.members(&sub.0).unwrap().iter().any(|m| m.key == ak)
-        })
-        .await;
-        eventually("terminal_outbox retired", || !has_pending_terminal_outbox(&SqliteProvider::open(&alice_db).unwrap()).unwrap()).await;
-        for s in [alice, bob, carol] {
-            s.node.shutdown().await.unwrap();
-        }
-    }
-
-    // Part B: Ordinary `leave()` recovery after stale-epoch eviction.
-    {
-        let world = World::new();
-        let alice = world.mem(1).await;
-        let bob = world.mem(2).await;
-        let carol = world.mem(3).await;
-        for n in [&alice.node, &bob.node, &carol.node] {
-            n.set_evict_wait_ms(300);
-        }
-        let (ak, bk, ck) = (alice.node.key(), bob.node.key(), carol.node.key());
-        let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-        bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.node.change_settings(&gid.0, |s| s.admins.push(bk.clone())).await.unwrap();
-        for s in [&alice, &bob, &carol] {
-            s.node.caught_up(&gid.0).await.unwrap();
-        }
-
-        world.carrier.set_put_hook(Some(Arc::new(|_, _| {
-            Some(CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) })
-        })));
-        assert!(alice.node.leave(&gid.0).unwrap().is_some());
-        let d1 = Bytes(SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes().to_vec());
-        bob.node.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
-        bob.node.remove(&gid.0, from_ref(&ck)).await.unwrap();
-        alice.node.caught_up(&gid.0).await.unwrap();
-
-        world.carrier.set_put_hook(None);
-        eventually("Bob removes Alice", || !bob.node.members(&gid.0).unwrap().iter().any(|m| m.key == ak)).await;
-        eventually("Alice forgets group", || !alice.node.groups().contains(&gid)).await;
-        alice.node.shutdown().await.unwrap();
-        bob.node.shutdown().await.unwrap();
-    }
 }

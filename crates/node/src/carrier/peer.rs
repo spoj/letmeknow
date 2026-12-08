@@ -185,16 +185,9 @@ impl G {
     }
 }
 
-/// Returns the effective `Carrier` for `gid`, walking `settings.subgroup.parent` when `settings.carrier` is `None`.
+/// Returns the configured `Carrier` for `gid`.
 pub(crate) fn effective_carrier_in(groups: &BTreeMap<Vec<u8>, G>, gid: &[u8]) -> Option<Carrier> {
-    let settings = groups.get(gid)?.mls.settings();
-    match settings.carrier {
-        Some(c) => Some(c),
-        None => settings
-            .subgroup
-            .and_then(|sub| groups.get(&sub.parent.0))
-            .and_then(|parent| parent.mls.settings().carrier),
-    }
+    groups.get(gid).map(|g| g.mls.settings().carrier)
 }
 
 /// Derives and persists the current epoch's `CarrierKeys` + consensus-bound `carrier_url` directly from
@@ -257,7 +250,7 @@ impl State {
         self.groups.get(gid).is_some_and(|g| self.held_to(gid).is_ok_and(|held| g.rec.position >= held))
     }
 
-    /// Returns the effective `Carrier` for `gid`, walking `settings.subgroup.parent` when `settings.carrier` is `None`.
+    /// Returns the configured `Carrier` for `gid`.
     pub(crate) fn effective_carrier(&self, gid: &[u8]) -> Option<Carrier> {
         effective_carrier_in(&self.groups, gid)
     }

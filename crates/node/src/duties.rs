@@ -1,10 +1,9 @@
 //! A group's duties, each derived from committed records and idempotent: a pass runs at the log's head after each
 //! advance, at start, at this session's next update, and one that failed again after `RETRY`. It drops what the group
 //! kept past H (preserving records that still have a pending `outbox_meta` row, and scrubbing expired invite secret
-//! keys and pending admissions), recovers ordinary `Control::Leave` if failed closed or aged past `PAST_EPOCHS = 1`,
-//! transfers terminal subgroup leaves atomically into durable `node/terminal_outbox/*`, runs 1 bounded `PullCurrent`
-//! (`<= 5 s`) before scheduled update commits, and commits at most once with every Remove due and this session's
-//! update (including subgroup/directory carrier adoption and sender self-rotation at `1_500` msgs / `48 MiB`).
+//! keys), recovers ordinary `Control::Leave` if failed closed or aged past `PAST_EPOCHS = 1`, runs 1 bounded
+//! `PullCurrent` (`<= 5 s`) before scheduled update commits, and commits at most once with every Remove due and this
+//! session's update (including directory carrier adoption and sender self-rotation at `1_500` msgs / `48 MiB`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -147,31 +146,14 @@ impl State {
     }
 }
 
-/// Members of a subgroup (other than this session) that are no longer in its parent group, by leaf index.
-/// Defers (returns empty) while an active parent has not yet reached a verified log head.
-fn subgroup_departed(st: &State, g: &G) -> Vec<u32> {
-    let Some(sub) = g.mls.settings().subgroup else { return Vec::new() };
-    let Some(parent) = st.parent_ready(&sub.parent.0) else { return Vec::new() };
-    let parent_keys: Vec<Vec<u8>> = parent.mls.members().into_iter().map(|m| m.key).collect();
-    let me = st.me();
-    g.mls.members().into_iter().filter(|m| m.key != me && !parent_keys.contains(&m.key)).map(|m| m.index).collect()
-}
-
 /// What a pass commits on the group as it stands, if anything: the Removes due (gating remote `Control::Leave`
 /// removals on `seq == 0 || author.delivered.contains(seq)`), and this session's update (including leaf updates,
-/// periodic T updates, subgroup/directory carrier adoption, and sender self-rotation at `1_500` msgs / `48 MiB`).
+/// periodic T updates, directory carrier adoption, and sender self-rotation at `1_500` msgs / `48 MiB`).
 fn due(st: &State, g: &G) -> Result<Option<Change>> {
     let gid = g.mls.id();
     let me = st.me();
     let admin = g.mls.admin(me);
     let mut change = Change::default();
-    if admin {
-        for index in subgroup_departed(st, g) {
-            if !change.remove.contains(&index) {
-                change.remove.push(index);
-            }
-        }
-    }
     let members = g.mls.members();
     for m in members.iter().filter(|m| m.key != me) {
         let ready = |seq: &u64| *seq == 0 || g.current(&m.key).is_some_and(|a| a.delivered.contains(*seq));
@@ -311,25 +293,6 @@ impl Inner {
                 self.gone(&mut st, gid, None);
                 return Ok(());
             }
-            if let Some(sub) = g.mls.settings().subgroup {
-                let local_exit = match st.groups.get(&sub.parent.0) {
-                    None => true,
-                    Some(p) if !p.mls.active() => true,
-                    Some(_) => match st.parent_ready(&sub.parent.0) {
-                        // Parent is active locally but not yet verified at head: defer exit & removals.
-                        None => false,
-                        Some(_) => {
-                            let departed = subgroup_departed(&st, g);
-                            let members_len = g.mls.members().len();
-                            !departed.is_empty() && members_len.saturating_sub(departed.len()) <= 1
-                        }
-                    },
-                };
-                if local_exit {
-                    self.terminal_exit(&mut st, gid)?;
-                    return Ok(());
-                }
-            }
             // Ordinary `Control::Leave` recovery: if `rec.leaving` and our previous Leave failed closed or aged past
             // `PAST_EPOCHS = 1`, clear the stale `leaves` entry and re-send a fresh `Control::Leave` in `current_epoch`.
             let me = st.me().to_vec();
@@ -401,24 +364,6 @@ impl Inner {
                     Err(err) => return Err(err),
                 }
             }
-            let mut sole_expire = u64::MAX;
-            let g = st.group(gid)?;
-            if g.mls.settings().subgroup.is_some() && g.mls.members().len() == 1 {
-                let mut last_active = g.rec.created.max(g.rec.updated);
-                if g.rec.index >= g.rec.first.max(1)
-                    && let Ok(Some(id)) = get::<Bytes>(&st.provider, &delivered_key(gid, g.rec.index))
-                    && let Ok(Some(record)) = st.record(gid, &id.0)
-                    && let Some(delivered) = record.delivered
-                {
-                    last_active = last_active.max(delivered.at);
-                }
-                let at = last_active.saturating_add(days(g.mls.settings().carry));
-                if last_active > 0 && now() >= at {
-                    self.gone(&mut st, gid, None);
-                    return Ok(());
-                }
-                sole_expire = at;
-            }
             let now_local = now();
             let invite_sk_expire = st
                 .invite_sks
@@ -429,7 +374,6 @@ impl Inner {
                 .unwrap_or(u64::MAX);
             let g = st.group(gid)?;
             let next_at = if g.rec.stirred { next(g, st.me()) } else { u64::MAX }
-                .min(sole_expire)
                 .min(invite_sk_expire)
                 .min(leave_wait_at);
             let pending = due(&st, g)?;
@@ -689,106 +633,14 @@ mod tests {
         alice.shutdown().await.unwrap();
     }
 
-    /// Gate 7 + Neon M4: Subgroup `local_exit` rolls back cleanly on genuine SQLite errors without forgetting the
-    /// subgroup, and once storage recovers succeeds even when the local `g.sending` burst bucket is completely empty!
+    /// Round 2 Astra H12: When full epoch + control headroom cap (`MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS`)
+    /// is exhausted AND `g.rec.lost` / `g.rec.leaving` are pending, `duties::pass()` does NOT wedge on `EpochCap`; it
+    /// commits an epoch rotation FIRST (`e -> e+1`) and sends the pending controls cleanly in `e+1`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn path_b_gate7_terminal_leave_does_not_forget_on_send_error() {
-        use crate::{INVITE_VALID, Node};
-        use lmk_core::provider::SqliteProvider;
-        use lmk_proto::group::{Settings, Subgroup};
-
-        let dir = tempfile::tempdir().unwrap();
-        let alice_db = dir.path().join("alice.db");
-        let net = TestNet::new();
-        let alice = Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
-
-        let parent_gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&parent_gid.0).await.unwrap();
-        bob.caught_up(&parent_gid.0).await.unwrap();
-
-        let mut members = vec![alice.key(), bob.key()];
-        members.sort();
-        let sub_settings = Settings {
-            carrier: None,
-            subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
-            ..net.settings()
-        };
-        let sub_gid = alice.create(sub_settings).unwrap();
-        let sub_inv = tokio::time::timeout(Duration::from_secs(5), alice.invite(&sub_gid.0, INVITE_VALID, None))
-            .await
-            .expect("subgroup invite")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), bob.join(&sub_inv, None))
-            .await
-            .expect("bob subgroup join")
-            .unwrap();
-        alice.caught_up(&sub_gid.0).await.unwrap();
-        bob.caught_up(&sub_gid.0).await.unwrap();
-
-        // Inject a SQLite failure on terminal_outbox writes so `terminal_exit` fails mid-savepoint.
-        let trigger_conn = rusqlite::Connection::open(&alice_db).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_terminal_outbox_write
-                 BEFORE INSERT ON lmk
-                 WHEN hex(substr(NEW.key, 1, 21)) = '6E6F64652F7465726D696E616C5F6F7574626F782F'
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected terminal outbox failure');
-                 END;",
-            )
-            .unwrap();
-
-        {
-            let mut st = alice.inner.lock();
-            alice.inner.forget(&mut st, &parent_gid.0).unwrap();
-        }
-
-        let err = alice.inner.pass(&sub_gid.0).await.unwrap_err();
-        assert!(
-            format!("{err:#}").contains("injected terminal outbox failure"),
-            "expected injected terminal outbox failure, got {err:#}"
-        );
-        assert!(alice.groups().contains(&sub_gid), "subgroup must NOT be forgotten when terminal Leave fails");
-
-        // Drop the trigger AND drain `g.sending` completely — Neon M4 requires terminal Leave to bypass the local
-        // outbound chat burst bucket so exit always succeeds!
-        trigger_conn.execute_batch("DROP TRIGGER fail_terminal_outbox_write;").unwrap();
-        drop(trigger_conn);
-        {
-            let mut st = alice.inner.lock();
-            let g = st.group_mut(&sub_gid.0).unwrap();
-            while g.sending.take(0, 1.0, u64::MAX) {}
-        }
-        alice.inner.pass(&sub_gid.0).await.unwrap();
-        assert!(!alice.groups().contains(&sub_gid), "subgroup must be forgotten even with drained sending bucket");
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !bob.left(&sub_gid.0, &alice.key().0).unwrap_or(false)
-                && bob.members(&sub_gid.0).unwrap().iter().any(|m| m.key == alice.key())
-            {
-                sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("Bob must receive Alice's terminal Leave");
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
-    }
-
-    /// Round 2 Astra H12 + Neon M4:
-    /// - Part A: When full epoch + control headroom cap (`MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS`) is
-    ///   exhausted AND `g.rec.lost` / `g.rec.leaving` are pending, `duties::pass()` does NOT wedge on `EpochCap`; it
-    ///   commits an epoch rotation FIRST (`e -> e+1`) and sends the pending controls cleanly in `e+1`!
-    /// - Part B: Subgroup `terminal_exit` at full control headroom cap ALSO completes local exit cleanly without wedging!
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r2_astra_h12_neon_m4_epoch_cap_rotates_before_control_and_terminal_exit_succeeds() {
+    async fn r2_astra_h12_epoch_cap_rotates_before_control() {
         use crate::held::{CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_MSGS};
         use crate::{INVITE_VALID, Node, Seqs};
         use lmk_core::provider::SqliteProvider;
-        use lmk_proto::group::{Settings, Subgroup};
         use lmk_proto::ranges::Ranges;
 
         let net = TestNet::new();
@@ -800,7 +652,6 @@ mod tests {
         alice.caught_up(&gid.0).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
 
-        // Part A: Exhaust full epoch + control headroom on Alice while both `rec.lost` and `rec.leaving` are pending!
         let ep_before = alice.epoch(&gid.0).unwrap();
         let max_total = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
         {
@@ -811,13 +662,11 @@ mod tests {
             g.rec.leaving = true;
             st.save(&gid.0).unwrap();
         }
-        // First `pass()` hits `EpochCap` on Leave/Lost, retains them, sets `self_rotate`, and commits `ep_before -> ep_before + 1`!
         tokio::time::timeout(Duration::from_secs(10), alice.inner.pass(&gid.0))
             .await
             .expect("Astra H12: pass() rotation must not hang")
             .unwrap();
         assert_eq!(alice.epoch(&gid.0).unwrap(), ep_before + 1, "Astra H12: pass() must rotate epoch first");
-        // Wait for background/next `pass()` in `ep_before + 1` to send BOTH pending `Control::Lost` AND `Control::Leave`!
         let alice_key = alice.key();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -835,35 +684,6 @@ mod tests {
         })
         .await
         .expect("Astra H12: pending Lost and Leave must send cleanly in e+1 after rotation");
-
-        // Part B: Subgroup `terminal_exit` with BOTH full control headroom cap AND empty `sending` bucket completes!
-        {
-            let alice2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
-            let bob2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(4)).await.unwrap().0;
-            let pg = alice2.create(net.settings()).unwrap();
-            bob2.join(&alice2.invite(&pg.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-            alice2.caught_up(&pg.0).await.unwrap();
-            bob2.caught_up(&pg.0).await.unwrap();
-            let mut m = vec![alice2.key(), bob2.key()];
-            m.sort();
-            let sg = alice2
-                .create(Settings { carrier: None, subgroup: Some(Subgroup { parent: pg.clone(), members: m }), ..net.settings() })
-                .unwrap();
-            bob2.join(&alice2.invite(&sg.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-            alice2.caught_up(&sg.0).await.unwrap();
-            {
-                let mut st = alice2.inner.lock();
-                alice2.inner.forget(&mut st, &pg.0).unwrap();
-                let g = st.group_mut(&sg.0).unwrap();
-                let ep = g.mls.epoch();
-                g.rec.own_epoch_state = (ep, max_total, 0, 0);
-                while g.sending.take(0, 1.0, u64::MAX) {}
-            }
-            alice2.inner.pass(&sg.0).await.unwrap();
-            assert!(!alice2.groups().contains(&sg), "Astra H12 + Neon M4: subgroup terminal_exit must not wedge at epoch cap");
-            alice2.shutdown().await.unwrap();
-            bob2.shutdown().await.unwrap();
-        }
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
@@ -1082,192 +902,6 @@ mod tests {
         .await
         .expect("Alice must receive all 513 isolated lost sequences across chunked Control::Lost messages");
         assert_eq!(chunks_seen, 2, "513 isolated ranges must be delivered in exactly 2 chunks (512 + 1)");
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
-    }
-
-    /// B-M2 regression: When parent P is active locally (`initial_head_checked == false` or `!at_log_head`) at a stale
-    /// epoch lacking co-member Carol, `duties::pass()` on child subgroups MUST defer both `terminal_exit` (2-member DM)
-    /// and admin `Remove` commits (3-member subgroup) until P catches up to a verified head. Once P catches up with
-    /// Carol present, subgroups stay intact; once Carol genuinely leaves P and P reaches verified head, subgroups exit /
-    /// remove Carol cleanly.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn b_m2_subgroup_defers_exit_and_removal_while_parent_not_ready() {
-        use std::collections::HashSet;
-        use std::sync::Mutex;
-        use crate::{Config, INVITE_VALID, Node};
-        use lmk_core::provider::SqliteProvider;
-        use lmk_proto::group::{Settings, Subgroup};
-        use lmk_proto::membership::{Heads, Read as MemRead};
-
-        let net = TestNet::new();
-        let blocked_caps: Arc<Mutex<HashSet<[u8; 32]>>> = Arc::default();
-        let mut alice_cfg: Config = net.config(1);
-        {
-            let base_post = net.post();
-            let caps_cl = blocked_caps.clone();
-            alice_cfg.post = Arc::new(move |domain, route, body| {
-                let base = base_post.clone();
-                let is_blocked = {
-                    let caps = caps_cl.lock().unwrap();
-                    if caps.is_empty() {
-                        false
-                    } else if route.ends_with("/read") {
-                        serde_json::from_slice::<MemRead>(&body).is_ok_and(|r| caps.contains(&r.capability))
-                    } else if route.ends_with("/heads") {
-                        serde_json::from_slice::<Heads>(&body).is_ok_and(|h| h.logs.iter().any(|k| caps.contains(&k.0)))
-                    } else {
-                        false
-                    }
-                };
-                Box::pin(async move {
-                    if is_blocked {
-                        anyhow::bail!("simulated transient Plane 1 error on parent log");
-                    }
-                    base(domain, route, body).await
-                })
-            });
-        }
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
-        let carol = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
-
-        let alice_key = alice.key();
-        let bob_key = bob.key();
-        let carol_key = carol.key();
-
-        // Bob creates parent P; Alice joins P (`{Alice, Bob}`).
-        let parent_gid = bob.create(net.settings()).unwrap();
-        alice.join(&bob.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        bob.caught_up(&parent_gid.0).await.unwrap();
-        alice.caught_up(&parent_gid.0).await.unwrap();
-
-        // Alice creates 3-member subgroup S3 (`[Alice, Bob, Carol]`, promotes Bob to admin) and
-        // 2-member DM subgroup S2 (`[Alice, Carol]`).
-        let mut m3 = vec![alice_key.clone(), bob_key.clone(), carol_key.clone()];
-        m3.sort();
-        let s3_gid = alice
-            .create(Settings {
-                carrier: None,
-                subgroup: Some(Subgroup { parent: parent_gid.clone(), members: m3 }),
-                ..net.settings()
-            })
-            .unwrap();
-        bob.join(&alice.invite(&s3_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.change_settings(&s3_gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
-        alice.caught_up(&s3_gid.0).await.unwrap();
-        bob.caught_up(&s3_gid.0).await.unwrap();
-
-        let mut m2 = vec![alice_key.clone(), carol_key.clone()];
-        m2.sort();
-        let s2_gid = alice
-            .create(Settings {
-                carrier: None,
-                subgroup: Some(Subgroup { parent: parent_gid.clone(), members: m2 }),
-                ..net.settings()
-            })
-            .unwrap();
-
-        // Block Alice's Plane 1 ONLY for parent P's current log capability and reset P's `initial_head_checked`
-        // (simulating a startup where P's `/heads` failed transiently while S2 and S3 succeeded).
-        let parent_cap = {
-            let mut st = alice.inner.lock();
-            let log_id = {
-                let g = st.group_mut(&parent_gid.0).unwrap();
-                g.initial_head_checked = false;
-                g.at_log_head = false;
-                g.rec.log.0.clone()
-            };
-            st.capability(&log_id).unwrap()
-        };
-        blocked_caps.lock().unwrap().insert(parent_cap);
-
-        // Bob admits Carol to parent P and S3; Alice admits Carol to S2. Alice catches up S2 and S3 (NOT P!).
-        carol.join(&bob.invite(&parent_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.join(&bob.invite(&s3_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.join(&alice.invite(&s2_gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        bob.caught_up(&parent_gid.0).await.unwrap();
-        bob.caught_up(&s3_gid.0).await.unwrap();
-        alice.caught_up(&s3_gid.0).await.unwrap();
-        alice.caught_up(&s2_gid.0).await.unwrap();
-
-        // Alice's local P still lacks Carol and is `!initial_head_checked && !at_log_head`, while S2 = {Alice, Carol}
-        // and S3 = {Alice, Bob, Carol} (Alice is admin).
-        assert!(
-            !alice.members(&parent_gid.0).unwrap().iter().any(|m| m.key == carol_key),
-            "Alice's stale P view must not yet include Carol"
-        );
-        assert!(alice.members(&s2_gid.0).unwrap().iter().any(|m| m.key == carol_key));
-        assert!(alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key));
-
-        // 1. With `!initial_head_checked` on P: `pass(S2)` and `pass(S3)` MUST defer!
-        alice.inner.pass(&s2_gid.0).await.unwrap();
-        alice.inner.pass(&s3_gid.0).await.unwrap();
-        assert!(alice.groups().contains(&s2_gid), "B-M2: S2 must NOT terminal_exit while P !initial_head_checked");
-        assert!(
-            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
-            "B-M2: S3 admin must NOT remove Carol while P !initial_head_checked"
-        );
-
-        // 2. Even with `initial_head_checked = true` and `at_log_head = false` on P: `pass(S2)` and `pass(S3)` MUST defer!
-        {
-            let mut st = alice.inner.lock();
-            st.group_mut(&parent_gid.0).unwrap().initial_head_checked = true;
-        }
-        alice.inner.pass(&s2_gid.0).await.unwrap();
-        alice.inner.pass(&s3_gid.0).await.unwrap();
-        assert!(alice.groups().contains(&s2_gid), "B-M2: S2 must NOT terminal_exit while P !at_log_head");
-        assert!(
-            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
-            "B-M2: S3 admin must NOT remove Carol while P !at_log_head"
-        );
-
-        // 3. Unblock P and let P catch up (`on_initial_head_checked` wakes S2 and S3): Carol is now in P, so both stay intact!
-        blocked_caps.lock().unwrap().clear();
-        alice.caught_up(&parent_gid.0).await.unwrap();
-        assert!(alice.members(&parent_gid.0).unwrap().iter().any(|m| m.key == carol_key));
-        alice.inner.pass(&s2_gid.0).await.unwrap();
-        alice.inner.pass(&s3_gid.0).await.unwrap();
-        assert!(alice.groups().contains(&s2_gid), "S2 must stay active once P catches up with Carol");
-        assert!(
-            alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key),
-            "S3 must keep Carol once P catches up with Carol"
-        );
-
-        // 4. Genuine departure: shut down Carol first so Carol cannot race ahead with an asynchronous
-        // `Control::Leave` on S2 (which would turn Alice's S2 into a 1-member `sole_expire` subgroup before
-        // Alice catches up P), then Bob removes Carol from P -> Alice catches up P -> S2 exits via `local_exit`
-        // and S3 removes Carol via `subgroup_departed`!
-        carol.shutdown().await.unwrap();
-        assert!(bob.remove(&parent_gid.0, std::slice::from_ref(&carol_key)).await.unwrap());
-        alice.caught_up(&parent_gid.0).await.unwrap();
-        assert!(
-            alice.inner.read_state().parent_ready(&parent_gid.0).is_some(),
-            "parent P must be ready at head after alice.caught_up(P)"
-        );
-        if tokio::time::timeout(Duration::from_secs(30), async {
-            while alice.groups().contains(&s2_gid)
-                || alice.members(&s3_gid.0).unwrap().iter().any(|m| m.key == carol_key)
-            {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .is_err()
-        {
-            let st = alice.inner.read_state();
-            let s2_present = st.groups.contains_key(&s2_gid.0);
-            let s2_members = st.groups.get(&s2_gid.0).map(|g| g.mls.members().len());
-            let s3_has_carol = st.groups.get(&s3_gid.0).is_some_and(|g| g.mls.members().iter().any(|m| m.key == carol_key.0));
-            let p_ready = st.parent_ready(&parent_gid.0).is_some();
-            let p_at_log_head = st.groups.get(&parent_gid.0).map(|g| (g.initial_head_checked, g.at_log_head));
-            panic!(
-                "S2 must terminal_exit and S3 must remove Carol once Carol genuinely leaves ready parent P \
-                 (s2_present={s2_present}, s2_members={s2_members:?}, s3_has_carol={s3_has_carol}, \
-                 p_ready={p_ready}, p_head={p_at_log_head:?})"
-            );
-        }
 
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();

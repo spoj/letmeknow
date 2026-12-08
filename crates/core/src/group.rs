@@ -10,7 +10,7 @@ use lmk_proto::Bytes;
 use lmk_proto::carrier::check_carrier_url;
 use lmk_proto::clock::now;
 use lmk_proto::entry::{Entry, signed, welcome_signed};
-use lmk_proto::group::{Carrier, LEAF_EXTENSION, LEAVE, Leaf, MAX_CARRY, MIN_CARRY, PROTOCOL, SETTINGS_EXTENSION, Service, Settings, Subgroup, is_key};
+use lmk_proto::group::{Carrier, LEAF_EXTENSION, LEAVE, Leaf, MAX_CARRY, MIN_CARRY, PROTOCOL, SETTINGS_EXTENSION, Service, Settings, is_key};
 use lmk_proto::held::{self, Claim, Header, Membership, SEALING};
 pub use lmk_proto::sf::CarrierKeys;
 use lmk_proto::sf::CARRIER_LABEL;
@@ -587,24 +587,11 @@ fn check_carry(carry: u32) -> Result<()> {
 }
 
 fn check_group_carrier(settings: &Settings) -> Result<()> {
-    if settings.subgroup.is_some() {
-        ensure!(settings.carrier.is_none(), "a subgroup must not set carrier");
-        return Ok(());
-    }
     match &settings.carrier {
-        Some(Carrier::Directory) => Ok(()),
-        Some(Carrier::Mailbox { url, .. }) => check_carrier_url(url).map(|_| ()),
-        Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
-        None => bail!("a top-level group must set a carrier"),
+        Carrier::Directory => Ok(()),
+        Carrier::Mailbox { url, .. } => check_carrier_url(url).map(|_| ()),
+        Carrier::Newer(_) => bail!("unsupported carrier kind"),
     }
-}
-
-fn check_subgroup(sub: &Subgroup) -> Result<()> {
-    ensure!(sub.parent.0.len() == 16, "a subgroup whose parent id is not 16 bytes");
-    ensure!(sub.members.len() >= 2, "a subgroup needs at least two members");
-    ensure!(sub.members.windows(2).all(|w| w[0] < w[1]), "a subgroup's members must be sorted and unique");
-    ensure!(sub.members.iter().all(|key| is_key(&key.0)), "a subgroup member key is neither Ed25519 nor compressed P-256");
-    Ok(())
 }
 
 impl Group {
@@ -621,7 +608,7 @@ impl Group {
         service_key(settings)?;
         check_group_carrier(settings)?;
         check_carrier_url(initial_carrier)?;
-        if let Some(Carrier::Mailbox { url, .. }) = &settings.carrier {
+        if let Carrier::Mailbox { url, .. } = &settings.carrier {
             ensure!(
                 initial_carrier == url,
                 "initial carrier URL does not match Mailbox settings"
@@ -635,14 +622,8 @@ impl Group {
             session.leaf.device.as_ref().is_none_or(|device| device.verify(session.key())),
             "a creator leaf whose device did not certify its session"
         );
-        let admins = if let Some(sub) = &settings.subgroup {
-            check_subgroup(sub)?;
-            ensure!(sub.members.iter().any(|key| key.0 == session.key()), "a subgroup whose creator is not among its members");
-            sub.members.clone()
-        } else {
-            let device = session.leaf.device.as_ref().map(|device| device.key.clone());
-            [Bytes(session.key().to_vec())].into_iter().chain(device).collect()
-        };
+        let device = session.leaf.device.as_ref().map(|device| device.key.clone());
+        let admins: Vec<Bytes> = [Bytes(session.key().to_vec())].into_iter().chain(device).collect();
         let settings = Settings { admins, ..settings.clone() };
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
@@ -716,7 +697,7 @@ impl Group {
             check_carry(settings.carry)?;
             service_key(&settings)?;
             check_group_carrier(&settings)?;
-            if let Some(Carrier::Mailbox { url, .. }) = &settings.carrier {
+            if let Carrier::Mailbox { url, .. } = &settings.carrier {
                 ensure!(carrier == url, "admitted carrier URL does not match Mailbox settings");
             }
             ensure!(!settings.admins.is_empty(), "a group whose settings name no admin");
@@ -724,9 +705,6 @@ impl Group {
                 settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)),
                 "a group whose settings hold a key that is neither Ed25519 nor compressed P-256"
             );
-            if let Some(sub) = &settings.subgroup {
-                check_subgroup(sub)?;
-            }
             ensure!(staged.group_context().group_id().as_slice() == gid, "a Welcome into another group than the link names");
             ensure!(
                 matches!(&settings.membership, Service::Serve { domain: theirs, key: their_key, .. } if theirs == domain && their_key.0 == key),
@@ -737,9 +715,6 @@ impl Group {
             ensure!(members.iter().all(|m| names_its_key(&m.credential, &m.signature_key)), "a member whose credential names another key");
             let mut session_keys: BTreeSet<&[u8]> = BTreeSet::new();
             ensure!(members.iter().all(|m| session_keys.insert(m.signature_key.as_slice())), "a group with duplicate session keys");
-            if let Some(sub) = &settings.subgroup {
-                ensure!(members.iter().all(|m| sub.members.iter().any(|key| key.0 == m.signature_key)), "a subgroup with a member outside its declared members");
-            }
             for m in &members {
                 proven(mls.public_group().leaf(m.index).context("a member without a leaf")?)?;
             }
@@ -1551,9 +1526,6 @@ fn rules(
                 let key = leaf.signature_key().as_slice();
                 ensure!(names_its_key(leaf.credential(), key), "a credential that names another key");
                 ensure!(!removed.iter().any(|removed| removed == key), "a commit that adds a key it removes");
-                if let Some(sub) = &settings.subgroup {
-                    ensure!(sub.members.iter().any(|m| m.0 == key), "an Add of a session outside the subgroup's declared members");
-                }
                 let leaf = proven(leaf)?;
                 ensure!(admin || admits(&settings, &leaf), "an Add by a member that is no admin, of a session whose device is neither admitted nor an admin");
                 ensure!(session_keys.insert(key.to_vec()), "a commit after which two members share one session key");
@@ -1567,7 +1539,7 @@ fn rules(
                 ensure!(admin, "a settings change by a member that is no admin");
                 let new = settings_of(staged.group_context().extensions())?;
                 ensure!(*staged.group_context().extensions() == context_extensions(&new)?, "a settings change with other context extensions");
-                let fixed = |s: &Settings| (s.protocol, s.carry, s.update, s.membership.clone(), s.subgroup.clone());
+                let fixed = |s: &Settings| (s.protocol, s.carry, s.update, s.membership.clone());
                 ensure!(fixed(&new) == fixed(&settings), "a settings change of more than the admins, admitted devices, and carrier");
                 check_group_carrier(&new)?;
                 ensure!(!new.admins.is_empty(), "a settings change that leaves the group no admin");
@@ -1604,7 +1576,7 @@ fn rules(
     check_carrier_url(&aad.carrier)?;
     ensure!(admin || aad.carrier == current_carrier, "only an admin moves the carrier");
     let next_settings = settings_of(staged.group_context().extensions())?;
-    if let Some(Carrier::Mailbox { url, .. }) = &next_settings.carrier {
+    if let Carrier::Mailbox { url, .. } = &next_settings.carrier {
         ensure!(aad.carrier == *url, "commit carrier URL does not match Mailbox settings");
     }
     ensure!(admin || aad.final_seqs.is_empty(), "only an admin sets final_seqs");

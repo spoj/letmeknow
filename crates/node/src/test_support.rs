@@ -400,10 +400,9 @@ impl TestNet {
             carry: 7,
             update: UPDATE,
             membership: self.service.clone(),
-            carrier: Some(Carrier::Directory),
+            carrier: Carrier::Directory,
             admins: vec![],
             admitted: vec![],
-            subgroup: None,
         }
     }
 

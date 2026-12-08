@@ -201,7 +201,7 @@ impl Inner {
             if !g.mls.active() || !g.mls.admin(&me) {
                 continue;
             }
-            if !matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
+            if !matches!(g.mls.settings().carrier, Carrier::Directory) {
                 continue;
             }
             let Service::Serve { domain, key, .. } = g.mls.settings().membership else { continue };
@@ -273,7 +273,7 @@ impl Inner {
                 if !g.mls.active() {
                     continue;
                 }
-                if matches!(st.effective_carrier(gid), Some(Carrier::Directory) | None)
+                if matches!(st.effective_carrier(gid), Some(Carrier::Directory))
                     && let Service::Serve { domain, key, .. } = g.mls.settings().membership
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
                     && seen.insert((domain.clone(), key_arr))
@@ -299,77 +299,15 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use lmk_core::provider::SqliteProvider;
-    use lmk_membership::client::{Resolve, ResolvedDirectory};
+    use lmk_membership::client::ResolvedDirectory;
     use lmk_proto::Bytes;
     use lmk_proto::directory::Directory;
-    use lmk_proto::group::{Carrier, Service, Settings, Subgroup};
+    use lmk_proto::group::Service;
 
     use crate::test_support::TestNet;
-    use crate::{Config, Node};
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_directories_skips_subgroups_of_mailbox_parent() {
-        let net = TestNet::new();
-        let resolve_calls = Arc::new(AtomicUsize::new(0));
-        let calls = resolve_calls.clone();
-        let base_cfg = net.config(1);
-        let base_resolve = base_cfg.resolve.clone();
-        let resolve: Resolve = Arc::new(move |domain: String| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let inner = base_resolve.clone();
-            Box::pin(async move {
-                let res: ResolvedDirectory = inner(domain).await?;
-                Ok(res)
-            })
-        });
-        let config = Config { resolve, ..base_cfg };
-        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap();
-
-        alice.inner.carrier.shutdown();
-        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
-        resolve_calls.store(0, Ordering::SeqCst);
-
-        let mailbox_url = format!("https://{}", net.domain);
-        let parent_settings = Settings {
-            carrier: Some(Carrier::Mailbox { url: mailbox_url.clone(), rest: Default::default() }),
-            ..net.settings()
-        };
-        let parent_gid = alice.create(parent_settings).unwrap();
-
-        let peer_key = Bytes(ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key().to_bytes().to_vec());
-        let mut members = vec![alice.key(), peer_key];
-        members.sort();
-        let sub_settings = Settings {
-            carrier: None,
-            subgroup: Some(Subgroup { parent: parent_gid.clone(), members }),
-            ..net.settings()
-        };
-        let sub_gid = alice.create(sub_settings).unwrap();
-
-        assert!(matches!(
-            alice.inner.read_state().effective_carrier(&sub_gid.0),
-            Some(Carrier::Mailbox { ref url, .. }) if url == &mailbox_url
-        ));
-        assert_eq!(alice.carrier(&sub_gid.0).unwrap(), mailbox_url);
-
-        alice.inner.refresh_directories().await;
-        assert_eq!(resolve_calls.load(Ordering::SeqCst), 0);
-
-        let _dir_gid = alice.create(net.settings()).unwrap();
-        alice.inner.refresh_directories().await;
-        assert!(resolve_calls.load(Ordering::SeqCst) >= 1);
-
-        alice.shutdown().await.unwrap();
-    }
+    use crate::Node;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn service_key_isolation_live_only_adoption_and_mono_causality() {

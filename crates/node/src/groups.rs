@@ -17,10 +17,8 @@ use crate::carrier::{
 };
 use crate::held::unopened_prefix;
 use crate::logs::Log;
-use crate::sending::{
-    PersistedNotification, alloc_notify_id_in, send_terminal_in, transfer_to_terminal_outbox_in,
-};
-use crate::{G, Inner, Leave, Member, SendError, State, Work, rec_key, reload_or_abort, resolve_savepoint};
+use crate::sending::{PersistedNotification, alloc_notify_id_in};
+use crate::{G, Inner, Leave, Member, State, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
 
@@ -42,20 +40,8 @@ impl std::error::Error for CommitRejected {
 }
 
 impl State {
-    /// Returns the parent group iff it is active locally and verified at its current log head.
-    pub(crate) fn parent_ready(&self, parent_gid: &[u8]) -> Option<&G> {
-        self.groups
-            .get(parent_gid)
-            .filter(|p| p.mls.active() && p.head_ready())
-            .filter(|p| {
-                self.at_head(parent_gid)
-                    && !self.logs.get(&p.rec.log.0).is_some_and(|l| l.behind_seen())
-            })
-    }
-
     /// Desired consensus-bound single carrier URL for automatic adoption commits on `gid`:
     /// - Non-admins never move the carrier (returns `g.mls.carrier()`).
-    /// - Subgroup: requires active parent at head with initial head verified (prevents lagging-parent reversion).
     /// - `Carrier::Mailbox { url }`: `url`.
     /// - `Carrier::Directory`: requires a live-verified `dir_carriers[(domain, service_key)]` entry newer than
     ///   `g.last_carrier_change_mono` on `MonoClock`.
@@ -65,15 +51,9 @@ impl State {
             return Ok(g.mls.carrier().to_owned());
         }
         let settings = g.mls.settings();
-        if let Some(sub) = &settings.subgroup {
-            return Ok(self
-                .parent_ready(&sub.parent.0)
-                .map(|p| p.mls.carrier().to_owned())
-                .unwrap_or_else(|| g.mls.carrier().to_owned()));
-        }
         match &settings.carrier {
-            Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
-            Some(Carrier::Directory) => {
+            Carrier::Mailbox { url, .. } => Ok(url.clone()),
+            Carrier::Directory => {
                 if let Service::Serve { domain, key, .. } = &settings.membership
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
                     && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
@@ -84,7 +64,7 @@ impl State {
                 }
                 Ok(g.mls.carrier().to_owned())
             }
-            _ => Ok(g.mls.carrier().to_owned()),
+            Carrier::Newer(_) => Ok(g.mls.carrier().to_owned()),
         }
     }
 
@@ -100,15 +80,12 @@ impl State {
         let Some(next) = next_settings else {
             return self.desired_carrier_for_adoption(gid);
         };
-        if next.subgroup.is_some() {
-            return self.desired_carrier_for_adoption(gid);
-        }
         if next.carrier == g.mls.settings().carrier {
             return Ok(g.mls.carrier().to_owned());
         }
         match &next.carrier {
-            Some(Carrier::Mailbox { url, .. }) => Ok(url.clone()),
-            Some(Carrier::Directory) => {
+            Carrier::Mailbox { url, .. } => Ok(url.clone()),
+            Carrier::Directory => {
                 let Service::Serve { domain, key, .. } = &next.membership else {
                     bail!("unsupported membership service authority");
                 };
@@ -117,7 +94,7 @@ impl State {
                     && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
                 {
                     Ok(dc.url.clone())
-                } else if matches!(g.mls.settings().carrier, Some(Carrier::Directory)) {
+                } else if matches!(g.mls.settings().carrier, Carrier::Directory) {
                     Ok(g.mls.carrier().to_owned())
                 } else if domain == lmk_proto::links::DOMAIN {
                     Ok(Directory::builtin().carrier(domain))
@@ -125,8 +102,7 @@ impl State {
                     Ok(directory::carrier_url(domain))
                 }
             }
-            Some(Carrier::Newer(_)) => bail!("unsupported carrier kind"),
-            None => bail!("a top-level group must set a carrier"),
+            Carrier::Newer(_) => bail!("unsupported carrier kind"),
         }
     }
 
@@ -381,7 +357,6 @@ struct RemovedNotificationData {
     by: Option<Member>,
     not_kept: Vec<Bytes>,
     leave: Option<Leave>,
-    parent: Option<Bytes>,
 }
 
 fn emit_removed_notification(st: &mut State, gid: &[u8], notification: PersistedNotification) {
@@ -456,7 +431,6 @@ impl Inner {
                         by: rm.by,
                         not_kept: rm.not_kept,
                         leave: rm.leave,
-                        parent: rm.parent,
                         final_messages: Vec::new(),
                         final_reply_to_me,
                     };
@@ -500,7 +474,6 @@ impl Inner {
             self.deliver_ready_unconditional(st, gid)?;
         }
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
-        let parent = g.mls.settings().subgroup.map(|s| s.parent);
         let leave = match g.mls.joined(st.me()) {
             Some(joined) if by.is_none() && st.logs[&g.rec.log.0].lapsed.is_some() => {
                 let sig = g.mls.leave(&st.session).expect("a member signs its leave");
@@ -509,20 +482,11 @@ impl Inner {
             _ => None,
         };
         let not_kept = st.not_kept(gid)?;
-        let children: Vec<Vec<u8>> = st
-            .groups
-            .iter()
-            .filter(|(_, other)| other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid))
-            .map(|(child, _)| child.clone())
-            .collect();
-        let rm = RemovedNotificationData { by, not_kept, leave, parent };
+        let rm = RemovedNotificationData { by, not_kept, leave };
         let notification = self
             .forget_with_removed(st, gid, Some(rm))?
             .expect("Removed notification builds PersistedNotification");
         emit_removed_notification(st, gid, notification);
-        for child in children {
-            self.work.send(Work::Duties(child)).ok();
-        }
         Ok(())
     }
 
@@ -530,127 +494,6 @@ impl Inner {
         if let Err(error) = self.gone_checked(st, gid, by) {
             st.warn(Some(gid), format!("{error:#}"));
         }
-    }
-
-    /// Atomically executes subgroup `local_exit` in ONE SQLite savepoint: snapshots `not_kept` BEFORE deleting
-    /// `outbox_meta`, seals terminal `Control::Leave` (when `members > 1`), transfers all pending outbox rows + Leave
-    /// into durable group-independent `node/terminal_outbox/*`, and runs `forget()` DB deletes. On ANY failure, rolls
-    /// back the entire savepoint and restores in-memory state cleanly without dispatching carrier ops or `Event::Removed`.
-    pub(crate) fn terminal_exit(&self, st: &mut State, gid: &[u8]) -> Result<()> {
-        let now_ms = crate::now();
-        let (members_len, parent, leave_artifact, leave_payload) = {
-            let g = st.group(gid)?;
-            let members_len = g.mls.members().len();
-            let parent = g.mls.settings().subgroup.map(|s| s.parent);
-            let leave_artifact = match g.mls.joined(st.me()) {
-                Some(joined) if st.logs[&g.rec.log.0].lapsed.is_some() => {
-                    let sig = g.mls.leave(&st.session).expect("a member signs its leave");
-                    Some(Leave { group: Bytes(gid.to_vec()), key: Bytes(st.me().to_vec()), joined, sig })
-                }
-                _ => None,
-            };
-            let leave_payload = if members_len > 1 {
-                let sig = g.mls.leave(&st.session)?;
-                Some(serde_json::to_value(Control::Leave { sig })?)
-            } else {
-                None
-            };
-            (members_len, parent, leave_artifact, leave_payload)
-        };
-
-        // Snapshot `not_kept` BEFORE `transfer_to_terminal_outbox_in` deletes `outbox_meta`!
-        let not_kept = st.not_kept(gid)?;
-        let children: Vec<Vec<u8>> = st
-            .groups
-            .iter()
-            .filter(|(_, other)| other.mls.settings().subgroup.as_ref().is_some_and(|s| s.parent.0 == gid))
-            .map(|(child, _)| child.clone())
-            .collect();
-        let plan = prepare_forget(st, gid);
-        let saved_rec = st.group(gid)?.rec.clone();
-        let saved_sending = st.group(gid)?.sending.clone();
-        let mark = st.mark();
-
-        let me = st.me().to_vec();
-        let sp_res = {
-            let State { provider, session, groups, events, logs, .. } = st;
-            let sp = provider.begin_savepoint()?;
-            let body_res = (|| -> Result<(bool, PersistedNotification)> {
-                let mut wrote_terminal = false;
-                if let Some(payload) = &leave_payload {
-                    let prepared = match send_terminal_in(provider, session, groups, events, now_ms, gid, payload) {
-                        Ok(prepared) => Some(prepared),
-                        Err(err) if matches!(err.downcast_ref::<SendError>(), Some(SendError::EpochCap)) => {
-                            // Control epoch cap already exhausted: still transfer pending outbox rows and finish
-                            // local subgroup exit cleanly instead of wedging `terminal_exit` forever (Astra H12).
-                            tracing::warn!(
-                                "subgroup terminal_exit skipped Control::Leave due to epoch cap; finishing local exit"
-                            );
-                            None
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    wrote_terminal = transfer_to_terminal_outbox_in(provider, now_ms, gid, prepared)?;
-                }
-                let event_id = alloc_notify_id_in(provider)?;
-                let final_reply_to_me = {
-                    let g = groups.get(gid).context("this session is not in that group")?;
-                    persist_unshown_final_messages_in(provider, g, gid, &me, event_id)?
-                };
-                {
-                    let g = groups.get_mut(gid).context("this session is not in that group")?;
-                    forget_db_in(provider, logs, gid, &mut g.mls, &plan)?;
-                }
-                let notification = PersistedNotification::Removed {
-                    event_id,
-                    group: Bytes(gid.to_vec()),
-                    by: None,
-                    not_kept,
-                    leave: leave_artifact,
-                    parent,
-                    final_messages: Vec::new(),
-                    final_reply_to_me,
-                };
-                crate::put(provider, &notify_key(event_id), &notification)?;
-                Ok((wrote_terminal, notification))
-            })();
-            resolve_savepoint(sp, "terminal subgroup exit", body_res)
-        };
-
-        let (wrote_terminal, notification) = match sp_res {
-            Ok(out) => out,
-            Err(err) => {
-                st.rollback_mark(mark);
-                reload_or_abort(
-                    "reloading group state after terminal_exit rollback",
-                    (|| -> Result<()> {
-                        let reloaded = Group::load(&st.provider, gid)?;
-                        let g = st.group_mut(gid)?;
-                        g.mls = reloaded;
-                        g.rec = saved_rec;
-                        g.sending = saved_sending;
-                        st.load_epoch_keys(gid)?;
-                        Ok(())
-                    })(),
-                );
-                return Err(err);
-            }
-        };
-
-        // Deferred side effects emitted ONLY AFTER the outer savepoint committed cleanly.
-        self.finish_forget_mem(st, gid, plan);
-        if members_len > 1 {
-            st.carrier_out.push(CarrierOp::AbortOutboxWorkers(gid.to_vec()));
-        }
-        st.carrier_out.push(CarrierOp::ForgetGroup(gid.to_vec()));
-        if wrote_terminal {
-            st.carrier_out.push(CarrierOp::DrainTerminalOutbox);
-        }
-        emit_removed_notification(st, gid, notification);
-        for child in children {
-            self.work.send(Work::Duties(child)).ok();
-        }
-        Ok(())
     }
 }
 
@@ -901,95 +744,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn terminal_exit_rollback_reloads_mls_and_preserves_state_and_step_mark() {
-        let dir = tempfile::tempdir().unwrap();
-        let alice_db = dir.path().join("alice.db");
-        let net = TestNet::new();
-        let (alice, _alice_events) =
-            Node::start(SqliteProvider::open(&alice_db).unwrap(), net.config(1)).await.unwrap();
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
-
-        let parent_gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&parent_gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&parent_gid.0).await.unwrap();
-        bob.caught_up(&parent_gid.0).await.unwrap();
-
-        let mut members = vec![alice.key(), bob.key()];
-        members.sort();
-        let sub_settings = lmk_proto::group::Settings {
-            carrier: None,
-            subgroup: Some(lmk_proto::group::Subgroup { parent: parent_gid.clone(), members }),
-            ..net.settings()
-        };
-        let sub_gid = alice.create(sub_settings).unwrap();
-        bob.join(&alice.invite(&sub_gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&sub_gid.0).await.unwrap();
-        bob.caught_up(&sub_gid.0).await.unwrap();
-
-        alice.inner.carrier.shutdown_and_wait().await;
-        let tasks: Vec<_> = alice.inner.tasks.lock().unwrap().drain(..).collect();
-        for t in &tasks {
-            t.abort();
-        }
-        for t in tasks {
-            let _ = t.await;
-        }
-
-        let trigger_conn = rusqlite::Connection::open(&alice_db).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_terminal_exit_groups
-                 BEFORE INSERT ON lmk
-                 WHEN NEW.key = X'6e6f64652f67726f757073'
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected terminal_exit groups failure');
-                 END;",
-            )
-            .unwrap();
-
-        {
-            let mut st = alice.inner.lock();
-            {
-                let g = st.group_mut(&sub_gid.0).unwrap();
-                g.evict.mark_drained(2, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
-                g.last_pull_started_mono.insert(0, 55_555);
-                g.next_heads_check_at = 88_888;
-                while g.sending.take(0, 1.0, 1_000) {}
-            }
-            st.warn(None, "pre-terminal-exit-warning".into());
-            st.carrier_out.push(crate::carrier::CarrierOp::SyncSubscriptions);
-            st.scrub = true;
-
-            let err = alice.inner.terminal_exit(&mut st, &sub_gid.0).unwrap_err();
-            assert!(format!("{err:#}").contains("injected terminal_exit groups failure"), "got: {err:#}");
-
-            assert_eq!(st.events.len(), 1, "StepMark must truncate terminal_exit events on rollback");
-            assert_eq!(st.carrier_out.len(), 1, "StepMark must preserve pre-call carrier_out");
-            assert!(st.scrub, "StepMark must preserve pre-call scrub");
-            let g = st.groups.get_mut(&sub_gid.0).expect("subgroup G must remain in st.groups on rollback");
-            assert!(g.mls.active(), "reloaded mls must remain active");
-            assert_eq!(g.mls.members().len(), 2);
-            assert!(g.evict.is_drained(2, 0), "evict state must survive terminal_exit rollback");
-            assert_eq!(g.last_pull_started_mono.get(&0), Some(&55_555));
-            assert_eq!(g.next_heads_check_at, 88_888);
-            assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket must survive terminal_exit rollback");
-        }
-
-        trigger_conn.execute_batch("DROP TRIGGER fail_terminal_exit_groups;").unwrap();
-        drop(trigger_conn);
-        {
-            let mut st = alice.inner.lock();
-            alice.inner.terminal_exit(&mut st, &sub_gid.0).unwrap();
-            assert!(!st.groups.contains_key(&sub_gid.0));
-            assert!(st.events.iter().any(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == sub_gid)));
-        }
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn gone_and_terminal_exit_match_into_event_live_and_replayed() {
+    async fn gone_matches_into_event_live_and_replayed() {
         use std::time::Duration;
         use tokio::time::{sleep, timeout};
 
@@ -999,7 +754,6 @@ mod tests {
         let (bob, _bob_events) =
             Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap();
 
-        // Part A: `gone_checked` live Event::Removed matches PersistedNotification::into_event replay.
         let gid = alice.create(net.settings()).unwrap();
         bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
@@ -1025,43 +779,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Also create a subgroup for Part B (`terminal_exit`) before calling `gone_checked` on `gid` (or use a second parent).
-        let mut members = vec![alice.key(), bob.key()];
-        members.sort();
-        let sub_settings = lmk_proto::group::Settings {
-            carrier: None,
-            subgroup: Some(lmk_proto::group::Subgroup { parent: gid.clone(), members }),
-            ..net.settings()
-        };
-        let sub_gid = alice.create(sub_settings).unwrap();
-        bob.join(&alice.invite(&sub_gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&sub_gid.0).await.unwrap();
-        bob.caught_up(&sub_gid.0).await.unwrap();
-
-        let sub_bob_msg = bob
-            .send(&sub_gid.0, &json!({ "type": "message", "content": "sub-bob-orig" }), None)
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !alice.messages(&sub_gid.0).unwrap().iter().any(|m| m.id == sub_bob_msg) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let sub_alice_reply = alice
-            .send(&sub_gid.0, &json!({ "type": "message", "content": "sub-alice-reply" }), Some(&sub_bob_msg.0))
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !bob.messages(&sub_gid.0).unwrap().iter().any(|m| m.id == sub_alice_reply) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        // Stop Bob's background tasks so `Step::drop` emits cleanly without racing `polling`.
         bob.inner.carrier.shutdown_and_wait().await;
         let tasks: Vec<_> = bob.inner.tasks.lock().unwrap().drain(..).collect();
         for t in &tasks {
@@ -1071,11 +788,13 @@ mod tests {
             let _ = t.await;
         }
 
-        let assert_live_matches_persisted = |st: &crate::State, target_gid: &[u8], expected_reply_id: &lmk_proto::Bytes, expect_parent: Option<&lmk_proto::Bytes>| -> u64 {
+        let gone_eid = {
+            let mut st = bob.inner.lock();
+            bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
             let live_idx = st
                 .events
                 .iter()
-                .rposition(|ev| matches!(ev, crate::Event::Removed { group, .. } if group.0 == target_gid))
+                .rposition(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == gid))
                 .expect("live Event::Removed must be queued");
             let live = &st.events[live_idx];
             let crate::Event::Removed {
@@ -1084,23 +803,16 @@ mod tests {
                 by,
                 not_kept,
                 leave,
-                parent,
                 final_messages,
                 final_reply_to_me,
             } = live
             else {
                 unreachable!()
             };
-            assert!(*event_id > 0);
-            assert_eq!(parent.as_ref(), expect_parent);
-            assert!(!final_messages.is_empty(), "expected unshown final_messages");
-            assert!(final_reply_to_me.contains(expected_reply_id), "expected final_reply_to_me");
+            assert!(*event_id > 0 && !final_messages.is_empty());
+            assert!(final_reply_to_me.contains(&alice_reply));
 
-            let raw = st
-                .provider
-                .get(&crate::carrier::notify_key(*event_id))
-                .unwrap()
-                .expect("PersistedNotification must exist in SQLite");
+            let raw = st.provider.get(&crate::carrier::notify_key(*event_id)).unwrap().unwrap();
             let persisted: crate::sending::PersistedNotification = serde_json::from_slice(&raw).unwrap();
             let replayed = persisted.into_event(&st.provider).unwrap();
             let crate::Event::Removed {
@@ -1109,38 +821,17 @@ mod tests {
                 by: r_by,
                 not_kept: r_not_kept,
                 leave: r_leave,
-                parent: r_parent,
                 final_messages: r_final_messages,
                 final_reply_to_me: r_final_reply_to_me,
             } = &replayed
             else {
                 panic!("expected Event::Removed from into_event");
             };
-            assert_eq!(r_eid, event_id);
-            assert_eq!(r_group, group);
+            assert_eq!((r_eid, r_group, r_not_kept, r_leave.is_some()), (event_id, group, not_kept, leave.is_some()));
             assert_eq!(r_by.as_ref().map(|m| &m.key), by.as_ref().map(|m| &m.key));
-            assert_eq!(r_not_kept, not_kept);
-            assert_eq!(r_leave.is_some(), leave.is_some());
-            assert_eq!(r_parent, parent);
-            assert_eq!(r_final_messages.len(), final_messages.len());
-            assert_eq!(r_final_messages[0].id, final_messages[0].id);
-            assert_eq!(r_final_messages[0].payload, final_messages[0].payload);
-            assert_eq!(r_final_reply_to_me, final_reply_to_me);
+            assert_eq!((r_final_messages.len(), &r_final_messages[0].id, &r_final_messages[0].payload, r_final_reply_to_me), (final_messages.len(), &final_messages[0].id, &final_messages[0].payload, final_reply_to_me));
             assert_eq!(format!("{live:?}"), format!("{replayed:?}"));
             *event_id
-        };
-
-        let sub_eid = {
-            let mut st = bob.inner.lock();
-            bob.inner.terminal_exit(&mut st, &sub_gid.0).unwrap();
-            assert_live_matches_persisted(&st, &sub_gid.0, &sub_alice_reply, Some(&gid))
-        };
-        assert!(bob.inner.read_state().emitted_notify_ids.contains(&sub_eid));
-
-        let gone_eid = {
-            let mut st = bob.inner.lock();
-            bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
-            assert_live_matches_persisted(&st, &gid.0, &alice_reply, None)
         };
         assert!(bob.inner.read_state().emitted_notify_ids.contains(&gone_eid));
 

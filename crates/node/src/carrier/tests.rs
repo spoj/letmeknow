@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::admission::{PendingJoin, joining_key};
 use crate::directory::DirCarrier;
 use crate::held::{AuthorEpochQuota, Bucket, MAX_UNOPENED_PER_AUTHOR_BYTES, PutUnopened};
-use crate::sending::{MAX_OUTBOX_ITEMS, OutboxMeta, TerminalOutboxMeta};
+use crate::sending::{MAX_OUTBOX_ITEMS, OutboxMeta};
 use crate::test_support::{MockCarrier, TestNet, eventually, mock_factory, outbox_empty, stop_node_tasks};
 use crate::{Config, Event, INVITE_VALID, Node, SendError, State, get, now, put};
 use ed25519_dalek::SigningKey;
@@ -35,14 +35,6 @@ async fn stop_all_background_tasks(node: &Node) {
             w.notify.notify_waiters();
             w.handle
         }));
-        {
-            let mut term = node.inner.carrier.terminal_outbox.lock().unwrap();
-            term.notify.notify_waiters();
-            if let Some(h) = term.handle.take() {
-                bg.push(h);
-            }
-            term.worker_id = None;
-        }
         for (_, hs) in node.inner.carrier.group_tasks.lock().unwrap().drain() {
             bg.extend(hs);
         }
@@ -102,10 +94,10 @@ async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
 
     // 2. 404 and `get_carrier()` egress rejections trip breaker & set `carrier_healthy = false`.
     let mut s1 = net.settings();
-    s1.carrier = Some(Carrier::Mailbox { url: bad_404_url.clone(), rest: Default::default() });
+    s1.carrier = Carrier::Mailbox { url: bad_404_url.clone(), rest: Default::default() };
     let gid1 = alice.create(s1).unwrap();
     let mut s2 = net.settings();
-    s2.carrier = Some(Carrier::Mailbox { url: egress_url.clone(), rest: Default::default() });
+    s2.carrier = Carrier::Mailbox { url: egress_url.clone(), rest: Default::default() };
     let gid2 = alice.create(s2).unwrap();
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
@@ -948,7 +940,7 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         }
         let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
         let mut s = net.settings();
-        s.carrier = Some(Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
         let gid = alice.create(s).unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         stop_all_background_tasks(&alice).await;
@@ -1000,7 +992,7 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap().0;
         let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), single_mock_cfg(&net, 2, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap().0;
         let mut s = net.settings();
-        s.carrier = Some(Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
         let gid = alice.create(s).unwrap();
         bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
@@ -1156,7 +1148,7 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     bob.inner.wait_resumed().await;
 
     let mut s = net.settings();
-    s.carrier = Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() });
+    s.carrier = Carrier::Mailbox { url: url_a.clone(), rest: Default::default() };
     let gid = alice.create(s).unwrap();
     bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.change_settings(&gid.0, |s| s.admins.push(bob.key())).await.unwrap();
@@ -1357,7 +1349,7 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
         let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &alice_mock)).await.unwrap().0;
         let (bob, mut bob_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap();
         let mut s = net.settings();
-        s.carrier = Some(Carrier::Mailbox { url: url.clone(), rest: Default::default() });
+        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
         let gid = alice.create(s).unwrap();
         bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
@@ -1388,70 +1380,4 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
         alice.shutdown().await.unwrap();
         bob.shutdown().await.unwrap();
     }
-}
-
-/// F33 + R2 Astra H11/M8 + N-M1: Terminal outbox survives `ForgetGroup`, aborts group tasks, dispatches concurrently
-/// across destinations, respects predecessor retry before Leave, and honors monotonic SQLite I/O backoff.
-#[tokio::test(flavor = "multi_thread")]
-async fn terminal_outbox_forget_concurrency_and_io_backoff() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("alice.db");
-    let net = TestNet::new();
-    let url = net.default_url();
-    let alice = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap().0;
-    alice.inner.wait_resumed().await;
-    let gid = alice.create(net.settings()).unwrap();
-    let ep = alice.epoch(&gid.0).unwrap();
-    let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
-
-    let aborted = Arc::new(AtomicBool::new(false));
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
-    let f = DropFlag(aborted.clone());
-    alice.inner.carrier.spawn_group_task(gid.0.clone(), async move { let _f = f; sleep(Duration::from_secs(60)).await; });
-
-    let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_HELD_INLINE, b"leave").unwrap();
-    let (wpk, psig) = sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
-    let before = net.carrier.tag_item_count(&ec.keys.tag);
-    {
-        let st = alice.inner.lock();
-        let batch = now();
-        let tid = terminal_outbox_id(batch, 0);
-        put(&st.provider, &terminal_outbox_key(&tid), &TerminalOutboxMeta {
-            tag: ec.keys.tag, write_pk: wpk, put_sig: psig, carrier_url: url,
-            expires_at: now() + 60_000, is_leave: true, batch, attempt: 0, next_attempt_at: 0, leave_reserve_at: now(),
-        }).unwrap();
-        st.provider.put(&terminal_outbox_wire_key(&tid), &wire).unwrap();
-    }
-    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::AbortOutboxWorkers(gid.0.clone()));
-    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::ForgetGroup(gid.0.clone()));
-    alice.inner.carrier.dispatch(&alice.inner, CarrierOp::DrainTerminalOutbox);
-    eventually("terminal leave uploaded & group task aborted", Duration::from_secs(5), || {
-        net.carrier.tag_item_count(&ec.keys.tag) > before && aborted.load(Ordering::SeqCst)
-    })
-    .await;
-
-    // N-M1: Monotonic SQLite I/O backoff on expired terminal_outbox delete error.
-    let trig = rusqlite::Connection::open(&db).unwrap();
-    trig.execute_batch("CREATE TRIGGER fail_td BEFORE DELETE ON lmk BEGIN SELECT RAISE(ABORT, 'del fail'); END;").unwrap();
-    let k = terminal_outbox_key(&[0, 0, 0, 0, 0, 0, 0, 1, 9, 9]);
-    put(&alice.inner.lock().provider, &k, &TerminalOutboxMeta {
-        carrier_url: "https://carrier.example".into(), tag: [7; 32], write_pk: [8; 32], put_sig: [9; 64],
-        attempt: 0, next_attempt_at: 0, expires_at: 1, batch: 1, is_leave: true, leave_reserve_at: 1,
-    }).unwrap();
-    alice.inner.carrier.drain_terminal_outbox(&alice.inner);
-    eventually("terminal io error hit", Duration::from_secs(5), || alice.inner.carrier.terminal_io_errors.load(Ordering::SeqCst) > 0).await;
-    sleep(Duration::from_millis(300)).await;
-    assert!(alice.inner.carrier.terminal_io_errors.load(Ordering::SeqCst) <= 3);
-    trig.execute_batch("DROP TRIGGER fail_td;").unwrap();
-    eventually("expired terminal row deleted", Duration::from_secs(5), || alice.inner.read_state().provider.get(&k).unwrap().is_none()).await;
-
-    // Worker-id guard prevents stale exit clearing successor slot.
-    {
-        let mut g = alice.inner.carrier.terminal_outbox.lock().unwrap();
-        g.worker_id = Some(42);
-        if g.worker_id == Some(41) { g.worker_id = None; }
-        assert_eq!(g.worker_id, Some(42));
-    }
-    alice.shutdown().await.unwrap();
 }

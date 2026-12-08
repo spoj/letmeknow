@@ -54,16 +54,8 @@ pub enum Carrier {
     Newer(Value),
 }
 
-/// A subgroup scoped to a parent group, locked to a fixed set of parent member session keys.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Subgroup {
-    pub parent: Bytes,
-    /// Session keys of the subgroup's declared members, sorted and unique (at least two).
-    pub members: Vec<Bytes>,
-}
-
 /// The group context extension `SETTINGS_EXTENSION`. Only its admins change it, and only its lists (of keys each in its
-/// one form, `is_key`) and, on top-level groups, its `carrier`.
+/// one form, `is_key`) and its `carrier`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub protocol: u32,
@@ -72,16 +64,12 @@ pub struct Settings {
     /// T: how many seconds a member's leaf goes between updates.
     pub update: u32,
     pub membership: Service,
-    /// Required (`Some`) for top-level groups; forbidden (`None`) for subgroups (which inherit the parent's live carrier).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub carrier: Option<Carrier>,
+    /// Where this group's Store-and-Forward envelopes travel.
+    pub carrier: Carrier,
     /// Session keys and device keys: a member is an admin by its own, or by the device that certified it.
     pub admins: Vec<Bytes>,
     /// Device keys whose sessions any member may add.
     pub admitted: Vec<Bytes>,
-    /// Present only for a subgroup: immutable parent group id and allowed member session keys.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subgroup: Option<Subgroup>,
 }
 
 /// The leaf node extension `LEAF_EXTENSION`.
@@ -225,7 +213,7 @@ mod tests {
         let settings: Settings = serde_json::from_str(text).unwrap();
         let Service::Serve { rest, .. } = &settings.membership else { panic!("a service this version knows") };
         assert_eq!((&rest["future"], &settings.admins[..]), (&serde_json::json!("t"), &[Bytes(vec![1])][..]));
-        let Some(Carrier::Mailbox { url, rest: c_rest }) = &settings.carrier else { panic!("a mailbox carrier") };
+        let Carrier::Mailbox { url, rest: c_rest } = &settings.carrier else { panic!("a mailbox carrier") };
         assert_eq!(url, "https://sf.example");
         assert_eq!(&c_rest["future"], &serde_json::json!(1));
         let leaf: Leaf = serde_json::from_str(r#"{"device":null,"later":1}"#).unwrap();
@@ -265,33 +253,36 @@ mod tests {
         assert!(!is_key(&[2; 32]) && !is_key(&[4; 33]), "no point");
     }
 
+    /// Golden-bytes test proving `Settings` JSON wire serialization matches `0.28.5` (`PROTOCOL = 17`) byte-for-byte
+    /// for both `Carrier::Directory` and `Carrier::Mailbox` after removing `Subgroup` and making `carrier` non-optional.
     #[test]
-    fn subgroup_field_omitted_when_none_and_roundtrips_when_some() {
-        let base = Settings {
+    fn settings_v0285_json_wire_compatibility_golden() {
+        const GOLDEN_DIR_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+        const GOLDEN_MB_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+
+        let dir = Settings {
             protocol: PROTOCOL,
             carry: 7,
             update: UPDATE,
-            membership: Service::Serve { domain: "relay.example.com".into(), key: Bytes(vec![1; 32]), rest: Default::default() },
-            carrier: Some(Carrier::Directory),
-            admins: vec![],
-            admitted: vec![],
-            subgroup: None,
+            membership: Service::Serve {
+                key: Bytes(vec![1; 32]),
+                domain: "relay.example.com".into(),
+                rest: Default::default(),
+            },
+            carrier: Carrier::Directory,
+            admins: vec![Bytes(vec![2; 32])],
+            admitted: vec![Bytes(vec![3; 32])],
         };
-        let encoded = serde_json::to_string(&base).unwrap();
-        assert!(!encoded.contains("subgroup"), "{encoded}");
-        assert!(encoded.contains(r#""carrier":"directory""#), "{encoded}");
-        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, base);
-
-        let with_sub = Settings {
-            carrier: None,
-            subgroup: Some(Subgroup { parent: Bytes(vec![9; 16]), members: vec![Bytes(vec![1; 32]), Bytes(vec![2; 32])] }),
-            ..base
+        let mb = Settings {
+            carrier: Carrier::Mailbox { url: "https://sf.example".into(), rest: Default::default() },
+            ..dir.clone()
         };
-        let encoded = serde_json::to_string(&with_sub).unwrap();
-        assert!(encoded.contains("subgroup"), "{encoded}");
-        assert!(!encoded.contains("carrier"), "{encoded}");
-        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, with_sub);
+        assert_eq!(serde_json::to_string(&dir).unwrap(), GOLDEN_DIR_JSON);
+        assert_eq!(serde_json::to_string(&mb).unwrap(), GOLDEN_MB_JSON);
+        assert_eq!(serde_json::from_str::<Settings>(GOLDEN_DIR_JSON).unwrap(), dir);
+        assert_eq!(serde_json::from_str::<Settings>(GOLDEN_MB_JSON).unwrap(), mb);
+        // Unknown legacy `"subgroup": null` field from older producers deserializes cleanly.
+        let legacy_with_null = format!(r#"{},"subgroup":null}}"#, GOLDEN_DIR_JSON.strip_suffix('}').unwrap());
+        assert_eq!(serde_json::from_str::<Settings>(&legacy_with_null).unwrap(), dir);
     }
 }

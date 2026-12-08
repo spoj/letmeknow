@@ -5,10 +5,6 @@
 //! - Per-group cap (`256` items / `64 MiB` wire bytes), checked BEFORE sealing/consuming an MLS generation.
 //! - Savepoint atomicity on `send()` with `(g.rec, g.sending)` snapshot + `g.mls` reload on rollback, deferring
 //!   `events`/`carrier_out`/`work` until after `resolve_savepoint()` succeeds.
-//! - Durable group-independent `node/terminal_outbox/<id>` transfer for terminal subgroup leave.
-
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, FRAMING, MAX_MESSAGE};
@@ -23,14 +19,14 @@ use serde_json::Value;
 use crate::carrier::peer::ensure_epoch_keys_in;
 use crate::carrier::{
     CarrierOp, notify_key, notify_msg_prefix, notify_seq_key, outbox_meta_epoch_prefix,
-    outbox_meta_key, outbox_meta_prefix, outbox_wire_key, outbox_wire_prefix, send_failed_key,
-    send_failed_prefix, sig64, terminal_outbox_id, terminal_outbox_key, terminal_outbox_wire_key,
+    outbox_meta_key, outbox_meta_prefix, outbox_wire_key, send_failed_key, send_failed_prefix,
+    sig64,
 };
 use crate::held::{
     CONTROL_EPOCH_HEADROOM_BYTES, CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_BYTES,
     MAX_AUTHOR_EPOCH_MSGS, Record, control_on_open_in_parts, deliver_in_parts, show_in, store_in,
 };
-use crate::{Event, G, Inner, Leave, Member, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
+use crate::{Event, Inner, Leave, Member, SendError, State, Work, get, put, rec_key, reload_or_abort, resolve_savepoint};
 
 /// Per-group durable outbox caps (non-control messages), checked BEFORE sealing / consuming an MLS generation.
 pub(crate) const MAX_OUTBOX_ITEMS: usize = 256;
@@ -43,14 +39,6 @@ const CONTROL_OUTBOX_HEADROOM_BYTES: usize = 1 << 20;
 /// Sender self-rotation thresholds (triggers `Work::Duties` leaf key update before approaching `2,000` / `64 MiB`).
 pub(crate) const SELF_ROTATE_EPOCH_SEQS: u64 = 1_500;
 pub(crate) const SELF_ROTATE_EPOCH_BYTES: u64 = 48 << 20;
-
-/// Persisted TTL for durable group-independent `node/terminal_outbox/*` entries (`15 min`).
-pub(crate) const TERMINAL_OUTBOX_TTL_MS: u64 = 15 * 60 * 1000;
-/// Reserved tail window (`5 min`) before `expires_at` during which terminal `Control::Leave` rows take priority over
-/// non-leave predecessors in the same batch.
-pub(crate) const TERMINAL_LEAVE_RESERVE_MS: u64 = 5 * 60 * 1000;
-
-static TERMINAL_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 thread_local! {
@@ -87,7 +75,6 @@ pub(crate) enum PersistedNotification {
         by: Option<Member>,
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
-        parent: Option<Bytes>,
         /// Legacy inline final messages from older databases; new writes leave this empty and store
         /// each message individually at `node/notify_msg/<event_id_be>/<idx_be>`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,7 +103,6 @@ impl PersistedNotification {
                 by,
                 not_kept,
                 leave,
-                parent,
                 mut final_messages,
                 final_reply_to_me,
             } => {
@@ -127,7 +113,6 @@ impl PersistedNotification {
                     by,
                     not_kept,
                     leave,
-                    parent,
                     final_messages,
                     final_reply_to_me,
                 })
@@ -184,35 +169,6 @@ pub(crate) struct OutboxMeta {
     pub created_at: u64,
     pub is_control: bool,
     pub wire_len: usize,
-}
-
-/// Durable group-independent entry persisted at `node/terminal_outbox/<id>` (raw wire at `node/terminal_outbox_wire/<id>`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct TerminalOutboxMeta {
-    pub tag: [u8; 32],
-    pub write_pk: [u8; 32],
-    #[serde(with = "sig64")]
-    pub put_sig: [u8; 64],
-    pub carrier_url: String,
-    pub expires_at: u64,
-    pub is_leave: bool,
-    #[serde(default)]
-    pub batch: u64,
-    #[serde(default)]
-    pub attempt: u32,
-    #[serde(default)]
-    pub next_attempt_at: u64,
-    #[serde(default)]
-    pub leave_reserve_at: u64,
-}
-
-/// Precomputed wire envelope produced by `send_terminal_in` for atomic transfer into `node/terminal_outbox/*`.
-pub(crate) struct PreparedTerminalUpload {
-    pub tag: [u8; 32],
-    pub write_pk: [u8; 32],
-    pub put_sig: [u8; 64],
-    pub carrier_url: String,
-    pub wire: Vec<u8>,
 }
 
 impl State {
@@ -420,177 +376,6 @@ impl State {
         }
         Ok(wake_duties)
     }
-}
-
-/// Transfers all pending `node/outbox_meta/<gid>/*` + `node/outbox_wire/<gid>/*` rows (in ascending `(epoch, seq)`
-/// order) followed by an optional terminal `leave` into durable group-independent `node/terminal_outbox/*` with
-/// `expires_at = now + 15m` and `leave_reserve_at = expires_at - 5m`, deleting the group outbox rows inside the
-/// caller's outer savepoint. Returns `Ok(true)` iff at least one terminal outbox row was persisted.
-pub(crate) fn transfer_to_terminal_outbox_in(
-    provider: &SqliteProvider,
-    now_ms: u64,
-    gid: &[u8],
-    leave: Option<PreparedTerminalUpload>,
-) -> Result<bool> {
-    let expires_at = now_ms.saturating_add(TERMINAL_OUTBOX_TTL_MS);
-    let leave_reserve_at = expires_at.saturating_sub(TERMINAL_LEAVE_RESERVE_MS);
-    let seq_tag = TERMINAL_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let batch = (now_ms << 16) ^ seq_tag;
-    let mut idx: u32 = 0;
-
-    let rows = provider.list_prefix(&outbox_meta_prefix(gid))?;
-    for (_, val) in rows {
-        let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val) else { continue };
-        let Some(wire) = provider.get(&outbox_wire_key(gid, meta.epoch, meta.seq))? else { continue };
-        let id = terminal_outbox_id(batch, idx);
-        idx = idx.saturating_add(1);
-        let term_meta = TerminalOutboxMeta {
-            tag: meta.tag,
-            write_pk: meta.write_pk,
-            put_sig: meta.put_sig,
-            carrier_url: meta.carrier_url,
-            expires_at,
-            is_leave: false,
-            batch,
-            attempt: 0,
-            next_attempt_at: 0,
-            leave_reserve_at,
-        };
-        put(provider, &terminal_outbox_key(&id), &term_meta)?;
-        provider.put(&terminal_outbox_wire_key(&id), &wire)?;
-    }
-
-    let wrote_leave = if let Some(leave) = leave {
-        let leave_id = terminal_outbox_id(batch, idx);
-        let leave_meta = TerminalOutboxMeta {
-            tag: leave.tag,
-            write_pk: leave.write_pk,
-            put_sig: leave.put_sig,
-            carrier_url: leave.carrier_url,
-            expires_at,
-            is_leave: true,
-            batch,
-            attempt: 0,
-            next_attempt_at: 0,
-            leave_reserve_at,
-        };
-        put(provider, &terminal_outbox_key(&leave_id), &leave_meta)?;
-        provider.put(&terminal_outbox_wire_key(&leave_id), &leave.wire)?;
-        true
-    } else {
-        false
-    };
-
-    provider.delete_prefix(&outbox_meta_prefix(gid))?;
-    provider.delete_prefix(&outbox_wire_prefix(gid))?;
-    Ok(idx > 0 || wrote_leave)
-}
-
-/// Seals and prepares a terminal `Control::Leave` envelope inside the caller's outer SQLite savepoint without writing
-/// to `node/outbox_*` or mutating `carrier_out` / `work`, so `Inner::terminal_exit` can atomically combine sealing,
-/// terminal handoff, and `forget()` under one savepoint.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn send_terminal_in(
-    provider: &SqliteProvider,
-    session: &core::Session,
-    groups: &mut BTreeMap<Vec<u8>, G>,
-    events: &mut Vec<Event>,
-    now: u64,
-    gid: &[u8],
-    payload: &Value,
-) -> Result<PreparedTerminalUpload> {
-    let me = session.key().to_vec();
-    let (joined, epoch, seq, epoch_seq, prior_epoch, prev_epoch_bytes, prev) = {
-        let g = groups.get(gid).context("this session is not in that group")?;
-        let joined = g.mls.joined(&me).context("a member of its group")?;
-        let epoch = g.mls.epoch();
-        let (seq, prev) = match &g.rec.own_last {
-            Some((last_seq, last_id, last_ep)) => (last_seq.saturating_add(1), Some((last_id.clone(), *last_ep))),
-            None => (1, None),
-        };
-        let (epoch_seq, prior_epoch, prev_epoch_bytes) =
-            if g.rec.own_epoch_state.0 == epoch && g.rec.own_epoch_state.1 > 0 {
-                (g.rec.own_epoch_state.1 + 1, g.rec.own_epoch_state.2, g.rec.own_epoch_state.3)
-            } else {
-                (1, g.rec.own_last.as_ref().map_or(0, |(_, _, ep)| *ep), 0)
-            };
-        (joined, epoch, seq, epoch_seq, prior_epoch, prev_epoch_bytes, prev)
-    };
-
-    let header = Header {
-        group: Bytes(gid.to_vec()),
-        author: Bytes(me.clone()),
-        joined,
-        seq,
-        epoch_seq,
-        prior_epoch,
-        epoch,
-        prev,
-        deps: Vec::new(),
-        reply_to: None,
-        payload: payload.clone(),
-    };
-    let plaintext = header.encode();
-    let size = plaintext.len() + FRAMING;
-    if size > MAX_MESSAGE {
-        return Err(SendError::Size(format!("the message is {size} bytes, over the 16 MiB members take")).into());
-    }
-    let est_epoch_bytes = prev_epoch_bytes.saturating_add(size as u64);
-    let max_seqs = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
-    let max_bytes = (MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES) as u64;
-    if epoch_seq > max_seqs || est_epoch_bytes > max_bytes {
-        return Err(SendError::EpochCap.into());
-    }
-
-    let id = Bytes(held::id(&plaintext).to_vec());
-    let (ciphertext, new_epoch_bytes) = {
-        let g = groups.get_mut(gid).context("this session is not in that group")?;
-        let ciphertext = g.mls.seal(provider, session, &plaintext)?;
-        let new_epoch_bytes = prev_epoch_bytes.saturating_add(ciphertext.len() as u64);
-        (ciphertext, new_epoch_bytes)
-    };
-    let (ec, _) = ensure_epoch_keys_in(provider, groups, gid)?;
-    let wire = sf::seal_v1(
-        &ec.keys.tag,
-        &ec.keys.outer_aead_key,
-        &ec.keys.nonce_key,
-        sf::SF_KIND_HELD_INLINE,
-        &ciphertext,
-    )?;
-    let (write_pk, put_sig) = sf::put_signature_bytes(&ec.keys.write_sk, &ec.keys.tag, &wire);
-    let carrier_url = ec.carrier_url.clone();
-
-    let g = groups.get_mut(gid).context("this session is not in that group")?;
-    {
-        let author = g.author_mut(&me, joined).context("its own membership")?;
-        let base_seq = seq - epoch_seq;
-        author.epoch_bases.entry(epoch).or_insert((base_seq, prior_epoch));
-        author.epoch_opened.entry(epoch).or_default().insert(epoch_seq);
-        author.held.insert(seq);
-        author.known = author.known.max(seq);
-        g.rec.own_last = Some((seq, id.clone(), epoch));
-        g.rec.own_epoch_state = (epoch, epoch_seq, prior_epoch, new_epoch_bytes);
-    }
-    let record = Record {
-        id,
-        header,
-        opened: now,
-        released_deps: Vec::new(),
-        send_failed: false,
-        delivered: None,
-    };
-    store_in(provider, gid, &record)?;
-    let _ = control_on_open_in_parts(g, &record.header);
-    let _ = deliver_in_parts(provider, &me, g, events, now, gid, record)?;
-    put(provider, &rec_key(gid), &g.rec)?;
-
-    Ok(PreparedTerminalUpload {
-        tag: ec.keys.tag,
-        write_pk,
-        put_sig,
-        carrier_url,
-        wire,
-    })
 }
 
 impl Inner {

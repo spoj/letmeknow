@@ -51,7 +51,7 @@ pub use lmk_carrier;
 pub use lmk_core;
 pub use lmk_proto::clock::now;
 pub use tasks::{
-    create, groups, has_pending_joins, has_pending_notifications, has_pending_outbox, has_pending_terminal_outbox,
+    create, groups, has_pending_joins, has_pending_notifications, has_pending_outbox,
     leaves, pending_notify_leaves,
 };
 
@@ -197,7 +197,6 @@ pub enum Event {
         by: Option<Member>,
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
-        parent: Option<Bytes>,
         /// Unshown incoming non-control payloads delivered before `forget()` purged group state, persisted atomically
         /// inside `PersistedNotification::Removed` so a crash before consumer logging never loses final delivery
         /// (Astra R7 H3 / R8 H4).
@@ -520,8 +519,6 @@ pub(crate) struct State {
     pub(crate) startup_outbox_workers: Vec<(Vec<u8>, String)>,
     /// Pre-startup `(gid, epoch, seq)` outbox rows discovered in `State::open()` (held until `initial_head_checked`).
     pub(crate) pre_startup_outbox: HashSet<(Vec<u8>, u64, u64)>,
-    /// Whether `State::open()` discovered any persisted `node/terminal_outbox/*` rows.
-    pub(crate) has_startup_terminal_outbox: bool,
     /// Whether startup replay of durable `node/notify/*` rows succeeded (retried by `polling()` on scan error).
     pub(crate) notifications_replayed: bool,
     /// Durable `node/notify/*` `event_id`s already emitted in this process (prevents startup `Work::Gone` +
@@ -939,10 +936,9 @@ mod tests {
             carry: 7,
             update: UPDATE,
             membership: service,
-            carrier: Some(Carrier::Directory),
+            carrier: Carrier::Directory,
             admins: vec![],
             admitted: vec![],
-            subgroup: None,
         };
         let gid = alice.create(settings).unwrap();
         let id: [u8; 32] = alice.log(&gid.0).unwrap().0.try_into().unwrap();
@@ -1019,10 +1015,9 @@ mod tests {
                 carry: 7,
                 update: UPDATE,
                 membership: service.clone(),
-                carrier: Some(Carrier::Directory),
+                carrier: Carrier::Directory,
                 admins: vec![],
                 admitted: vec![],
-                subgroup: None,
             };
             let gid = alice.create(settings).unwrap();
             let before = alice.settings(&gid.0).unwrap();
@@ -1091,10 +1086,9 @@ mod tests {
             carry: 7,
             update: UPDATE,
             membership: service,
-            carrier: Some(Carrier::Directory),
+            carrier: Carrier::Directory,
             admins: vec![],
             admitted: vec![],
-            subgroup: None,
         };
         let gid = alice.create(settings).unwrap();
         let device = Bytes(ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes().to_vec());
@@ -1114,6 +1108,54 @@ mod tests {
         // Next retry succeeds cleanly.
         assert!(alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap());
         alice.shutdown().await.unwrap();
+    }
+
+    /// Live `0.28.5` (`PROTOCOL = 17`) SQLite backward-compatibility: existing `Rec` and `PersistedNotification::Removed`
+    /// rows containing removed fields (`retired_carriers`, `prev_epoch_ended_at`, `intro_pending`, `pending_epoch_moved`,
+    /// `parent`) deserialize cleanly with zero errors.
+    #[test]
+    fn v0285_sqlite_rec_and_removed_notification_backward_compat() {
+        let legacy_rec = serde_json::json!({
+            "position": 42,
+            "log": Bytes(vec![1; 32]),
+            "base": 10,
+            "committed": 5,
+            "invites": [],
+            "leaves": [],
+            "leaving": false,
+            "updated": 1_700_000_000_000u64,
+            "stirred": true,
+            "lost": [],
+            "authors": [],
+            "frontier": [],
+            "index": 3,
+            "first": 1,
+            "commits": [],
+            "since": 0,
+            "created": 1_700_000_000_000u64,
+            "prev_epoch_ended_at": 1_700_000_000_000u64,
+            "pending_epoch_moved": [4, { "log": Bytes(vec![1; 32]), "length": 1, "hash": Bytes(vec![2; 32]), "at": 1, "sig": Bytes(vec![3; 64]) }],
+            "retired_carriers": { "https://old.example": 1_700_000_000_000u64 },
+            "catchup_fenced": true,
+            "intro_pending": true
+        });
+        let rec: Rec = serde_json::from_value(legacy_rec).expect("0.28.5 Rec must deserialize cleanly");
+        assert_eq!((rec.position, rec.base, rec.committed, rec.catchup_fenced), (42, 10, 5, true));
+
+        let legacy_removed = serde_json::json!({
+            "kind": "removed",
+            "event_id": 7,
+            "group": Bytes(vec![9; 16]),
+            "by": null,
+            "not_kept": [],
+            "leave": null,
+            "parent": Bytes(vec![8; 16]),
+            "final_messages": [],
+            "final_reply_to_me": []
+        });
+        let notif: crate::sending::PersistedNotification =
+            serde_json::from_value(legacy_removed).expect("0.28.5 Removed notification with parent must deserialize");
+        assert_eq!(notif.event_id(), 7);
     }
 
     #[tokio::test(flavor = "multi_thread")]
