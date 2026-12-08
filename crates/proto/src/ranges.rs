@@ -128,48 +128,30 @@ impl<'de> Deserialize<'de> for Ranges {
 mod tests {
     use super::*;
 
-    fn set(r: &Ranges) -> Vec<u64> {
-        r.iter().collect()
-    }
+    fn set(r: &Ranges) -> Vec<u64> { r.iter().collect() }
 
     #[test]
-    fn normalizes_what_a_peer_sends() {
+    fn normalization_set_ops_and_u64_max_edges() {
         let r: Ranges = serde_json::from_str("[[13,50],[1,10],[11,11],[60,59],[5,7]]").unwrap();
-        assert_eq!(r.ranges(), &[(1, 11), (13, 50)]);
-        assert_eq!(serde_json::to_string(&r).unwrap(), "[[1,11],[13,50]]");
-        assert_eq!(r.len(), 49);
+        assert_eq!((r.ranges(), serde_json::to_string(&r).unwrap(), r.len()), (&[(1, 11), (13, 50)][..], "[[1,11],[13,50]]".into(), 49));
         assert!(r.contains(11) && !r.contains(12) && r.contains(50) && !r.contains(0));
-    }
 
-    #[test]
-    fn set_operations_match_sets() {
         let mut seed = 7u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % 40
-        };
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % 40 };
         for _ in 0..500 {
-            let a: Ranges = (0..10).map(|_| next()).collect();
-            let b: Ranges = (0..10).map(|_| next()).collect();
+            let (a, b): (Ranges, Ranges) = ((0..10).map(|_| next()).collect(), (0..10).map(|_| next()).collect());
             let (sa, sb) = (set(&a), set(&b));
             assert_eq!(set(&a.union(&b)), { let mut u = [&sa[..], &sb[..]].concat(); u.sort(); u.dedup(); u });
             assert_eq!(set(&a.intersection(&b)), sa.iter().copied().filter(|p| sb.contains(p)).collect::<Vec<_>>());
             assert_eq!(set(&a.difference(&b)), sa.iter().copied().filter(|p| !sb.contains(p)).collect::<Vec<_>>());
             assert_eq!(set(&a.through(20)), sa.iter().copied().filter(|&p| p <= 20).collect::<Vec<_>>());
         }
-    }
 
-    #[test]
-    fn edges() {
         let max = Ranges::range(u64::MAX - 1, u64::MAX);
         assert_eq!(max.difference(&Ranges::range(u64::MAX, u64::MAX)).ranges(), &[(u64::MAX - 1, u64::MAX - 1)]);
         assert!(max.difference(&max).is_empty());
         assert_eq!(Ranges::range(0, 5).difference(&Ranges::range(2, 3)).ranges(), &[(0, 1), (4, 5)]);
-
-        let full: Ranges = serde_json::from_str(&format!("[[0,{}]]", u64::MAX)).unwrap();
-        assert_eq!(full.len(), u64::MAX);
+        assert_eq!(serde_json::from_str::<Ranges>(&format!("[[0,{}]]", u64::MAX)).unwrap().len(), u64::MAX);
         assert_eq!(Ranges::range(0, u64::MAX).len(), u64::MAX);
     }
 }

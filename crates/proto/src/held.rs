@@ -230,83 +230,59 @@ mod tests {
     }
 
     #[test]
-    fn headers_round_trip() {
+    fn headers_tuples_validation_and_reply_rules() {
         let plaintext = header().encode();
         assert_eq!(Header::open(&plaintext).unwrap(), header());
-        let text = String::from_utf8(plaintext).unwrap();
-        assert!(text.contains(r#""deps":[["BQ"#), "{text}");
-    }
+        assert!(String::from_utf8(plaintext).unwrap().contains(r#""deps":[["BQ"#));
 
-    #[test]
-    fn tuples_ignore_what_later_releases_append() {
         let dep: Ref = serde_json::from_str(r#"["BQ",0,7,"Bg",2,{"later":1}]"#).unwrap();
         assert_eq!(dep, Ref { key: Bytes(vec![5]), joined: 0, seq: 7, id: Bytes(vec![6]), epoch: 2 });
-        assert!(serde_json::from_str::<Ref>(r#"["BQ",0,7,"Bg"]"#).is_err(), "too few");
-
+        assert!(serde_json::from_str::<Ref>(r#"["BQ",0,7,"Bg"]"#).is_err());
         let claim: Claim = serde_json::from_str(r#"["BQ",0,7,2,"Bg",4,{"later":1}]"#).unwrap();
-        assert_eq!(claim, Claim { key: Bytes(vec![5]), joined: 0, seq: 7, epoch_seq: 2, id: Bytes(vec![6]), epoch: 4 });
-        assert_eq!(serde_json::to_string(&claim).unwrap(), r#"["BQ",0,7,2,"Bg",4]"#);
-        assert!(serde_json::from_str::<Claim>(r#"["BQ",0,7,2,"Bg"]"#).is_err(), "too few");
-
+        assert_eq!((claim.clone(), serde_json::to_string(&claim).unwrap()), (Claim { key: Bytes(vec![5]), joined: 0, seq: 7, epoch_seq: 2, id: Bytes(vec![6]), epoch: 4 }, r#"["BQ",0,7,2,"Bg",4]"#.into()));
+        assert!(serde_json::from_str::<Claim>(r#"["BQ",0,7,2,"Bg"]"#).is_err());
         let m: Membership = serde_json::from_str(r#"["BQ",3,{"later":1}]"#).unwrap();
-        assert_eq!(m, Membership { key: Bytes(vec![5]), joined: 3 });
-        assert_eq!(serde_json::to_string(&m).unwrap(), r#"["BQ",3]"#);
-        assert!(serde_json::from_str::<Membership>(r#"["BQ"]"#).is_err(), "too few");
-    }
+        assert_eq!((m.clone(), serde_json::to_string(&m).unwrap()), (Membership { key: Bytes(vec![5]), joined: 3 }, r#"["BQ",3]"#.into()));
+        assert!(serde_json::from_str::<Membership>(r#"["BQ"]"#).is_err());
 
-    #[test]
-    fn malformed_headers_are_refused() {
         let me = Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 1, id: Bytes(vec![1; 32]), epoch: 3 };
-        let cases = [
-            // prev/seq mismatches and seq bounds
+        for case in [
             Header { seq: 0, epoch_seq: 1, prior_epoch: 0, prev: None, ..header() },
             Header { seq: (i64::MAX as u64) + 1, ..header() },
             Header { prev: None, ..header() },
             Header { seq: 1, ..header() },
-            // epoch_seq bounds
             Header { epoch_seq: 0, ..header() },
             Header { epoch_seq: 3, ..header() },
-            // epoch < joined
             Header { epoch: 2, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 2)), ..header() },
-            // epoch_seq == 1: prior_epoch must equal prev.1 and joined <= prior_epoch < epoch
             Header { epoch_seq: 1, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 3)), ..header() },
-            Header { epoch_seq: 1, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 2)), ..header() }, // prior_epoch < joined
-            Header { epoch_seq: 1, prior_epoch: 4, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }, // prior_epoch == epoch
-            Header { seq: 1, epoch_seq: 1, prior_epoch: 3, prev: None, ..header() }, // seq == 1 requires prior_epoch == 0
-            // epoch_seq > 1: prev.1 must equal epoch
+            Header { epoch_seq: 1, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 2)), ..header() },
+            Header { epoch_seq: 1, prior_epoch: 4, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            Header { seq: 1, epoch_seq: 1, prior_epoch: 3, prev: None, ..header() },
             Header { seq: 2, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 3)), ..header() },
-            // epoch_seq > 1 && seq == epoch_seq: prior_epoch must be 0
             Header { seq: 2, epoch_seq: 2, prior_epoch: 3, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
-            // epoch_seq > 1 && seq > epoch_seq: joined <= prior_epoch < epoch
             Header { seq: 3, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
             Header { seq: 3, epoch_seq: 2, prior_epoch: 2, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
             Header { seq: 3, epoch_seq: 2, prior_epoch: 4, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
-            // payload and deps
             Header { payload: json!({ "content": "untyped" }), ..header() },
             Header { deps: vec![me.clone()], ..header() },
             Header { deps: vec![header().deps[0].clone(), header().deps[0].clone()], ..header() },
-        ];
-        for case in cases {
+        ] {
             assert!(Header::open(&case.encode()).is_err(), "{case:?}");
         }
-        // Valid cases: seq=1 (epoch_seq=1, prior=0), first-sending-epoch intra-epoch (seq=2, epoch_seq=2, prior=0),
-        // and later-epoch intra-epoch (seq=3, epoch_seq=2, prior=3).
-        assert!(Header::open(&Header { seq: 1, epoch_seq: 1, prior_epoch: 0, prev: None, ..header() }.encode()).is_ok());
-        assert!(Header::open(&Header { seq: 2, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }.encode()).is_ok());
-        assert!(Header::open(&Header { seq: 3, epoch_seq: 2, prior_epoch: 3, prev: Some((Bytes(vec![4; 32]), 4)), ..header() }.encode()).is_ok());
-        let earlier = Ref { joined: 1, ..me };
-        assert!(Header::open(&Header { deps: vec![earlier], ..header() }.encode()).is_ok(), "the author's earlier membership");
-    }
+        for valid in [
+            Header { seq: 1, epoch_seq: 1, prior_epoch: 0, prev: None, ..header() },
+            Header { seq: 2, epoch_seq: 2, prior_epoch: 0, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            Header { seq: 3, epoch_seq: 2, prior_epoch: 3, prev: Some((Bytes(vec![4; 32]), 4)), ..header() },
+            Header { deps: vec![Ref { joined: 1, ..me }], ..header() },
+        ] {
+            assert!(Header::open(&valid.encode()).is_ok(), "{valid:?}");
+        }
 
-    /// A reply answers a message its prev or deps cover: its author's earlier one, or one at or before a dep.
-    #[test]
-    fn a_reply_answers_what_its_prev_or_deps_cover() {
         let dep = header().deps[0].clone();
         let opens = |reply_to: Ref| Header::open(&Header { reply_to: Some(reply_to), ..header() }.encode()).is_ok();
-        assert!(opens(Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 1, id: Bytes(vec![4; 32]), epoch: 3 }), "its prev");
-        assert!(opens(dep.clone()) && opens(Ref { seq: 6, ..dep.clone() }), "a dep, or before it");
-        assert!(!opens(Ref { seq: 8, ..dep.clone() }), "past its dep");
-        assert!(!opens(Ref { joined: 1, ..dep.clone() }), "another membership of the dep's key");
-        assert!(!opens(Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 2, ..dep }), "itself");
+        assert!(opens(Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 1, id: Bytes(vec![4; 32]), epoch: 3 }));
+        assert!(opens(dep.clone()) && opens(Ref { seq: 6, ..dep.clone() }));
+        assert!(!opens(Ref { seq: 8, ..dep.clone() }) && !opens(Ref { joined: 1, ..dep.clone() }));
+        assert!(!opens(Ref { key: Bytes(vec![9; 32]), joined: 3, seq: 2, ..dep }));
     }
 }

@@ -131,108 +131,65 @@ mod tests {
     }
 
     fn sample_invite(domain: &str) -> Invite {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
-        let by = ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes();
-        let invite_pk = sf::x25519_public(&[9; 32]);
         Invite {
-            secret: [2; 16],
-            domain: domain.into(),
-            key,
+            secret: [2; 16], domain: domain.into(),
+            key: ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes(),
             group: [4; 16],
-            by,
-            joined: 6,
-            invite_pk,
-            carrier: None,
+            by: ed25519_dalek::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes(),
+            joined: 6, invite_pk: sf::x25519_public(&[9; 32]), carrier: None,
         }
     }
 
     #[test]
-    fn invite_round_trip() {
+    fn invite_round_trip_canonical_domain_url_defense_and_key_guards() {
         let default_invite = sample_invite("relay.example:8443");
         let link = default_invite.link();
-        assert_eq!(link.split('#').nth(1).unwrap().split('.').count(), 8, "default invite has 0 trailing carrier fields");
-        assert_eq!(default_invite.carrier_url(), "https://relay.example:8443");
+        assert_eq!((link.split('#').nth(1).unwrap().split('.').count(), default_invite.carrier_url()), (8, "https://relay.example:8443".into()));
         assert_eq!(Invite::parse(&link).unwrap(), default_invite);
 
-        let explicit_invite = Invite {
-            carrier: Some("https://sf1.example:8443".into()),
-            ..default_invite.clone()
-        };
+        let explicit_invite = Invite { carrier: Some("https://sf1.example:8443".into()), ..default_invite.clone() };
         let explicit_link = explicit_invite.link();
-        assert_eq!(explicit_link.split('#').nth(1).unwrap().split('.').count(), 9, "explicit carrier invite has 1 trailing field");
-        assert_eq!(explicit_invite.carrier_url(), "https://sf1.example:8443");
+        assert_eq!((explicit_link.split('#').nth(1).unwrap().split('.').count(), explicit_invite.carrier_url()), (9, "https://sf1.example:8443".into()));
         assert_eq!(Invite::parse(&explicit_link).unwrap(), explicit_invite);
 
-        // Invalid carrier URL and >1 trailing carrier fields are rejected.
         let bad_carrier = Invite { carrier: Some("https://127.0.0.1".into()), ..default_invite.clone() }.link();
         assert!(Invite::parse(&bad_carrier).is_err());
         let two_carriers = format!("{explicit_link}.{}", URL_SAFE_NO_PAD.encode(b"https://sf2.example"));
         assert!(Invite::parse(&two_carriers).unwrap_err().to_string().contains("more than one carrier"));
-
-        // Missing invite_pk or wrong version is rejected.
         assert!(Invite::parse("https://letmeknow.dev/i#17.AA.AA").is_err());
-        let truncated = link.rsplit_once('.').unwrap().0;
-        assert!(Invite::parse(truncated).unwrap_err().to_string().contains("no invite public key"));
+        assert!(Invite::parse(link.rsplit_once('.').unwrap().0).unwrap_err().to_string().contains("no invite public key"));
         assert!(Invite::parse(&link.replacen("#17.", "#16.", 1)).unwrap_err().to_string().contains("another version"));
         assert!(Invite::parse(&link.replacen("#17.", "#18.", 1)).unwrap_err().to_string().contains("another version"));
-    }
 
-    /// A link that a mail gateway's URL Defense v3 rewrote parses as the invite it wraps.
-    #[test]
-    fn invite_unwraps_url_defense_v3() {
-        let invite = Invite {
-            carrier: Some("https://sf.example".into()),
-            ..sample_invite("relay.example")
-        };
-        let link = invite.link();
-        for (rewritten, replaced) in [(link.replace('#', "*"), "#"), (link.replace("#17", "**B"), "#17"), (link.replace("i#", "**A"), "i#")] {
+        // Mail gateway URL Defense v3 unwrapping.
+        let wrapped_inv = Invite { carrier: Some("https://sf.example".into()), ..sample_invite("relay.example") };
+        let wlink = wrapped_inv.link();
+        for (rewritten, replaced) in [(wlink.replace('#', "*"), "#"), (wlink.replace("#17", "**B"), "#17"), (wlink.replace("i#", "**A"), "i#")] {
             let wrapped = format!("https://urldefense.com/v3/__{rewritten}__;{}!!recipient!signature$", URL_SAFE_NO_PAD.encode(replaced));
-            assert_eq!(Invite::parse(&wrapped).unwrap(), invite, "{wrapped}");
+            assert_eq!(Invite::parse(&wrapped).unwrap(), wrapped_inv, "{wrapped}");
         }
-        // A published sample: https://github.com/cardi/proofpoint-url-decoder/issues/4
         let sample = "https://urldefense.com/v3/__https://contact.framasoft.org/*newsletter__;Iw!!LIr3w8kk_Xxm!6BNqFLJ13q7N5_lf3XQFlmTtgY5CkKjhfcIn4ybAhA1_gx_y07jmQ4uvR2QZ$";
-        assert!(Invite::parse(sample).unwrap_err().to_string().contains("another version"), "its * stands for #");
-    }
+        assert!(Invite::parse(sample).unwrap_err().to_string().contains("another version"));
 
-    #[test]
-    fn invite_refuses_a_domain_that_is_not_canonical() {
-        let link = |domain: &str| sample_invite(domain).link();
-        assert!(Invite::parse(&link("relay.example")).is_ok());
+        // Canonical domain check.
+        assert!(Invite::parse(&sample_invite("relay.example").link()).is_ok());
         for domain in ["Relay.example", "relay.example:443", "relay.example.", "u@relay.example", "127.0.0.1:8443", "relay.example/x"] {
-            assert!(Invite::parse(&link(domain)).is_err(), "{domain}");
+            assert!(Invite::parse(&sample_invite(domain).link()).is_err(), "{domain}");
         }
-    }
 
-    #[test]
-    fn invite_rejects_low_order_x25519_and_weak_or_invalid_ed25519_keys() {
+        // Low-order X25519 invite_pk and weak / non-decompressing Ed25519 keys.
         let base = sample_invite("relay.example");
-        assert!(Invite::parse(&base.link()).is_ok());
-
-        // Low-order X25519 invite_pk points (RFC 7748: 0, 1, order-8 point).
         let mut low_order_1 = [0u8; 32];
         low_order_1[0] = 1;
-        let low_order_8: [u8; 32] = hex::decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let low_order_8: [u8; 32] = hex::decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800").unwrap().try_into().unwrap();
         for bad_pk in [[0u8; 32], low_order_1, low_order_8] {
-            let link = Invite { invite_pk: bad_pk, ..base.clone() }.link();
-            let err = Invite::parse(&link).unwrap_err().to_string();
-            assert!(err.contains("low-order"), "expected low-order error, got: {err}");
+            let err = Invite::parse(&Invite { invite_pk: bad_pk, ..base.clone() }.link()).unwrap_err().to_string();
+            assert!(err.contains("low-order"), "{err}");
         }
-
-        // Weak (small-order) and non-decompressing Ed25519 keys for both `key` and `by`.
-        let identity = low_order_1; // compressed identity point (order 1)
-        let order_4 = [0u8; 32]; // small-order Ed25519 point (order 4)
-        let non_point = (0u8..=255)
-            .map(|b| [b; 32])
-            .find(|cand| VerifyingKey::from_bytes(cand).is_err())
-            .expect("find non-decompressing 32-byte value");
-        for bad_ed in [identity, order_4, non_point] {
-            let bad_service = Invite { key: bad_ed, ..base.clone() }.link();
-            assert!(Invite::parse(&bad_service).is_err(), "expected invalid/weak service key rejection");
-            let bad_inviter = Invite { by: bad_ed, ..base.clone() }.link();
-            assert!(Invite::parse(&bad_inviter).is_err(), "expected invalid/weak inviter key rejection");
+        let non_point = (0u8..=255).map(|b| [b; 32]).find(|cand| VerifyingKey::from_bytes(cand).is_err()).unwrap();
+        for bad_ed in [low_order_1, [0u8; 32], non_point] {
+            assert!(Invite::parse(&Invite { key: bad_ed, ..base.clone() }.link()).is_err());
+            assert!(Invite::parse(&Invite { by: bad_ed, ..base.clone() }.link()).is_err());
         }
     }
 }

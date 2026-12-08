@@ -24,8 +24,6 @@ use crate::{Expired, Frontier, Refused, Unsupported, WrongDirectory, WrongLog};
 pub enum DirectorySource {
     /// Freshly fetched live over HTTPS on this call.
     Live,
-    /// Served from a sibling's `< FRESH` disk cache copy; `verified_at` is the cache file's mtime.
-    FreshCache,
     /// Offline fallback returned after a fetch failure (stale disk copy or built-in directory).
     OfflineFallback,
 }
@@ -52,11 +50,6 @@ impl ResolvedDirectory {
     /// carrier was current can never postdate its retirement).
     pub fn live_at(dir: Directory, started_at_ms: u64) -> Self {
         Self { dir, verified_at: started_at_ms.max(1), source: DirectorySource::Live }
-    }
-
-    /// Marks a directory served from a sibling's `< FRESH` disk cache file at its modification time.
-    pub fn fresh_cache(dir: Directory, verified_at: u64) -> Self {
-        Self { dir, verified_at, source: DirectorySource::FreshCache }
     }
 
     /// Marks an offline fallback directory (stale disk copy or built-in directory after a fetch error).

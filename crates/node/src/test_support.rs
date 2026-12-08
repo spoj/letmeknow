@@ -1,8 +1,6 @@
 //! In-process test infrastructure: real `lmk-membership` service + reusable `MockCarrier` / `MemoryCarrier`
 //! registry, zero TCP/TLS/iroh.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,10 +29,11 @@ pub(crate) type AsyncPutHook =
     Arc<dyn Fn([u8; 32], Vec<u8>) -> BoxFuture<'static, Option<Result<Option<String>, CarrierError>>> + Send + Sync>;
 pub(crate) type AsyncPullHook =
     Arc<dyn Fn([u8; 32], Cursor, usize) -> BoxFuture<'static, Option<Result<PullPage, CarrierError>>> + Send + Sync>;
+pub(crate) type WatchFilter = Arc<dyn Fn(&[([u8; 32], Cursor)]) -> Vec<([u8; 32], Cursor)> + Send + Sync>;
 pub(crate) type PutLog = Arc<Mutex<Vec<([u8; 32], Vec<u8>)>>>;
 
 /// Reusable fault-, delay-, gate-, and hook-injecting wrapper around `MemoryCarrier` replacing ad-hoc test mocks.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct MockCarrier {
     pub inner: MemoryCarrier,
     pub offline: Arc<AtomicBool>,
@@ -44,7 +43,7 @@ pub(crate) struct MockCarrier {
     pub fail_puts: Arc<AtomicUsize>,
     pub fail_pulls: Arc<AtomicUsize>,
     pub fail_watches: Arc<AtomicUsize>,
-    pub error_kind: Arc<Mutex<CarrierError>>,
+    pub error_kind: Arc<Mutex<Option<CarrierError>>>,
     pub put_delay: Arc<Mutex<Duration>>,
     pub pull_delay: Arc<Mutex<Duration>>,
     pub put_count: Arc<AtomicUsize>,
@@ -52,6 +51,7 @@ pub(crate) struct MockCarrier {
     pub watch_timeouts: Arc<Mutex<Vec<Duration>>>,
     pub watch_hold_nonzero: Arc<AtomicBool>,
     pub watch_release: Arc<Notify>,
+    pub watch_filter: Arc<Mutex<Option<WatchFilter>>>,
     pub strip_store_epoch: Arc<AtomicBool>,
     pub pull_page_cap: Arc<AtomicUsize>,
     pub put_hook: Arc<Mutex<Option<PutHook>>>,
@@ -62,75 +62,26 @@ pub(crate) struct MockCarrier {
 }
 
 impl MockCarrier {
-    pub fn new() -> Self {
-        Self::wrap(MemoryCarrier::new())
-    }
-
-    pub fn wrap(inner: MemoryCarrier) -> Self {
-        Self {
-            inner,
-            offline: Arc::new(AtomicBool::new(false)),
-            block_puts: Arc::new(AtomicBool::new(false)),
-            block_reads: Arc::new(AtomicBool::new(false)),
-            unblocked: Arc::new(Notify::new()),
-            fail_puts: Arc::new(AtomicUsize::new(0)),
-            fail_pulls: Arc::new(AtomicUsize::new(0)),
-            fail_watches: Arc::new(AtomicUsize::new(0)),
-            error_kind: Arc::new(Mutex::new(CarrierError::Transport("injected fault".into()))),
-            put_delay: Arc::new(Mutex::new(Duration::ZERO)),
-            pull_delay: Arc::new(Mutex::new(Duration::ZERO)),
-            put_count: Arc::new(AtomicUsize::new(0)),
-            pull_count: Arc::new(AtomicUsize::new(0)),
-            watch_timeouts: Arc::new(Mutex::new(Vec::new())),
-            watch_hold_nonzero: Arc::new(AtomicBool::new(false)),
-            watch_release: Arc::new(Notify::new()),
-            strip_store_epoch: Arc::new(AtomicBool::new(false)),
-            pull_page_cap: Arc::new(AtomicUsize::new(0)),
-            put_hook: Arc::new(Mutex::new(None)),
-            pull_hook: Arc::new(Mutex::new(None)),
-            async_put_hook: Arc::new(Mutex::new(None)),
-            async_pull_hook: Arc::new(Mutex::new(None)),
-            put_log: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    pub fn set_offline(&self, v: bool) {
-        self.offline.store(v, Ordering::SeqCst);
-    }
-
+    pub fn new() -> Self { Self::default() }
+    pub fn wrap(inner: MemoryCarrier) -> Self { Self { inner, ..Self::default() } }
+    pub fn set_offline(&self, v: bool) { self.offline.store(v, Ordering::SeqCst); }
     pub fn set_blocked(&self, v: bool) {
         self.block_puts.store(v, Ordering::SeqCst);
         self.block_reads.store(v, Ordering::SeqCst);
-        if !v {
-            self.unblocked.notify_waiters();
-        }
+        if !v { self.unblocked.notify_waiters(); }
     }
-
     pub fn set_puts_blocked(&self, v: bool) {
         self.block_puts.store(v, Ordering::SeqCst);
-        if !v {
-            self.unblocked.notify_waiters();
-        }
+        if !v { self.unblocked.notify_waiters(); }
     }
+    pub fn set_error(&self, err: CarrierError) { *self.error_kind.lock().unwrap() = Some(err); }
+    pub fn set_put_hook(&self, hook: Option<PutHook>) { *self.put_hook.lock().unwrap() = hook; }
+    pub fn set_pull_hook(&self, hook: Option<PullHook>) { *self.pull_hook.lock().unwrap() = hook; }
+    pub fn set_async_put_hook(&self, hook: Option<AsyncPutHook>) { *self.async_put_hook.lock().unwrap() = hook; }
+    pub fn set_async_pull_hook(&self, hook: Option<AsyncPullHook>) { *self.async_pull_hook.lock().unwrap() = hook; }
 
-    pub fn set_error(&self, err: CarrierError) {
-        *self.error_kind.lock().unwrap() = err;
-    }
-
-    pub fn set_put_hook(&self, hook: Option<PutHook>) {
-        *self.put_hook.lock().unwrap() = hook;
-    }
-
-    pub fn set_pull_hook(&self, hook: Option<PullHook>) {
-        *self.pull_hook.lock().unwrap() = hook;
-    }
-
-    pub fn set_async_put_hook(&self, hook: Option<AsyncPutHook>) {
-        *self.async_put_hook.lock().unwrap() = hook;
-    }
-
-    pub fn set_async_pull_hook(&self, hook: Option<AsyncPullHook>) {
-        *self.async_pull_hook.lock().unwrap() = hook;
+    fn fault_err(&self) -> CarrierError {
+        self.error_kind.lock().unwrap().clone().unwrap_or_else(|| CarrierError::Transport("injected fault".into()))
     }
 
     fn consume_fault(counter: &AtomicUsize) -> bool {
@@ -138,9 +89,7 @@ impl MockCarrier {
     }
 
     async fn wait_unblocked(flag: &AtomicBool, notify: &Notify) {
-        while flag.load(Ordering::SeqCst) {
-            notify.notified().await;
-        }
+        while flag.load(Ordering::SeqCst) { notify.notified().await; }
     }
 }
 
@@ -175,7 +124,7 @@ impl EnvelopeCarrier for MockCarrier {
                 return Err(err);
             }
             if Self::consume_fault(&self.fail_puts) {
-                return Err(self.error_kind.lock().unwrap().clone());
+                return Err(self.fault_err());
             }
             self.put_log.lock().unwrap().push((*tag, wire.clone()));
             let mut ep = self.inner.put_signed(tag, write_pk, put_sig, wire).await?;
@@ -215,7 +164,7 @@ impl EnvelopeCarrier for MockCarrier {
                 return res;
             }
             if Self::consume_fault(&self.fail_pulls) {
-                return Err(self.error_kind.lock().unwrap().clone());
+                return Err(self.fault_err());
             }
             let cap = self.pull_page_cap.load(Ordering::SeqCst);
             let effective = if cap > 0 { limit.min(cap) } else { limit };
@@ -232,6 +181,7 @@ impl EnvelopeCarrier for MockCarrier {
         tags: &'a [([u8; 32], Cursor)],
         timeout_dur: Duration,
     ) -> BoxFuture<'a, Result<WatchResult, CarrierError>> {
+        let filtered = self.watch_filter.lock().unwrap().clone().map(|f| f(tags));
         Box::pin(async move {
             Self::wait_unblocked(&self.block_reads, &self.unblocked).await;
             self.watch_timeouts.lock().unwrap().push(timeout_dur);
@@ -242,9 +192,19 @@ impl EnvelopeCarrier for MockCarrier {
                 self.watch_release.notified().await;
             }
             if Self::consume_fault(&self.fail_watches) {
-                return Err(self.error_kind.lock().unwrap().clone());
+                return Err(self.fault_err());
             }
-            let mut res = self.inner.watch(tags, timeout_dur).await?;
+            let mut res = if let Some(ftags) = filtered {
+                let cap = timeout_dur.min(Duration::from_millis(250));
+                if ftags.is_empty() {
+                    tokio::time::sleep(cap.min(Duration::from_millis(100))).await;
+                    WatchResult { ready: Vec::new(), store_epoch: None }
+                } else {
+                    self.inner.watch(&ftags, cap).await?
+                }
+            } else {
+                self.inner.watch(tags, timeout_dur).await?
+            };
             if self.strip_store_epoch.load(Ordering::SeqCst) {
                 res.store_epoch = None;
             }
@@ -267,55 +227,62 @@ pub(crate) fn mock_factory(map: Arc<Mutex<HashMap<String, MockCarrier>>>) -> Car
 pub(crate) struct TestNet {
     pub domain: String,
     pub service: Service,
+    pub service_sk: SigningKey,
+    pub public: [u8; 32],
     pub membership: Membership,
     pub carrier: MemoryCarrier,
-    pub carriers: Arc<Mutex<HashMap<String, MemoryCarrier>>>,
+    pub mock: MockCarrier,
+    pub carriers: Arc<Mutex<HashMap<String, MockCarrier>>>,
     pub directories: Arc<Mutex<HashMap<String, Directory>>>,
+    pub service_down: Arc<AtomicBool>,
     _dir: tempfile::TempDir,
 }
 
 impl TestNet {
-    pub fn new() -> Self {
-        Self::with_domain("relay.test.example")
-    }
+    pub fn new() -> Self { Self::with_domain("relay.test.example") }
 
     pub fn with_domain(domain: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = init_membership_store(&dir.path().join("membership"));
-        let public = store.key().verifying_key().to_bytes();
+        let service_sk = store.key().clone();
+        let public = service_sk.verifying_key().to_bytes();
         let membership = Membership::new(store, unlimited());
         let carrier = MemoryCarrier::new();
+        let mock = MockCarrier::wrap(carrier.clone());
         let default_url = format!("https://{domain}");
         let mut carriers_map = HashMap::new();
-        carriers_map.insert(default_url.clone(), carrier.clone());
+        carriers_map.insert(default_url.clone(), mock.clone());
         let mut dirs = HashMap::new();
         dirs.insert(domain.to_owned(), Directory { key: public, carriers: vec![default_url] });
         TestNet {
             domain: domain.to_owned(),
             service: Service::Serve { key: Bytes(public.to_vec()), domain: domain.to_owned(), rest: Default::default() },
+            service_sk,
+            public,
             membership,
             carrier,
+            mock,
             carriers: Arc::new(Mutex::new(carriers_map)),
             directories: Arc::new(Mutex::new(dirs)),
+            service_down: Arc::new(AtomicBool::new(false)),
             _dir: dir,
         }
     }
 
-    pub fn default_url(&self) -> String {
-        format!("https://{}", self.domain)
-    }
+    pub fn default_url(&self) -> String { format!("https://{}", self.domain) }
 
-    pub fn add_carrier(&self, url: &str) -> MemoryCarrier {
-        let c = MemoryCarrier::new();
+    pub fn add_carrier(&self, url: &str) -> MockCarrier {
+        let c = MockCarrier::new();
         self.carriers.lock().unwrap().insert(url.to_owned(), c.clone());
         c
     }
 
     pub fn post(&self) -> Post {
-        let membership = self.membership.clone();
+        let (membership, down) = (self.membership.clone(), self.service_down.clone());
         Arc::new(move |_, route, body| {
-            let membership = membership.clone();
+            let (membership, down) = (membership.clone(), down.clone());
             Box::pin(async move {
+                if down.load(Ordering::SeqCst) { anyhow::bail!("membership service offline"); }
                 let Some(parsed) = Route::parse(route) else {
                     return Err(lmk_membership::Unsupported("test".into()).into());
                 };
@@ -330,12 +297,9 @@ impl TestNet {
     pub fn post_gated(&self, blocked: Arc<AtomicBool>) -> Post {
         let base = self.post();
         Arc::new(move |domain, route, body| {
-            let base = base.clone();
-            let flag = blocked.clone();
+            let (base, flag) = (base.clone(), blocked.clone());
             Box::pin(async move {
-                if flag.load(Ordering::SeqCst) {
-                    anyhow::bail!("simulated Plane 1 block");
-                }
+                if flag.load(Ordering::SeqCst) { anyhow::bail!("simulated Plane 1 block"); }
                 base(domain, route, body).await
             })
         })
@@ -346,22 +310,13 @@ impl TestNet {
         Arc::new(move |domain| {
             let found = directories.lock().unwrap().get(&domain).cloned();
             Box::pin(async move {
-                found
-                    .map(ResolvedDirectory::live)
-                    .ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
+                found.map(ResolvedDirectory::live).ok_or_else(|| anyhow::anyhow!("no directory for {domain}"))
             })
         })
     }
 
     pub fn carrier_factory(&self) -> CarrierFactory {
-        let carriers = self.carriers.clone();
-        Arc::new(move |url: &str| {
-            let found = carriers.lock().unwrap().get(url).cloned();
-            match found {
-                Some(c) => Ok(Arc::new(c) as Arc<dyn EnvelopeCarrier>),
-                None => anyhow::bail!("no test carrier registered for {url}"),
-            }
-        })
+        mock_factory(self.carriers.clone())
     }
 
     pub fn config(&self, device_seed: u8) -> Config {
@@ -473,6 +428,11 @@ pub(crate) fn dev_key(seed: u8) -> Bytes {
     Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec())
 }
 
+pub(crate) async fn admit_dev(node: &Node, gid: &[u8], seed: u8) {
+    let k = dev_key(seed);
+    node.change_settings(gid, |s| s.admitted.push(k.clone())).await.unwrap();
+}
+
 pub(crate) fn exec_sql(db: &std::path::Path, sql: &str) {
     rusqlite::Connection::open(db).unwrap().execute_batch(sql).unwrap();
 }
@@ -498,6 +458,33 @@ pub(crate) async fn wait_event<T>(
     })
     .await
     .expect("timed out waiting for event")
+}
+
+pub(crate) async fn wait_msg(rx: &mut UnboundedReceiver<Event>, limit: Duration, text: &str) {
+    wait_event(rx, limit, |e| matches!(e, Event::Message(m) if m.payload["content"] == text).then_some(())).await;
+}
+
+pub(crate) async fn wait_id(rx: &mut UnboundedReceiver<Event>, limit: Duration, id: &Bytes) -> crate::Message {
+    wait_event(rx, limit, |e| match e { Event::Message(m) if m.id == *id => Some(m), _ => None }).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_payload(
+    node: &Node, gid: &Bytes, joined: Option<u64>, seq: u64, epoch_seq: u64, prior_epoch: u64,
+    prev: Option<(Bytes, u64)>, deps: Vec<lmk_proto::held::Ref>, payload: serde_json::Value,
+) -> (Bytes, Vec<u8>) {
+    let mut st = node.inner.lock();
+    let author = Bytes(st.session.key().to_vec());
+    let g = st.group(&gid.0).unwrap();
+    let joined = joined.unwrap_or_else(|| g.mls.joined(&author.0).unwrap());
+    let header = lmk_proto::held::Header {
+        group: gid.clone(), author, joined, seq, epoch: g.mls.epoch(),
+        epoch_seq, prior_epoch, prev, deps, reply_to: None, payload,
+    };
+    let pt = header.encode();
+    let crate::State { provider, session, groups, .. } = &mut *st;
+    let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
+    (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
 }
 
 pub(crate) fn dummy_pending_join(

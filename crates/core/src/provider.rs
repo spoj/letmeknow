@@ -508,38 +508,28 @@ mod tests {
     }
 
     #[test]
-    fn savepoint_counter_is_checked_and_updated_after_sql() {
+    fn savepoint_counter_guard_lifo_and_failure_rollback() {
         let provider = mem_db();
         assert!(provider.rollback_to().is_err() && provider.release().is_err() && provider.savepoints.get() == 0);
         provider.savepoints.set(u32::MAX);
         assert!(provider.savepoint().is_err() && provider.savepoints.get() == u32::MAX);
         provider.savepoints.set(0);
 
-        provider.savepoint().unwrap();
+        // Nested savepoint LIFO guard enforcement + raw savepoint rollback/release.
+        let outer = provider.begin_savepoint().unwrap();
         provider.put(b"outer", b"1").unwrap();
-        provider.savepoint().unwrap();
-        assert_eq!(provider.savepoints.get(), 2);
+        let inner = provider.begin_savepoint().unwrap();
         provider.put(b"inner", b"2").unwrap();
-        provider.rollback_to().unwrap();
-        assert_eq!((provider.savepoints.get(), provider.get(b"outer").unwrap(), provider.get(b"inner").unwrap()), (1, Some(b"1".to_vec()), None));
+        assert!(outer.rollback().is_err() && provider.savepoints.get() == 2);
+        inner.rollback().unwrap();
+        assert_eq!((provider.savepoints.get(), provider.get(b"inner").unwrap(), provider.get(b"outer").unwrap()), (1, None, Some(b"1".to_vec())));
         provider.release().unwrap();
         assert_eq!(provider.savepoints.get(), 0);
 
-        // External SQL failure leaves counter unchanged.
-        provider.savepoint().unwrap();
-        provider.db.execute_batch("RELEASE s1").unwrap();
-        assert!(provider.release().is_err() && provider.rollback_to().is_err() && provider.savepoints.get() == 1);
-    }
-
-    #[test]
-    fn savepoint_guard_release_drop_and_release_failure_rollback() {
-        let provider = mem_db();
-        // 1. release() commits writes; Drop rolls back on early return.
-        {
-            let sp = provider.begin_savepoint().unwrap();
-            provider.put(b"kept", b"yes").unwrap();
-            sp.release().unwrap();
-        }
+        // release() commits writes; Drop rolls back on early return.
+        let sp = provider.begin_savepoint().unwrap();
+        provider.put(b"kept", b"yes").unwrap();
+        sp.release().unwrap();
         let early: Result<()> = (|| {
             let _sp = provider.begin_savepoint()?;
             provider.put(b"aborted", b"nope")?;
@@ -548,7 +538,7 @@ mod tests {
         assert!(early.is_err() && provider.savepoints.get() == 0);
         assert_eq!((provider.get(b"aborted").unwrap(), provider.get(b"kept").unwrap()), (None, Some(b"yes".to_vec())));
 
-        // 2. Failed RELEASE rolls back deferred FK writes and reports ReleaseError::RolledBack.
+        // Failed RELEASE rolls back deferred FK writes and reports ReleaseError::RolledBack.
         provider.db.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE parent_fk (id INTEGER PRIMARY KEY); CREATE TABLE child_fk (pid INTEGER REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
         let sp = provider.begin_savepoint().unwrap();
         provider.put(b"half_applied", b"must_not_survive").unwrap();
@@ -556,23 +546,10 @@ mod tests {
         assert!(matches!(sp.release().unwrap_err(), ReleaseError::RolledBack { .. }));
         assert_eq!((provider.savepoints.get(), provider.get(b"half_applied").unwrap()), (0, None));
 
-        // 3. Externally invalidated savepoint reports ReleaseError::RollbackFailed without double-rollback on Drop.
+        // Externally invalidated savepoint leaves counter unchanged and reports RollbackFailed without double-rollback.
         let sp = provider.begin_savepoint().unwrap();
         provider.db.execute_batch("RELEASE s1").unwrap();
+        assert!(provider.rollback_to().is_err());
         assert!(matches!(sp.release().unwrap_err(), ReleaseError::RollbackFailed { .. }) && provider.savepoints.get() == 1);
-    }
-
-    #[test]
-    fn savepoint_guard_enforces_lifo_nesting_order() {
-        let provider = mem_db();
-        let outer = provider.begin_savepoint().unwrap();
-        provider.put(b"outer", b"1").unwrap();
-        let inner = provider.begin_savepoint().unwrap();
-        provider.put(b"inner", b"2").unwrap();
-        assert!(outer.rollback().is_err() && provider.savepoints.get() == 2);
-        inner.rollback().unwrap();
-        assert_eq!((provider.savepoints.get(), provider.get(b"inner").unwrap(), provider.get(b"outer").unwrap()), (1, None, Some(b"1".to_vec())));
-        provider.rollback_to().unwrap();
-        assert_eq!((provider.savepoints.get(), provider.get(b"outer").unwrap()), (0, None));
     }
 }

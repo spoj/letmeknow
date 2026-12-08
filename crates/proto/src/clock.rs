@@ -47,22 +47,11 @@ pub fn heard(sent: u64, received: u64, service: u64) {
     }
 }
 
-/// Whether this process has taken at least one clock reading from its membership service.
-pub fn is_synced() -> bool {
-    READING.lock().unwrap().is_some()
-}
-
 /// Shifts `local_ms` into the session's own membership service's clock iff this process has taken at least one
 /// reading, acquiring `READING` once atomically.
 pub fn correct_if_synced(local_ms: u64) -> Option<u64> {
     let offset = READING.lock().unwrap().map(|(_, offset, _)| offset)?;
     Some(local_ms.saturating_add_signed(offset))
-}
-
-/// Atomically returns `Some(corrected_ms)` iff this process has taken at least one clock reading from its membership
-/// service, or `None` while unsynced.
-pub fn corrected_if_synced() -> Option<u64> {
-    correct_if_synced(now())
 }
 
 /// Shifts a local-clock Unix-epoch millisecond timestamp into the session's own membership service's clock, as far as heard.
@@ -93,16 +82,12 @@ mod tests {
         set(|| 1_000);
         assert_eq!(corrected(), 6_000);
         assert_eq!(correct_if_synced(1_000), Some(6_000));
-        assert_eq!(corrected_if_synced(), Some(6_000));
     }
 
     #[test]
-    fn corrected_if_synced_is_none_before_first_reading() {
-        let _guard = READING.lock().unwrap();
-        let prev = *_guard;
-        drop(_guard);
+    fn correct_if_synced_is_none_before_first_reading() {
+        let prev = *READING.lock().unwrap();
         if prev.is_none() {
-            assert_eq!(corrected_if_synced(), None);
             assert_eq!(correct_if_synced(123_456), None);
         }
     }

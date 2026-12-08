@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{TestNet, dev_key, eventually, exec_sql, msg, shutdown_all, stop_node_tasks};
+use crate::test_support::{TestNet, admit_dev, eventually, exec_sql, msg, seal_payload, shutdown_all, stop_node_tasks};
 use crate::{INVITE_VALID, Node};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -25,32 +25,15 @@ async fn three() -> (Node, Node, Node, Bytes) {
 
 #[allow(clippy::too_many_arguments)]
 fn seal_with(node: &Node, gid: &Bytes, joined: u64, seq: u64, epoch_seq: u64, prior_epoch: u64, prev: Option<(Bytes, u64)>, text: &str) -> (Bytes, Vec<u8>) {
-    seal_payload(node, gid, joined, seq, epoch_seq, prior_epoch, prev, vec![], msg(text))
+    seal_payload(node, gid, Some(joined), seq, epoch_seq, prior_epoch, prev, vec![], msg(text))
 }
 
 fn seal(node: &Node, gid: &Bytes, seq: u64, prev: Option<(Bytes, u64)>, text: &str) -> (Bytes, Vec<u8>) {
     seal_with(node, gid, 1, seq, seq, 0, prev, text)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn seal_payload(
-    node: &Node, gid: &Bytes, joined: u64, seq: u64, epoch_seq: u64, prior_epoch: u64,
-    prev: Option<(Bytes, u64)>, deps: Vec<lmk_proto::held::Ref>, payload: serde_json::Value,
-) -> (Bytes, Vec<u8>) {
-    let mut st = node.inner.lock();
-    let g = st.group(&gid.0).unwrap();
-    let header = Header {
-        group: gid.clone(), author: Bytes(st.session.key().to_vec()), joined, seq, epoch: g.mls.epoch(),
-        epoch_seq, prior_epoch, prev, deps, reply_to: None, payload,
-    };
-    let pt = header.encode();
-    let State { provider, session, groups, .. } = &mut *st;
-    let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
-    (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
-}
-
 fn depending(node: &Node, gid: &Bytes, joined: u64, dep: lmk_proto::held::Ref) -> (Bytes, Vec<u8>) {
-    seal_payload(node, gid, joined, 1, 1, 0, None, vec![dep], msg("depending"))
+    seal_payload(node, gid, Some(joined), 1, 1, 0, None, vec![dep], msg("depending"))
 }
 
 fn mark_swept(st: &mut State, gid: &[u8]) {
@@ -169,7 +152,7 @@ async fn give_up_sweep_gate_causal_order_cycles_and_per_dep_isolation() {
         let (a1, _) = seal(&alice, &gid, 1, None, "withheld");
         let (a2, ct_a2) = seal(&alice, &gid, 2, Some((a1, ep)), "second");
         let (b1, ct_b1) = depending(&bob, &gid, 0, lmk_proto::held::Ref { key: ak.clone(), joined: 1, seq: 2, id: a2.clone(), epoch: ep });
-        let (b2, ct_b2) = seal_payload(&bob, &gid, 0, 2, 2, 0, Some((b1.clone(), ep)), vec![lmk_proto::held::Ref {
+        let (b2, ct_b2) = seal_payload(&bob, &gid, Some(0), 2, 2, 0, Some((b1.clone(), ep)), vec![lmk_proto::held::Ref {
             key: ak.clone(), joined: 1, seq: 1_000_000_000, id: Bytes(vec![0xAA; 32]), epoch: ep,
         }], msg("huge-dep"));
 
@@ -233,8 +216,7 @@ async fn give_up_sweep_gate_causal_order_cycles_and_per_dep_isolation() {
         let (alice, bob, carol, dave) = (net.start_mem(1).await.0, net.start_mem(2).await.0, net.start_mem(3).await.0, net.start_mem(4).await.0);
         let gid = net.join_all(&alice, &[&bob, &carol, &dave]).await;
         let e_old = alice.epoch(&gid.0).unwrap();
-        let dev = dev_key(92);
-        alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+        admit_dev(&alice, &gid.0, 92).await;
         for n in [&alice, &bob, &carol, &dave] { n.caught_up(&gid.0).await.unwrap(); stop_node_tasks(n).await; }
         let e_cur = alice.epoch(&gid.0).unwrap();
         let (bj, cj, dj) = {
@@ -243,7 +225,7 @@ async fn give_up_sweep_gate_causal_order_cycles_and_per_dep_isolation() {
             (g.mls.joined(&bob.key().0).unwrap(), g.mls.joined(&carol.key().0).unwrap(), g.mls.joined(&dave.key().0).unwrap())
         };
         let (c1, ct_c1) = seal_with(&carol, &gid, cj, 1, 1, 0, None, "carol-live");
-        let (d1, ct_d1) = seal_payload(&dave, &gid, dj, 1, 1, 0, None, vec![
+        let (d1, ct_d1) = seal_payload(&dave, &gid, Some(dj), 1, 1, 0, None, vec![
             lmk_proto::held::Ref { key: bob.key(), joined: bj, seq: 1, id: Bytes(vec![0xBB; 32]), epoch: e_old },
             lmk_proto::held::Ref { key: carol.key(), joined: cj, seq: 1, id: c1.clone(), epoch: e_cur },
         ], msg("dave-two-deps"));
@@ -266,6 +248,31 @@ async fn give_up_sweep_gate_causal_order_cycles_and_per_dep_isolation() {
             assert!(mc.index < md.index && !mc.late);
         }
         shutdown_all([alice, bob, carol, dave]).await;
+    }
+
+    // 4. Losing `epoch_seq = 1` unlocks `501` via `give_up()` AND `1001` via `drain_evicting_epoch()`.
+    {
+        let (alice, bob, gid, _) = members().await;
+        let ep = bob.epoch(&gid.0).unwrap();
+        let (id1, _) = seal(&alice, &gid, 1, None, "drop-1");
+        let (id2, ct2) = seal(&alice, &gid, 2, Some((id1, ep)), "m2");
+        let (id501, ct501) = seal(&alice, &gid, WINDOW + 1, Some((Bytes(vec![0x33; 32]), ep)), "m501");
+        let (id1001, ct1001) = seal(&alice, &gid, 2 * WINDOW + 1, Some((Bytes(vec![0x55; 32]), ep)), "m1001");
+        {
+            let mut st = bob.inner.lock();
+            st.advance_mono_ms(60_000);
+            assert!(bob.inner.take_one(&mut st, &gid.0, ct501).unwrap().is_none());
+            assert!(bob.inner.take_one(&mut st, &gid.0, ct2).unwrap().is_some());
+            st.advance_mono_ms(HOLD_OFF + 100);
+            mark_swept(&mut st, &gid.0);
+            bob.inner.give_up(&mut st, &gid.0).unwrap();
+            assert!(st.message(&gid.0, &id2.0).unwrap().is_some() && st.record(&gid.0, &id501.0).unwrap().is_some());
+
+            assert!(bob.inner.take_one(&mut st, &gid.0, ct1001).unwrap().is_none());
+            bob.inner.drain_evicting_epoch(&mut st, &gid.0, ep, None).unwrap();
+            assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty() && st.record(&gid.0, &id1001.0).unwrap().is_some());
+        }
+        shutdown_all([alice, bob]).await;
     }
 }
 
@@ -301,8 +308,7 @@ async fn joiner_baseline_out_of_order_tags_equivocation_and_remap() {
         let aj = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&ak.0).unwrap();
         let (id501, ct501) = seal_with(&alice, &gid, aj, 501, 1, own - 1, Some((Bytes(vec![0x22; 32]), own - 1)), "e1-501");
 
-        let dev = dev_key(88);
-        bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+        admit_dev(&bob, &gid.0, 88).await;
         for n in [&bob, &alice, &carol] { n.caught_up(&gid.0).await.unwrap(); stop_node_tasks(n).await; }
         let (id502, ct502) = seal_with(&alice, &gid, aj, 502, 1, ep1, Some((id501.clone(), ep1)), "e2-502");
         let (_, ct_bad_base) = seal_with(&alice, &gid, aj, 401, 1, own - 1, Some((Bytes(vec![0x12; 32]), own - 1)), "bad-base");
@@ -345,33 +351,6 @@ async fn joiner_baseline_out_of_order_tags_equivocation_and_remap() {
     }
 }
 
-/// 0.28 Mandatory #6: Losing `epoch_seq = 1` unlocks `501` via `give_up()` AND `501`/`1001` via `drain_evicting_epoch()`.
-#[tokio::test(flavor = "multi_thread")]
-async fn lost_epoch_seq_1_unlocks_501_via_give_up_and_drain_evicting_epoch() {
-    let (alice, bob, gid, _) = members().await;
-    let ep = bob.epoch(&gid.0).unwrap();
-    let (id1, _) = seal(&alice, &gid, 1, None, "drop-1");
-    let (id2, ct2) = seal(&alice, &gid, 2, Some((id1, ep)), "m2");
-    let (id501, ct501) = seal(&alice, &gid, WINDOW + 1, Some((Bytes(vec![0x33; 32]), ep)), "m501");
-    let (id1001, ct1001) = seal(&alice, &gid, 2 * WINDOW + 1, Some((Bytes(vec![0x55; 32]), ep)), "m1001");
-    {
-        let mut st = bob.inner.lock();
-        st.advance_mono_ms(60_000);
-        assert!(bob.inner.take_one(&mut st, &gid.0, ct501).unwrap().is_none());
-        assert!(bob.inner.take_one(&mut st, &gid.0, ct2).unwrap().is_some());
-        st.advance_mono_ms(HOLD_OFF + 100);
-        mark_swept(&mut st, &gid.0);
-        bob.inner.give_up(&mut st, &gid.0).unwrap();
-        assert!(st.message(&gid.0, &id2.0).unwrap().is_some() && st.record(&gid.0, &id501.0).unwrap().is_some());
-
-        assert!(bob.inner.take_one(&mut st, &gid.0, ct1001).unwrap().is_none());
-        bob.inner.drain_evicting_epoch(&mut st, &gid.0, ep, None).unwrap();
-        assert!(st.group(&gid.0).unwrap().unopened_meta.is_empty() && st.record(&gid.0, &id1001.0).unwrap().is_some());
-    }
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-}
-
 /// Forged 1e9 dep cannot mute/OOM; 1e9 jump stays O(1) compact across SQLite reload;
 /// `Control::Leave` signature validation & min-seq dedup; `Control::Invite` bounds & 64/author cap;
 /// `Control::Lost` coalescing & bounded `list_range` over `node/seq/` without reading `node/message/`.
@@ -390,7 +369,11 @@ async fn forged_dep_1e9_compact_jump_and_control_rules() {
         let bj = st.group(&gid.0).unwrap().mls.joined(&me).unwrap();
         let run = |st: &mut State, h: &Header| {
             let State { provider, groups, events, .. } = st;
-            control_in_parts(provider, &me, groups.get_mut(&gid.0).unwrap(), events, &gid.0, h).unwrap()
+            let g = groups.get_mut(&gid.0).unwrap();
+            let _ = control_on_open_in_parts(g, h);
+            if let Some(lost) = control_lost_in_parts(provider, &me, g, &gid.0, h).unwrap() {
+                events.push(Event::Lost(lost));
+            }
         };
 
         // Forged/short Leave rejected; valid Leave deduplicates & keeps min seq.
@@ -444,8 +427,7 @@ async fn forged_dep_1e9_compact_jump_and_control_rules() {
         let gid = net.join_pair(&bob, &alice).await;
         let e0 = bob.epoch(&gid.0).unwrap();
         let (a1, ct1) = seal(&alice, &gid, 1, None, "seq1");
-        let dev1 = dev_key(71);
-        bob.change_settings(&gid.0, |s| s.admitted.push(dev1.clone())).await.unwrap();
+        admit_dev(&bob, &gid.0, 71).await;
         bob.caught_up(&gid.0).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         let (_, ct_big) = seal_with(&alice, &gid, 1, 1_000_000_000, 1, e0, Some((Bytes(vec![0x77; 32]), e0)), "jump");
@@ -454,8 +436,7 @@ async fn forged_dep_1e9_compact_jump_and_control_rules() {
             bob.inner.take(&mut st, &gid.0, vec![ct1, ct_big]).unwrap();
             assert!(st.message(&gid.0, &a1.0).unwrap().is_some());
         }
-        let dev2 = dev_key(72);
-        bob.change_settings(&gid.0, |s| s.admitted.push(dev2.clone())).await.unwrap();
+        admit_dev(&bob, &gid.0, 72).await;
         bob.caught_up(&gid.0).await.unwrap();
         let st = bob.inner.read_state();
         let reloaded: crate::Rec = crate::get(&st.provider, &crate::rec_key(&gid.0)).unwrap().unwrap();
@@ -466,10 +447,11 @@ async fn forged_dep_1e9_compact_jump_and_control_rules() {
     }
 }
 
-/// `deliver_in_parts()` savepoint rolls back on failure at EITHER `node/delivered/` OR `node/message/` and delivers
-/// exactly once on retry.
+/// `deliver_in_parts()` rolls back on `node/delivered/` & `node/message/` failures and delivers once on retry;
+/// persisted `epoch_quotas` survive restart, enforce chat cap while permitting `Control::Leave` in control headroom,
+/// and never double-charge total `msgs`/`bytes` when replaying a buffered item.
 #[tokio::test(flavor = "multi_thread")]
-async fn deliver_in_parts_savepoint_rollback_and_once_on_retry() {
+async fn deliver_savepoint_rollback_and_persisted_epoch_quotas() {
     let dir = tempfile::tempdir().unwrap();
     let bob_db = dir.path().join("bob.db");
     let net = TestNet::new();
@@ -478,7 +460,10 @@ async fn deliver_in_parts_savepoint_rollback_and_once_on_retry() {
     stop_node_tasks(&alice).await;
     stop_node_tasks(&bob).await;
 
-    let (id1, ct1) = seal(&alice, &gid, 1, None, "atomic");
+    // 1. `deliver_in_parts()` savepoint rolls back on `node/delivered/` and `node/message/` errors, then delivers once.
+    let (ak, ep) = (alice.key(), bob.epoch(&gid.0).unwrap());
+    let (id1, ct1) = seal(&alice, &gid, 1, None, "atomic-q1");
+    let ct1_len = ct1.len();
     let (rec, idx0) = {
         let mut st = bob.inner.lock();
         assert!(bob.inner.open_one(&mut st, &gid.0, ct1).unwrap().is_some());
@@ -490,7 +475,7 @@ async fn deliver_in_parts_savepoint_rollback_and_once_on_retry() {
         {
             let mut st = bob.inner.lock();
             assert!(bob.inner.deliver_in(&mut st, &gid.0, rec.clone()).is_err());
-            assert!(!st.group(&gid.0).unwrap().author(&alice.key().0, 1).unwrap().delivered.contains(1));
+            assert!(!st.group(&gid.0).unwrap().author(&ak.0, 1).unwrap().delivered.contains(1));
             assert_eq!((st.group(&gid.0).unwrap().rec.index, st.events.len()), (idx0, 0));
             assert!(st.provider.get(&delivered_key(&gid.0, idx0 + 1)).unwrap().is_none());
         }
@@ -502,33 +487,15 @@ async fn deliver_in_parts_savepoint_rollback_and_once_on_retry() {
         assert_eq!(st.events.iter().filter(|e| matches!(e, Event::Message(m) if m.id == id1)).count(), 1);
         assert_eq!(st.message(&gid.0, &id1.0).unwrap().unwrap().index, idx0 + 1);
     }
-    shutdown_all([alice, bob]).await;
-}
 
-/// Persisted `epoch_quotas` survive restart, enforce chat cap while permitting `Control::Leave` in control headroom,
-/// and never double-charge total `msgs`/`bytes` when replaying a buffered item.
-#[tokio::test(flavor = "multi_thread")]
-async fn persisted_epoch_quotas_control_headroom_and_replay_no_double_charge() {
-    let dir = tempfile::tempdir().unwrap();
-    let bob_db = dir.path().join("bob.db");
-    let net = TestNet::new();
-    let (alice, bob) = (net.start_mem(1).await.0, net.start_db(&bob_db, 2).await.0);
-    let gid = net.join_pair(&bob, &alice).await;
-    stop_node_tasks(&alice).await;
-    stop_node_tasks(&bob).await;
-
-    let (ak, ep) = (alice.key(), bob.epoch(&gid.0).unwrap());
-    let (id1, ct1) = seal(&alice, &gid, 1, None, "q1");
+    // 2. Persisted `epoch_quotas` survive restart without double-charging buffered replay; Leave fits in control headroom.
     let (id_big, ct_big) = seal_with(&alice, &gid, 1, WINDOW + 2, WINDOW + 2, 0, Some((Bytes(vec![1; 32]), ep)), &"x".repeat(1 << 20));
-    let (ct1_len, big_len) = (ct1.len(), ct_big.len());
+    let big_len = ct_big.len();
     {
         let mut st = bob.inner.lock();
-        bob.inner.take(&mut st, &gid.0, vec![ct1]).unwrap();
         assert!(!bob.inner.take_from_carrier(&mut st, &gid.0, ct_big.clone()).unwrap());
-        let qk = (ak.clone(), 1, ep);
-        let q = st.group_mut(&gid.0).unwrap().epoch_quotas.get_mut(&qk).unwrap();
+        let q = st.group_mut(&gid.0).unwrap().epoch_quotas.get_mut(&(ak.clone(), 1, ep)).unwrap();
         assert_eq!((q.msgs, q.chat_msgs, q.bytes, q.chat_bytes), (2, 1, ct1_len + big_len, ct1_len));
-        // Push total bytes right up to ceiling so a double-charge on replay would reject!
         q.bytes = MAX_AUTHOR_EPOCH_BYTES + CONTROL_EPOCH_HEADROOM_BYTES - (16 << 10);
         let q_save = q.clone();
         crate::put(&st.provider, &crate::carrier::quota_key(&gid.0, ep, &ak.0, 1), &q_save).unwrap();
@@ -537,7 +504,6 @@ async fn persisted_epoch_quotas_control_headroom_and_replay_no_double_charge() {
     }
     bob.shutdown().await.unwrap();
 
-    // Restart Bob: replaying `ct_big` opens without double-charging `msgs`/`bytes`; chat at ceiling rejects while Leave succeeds!
     let bob2 = net.start_db(&bob_db, 2).await.0;
     stop_node_tasks(&bob2).await;
     let bytes_before = bob2.inner.read_state().group(&gid.0).unwrap().epoch_quotas[&(ak.clone(), 1, ep)].bytes;
@@ -548,14 +514,13 @@ async fn persisted_epoch_quotas_control_headroom_and_replay_no_double_charge() {
         let q = &st.group(&gid.0).unwrap().epoch_quotas[&(ak.clone(), 1, ep)];
         assert_eq!((q.msgs, q.bytes, q.chat_msgs, q.chat_bytes), (2, bytes_before, 2, ct1_len + big_len));
 
-        // At exact chat ceiling: chat rejects, `Control::Leave` succeeds inside control headroom!
         st.group_mut(&gid.0).unwrap().epoch_quotas.insert((ak.clone(), 1, ep), AuthorEpochQuota {
             msgs: MAX_AUTHOR_EPOCH_MSGS, bytes: MAX_AUTHOR_EPOCH_BYTES, chat_msgs: MAX_AUTHOR_EPOCH_MSGS, chat_bytes: MAX_AUTHOR_EPOCH_BYTES,
         });
         let (_, chat_ct) = seal(&alice, &gid, 2, Some((id1.clone(), ep)), "over-cap");
         assert!(bob2.inner.take_one(&mut st, &gid.0, chat_ct).unwrap().is_none());
         let leave_sig = { let sa = alice.inner.read_state(); sa.group(&gid.0).unwrap().mls.leave(&sa.session).unwrap() };
-        let (lid, lct) = seal_payload(&alice, &gid, 1, 2, 2, 0, Some((id1, ep)), vec![], serde_json::to_value(Control::Leave { sig: leave_sig }).unwrap());
+        let (lid, lct) = seal_payload(&alice, &gid, Some(1), 2, 2, 0, Some((id1, ep)), vec![], serde_json::to_value(Control::Leave { sig: leave_sig }).unwrap());
         assert!(bob2.inner.take_one(&mut st, &gid.0, lct).unwrap().is_some() && st.record(&gid.0, &lid.0).unwrap().is_some());
     }
     shutdown_all([alice, bob2]).await;

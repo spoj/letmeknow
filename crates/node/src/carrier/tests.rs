@@ -11,45 +11,18 @@ use crate::directory::DirCarrier;
 use crate::held::{AuthorEpochQuota, Bucket, MAX_UNOPENED_PER_AUTHOR_BYTES, PutUnopened};
 use crate::sending::{MAX_OUTBOX_ITEMS, OutboxMeta};
 use crate::test_support::{
-    MockCarrier, PutHook, TestNet, dev_key, dummy_pending_join, eventually, exec_sql, mock_factory, msg,
-    outbox_empty, shutdown_all, stop_node_tasks, wait_event,
+    MockCarrier, PutHook, TestNet, admit_dev, dummy_pending_join, eventually, exec_sql, mock_factory, msg,
+    outbox_empty, seal_payload, shutdown_all, stop_node_tasks, wait_event, wait_msg,
 };
-use crate::{Config, Event, INVITE_VALID, Node, SendError, State, get, now, put};
+use crate::{Config, Event, INVITE_VALID, SendError, get, now, put};
 use ed25519_dalek::SigningKey;
 use lmk_carrier::{Cursor, MemoryCarrier, PullPage, PulledItem, StorageFullScope};
 use lmk_proto::Bytes;
 use lmk_proto::group::Carrier;
-use lmk_proto::held::Header;
 use lmk_proto::peer::{INTRO, Intro, Shown, Signed};
 use lmk_proto::sf;
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
-
-/// Spawn-fenced teardown: blocks future spawns and joins every tracked node/carrier task without setting `shutdown`.
-async fn stop_all_background_tasks(node: &Node) {
-    node.inner.block_spawns.store(true, Ordering::SeqCst);
-    node.inner.carrier.block_spawns.store(true, Ordering::SeqCst);
-    loop {
-        let mut bg = Vec::new();
-        bg.extend(node.inner.tasks.lock().unwrap().drain(..));
-        bg.extend(node.inner.carrier.watchers.lock().unwrap().drain().map(|(_, h)| h));
-        bg.extend(node.inner.carrier.outbox_workers.lock().unwrap().drain().map(|(_, w)| {
-            w.notify.notify_waiters();
-            w.handle
-        }));
-        for (_, hs) in node.inner.carrier.group_tasks.lock().unwrap().drain() {
-            bg.extend(hs);
-        }
-        bg.extend(node.inner.carrier.tasks.lock().unwrap().drain(..));
-        if bg.is_empty() {
-            break;
-        }
-        for h in bg {
-            h.abort();
-            let _ = h.await;
-        }
-    }
-}
 
 fn held_inline_put_hook(tag_m: [u8; 32], aead: [u8; 32], rem: Arc<AtomicUsize>, err: CarrierError) -> PutHook {
     Arc::new(move |tag, wire| {
@@ -156,8 +129,7 @@ async fn outbox_ordering_cap_and_pending_join_recovery() {
         let id = alice.send(&gid.0, &msg(&format!("ep1-{i}")), None).await.unwrap();
         expected.push((ep1, alice.message(&gid.0, &id.0).unwrap().unwrap().seq));
     }
-    let dev = dev_key(75);
-    alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    admit_dev(&alice, &gid.0, 75).await;
     let ep2 = alice.epoch(&gid.0).unwrap();
     let ec2 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep2].clone();
     for i in 1..=2 {
@@ -244,15 +216,7 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
         let (es, pe) = if oe == ep { (oes + 1, op) } else { (1, g_a.rec.own_last.as_ref().map_or(0, |(_, _, p)| *p)) };
         (ep, g_a.epochs[&ep].clone(), ak, aj, ns, es, pe, pr)
     };
-    let hdr = Header {
-        group: gid.clone(), author: alice_key.clone(), joined: alice_joined, seq: next_seq, epoch: ep,
-        epoch_seq, prior_epoch, prev: prev_ref, deps: vec![], reply_to: None, payload: msg("must-not-skip"),
-    };
-    let ct = {
-        let mut st = alice.inner.lock();
-        let State { provider, session, groups, .. } = &mut *st;
-        groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &hdr.encode()).unwrap()
-    };
+    let (_, ct) = seal_payload(&alice, &gid, Some(alice_joined), next_seq, epoch_seq, prior_epoch, prev_ref, vec![], msg("must-not-skip"));
     let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_HELD_INLINE, &ct).unwrap();
 
     // 1. Backpressure (exhausted bucket + full unopened cap) caps durable cursor strictly before item seq 5.
@@ -743,15 +707,13 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let mock = MockCarrier::new();
         let (alice, bob) = (net.start_mock(1, mock.clone()).await.0, net.start_mock(2, mock.clone()).await.0);
         let gid = net.join_pair(&alice, &bob).await;
-        let d1 = dev_key(101);
-        alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+        admit_dev(&alice, &gid.0, 101).await;
         bob.caught_up(&gid.0).await.unwrap();
         let ep_before = bob.epoch(&gid.0).unwrap();
 
         mock.fail_pulls.store(1, Ordering::SeqCst);
-        let d2 = dev_key(102);
         timeout(Duration::from_secs(8), async {
-            alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+            admit_dev(&alice, &gid.0, 102).await;
             bob.caught_up(&gid.0).await.unwrap();
         })
         .await
@@ -801,7 +763,10 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let alice = net.start_cfg(net.config_single_mock(1, &url, mock)).await.0;
         let gid = alice.create(net.mailbox_settings(&url)).unwrap();
         alice.caught_up(&gid.0).await.unwrap();
-        stop_all_background_tasks(&alice).await;
+        alice.inner.block_spawns.store(true, Ordering::SeqCst);
+        alice.inner.carrier.block_spawns.store(true, Ordering::SeqCst);
+        stop_node_tasks(&alice).await;
+        alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
 
         let ep = alice.epoch(&gid.0).unwrap();
         let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
@@ -838,13 +803,14 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         alice.shutdown().await.unwrap();
     }
 
-    // 3. Paginated `EvictPull` (1 item/page) delivers all retiring-epoch messages with empty `rec.lost`.
+    // 3. Paginated `EvictPull` (1 item/page) + transient pull blip delivers all retiring-epoch messages with zero `Lost`.
     {
         let net = TestNet::new();
         let url = "https://paged-evict.example".to_owned();
         let shared = MemoryCarrier::new();
         let bob_mock = MockCarrier::wrap(shared.clone());
         bob_mock.pull_page_cap.store(1, Ordering::SeqCst);
+        bob_mock.fail_pulls.store(1, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.db");
         let alice = net.start_cfg(net.config_single_mock(1, &url, MockCarrier::wrap(shared.clone()))).await.0;
@@ -856,14 +822,12 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let id1 = alice.send(&gid.0, &msg("m1"), None).await.unwrap();
         let id2 = alice.send(&gid.0, &msg("m2"), None).await.unwrap();
         eventually("2 msgs uploaded", Duration::from_secs(5), || shared.item_count() >= b0 + 2).await;
-        for seed in [71u8, 72u8] {
-            let ex = dev_key(seed);
-            alice.change_settings(&gid.0, |s| s.admitted.push(ex.clone())).await.unwrap();
-        }
-        let bob = net.start_db_cfg(&bob_db, net.config_single_mock(2, &url, bob_mock)).await.0;
+        for seed in [71u8, 72u8] { admit_dev(&alice, &gid.0, seed).await; }
+        let (bob, mut bob_ev) = net.start_db_cfg(&bob_db, net.config_single_mock(2, &url, bob_mock)).await;
         bob.caught_up(&gid.0).await.unwrap();
         let ids: Vec<Bytes> = bob.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
         assert!(ids.contains(&id1) && ids.contains(&id2));
+        while let Ok(ev) = bob_ev.try_recv() { assert!(!matches!(ev, Event::Lost(_)), "transient EvictPull failure emitted Lost"); }
         let st = bob.inner.read_state();
         let g = st.group(&gid.0).unwrap();
         assert!(g.rec.lost.is_empty() && g.rec.authors.iter().all(|a| a.lost.is_empty()));
@@ -888,8 +852,7 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
 
         mock.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold".into())))));
         let m_prev = alice.send(&gid.0, &msg("survive-unjudged"), None).await.unwrap();
-        let d1 = dev_key(103);
-        bob.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
+        admit_dev(&bob, &gid.0, 103).await;
         alice.caught_up(&gid.0).await.unwrap();
         let e_cur = alice.epoch(&gid.0).unwrap();
 
@@ -920,8 +883,7 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
         })));
         let _ = alice.send(&gid.0, &msg("block-400"), None).await.unwrap();
         for seed in [104u8, 105u8] {
-            let d = dev_key(seed);
-            bob.change_settings(&gid.0, |s| s.admitted.push(d.clone())).await.unwrap();
+            admit_dev(&bob, &gid.0, seed).await;
             if seed == 104 { alice.caught_up(&gid.0).await.unwrap(); }
         }
         let _ = alice.inner.read_group(&gid.0).await;
@@ -985,13 +947,13 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     let net = TestNet::new();
     let (url_a, url_b, url_c) = ("https://sf-a.rot.example".to_owned(), "https://sf-b.rot.example".to_owned(), "https://sf-c.rot.example".to_owned());
     let ca = net.add_carrier(&url_a);
-    let (_cb, _cc) = (net.add_carrier(&url_b), net.add_carrier(&url_c));
-    let svc_key: [u8; 32] = match &net.service { lmk_proto::group::Service::Serve { key, .. } => key.0.as_slice().try_into().unwrap(), _ => panic!() };
+    let (_cb, cc) = (net.add_carrier(&url_b), net.add_carrier(&url_c));
+    let svc_key = net.public;
     net.directories.lock().unwrap().insert(net.domain.clone(), lmk_proto::directory::Directory { key: svc_key, carriers: vec![url_a.clone()] });
 
     let (alice, mut a_ev) = net.start_mem(1).await;
     alice.inner.wait_resumed().await;
-    let bob = net.start_mem(2).await.0;
+    let (bob, mut b_ev) = net.start_mem(2).await;
     bob.inner.wait_resumed().await;
 
     let gid = net.open_group(&alice, net.mailbox_settings(&url_a), &[&bob]).await;
@@ -1008,8 +970,7 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     assert!(alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap());
     assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
     alice.inner.lock().dir_carriers.insert((net.domain.clone(), svc_key), DirCarrier { url: url_a.clone(), verified_at: 1, service_key: Some(svc_key), verified_mono: 0 });
-    let dev = dev_key(91);
-    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap());
+    admit_dev(&alice, &gid.0, 91).await;
     assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
 
     // Live rollback `B -> A` (`verified_mono > last_carrier_change_mono`) re-adopts `url_a`!
@@ -1025,16 +986,36 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     let err = timeout(Duration::from_secs(10), bob.set_carrier(&gid.0, Carrier::Directory)).await.unwrap().unwrap_err();
     assert!(format!("{err:#}").contains("no admin"), "{err:#}");
 
-    // Dead old carrier `url_a`: breaker `open_since` advances via `MonoClock` -> outbox row fails closed after `EVICT_WAIT_MS`!
+    // Dead carrier `url_a` failover to `url_c` delivers new messages to Bob within 10 s; then dead `url_c`
+    // breaker `open_since` advances via `MonoClock` -> outbox row fails closed with `"failover"` after `EVICT_WAIT_MS`!
     ca.set_offline(true);
+    alice.set_evict_wait_ms(200);
+    bob.set_evict_wait_ms(200);
+    let started = tokio::time::Instant::now();
+    let cfg_c = Carrier::Mailbox { url: url_c.clone(), rest: Default::default() };
+    let (changed, bob_res) = tokio::join!(
+        alice.set_carrier(&gid.0, cfg_c.clone()),
+        async {
+            loop {
+                bob.caught_up(&gid.0).await?;
+                if bob.settings(&gid.0)?.carrier == cfg_c { return Ok::<(), anyhow::Error>(()); }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+    );
+    assert!(changed.unwrap() && bob_res.is_ok() && started.elapsed() < Duration::from_secs(10));
+    alice.send(&gid.0, &msg("on-sf3"), None).await.unwrap();
+    wait_msg(&mut b_ev, Duration::from_secs(10), "on-sf3").await;
+    assert!(cc.inner.item_count() >= 1);
+
+    cc.set_offline(true);
     for _ in 0..CB_FAILURE_THRESHOLD {
-        alice.inner.carrier.record_error(&alice.inner, &url_a, &CarrierError::Transport("dead".into()));
+        alice.inner.carrier.record_error(&alice.inner, &url_c, &CarrierError::Transport("dead".into()));
     }
-    let opened = alice.inner.carrier.open_since(&url_a).unwrap();
+    let opened = alice.inner.carrier.open_since(&url_c).unwrap();
     assert!(opened > 0 && opened < 1_000_000_000);
     let stuck = alice.send(&gid.0, &msg("dead-old"), None).await.unwrap();
-    alice.set_evict_wait_ms(200);
-    assert!(alice.set_carrier(&gid.0, Carrier::Mailbox { url: url_c.clone(), rest: Default::default() }).await.unwrap());
+    assert!(alice.set_carrier(&gid.0, Carrier::Mailbox { url: url_b, rest: Default::default() }).await.unwrap());
     alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
     sleep(Duration::from_millis(80)).await;
     assert!(alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == stuck));

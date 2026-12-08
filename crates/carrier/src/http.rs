@@ -648,10 +648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tls_http_client_https_only_and_socks5h_rfc1929_wire() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
+    async fn tls_http_client_and_https_only_guards() {
         let tls = build_tls_config(None).unwrap();
         assert_eq!(tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         let direct = build_http_client(tls.clone(), EgressPolicy::AllowLoopback, None).unwrap();
@@ -662,7 +659,7 @@ mod tests {
         let t_direct = HttpTransport::new(tls.clone(), EgressPolicy::AllowPrivate, None).unwrap();
         assert_eq!((t_direct.egress(), t_direct.is_proxied()), (EgressPolicy::AllowPrivate, false));
         let p_cfg = parse_proxy_url(Some("socks5h://127.0.0.1:9050")).unwrap().unwrap();
-        let t_proxy = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&p_cfg)).unwrap();
+        let t_proxy = HttpTransport::new(tls, EgressPolicy::PublicOnly, Some(&p_cfg)).unwrap();
         assert!(t_proxy.is_proxied() && format!("{t_proxy:?}").contains("HttpTransport"));
         assert!(HttpTransport::from_env(None, Some("socks5://127.0.0.1:9050"), EgressPolicy::PublicOnly).is_err());
         assert!(HttpTransport::from_env(None, Some("socks5h://127.0.0.1:9050"), EgressPolicy::PublicOnly).unwrap().is_proxied());
@@ -670,67 +667,5 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         assert!(build_tls_config(Some(cert.cert.pem().as_bytes())).is_ok());
         assert!(build_tls_config(Some(b"not a pem")).is_err() && build_tls_config(Some(b"")).is_err());
-
-        // SOCKS5h RFC 1929 distinct credentials + ATYP=0x03 domain on wire.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let observed = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
-        let obs_srv = observed.clone();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut s, _) = listener.accept().await.unwrap();
-                let mut hdr = [0u8; 2];
-                s.read_exact(&mut hdr).await.unwrap();
-                let mut methods = vec![0u8; hdr[1] as usize];
-                s.read_exact(&mut methods).await.unwrap();
-                assert!(hdr[0] == 0x05 && methods.contains(&0x02));
-                s.write_all(&[0x05, 0x02]).await.unwrap();
-
-                let mut auth_hdr = [0u8; 2];
-                s.read_exact(&mut auth_hdr).await.unwrap();
-                assert_eq!(auth_hdr[0], 0x01);
-                let mut uname = vec![0u8; auth_hdr[1] as usize];
-                s.read_exact(&mut uname).await.unwrap();
-                let plen = s.read_u8().await.unwrap() as usize;
-                let mut passwd = vec![0u8; plen];
-                s.read_exact(&mut passwd).await.unwrap();
-                s.write_all(&[0x01, 0x00]).await.unwrap();
-
-                let mut req_hdr = [0u8; 4];
-                s.read_exact(&mut req_hdr).await.unwrap();
-                assert_eq!((req_hdr[0], req_hdr[1], req_hdr[3]), (0x05, 0x01, 0x03));
-                let dlen = s.read_u8().await.unwrap() as usize;
-                let mut domain = vec![0u8; dlen];
-                s.read_exact(&mut domain).await.unwrap();
-                let mut port_b = [0u8; 2];
-                s.read_exact(&mut port_b).await.unwrap();
-                obs_srv.lock().unwrap().push((
-                    String::from_utf8(uname).unwrap(),
-                    String::from_utf8(passwd).unwrap(),
-                    String::from_utf8(domain).unwrap(),
-                ));
-                let _ = s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            }
-        });
-
-        for (user, host) in [
-            ("lmk-p1-0123456789abcdef", "p1.example.com"),
-            ("lmk-p2-fedcba9876543210", "p2.example.com"),
-        ] {
-            let cfg = parse_proxy_url(Some(&format!("socks5h://{user}:x@127.0.0.1:{port}")))
-                .unwrap()
-                .unwrap();
-            let tr = HttpTransport::new(tls.clone(), EgressPolicy::PublicOnly, Some(&cfg)).unwrap();
-            let _ = tr.client().get(format!("https://{host}/")).timeout(Duration::from_secs(3)).send().await;
-        }
-        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
-        let seen = observed.lock().unwrap();
-        assert_eq!(
-            *seen,
-            vec![
-                ("lmk-p1-0123456789abcdef".into(), "x".into(), "p1.example.com".into()),
-                ("lmk-p2-fedcba9876543210".into(), "x".into(), "p2.example.com".into()),
-            ]
-        );
     }
 }

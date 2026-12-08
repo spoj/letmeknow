@@ -333,6 +333,11 @@ mod tests {
         assert!(admit_i(1 << 20).is_some());
     }
 
+    async fn post_ans<T: serde::de::DeserializeOwned>(svc: &Service, route: Route, from: &str, body: &[u8]) -> Answer<T> {
+        let adm = svc.admit(from.parse().unwrap(), route, body.len()).unwrap();
+        serde_json::from_slice(&svc.post(route, &adm, body).await.unwrap()).unwrap()
+    }
+
     #[tokio::test]
     async fn quota_source_caps_refused_reads_and_aborted_charges() {
         lmk_proto::clock::set(|| 0);
@@ -345,17 +350,11 @@ mod tests {
 
         // Refused reads do not track sources past capacity.
         let (_d1, svc) = service(Policy { sources: 1, read_bytes_per_minute: 1, ..Policy::default() });
-        let post = async |route: Route, from: &str, body: &[u8]| {
-            let adm = svc.admit(from.parse().unwrap(), route, body.len()).unwrap();
-            svc.post(route, &adm, body).await.unwrap()
-        };
-        let read = async |from: &str, body: &[u8]| -> Answer<Page> { serde_json::from_slice(&post(Route::Read, from, body).await).unwrap() };
-        assert!(matches!(read("2001:db8:0:1::1", b"{}").await, Answer::Refused { refusal: Refusal::Policy, .. }));
-        assert!(matches!(read("2001:db8:0:2::1", &read_req(1)).await, Answer::Refused { refusal: Refusal::Rate, .. }));
+        assert!(matches!(post_ans::<Page>(&svc, Route::Read, "2001:db8:0:1::1", b"{}").await, Answer::Refused { refusal: Refusal::Policy, .. }));
+        assert!(matches!(post_ans::<Page>(&svc, Route::Read, "2001:db8:0:2::1", &read_req(1)).await, Answer::Refused { refusal: Refusal::Rate, .. }));
         let heads = serde_json::to_vec(&Heads { logs: vec![] }).unwrap();
         for i in 1..=10 {
-            let ans: Answer<Moved> = serde_json::from_slice(&post(Route::Heads, &format!("192.0.2.{i}"), &heads).await).unwrap();
-            assert!(matches!(ans, Answer::Refused { refusal: Refusal::Rate, .. }));
+            assert!(matches!(post_ans::<Moved>(&svc, Route::Heads, &format!("192.0.2.{i}"), &heads).await, Answer::Refused { refusal: Refusal::Rate, .. }));
         }
         assert_eq!(svc.0.budgets.lock().unwrap().read_bytes.spent().len(), 1);
 
@@ -363,34 +362,48 @@ mod tests {
         let (_d2, svc) = service(Policy { reads_per_minute: 2, appends_per_minute: 1, ..Policy::default() });
         let ip: IpAddr = "192.0.2.50".parse().unwrap();
         for route in [Route::Read, Route::Heads, Route::Append] { svc.charge_aborted(ip, route); }
-        let rbody = read_req(1);
-        let radm = svc.admit(ip, Route::Read, rbody.len()).unwrap();
-        assert!(matches!(serde_json::from_slice::<Answer<Page>>(&svc.post(Route::Read, &radm, &rbody).await.unwrap()).unwrap(), Answer::Refused { refusal: Refusal::Rate, .. }));
-        let abody = append_req(1);
-        let aadm = svc.admit(ip, Route::Append, abody.len()).unwrap();
-        assert!(matches!(serde_json::from_slice::<Answer<Appended>>(&svc.post(Route::Append, &aadm, &abody).await.unwrap()).unwrap(), Answer::Refused { refusal: Refusal::Rate, .. }));
+        assert!(matches!(post_ans::<Page>(&svc, Route::Read, "192.0.2.50", &read_req(1)).await, Answer::Refused { refusal: Refusal::Rate, .. }));
+        assert!(matches!(post_ans::<Appended>(&svc, Route::Append, "192.0.2.50", &append_req(1)).await, Answer::Refused { refusal: Refusal::Rate, .. }));
     }
 
     #[tokio::test]
-    async fn running_db_work_is_not_cut_off() {
-        let (_dir, service) = service(Policy::default());
-        let (release, wait) = std::sync::mpsc::channel();
-        let running = tokio::spawn({
-            let service = service.clone();
-            async move { service.work(move |_| { wait.recv().unwrap(); Ok(()) }).await }
-        });
+    async fn db_work_bounds_timeouts_cancellation_and_queue_budgets() {
+        // 1. Running DB work is not cut off by DB_WAIT; saturation refuses Busy; abort keeps slot occupied until thread finishes.
+        let (_dir, svc) = service(Policy::default());
+        let (release0, wait0) = std::sync::mpsc::channel();
+        let running = tokio::spawn({ let s = svc.clone(); async move { s.work(move |_| { wait0.recv().unwrap(); Ok(()) }).await } });
         tokio::time::sleep(DB_WAIT + Duration::from_millis(500)).await;
-        release.send(()).unwrap();
+        release0.send(()).unwrap();
         running.await.unwrap().unwrap();
-    }
 
-    #[tokio::test]
-    async fn concurrent_appends_share_the_new_log_budget() {
-        let (_dir, service) = service(Policy { new_logs_per_day: 1, db_work: 1, ..Policy::default() });
+        let (mut jobs, mut releases) = (Vec::new(), Vec::new());
+        for _ in 0..Policy::default().db_work {
+            let (entered, inside) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let s = svc.clone();
+            jobs.push(tokio::spawn(async move { s.work(move |_| { entered.send(()).unwrap(); wait.recv().unwrap(); Ok(()) }).await }));
+            inside.await.unwrap();
+            releases.push(release);
+        }
+        assert_eq!(svc.work(|_| Ok(())).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Busy);
+        for job in &jobs { job.abort(); }
+        for job in jobs { assert!(job.await.unwrap_err().is_cancelled()); }
+        assert_eq!(svc.0.work.available_permits(), 0);
+        for release in releases { release.send(()).unwrap(); }
+        drop(svc.0.work.acquire_many(Policy::default().db_work as u32).await.unwrap());
+
+        // 2. Concurrent appends share new_logs_per_day; queued reads do not over-reserve response bytes.
+        let (_dir, svc) = service(Policy {
+            new_logs_per_day: 1,
+            db_work: 1,
+            bytes_at_once: 2 << 10,
+            bytes_at_once_in_all: 3 << 10,
+            ..Policy::default()
+        });
         let source = Source::from_ip("192.0.2.1".parse().unwrap());
         let (one, two) = (append_req(1), append_req(2));
-        let held = service.0.work.acquire().await.unwrap();
-        let (first, second) = (service.append(source, 0, &one), service.append(source, 0, &two));
+        let held = svc.0.work.acquire().await.unwrap();
+        let (first, second) = (svc.append(source, 0, &one), svc.append(source, 0, &two));
         tokio::pin!(first, second);
         tokio::select! {
             biased;
@@ -402,7 +415,26 @@ mod tests {
         let (first, second) = tokio::join!(first, second);
         first.unwrap();
         assert_eq!(second.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
-        assert!(!service.0.store.records(&service.0.store.log(&[2; 32])).unwrap());
+        assert!(!svc.0.store.records(&svc.0.store.log(&[2; 32])).unwrap());
+
+        let abody = serde_json::to_vec(&Append { capability: [7; 32], entries: vec![Bytes(vec![0xab; 512])] }).unwrap();
+        assert!(matches!(post_ans::<Appended>(&svc, Route::Append, "192.0.2.100", &abody).await, Answer::Ok(_)));
+        let rbody = read_req(7);
+        let permit = svc.0.work.acquire().await.unwrap();
+        let tasks: Vec<_> = (1..=4u8).map(|i| {
+            let (s, body) = (svc.clone(), rbody.clone());
+            tokio::spawn(async move {
+                let mut adm = s.admit(IpAddr::from(Ipv4Addr::new(192, 0, 2, i)), Route::Read, body.len()).expect("small read body must admit");
+                let answer = s.post(Route::Read, &adm, &body).await.unwrap();
+                adm.try_resize(answer.len() as u64).unwrap();
+                assert!(matches!(serde_json::from_slice::<Answer<Page>>(&answer).unwrap(), Answer::Ok(p) if p.entries.len() == 1));
+            })
+        }).collect();
+        while svc.0.in_flight.in_flight_requests() < 4 { tokio::task::yield_now().await; }
+        assert_eq!(svc.0.in_flight.in_flight_bytes(), (4 * rbody.len()) as u64);
+        drop(permit);
+        for t in tasks { t.await.unwrap(); }
+        assert_eq!((svc.0.in_flight.in_flight_requests(), svc.0.in_flight.in_flight_bytes()), (0, 0));
     }
 
     #[test]
@@ -427,57 +459,5 @@ mod tests {
             assert!(service.0.store.records(&service.0.store.log(&[1; 32])).unwrap());
             assert_eq!(service.append(source, 0, &append_req(2)).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
         });
-    }
-
-    #[tokio::test]
-    async fn blocking_work_is_bounded_and_cancellation_does_not_free_running_slots() {
-        let (_dir, service) = service(Policy::default());
-        let (mut jobs, mut releases) = (Vec::new(), Vec::new());
-        for _ in 0..Policy::default().db_work {
-            let (entered, inside) = tokio::sync::oneshot::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            let svc = service.clone();
-            jobs.push(tokio::spawn(async move { svc.work(move |_| { entered.send(()).unwrap(); wait.recv().unwrap(); Ok(()) }).await }));
-            inside.await.unwrap();
-            releases.push(release);
-        }
-        assert_eq!(service.work(|_| Ok(())).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Busy);
-        for job in &jobs { job.abort(); }
-        for job in jobs { assert!(job.await.unwrap_err().is_cancelled()); }
-        assert_eq!(service.0.work.available_permits(), 0);
-        for release in releases { release.send(()).unwrap(); }
-        drop(service.0.work.acquire_many(Policy::default().db_work as u32).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn concurrent_reads_do_not_over_reserve_while_queued_for_db() {
-        let (_dir, service) = service(Policy {
-            db_work: 1,
-            bytes_at_once: 2 << 10,
-            bytes_at_once_in_all: 3 << 10,
-            ..Policy::default()
-        });
-        let abody = serde_json::to_vec(&Append { capability: [7; 32], entries: vec![Bytes(vec![0xab; 512])] }).unwrap();
-        let aadm = service.admit("192.0.2.100".parse().unwrap(), Route::Append, abody.len()).unwrap();
-        let Answer::Ok(_) = serde_json::from_slice::<Answer<Appended>>(&service.post(Route::Append, &aadm, &abody).await.unwrap()).unwrap() else { panic!("seed append failed"); };
-        drop(aadm);
-
-        let rbody = read_req(7);
-        let permit = service.0.work.acquire().await.unwrap();
-        let tasks: Vec<_> = (1..=4u8).map(|i| {
-            let (svc, body) = (service.clone(), rbody.clone());
-            tokio::spawn(async move {
-                let mut adm = svc.admit(IpAddr::from(Ipv4Addr::new(192, 0, 2, i)), Route::Read, body.len()).expect("small read body must admit");
-                let answer = svc.post(Route::Read, &adm, &body).await.unwrap();
-                adm.try_resize(answer.len() as u64).unwrap();
-                assert!(matches!(serde_json::from_slice::<Answer<Page>>(&answer).unwrap(), Answer::Ok(p) if p.entries.len() == 1));
-            })
-        }).collect();
-
-        while service.0.in_flight.in_flight_requests() < 4 { tokio::task::yield_now().await; }
-        assert_eq!(service.0.in_flight.in_flight_bytes(), (4 * rbody.len()) as u64);
-        drop(permit);
-        for t in tasks { t.await.unwrap(); }
-        assert_eq!((service.0.in_flight.in_flight_requests(), service.0.in_flight.in_flight_bytes()), (0, 0));
     }
 }

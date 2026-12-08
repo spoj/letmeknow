@@ -28,8 +28,6 @@ use serde::de::DeserializeOwned;
 const T0: u64 = 1_800_000_000_000;
 const FAR: u64 = 10_000_000_000_000;
 
-fn fixed() -> u64 { T0 }
-
 fn fast_store(path: &std::path::Path) -> Store {
     #[cfg(debug_assertions)]
     { Store::initialize_fast_for_test(path).unwrap() }
@@ -126,12 +124,6 @@ fn read_body(capability: u8) -> Vec<u8> {
     serde_json::to_vec(&Read { capability: [capability; 32], after: 0 }).unwrap()
 }
 
-fn heads_body(logs: Vec<Known>) -> Vec<u8> {
-    serde_json::to_vec(&Heads { logs }).unwrap()
-}
-
-fn one(entry: &[u8]) -> Vec<Vec<u8>> { vec![entry.to_vec()] }
-
 fn answering(reply: Vec<u8>) -> Post {
     Arc::new(move |_: String, _: &'static str, _: Vec<u8>| -> BoxFuture<anyhow::Result<Vec<u8>>> {
         let reply = reply.clone();
@@ -206,7 +198,7 @@ async fn wrong_key_forged_proofs_refusals_and_expiries_are_rejected() {
     assert!(wrong.read(&log(1), &anchor(&other.key, &log(1))).await.unwrap_err().is::<WrongDirectory>());
 
     // Refusals act only when signed by the authority key.
-    let request = append_body(1, &one(b"x"));
+    let request = append_body(1, &[b"x".to_vec()]);
     let refused = |sig: [u8; 64]| {
         serde_json::to_vec(&Answer::<()>::Refused { refusal: Refusal::Rate, sig: Bytes(sig.to_vec()) }).unwrap()
     };
@@ -369,32 +361,57 @@ async fn a_404_backoff_expires_and_recovers() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+static STEP_NOW: AtomicU64 = AtomicU64::new(T0);
+
 #[tokio::test]
-async fn routes_signed_heads_refusals_and_startup_expiry() {
-    clock::set(fixed);
+async fn routes_signed_heads_refusals_quotas_and_startup_expiry() {
+    clock::set(|| T0);
     let http = Membership::default_svc();
     assert!(Route::parse("/membership/3/append").is_none());
     assert!(matches!(Route::parse("/membership/6/heads"), Some(Route::Heads)));
 
-    let Answer::Ok(appended) = http.route_post::<Appended>(Route::Append, "192.0.2.1", &append_body(7, &one(b"one"))).await else { panic!("append refused"); };
+    let Answer::Ok(appended) = http.route_post::<Appended>(Route::Append, "192.0.2.1", &append_body(7, &[b"one".to_vec()])).await else { panic!("append refused"); };
     assert!(appended.head.verify(&http.verifying_key()));
     let Answer::Ok(page) = http.route_post::<Page>(Route::Read, "192.0.2.1", &read_body(7)).await else { panic!("read refused"); };
     assert!(page.entries == [Bytes(b"one".to_vec())] && page.head.verify(&http.verifying_key()));
-    let Answer::Ok(moved) = http.route_post::<Moved>(Route::Heads, "192.0.2.1", &heads_body(vec![Known([7; 32], 0), Known([8; 32], 0)])).await else { panic!("heads refused"); };
+    let heads = serde_json::to_vec(&Heads { logs: vec![Known([7; 32], 0), Known([8; 32], 0)] }).unwrap();
+    let Answer::Ok(moved) = http.route_post::<Moved>(Route::Heads, "192.0.2.1", &heads).await else { panic!("heads refused"); };
     assert_eq!((moved.heads.len(), moved.heads[0].length), (1, 1));
     assert!(moved.heads[0].verify(&http.verifying_key()));
 
     // Signed refusals over request bytes and refusal code.
     let Answer::<()>::Refused { refusal, sig } = http.route_post(Route::Append, "192.0.2.1", b"{}").await else { panic!("accepted"); };
     assert!(matches!(refusal, Refusal::Policy));
-    assert!(http.signed_refusal(Refusal::Policy, b"{}", &sig));
-    assert!(!http.signed_refusal(Refusal::Policy, b"{ }", &sig));
-    assert!(!http.signed_refusal(Refusal::Busy, b"{}", &sig));
+    assert!(http.signed_refusal(Refusal::Policy, b"{}", &sig) && !http.signed_refusal(Refusal::Policy, b"{ }", &sig) && !http.signed_refusal(Refusal::Busy, b"{}", &sig));
     let oversized = append_body(7, &[vec![1; (1 << 20) + 1]]);
     let Answer::<()>::Refused { refusal, sig } = http.route_post(Route::Append, "192.0.2.1", &oversized).await else { panic!("accepted"); };
     assert!(matches!(refusal, Refusal::Policy) && http.signed_refusal(Refusal::Policy, &oversized, &sig));
 
+    // Per-source IPv4 + mapped IPv6 / IPv6 /48 buckets, new logs/day, read budget, and window rollover.
+    let x = [b"x".to_vec()];
+    let rate = Membership::new(Policy { appends_per_minute: 2, ..Policy::default() });
+    for (ip, want) in [
+        ("192.0.2.1", None), ("::ffff:192.0.2.1", None), ("192.0.2.1", Some(Refusal::Rate)), ("192.0.2.2", None),
+        ("2001:db8:1:1::1", None), ("2001:db8:1:99::2", None), ("2001:db8:1:ff::3", Some(Refusal::Rate)), ("2001:db8:2:1::1", None),
+    ] {
+        assert_eq!(rate.append_refusal(ip, 1, &x).await, want, "{ip}");
+    }
+    let logs = Membership::new(Policy { new_logs_per_day: 2, ..Policy::default() });
+    for (cap, want) in [(1, None), (2, None), (3, Some(Refusal::Rate)), (1, None)] {
+        assert_eq!(logs.append_refusal("192.0.2.1", cap, &x).await, want);
+    }
+    let reads = Membership::new(Policy { reads_per_minute: 2, read_bytes_per_minute: 1, ..Policy::default() });
+    assert!(matches!(reads.route_post::<Page>(Route::Read, "192.0.2.1", &read_body(1)).await, Answer::Ok(_)));
+    assert!(matches!(reads.route_post::<Page>(Route::Read, "192.0.2.1", &read_body(1)).await, Answer::Refused { refusal: Refusal::Rate, .. }));
+    let renew = Membership::new(Policy { appends_per_minute: 1, ..Policy::default() });
+    clock::set(|| STEP_NOW.load(Ordering::SeqCst));
+    assert_eq!(renew.append_refusal("192.0.2.1", 1, &x).await, None);
+    assert_eq!(renew.append_refusal("192.0.2.1", 1, &x).await, Some(Refusal::Rate));
+    STEP_NOW.fetch_add(60_000, Ordering::SeqCst);
+    assert_eq!(renew.append_refusal("192.0.2.1", 1, &x).await, None);
+
     // Logs past retention while down are expired as the service starts.
+    clock::set(|| T0);
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let store = fast_store(&state);
@@ -412,40 +429,6 @@ async fn routes_signed_heads_refusals_and_startup_expiry() {
     assert!(restarted.signed_expiry(&reference, &sig));
     let Answer::Ok(live_page) = restarted.route_post::<Page>(Route::Read, "192.0.2.1", &read_body(8)).await else { panic!("live log refused"); };
     assert_eq!(live_page.entries, [Bytes(b"live".to_vec())]);
-}
-
-static STEP_NOW: AtomicU64 = AtomicU64::new(T0);
-
-#[tokio::test]
-async fn per_source_ipv4_mapped_ipv6_48_and_window_rollover_quotas() {
-    clock::set(fixed);
-    // IPv4 + IPv4-mapped IPv6 share one bucket; IPv6 shares one bucket per /48.
-    let http = Membership::new(Policy { appends_per_minute: 2, ..Policy::default() });
-    for (ip, want) in [
-        ("192.0.2.1", None), ("::ffff:192.0.2.1", None), ("192.0.2.1", Some(Refusal::Rate)), ("192.0.2.2", None),
-        ("2001:db8:1:1::1", None), ("2001:db8:1:99::2", None), ("2001:db8:1:ff::3", Some(Refusal::Rate)), ("2001:db8:2:1::1", None),
-    ] {
-        assert_eq!(http.append_refusal(ip, 1, &one(b"x")).await, want, "{ip}");
-    }
-
-    // New logs per day + reads/heads shared budget.
-    let logs = Membership::new(Policy { new_logs_per_day: 2, ..Policy::default() });
-    for (cap, want) in [(1, None), (2, None), (3, Some(Refusal::Rate)), (1, None)] {
-        assert_eq!(logs.append_refusal("192.0.2.1", cap, &one(b"x")).await, want);
-    }
-
-    let reads = Membership::new(Policy { reads_per_minute: 2, read_bytes_per_minute: 1, ..Policy::default() });
-    let read = read_body(1);
-    assert!(matches!(reads.route_post::<Page>(Route::Read, "192.0.2.1", &read).await, Answer::Ok(_)));
-    assert!(matches!(reads.route_post::<Page>(Route::Read, "192.0.2.1", &read).await, Answer::Refused { refusal: Refusal::Rate, .. }));
-
-    // Window rollover renews budget.
-    let renew = Membership::new(Policy { appends_per_minute: 1, ..Policy::default() });
-    clock::set(|| STEP_NOW.load(Ordering::SeqCst));
-    assert_eq!(renew.append_refusal("192.0.2.1", 1, &one(b"x")).await, None);
-    assert_eq!(renew.append_refusal("192.0.2.1", 1, &one(b"x")).await, Some(Refusal::Rate));
-    STEP_NOW.fetch_add(60_000, Ordering::SeqCst);
-    assert_eq!(renew.append_refusal("192.0.2.1", 1, &one(b"x")).await, None);
 }
 
 /// Peak load benchmark (`cargo test --release -p lmk-membership --test integration -- --ignored --nocapture`).

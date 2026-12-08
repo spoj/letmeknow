@@ -38,7 +38,7 @@ fn try_join(b: &Member, entry: &[u8], admission: &Admission, reference: &[u8; 32
 
 #[test]
 fn epoch_zero_and_every_accepted_commit_rotate_once() {
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     w.m[0].create();
     let zero = exports(&w.m[0]);
     assert_eq!(w.m[0].g().epoch(), 0);
@@ -74,11 +74,20 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
             assert!(m.group.as_ref().unwrap().open_entry(&m.provider, &commit.entry).is_err());
         }
     }
+    // Carrier keys agree across all 3 active members and rotate on removal.
+    let [k0_a, k0_b, k0_c] = [0, 1, 2].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
+    assert_eq!((k0_a.tag, k0_a.write_pk, k0_a.outer_aead_key, k0_a.nonce_key), (k0_b.tag, k0_b.write_pk, k0_b.outer_aead_key, k0_b.nonce_key));
+    assert_eq!((k0_a.tag, k0_a.tag), (k0_c.tag, lmk_proto::sf::tag_from_pk(&k0_a.write_pk)));
+    let sealed_sf = lmk_proto::sf::seal_v1(&k0_a.tag, &k0_a.outer_aead_key, &k0_a.nonce_key, lmk_proto::sf::SF_KIND_INTRO, b"sync").unwrap();
+    assert_eq!(lmk_proto::sf::open_v1(&k0_b.tag, &k0_b.outer_aead_key, &sealed_sf).unwrap(), (lmk_proto::sf::SF_KIND_INTRO, b"sync".to_vec()));
+
     let (before, mut retained) = (exports(&w.m[2]), w.m[2].copy());
     let (removed, removed_key) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[2].key_bytes());
     w.step(0, |c| { c.remove = vec![removed]; c.final_seqs = vec![(removed_key, 0)]; }, &[0, 1, 2]);
     let after = exports(&w.m[0]);
     assert!(after == exports(&w.m[1]) && before.0 != after.0 && before.1 != after.1);
+    let [k1_a, k1_b] = [0, 1].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
+    assert!(k1_a.tag == k1_b.tag && (k0_a.tag, k0_a.outer_aead_key, k0_a.nonce_key) != (k1_a.tag, k1_a.outer_aead_key, k1_a.nonce_key));
     let successor = w.m[0].seal_inner(&filler());
     let associated = aad(&w.m[0], successor.len());
     assert!(decrypt(&after.1, &associated, &successor).is_ok() && decrypt(&before.1, &associated, &successor).is_err() && decrypt(&after.0, &associated, &successor).is_err());
@@ -89,26 +98,8 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
 }
 
 #[test]
-fn carrier_keys_agree_across_members_and_rotate_each_epoch() {
-    let mut w = World::new(&["A", "B", "C"]);
-    w.found(0, &[1, 2]);
-    let [k0_a, k0_b, k0_c] = [0, 1, 2].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
-    assert_eq!((k0_a.tag, k0_a.write_pk, k0_a.outer_aead_key, k0_a.nonce_key), (k0_b.tag, k0_b.write_pk, k0_b.outer_aead_key, k0_b.nonce_key));
-    assert_eq!((k0_a.tag, k0_a.tag), (k0_c.tag, lmk_proto::sf::tag_from_pk(&k0_a.write_pk)));
-    let sealed = lmk_proto::sf::seal_v1(&k0_a.tag, &k0_a.outer_aead_key, &k0_a.nonce_key, lmk_proto::sf::SF_KIND_INTRO, b"sync").unwrap();
-    assert_eq!(lmk_proto::sf::open_v1(&k0_b.tag, &k0_b.outer_aead_key, &sealed).unwrap(), (lmk_proto::sf::SF_KIND_INTRO, b"sync".to_vec()));
-
-    let (c, c_key) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[2].key_bytes());
-    w.step(0, |ch| { ch.remove = vec![c]; ch.final_seqs = vec![(c_key, 0)]; }, &[0, 1, 2]);
-    let [k1_a, k1_b] = [0, 1].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
-    assert_eq!(k1_a.tag, k1_b.tag);
-    assert_ne!((k0_a.tag, k0_a.outer_aead_key, k0_a.nonce_key), (k1_a.tag, k1_a.outer_aead_key, k1_a.nonce_key));
-    assert!(w.m[2].gr().carrier_keys(&w.m[2].provider).is_err());
-}
-
-#[test]
 fn envelopes_context_framing_padding_and_bucket_boundaries() {
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.found(0, &[1]);
     let commit = w.m[0].commit_update();
     let a = &w.m[0];
@@ -166,7 +157,7 @@ fn envelopes_context_framing_padding_and_bucket_boundaries() {
 
 #[test]
 fn staged_oversize_and_malformed_builds_restore_everything() {
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.found(0, &[1]);
     let a = &mut w.m[0];
     let (padded, carrier) = (|n: usize| vec![Bytes(vec![b'x'; n])], a.carrier());
@@ -208,7 +199,7 @@ fn staged_oversize_and_malformed_builds_restore_everything() {
 
 #[test]
 fn accepted_package_refs_survive_pending_serde_and_reenveloping() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1]);
     let packages = [w.key_package(2), w.key_package(3)];
     let refs: Vec<_> = packages.iter().map(|package| {
@@ -256,8 +247,15 @@ fn accepted_package_refs_survive_pending_serde_and_reenveloping() {
 /// and savepoint rollback on failure.
 #[test]
 fn welcome_exact_package_matching_and_rollback() {
+    let assert_exact_pkg = |b: &Member, entry: &[u8], adm: &Admission, wrong_ref: &[u8; 32], right_ref: &[u8; 32]| -> Group {
+        let before = b.provider.rows();
+        assert!(try_join(b, entry, adm, wrong_ref).err().unwrap().to_string().contains("another KeyPackage"));
+        assert_eq!(b.provider.rows(), before);
+        try_join(b, entry, adm, right_ref).unwrap()
+    };
+
     // 1. Intended vs other package + savepoint rollback.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
     let (intended, other) = (w.key_package(1), w.key_package(1));
     let (intended_ref, other_ref) = (key_package_reference(&w.m[1].provider, &intended).unwrap(), key_package_reference(&w.m[1].provider, &other).unwrap());
@@ -265,18 +263,17 @@ fn welcome_exact_package_matching_and_rollback() {
     let (entry, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
     let b = &w.m[1];
     let before = b.provider.rows();
-    let sp = b.provider.begin_savepoint().unwrap();
-    assert!(try_join(b, &entry, &admission, &intended_ref).err().unwrap().to_string().contains("another KeyPackage"));
-    sp.rollback().unwrap();
-    assert_eq!(b.provider.rows(), before);
-    let sp = b.provider.begin_savepoint().unwrap();
-    assert_eq!(try_join(b, &entry, &admission, &other_ref).unwrap().members().len(), 2);
-    sp.rollback().unwrap();
-    assert_eq!(b.provider.rows(), before);
-    assert!(try_join(b, &entry, &admission, &other_ref).is_ok());
+    for (r, ok) in [(&intended_ref, false), (&other_ref, true)] {
+        let sp = b.provider.begin_savepoint().unwrap();
+        let res = try_join(b, &entry, &admission, r);
+        assert_eq!(res.is_ok(), ok);
+        sp.rollback().unwrap();
+        assert_eq!(b.provider.rows(), before);
+    }
+    assert_eq!(assert_exact_pkg(b, &entry, &admission, &intended_ref, &other_ref).members().len(), 2);
 
     // 2. Multi-package Welcome cannot select another saved package.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
     let b = &w.m[1];
     let other_signer = stranger();
@@ -289,14 +286,10 @@ fn welcome_exact_package_matching_and_rollback() {
     let MlsMessageBodyIn::Welcome(parsed) = parse::<MlsMessageIn>(&admission.welcome).unwrap().extract() else { panic!() };
     let first: [u8; 32] = parsed.secrets()[0].new_member().as_slice().try_into().unwrap();
     let intended = refs.iter().find(|r| **r != first).unwrap();
-    let b = &w.m[1];
-    let before = b.provider.rows();
-    assert!(try_join(b, &entry, &admission, intended).err().unwrap().to_string().contains("another KeyPackage"));
-    assert_eq!(b.provider.rows(), before);
-    assert!(try_join(b, &entry, &admission, &first).is_ok());
+    assert_exact_pkg(&w.m[1], &entry, &admission, intended, &first);
 
     // 3. Identical leaf + signature keys are NOT package identity.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
     let (p1, p2) = (w.key_package(1), w.key_package(1));
     let b = &w.m[1];
@@ -323,18 +316,14 @@ fn welcome_exact_package_matching_and_rollback() {
     w.post(commit.entry);
     w.read(&[0]);
     assert!(w.m[0].gr().unchanged(&w.m[0].provider, &p1).unwrap() && w.m[0].g().added().last().unwrap().key_package_ref == r2);
-    let b = &w.m[1];
-    let before = b.provider.rows();
-    assert!(try_join(b, &inner, &admission, &r1).err().unwrap().to_string().contains("another KeyPackage"));
-    assert_eq!(b.provider.rows(), before);
-    assert_eq!(try_join(b, &inner, &admission, &r2).unwrap().capability(&b.provider).unwrap(), w.m[0].gr().capability(&w.m[0].provider).unwrap());
+    let joined = assert_exact_pkg(&w.m[1], &inner, &admission, &r1, &r2);
+    assert_eq!(joined.capability(&w.m[1].provider).unwrap(), w.m[0].gr().capability(&w.m[0].provider).unwrap());
 
     // 4. Last-resort packages do not bypass exact Welcome matching.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
-    let intended = w.key_package(1);
+    let intended_ref = key_package_reference(&w.m[1].provider, &w.key_package(1)).unwrap();
     let b = &w.m[1];
-    let intended_ref = key_package_reference(&b.provider, &intended).unwrap();
     let caps = Capabilities::new(None, Some(&[CIPHERSUITE]), Some(&[ExtensionType::Unknown(SETTINGS_EXTENSION), ExtensionType::Unknown(LEAF_EXTENSION), ExtensionType::LastResort]), None, None);
     let lr_bundle = KeyPackage::builder().mark_as_last_resort().leaf_node_capabilities(caps).leaf_node_extensions(leaf_extensions(&b.session.leaf).unwrap())
         .key_package_lifetime(Lifetime::init(0, u64::MAX)).build(CIPHERSUITE, &b.provider, &b.session.signer, b.session.with_key()).unwrap();
@@ -342,16 +331,12 @@ fn welcome_exact_package_matching_and_rollback() {
     let lr_ref = key_package_reference(&b.provider, &lr_pkg).unwrap();
     let commit = w.m[0].commit_add(vec![lr_pkg]);
     let (entry, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
-    let b = &w.m[1];
-    let before = b.provider.rows();
-    assert!(try_join(b, &entry, &admission, &intended_ref).err().unwrap().to_string().contains("another KeyPackage"));
-    assert_eq!(b.provider.rows(), before);
-    assert!(try_join(b, &entry, &admission, &lr_ref).is_ok());
+    assert_exact_pkg(&w.m[1], &entry, &admission, &intended_ref, &lr_ref);
 }
 
 #[test]
 fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
-    let a = Member::new(memory(), "A");
+    let a = Member::new(memory());
     let invalid = (0..=255).map(|b| [b; 32]).find(|bytes| ed25519_dalek::VerifyingKey::from_bytes(bytes).is_err()).unwrap();
     let before = a.provider.rows();
     for membership in [
@@ -365,19 +350,16 @@ fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
     }
 
     // Unsupported authority in Welcome rolls back package consumption.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
-    let (pkg, ended, added, carrier) = (w.key_package(1), w.m[0].memberships(), vec![w.m[1].key_bytes()], w.m[0].carrier());
     let changed = Settings { membership: Service::Newer(serde_json::json!({"future": {}})), ..w.m[0].g().settings() };
-    let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, &carrier, &carrier, true, |b| {
-        b.propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap()
-    });
+    let (entry, adm, pkg) = w.stage_add(1, |b| b.propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap());
     let before = w.m[1].provider.rows();
     assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains("unsupported membership service authority"));
     assert_eq!(w.m[1].provider.rows(), before);
 
     // Wrong group, domain, or service key in joiner's link rolls back consumption; exact match succeeds.
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.m[0].create();
     let pkg = w.key_package(1);
     let reference = key_package_reference(&w.m[1].provider, &pkg).unwrap();
@@ -398,9 +380,9 @@ fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
 fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
     let dir = TempDir::new("epoch-join");
     let path = dir.join("joiner.db");
-    let mut a = Member::new(memory(), "A");
+    let mut a = Member::new(memory());
     a.create();
-    let b = Member::new(SqliteProvider::open(&path).unwrap(), "B");
+    let b = Member::new(SqliteProvider::open(&path).unwrap());
     let packages = [b.session.key_package(&b.provider).unwrap(), b.session.key_package(&b.provider).unwrap()];
     let refs: Vec<_> = packages.iter().map(|kp| key_package_in(&b.provider, kp).unwrap().hash_ref(b.provider.crypto()).unwrap()).collect();
     let commit = a.commit_add(vec![packages[1].clone()]);

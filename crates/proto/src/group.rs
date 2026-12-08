@@ -173,84 +173,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn payload_shapes() {
-        let leave = serde_json::to_string(&Control::Leave { sig: Bytes(vec![1]) }).unwrap();
-        assert_eq!(leave, r#"{"type":"leave","sig":"AQ"}"#);
-        let invite = serde_json::to_string(&Control::Invite {
-            hash: Bytes(vec![1]),
-            expires: 42,
-        }).unwrap();
-        assert_eq!(invite, r#"{"type":"invite","hash":"AQ","expires":42}"#);
+    fn wire_shapes_catch_all_and_forward_compat() {
+        assert_eq!(serde_json::to_string(&Control::Leave { sig: Bytes(vec![1]) }).unwrap(), r#"{"type":"leave","sig":"AQ"}"#);
+        assert_eq!(serde_json::to_string(&Control::Invite { hash: Bytes(vec![1]), expires: 42 }).unwrap(), r#"{"type":"invite","hash":"AQ","expires":42}"#);
         let message = ChatMessage { content: "hi".into(), to: vec![], urgent: false, attachment: None, sent_at: Some(5) };
         assert_eq!(serde_json::to_string(&message).unwrap(), r#"{"type":"message","content":"hi","sent_at":5}"#);
         let service = Service::Serve { key: Bytes(vec![1]), domain: "localhost:8443".into(), rest: Default::default() };
         assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"serve":{"key":"AQ","domain":"localhost:8443"}}"#);
-        assert_eq!(serde_json::to_string(&Carrier::Directory).unwrap(), r#""directory""#);
         let mailbox = Carrier::Mailbox { url: "https://sf.example".into(), rest: Default::default() };
+        assert_eq!(serde_json::to_string(&Carrier::Directory).unwrap(), r#""directory""#);
         assert_eq!(serde_json::to_string(&mailbox).unwrap(), r#"{"mailbox":{"url":"https://sf.example"}}"#);
         assert_eq!(serde_json::from_str::<Carrier>(r#""directory""#).unwrap(), Carrier::Directory);
         assert_eq!(serde_json::from_str::<Carrier>(r#"{"mailbox":{"url":"https://sf.example"}}"#).unwrap(), mailbox);
-    }
 
-    #[test]
-    fn unknown_values_parse_to_the_catch_all() {
-        let service: Service = serde_json::from_str(r#"{"s3":{"bucket":"b"}}"#).unwrap();
-        assert!(matches!(service, Service::Newer(_)));
-        assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"s3":{"bucket":"b"}}"#);
-        let uncanonical: Service = serde_json::from_str(r#"{"serve":{"key":"AQ","domain":"Relay.example"}}"#).unwrap();
-        assert!(matches!(uncanonical, Service::Newer(_)), "a domain that is not canonical is not a service this version knows");
+        let unknown_s: Service = serde_json::from_str(r#"{"s3":{"bucket":"b"}}"#).unwrap();
+        assert!(matches!(unknown_s, Service::Newer(_)) && serde_json::to_string(&unknown_s).unwrap() == r#"{"s3":{"bucket":"b"}}"#);
+        assert!(matches!(serde_json::from_str::<Service>(r#"{"serve":{"key":"AQ","domain":"Relay.example"}}"#).unwrap(), Service::Newer(_)));
+        let unknown_c: Carrier = serde_json::from_str(r#"{"s3":{"bucket":"b"}}"#).unwrap();
+        assert!(matches!(unknown_c, Carrier::Newer(_)) && serde_json::to_string(&unknown_c).unwrap() == r#"{"s3":{"bucket":"b"}}"#);
+        assert!(matches!(serde_json::from_str::<Carrier>(r#""nostr""#).unwrap(), Carrier::Newer(_)));
 
-        let carrier: Carrier = serde_json::from_str(r#"{"s3":{"bucket":"b"}}"#).unwrap();
-        assert!(matches!(carrier, Carrier::Newer(_)));
-        assert_eq!(serde_json::to_string(&carrier).unwrap(), r#"{"s3":{"bucket":"b"}}"#);
-        let future_str: Carrier = serde_json::from_str(r#""nostr""#).unwrap();
-        assert!(matches!(future_str, Carrier::Newer(_)));
-    }
-
-    #[test]
-    fn records_take_fields_this_version_does_not_know() {
         let text = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"url":"https://sf.example","future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
         let settings: Settings = serde_json::from_str(text).unwrap();
-        let Service::Serve { rest, .. } = &settings.membership else { panic!("a service this version knows") };
-        assert_eq!((&rest["future"], &settings.admins[..]), (&serde_json::json!("t"), &[Bytes(vec![1])][..]));
-        let Carrier::Mailbox { url, rest: c_rest } = &settings.carrier else { panic!("a mailbox carrier") };
-        assert_eq!(url, "https://sf.example");
-        assert_eq!(&c_rest["future"], &serde_json::json!(1));
+        let Service::Serve { rest, .. } = &settings.membership else { panic!("serve") };
+        let Carrier::Mailbox { url, rest: c_rest } = &settings.carrier else { panic!("mailbox") };
+        assert_eq!((&rest["future"], &settings.admins[..], url.as_str(), &c_rest["future"]), (&serde_json::json!("t"), &[Bytes(vec![1])][..], "https://sf.example", &serde_json::json!(1)));
         let leaf: Leaf = serde_json::from_str(r#"{"device":null,"later":1}"#).unwrap();
-        assert_eq!(leaf, Leaf { device: None });
-        assert_eq!(serde_json::to_string(&leaf).unwrap(), "{}");
+        assert_eq!((leaf, serde_json::to_string(&Leaf { device: None }).unwrap()), (Leaf { device: None }, "{}".into()));
     }
 
     #[test]
-    fn a_device_certifies_one_session_by_ed25519_or_p256() {
+    fn a_device_certifies_one_session_by_ed25519_or_p256_and_key_forms() {
         let (session, other) = ([1; 32], [2; 32]);
-        let device = Device::sign(&SigningKey::from_bytes(&[7; 32]), &session);
-        assert!(device.verify(&session));
-        assert!(!device.verify(&other), "another session's");
+        let sk_ed = SigningKey::from_bytes(&[7; 32]);
+        let device = Device::sign(&sk_ed, &session);
+        assert!(device.verify(&session) && !device.verify(&other));
         assert!(!Device { algorithm: "p256".into(), ..device.clone() }.verify(&session));
-        assert!(!Device { algorithm: "rsa".into(), ..device.clone() }.verify(&session), "an algorithm this release does not know");
+        assert!(!Device { algorithm: "rsa".into(), ..device }.verify(&session));
 
         use p256::ecdsa::signature::Signer as _;
         let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
         let sig: p256::ecdsa::Signature = key.sign(&[DEVICE, &session].concat());
-        let encoded = key.verifying_key().to_encoded_point(true);
-        let device = Device { algorithm: "p256".into(), key: Bytes::from(encoded.as_bytes()), sig: sig.to_bytes().as_slice().into() };
-        assert_eq!(device.sig.0.len(), 64, "r and s");
-        assert!(device.verify(&session));
-        assert!(!device.verify(&other));
-        let uncompressed = Bytes::from(key.verifying_key().to_encoded_point(false).as_bytes());
-        assert!(!Device { key: uncompressed, ..device.clone() }.verify(&session), "a P-256 key has one form: 33 bytes, compressed");
+        let (compressed, uncompressed) = (key.verifying_key().to_encoded_point(true), key.verifying_key().to_encoded_point(false));
+        let device = Device { algorithm: "p256".into(), key: Bytes::from(compressed.as_bytes()), sig: sig.to_bytes().as_slice().into() };
+        assert!(device.sig.0.len() == 64 && device.verify(&session) && !device.verify(&other));
+        assert!(!Device { key: Bytes::from(uncompressed.as_bytes()), ..device.clone() }.verify(&session));
         assert!(!Device { algorithm: "ed25519".into(), ..device }.verify(&session));
-    }
 
-    #[test]
-    fn a_key_has_one_form() {
-        let ed25519 = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
-        let p256 = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-        let (compressed, uncompressed) = (p256.verifying_key().to_encoded_point(true), p256.verifying_key().to_encoded_point(false));
-        assert!(is_key(&ed25519) && is_key(compressed.as_bytes()));
-        assert!(!is_key(uncompressed.as_bytes()), "a P-256 key uncompressed");
-        assert!(!is_key(&[2; 32]) && !is_key(&[4; 33]), "no point");
+        assert!(is_key(&sk_ed.verifying_key().to_bytes()) && is_key(compressed.as_bytes()));
+        assert!(!is_key(uncompressed.as_bytes()) && !is_key(&[2; 32]) && !is_key(&[4; 33]));
     }
 
     /// Golden-bytes test proving `Settings` JSON wire serialization matches `0.28.5` (`PROTOCOL = 17`) byte-for-byte

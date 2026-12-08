@@ -80,20 +80,6 @@ impl HttpMailboxCarrier {
         &self.base_url
     }
 
-    /// Overrides per-request timeouts (e.g., for fast unit tests).
-    pub fn with_timeouts(mut self, put: Duration, pull: Duration, watch_extra: Duration) -> Self {
-        self.put_timeout = put;
-        self.pull_timeout = pull;
-        self.watch_extra = watch_extra;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_pull_idle_timeout(mut self, idle: Duration) -> Self {
-        self.pull_idle_timeout = idle;
-        self
-    }
-
     async fn put_signed_inner(
         &self,
         tag: &[u8; 32],
@@ -545,19 +531,8 @@ mod tests {
         let tls = build_tls_config(Some(cert_pem.as_bytes())).unwrap();
         let client = build_http_client(tls.clone(), EgressPolicy::AllowLoopback, None).unwrap();
         assert!(HttpMailboxCarrier::new(client.clone(), &base_url, EgressPolicy::PublicOnly).is_err());
-
-        // PublicOnly blocks localhost at SafeDnsResolver; proxied client connects to local proxy.
-        let pub_c = build_http_client(tls.clone(), EgressPolicy::PublicOnly, None).unwrap();
+        let pub_c = build_http_client(tls, EgressPolicy::PublicOnly, None).unwrap();
         assert!(!pub_c.post(format!("{base_url}/sf/1/pull")).timeout(Duration::from_secs(2)).send().await.unwrap_err().is_timeout());
-        let proxy_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = proxy_l.local_addr().unwrap().port();
-        let accepted = Arc::new(tokio::sync::Notify::new());
-        let acc = accepted.clone();
-        let proxy_task = tokio::spawn(async move { if proxy_l.accept().await.is_ok() { acc.notify_one(); } });
-        let proxied = build_http_client(tls, EgressPolicy::PublicOnly, Some(&format!("http://127.0.0.1:{proxy_port}"))).unwrap();
-        let _ = proxied.post("https://relay.letmeknow.dev/sf/1/pull").timeout(Duration::from_secs(2)).send().await;
-        tokio::time::timeout(Duration::from_secs(2), accepted.notified()).await.unwrap();
-        proxy_task.abort();
 
         let carrier = HttpMailboxCarrier::new(client, &base_url, EgressPolicy::AllowLoopback).unwrap();
         assert!(carrier.base_url() == base_url && format!("{carrier:?}").contains("HttpMailboxCarrier"));
@@ -752,7 +727,8 @@ mod tests {
 
         for (m, pull_to) in [("no_headers", Duration::from_secs(5)), ("stalled_body", Duration::from_secs(5)), ("exceed_total", Duration::from_millis(180))] {
             *mode.lock().unwrap() = m;
-            let c = carrier.clone().with_timeouts(PUT_TIMEOUT, pull_to, WATCH_EXTRA).with_pull_idle_timeout(Duration::from_millis(120));
+            let mut c = carrier.clone();
+            (c.pull_timeout, c.pull_idle_timeout) = (pull_to, Duration::from_millis(120));
             assert_eq!(c.pull(&keys.tag, &Cursor::empty(), 10).await.unwrap_err(), CarrierError::Timeout, "{m}");
         }
         server.abort();

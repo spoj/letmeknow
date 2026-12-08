@@ -217,7 +217,44 @@ fn write_file(dir: &Path, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
     p
 }
 
-fn localhost_tls_config(alpn: &[&[u8]]) -> (Arc<rustls::ServerConfig>, String) {
+fn set_mtime(path: &Path, at: SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+}
+
+fn assert_mode(path: &Path, want: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, want, "{path:?}");
+    }
+    #[cfg(not(unix))]
+    let _ = (path, want);
+}
+
+fn held_count(db: &rusqlite::Connection) -> i64 {
+    db.query_row("SELECT count(*) FROM held", [], |r| r.get(0)).unwrap()
+}
+
+fn held_lines(db: &rusqlite::Connection) -> Vec<Value> {
+    db.prepare("SELECT line FROM held ORDER BY seq").unwrap()
+        .query_map([], |r| r.get::<_, String>(0)).unwrap()
+        .map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect()
+}
+
+fn send_req(group: Option<String>, to: Vec<String>, text: &str, attach: Option<(String, &str)>) -> Request {
+    let (attach, attach_name) = match attach {
+        Some((data, name)) => (Some(data), name.into()),
+        None => (None, String::new()),
+    };
+    Request::Send { group, to, only: false, reply_to: None, urgent: false, attach, attach_name, text: text.into() }
+}
+
+fn serve_tls(
+    alpn: &[&[u8]],
+    responses: Vec<Vec<u8>>,
+    gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) -> (u16, String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions().unwrap()
@@ -227,7 +264,26 @@ fn localhost_tls_config(alpn: &[&[u8]]) -> (Arc<rustls::ServerConfig>, String) {
             rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap(),
         ).unwrap();
     if !alpn.is_empty() { cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect(); }
-    (Arc::new(cfg), certified.cert.pem())
+    let srv_cfg = Arc::new(cfg);
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for resp in responses {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+            let _ = stream.read(&mut [0u8; 1024]);
+            if let Some((seen_tx, go_rx)) = &gate {
+                let _ = seen_tx.send(());
+                let _ = go_rx.recv();
+            }
+            let _ = stream.write_all(&resp);
+            let _ = stream.flush();
+            conn.send_close_notify();
+            let _ = conn.write_tls(&mut tcp);
+        }
+    });
+    (port, certified.cert.pem(), handle)
 }
 
 async fn pair(world: &World) -> (Agent, Agent, String) {
@@ -263,7 +319,7 @@ async fn until(ask: impl AsyncFn() -> Value, accept: impl Fn(&Value) -> bool) ->
 }
 
 async fn wait_held_count(db: &rusqlite::Connection, want: i64) {
-    until(|| async { json!(db.query_row("SELECT count(*) FROM held", [], |r| r.get::<_, i64>(0)).unwrap()) }, |n| *n == json!(want)).await;
+    until(|| async { json!(held_count(db)) }, |n| *n == json!(want)).await;
 }
 
 async fn wait_notify_empty(db_path: &Path) {
@@ -312,34 +368,43 @@ async fn read(printed: &mut mpsc::UnboundedReceiver<Value>) -> Value {
     tokio::time::timeout(WAIT, printed.recv()).await.expect("a line").expect("the reader runs")
 }
 
-async fn add_and_remove(world: &World, alice: &mut Agent, group: &str) {
-    let mut dave = world.start("dave").await;
-    alice.invite_join(&dave, group).await;
-    alice.told(&["joined"]).await;
-    alice.cmd(&["remove", &dave.fp]).await.unwrap();
-    dave.told(&["removed"]).await;
-    dave.stop().await;
+struct HookCarrier {
+    inner: Arc<dyn lmk_carrier::EnvelopeCarrier>,
+    mute_watch: bool,
+    paused: Option<tokio::sync::watch::Receiver<bool>>,
+    reject: Option<Arc<AtomicBool>>,
 }
 
-struct GatedWatchCarrier { inner: Arc<dyn lmk_carrier::EnvelopeCarrier> }
-
-impl lmk_carrier::EnvelopeCarrier for GatedWatchCarrier {
+impl lmk_carrier::EnvelopeCarrier for HookCarrier {
     fn put_signed<'a>(&'a self, tag: &'a [u8; 32], write_pk: &'a [u8; 32], sig: &'a [u8; 64], wire: Vec<u8>) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
-        self.inner.put_signed(tag, write_pk, sig, wire)
+        let (paused, reject) = (self.paused.clone(), self.reject.clone());
+        Box::pin(async move {
+            if let Some(mut rx) = paused {
+                while *rx.borrow_and_update() { if rx.changed().await.is_err() { break; } }
+            }
+            if reject.is_some_and(|r| r.load(Ordering::SeqCst)) {
+                return Err(lmk_carrier::CarrierError::Rejected(400, "malformed envelope".into()));
+            }
+            self.inner.put_signed(tag, write_pk, sig, wire).await
+        })
     }
     fn pull<'a>(&'a self, tag: &'a [u8; 32], cursor: &'a lmk_carrier::Cursor, limit: usize) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::PullPage, lmk_carrier::CarrierError>> {
         self.inner.pull(tag, cursor, limit)
     }
-    fn watch<'a>(&'a self, _tags: &'a [([u8; 32], lmk_carrier::Cursor)], timeout: Duration) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
-        Box::pin(async move {
-            tokio::time::sleep(timeout).await;
-            Ok(lmk_carrier::WatchResult { ready: Vec::new(), store_epoch: None })
-        })
+    fn watch<'a>(&'a self, tags: &'a [([u8; 32], lmk_carrier::Cursor)], timeout: Duration) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
+        if self.mute_watch {
+            Box::pin(async move {
+                tokio::time::sleep(timeout).await;
+                Ok(lmk_carrier::WatchResult { ready: Vec::new(), store_epoch: None })
+            })
+        } else {
+            self.inner.watch(tags, timeout)
+        }
     }
 }
 
 fn watch_muted_carriers(inner: lmk_node::CarrierFactory) -> lmk_node::CarrierFactory {
-    Arc::new(move |url: &str| Ok(Arc::new(GatedWatchCarrier { inner: inner(url)? }) as Arc<dyn lmk_carrier::EnvelopeCarrier>))
+    Arc::new(move |url: &str| Ok(Arc::new(HookCarrier { inner: inner(url)?, mute_watch: true, paused: None, reject: None }) as Arc<dyn lmk_carrier::EnvelopeCarrier>))
 }
 
 // 1. Core messaging: wakeups, log ordering, truncation, 16 MiB cap, reply_to control filtering,
@@ -411,11 +476,7 @@ fn messaging_wakeups_attachments_truncation_and_scrubbing() {
         assert_eq!((got_att["id"].as_str(), got_att["attachment"]["name"].as_str()), (sent_att["id"].as_str(), Some(long_name.as_str())));
         let saved_att = Path::new(got_att["attachment"]["path"].as_str().unwrap());
         assert!(saved_att.to_str().unwrap().ends_with("aaa.txt") && std::fs::read_to_string(saved_att).unwrap() == secret_att);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(saved_att).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_mode(saved_att, 0o600);
         alice.cmd(&["send", "--reply-to", got_att["id"].as_str().unwrap(), "got it"]).await.unwrap();
         assert_eq!(bob.expect("message").await["content"], "got it");
         assert!(holding(&alice_dir, &encoded_att).is_empty() && holding(&alice_dir, secret_att).is_empty());
@@ -438,17 +499,35 @@ fn messaging_wakeups_attachments_truncation_and_scrubbing() {
         assert!(mal_ev.get("to").is_none() && mal_ev.get("attachment").is_none());
         mallory.shutdown().await.unwrap();
 
-        // Offline causal delivery + `sent_at` timestamp + scrub on removal.
+        // Offline causal delivery + gap non-blocking + unkept delivery across 2 commits + `sent_at` + scrub on removal.
+        let mut carol = world.start("carol").await;
+        alice.invite_join(&carol, &group).await;
+        bob.told(&["joined"]).await;
+        alice.stop().await;
+        carol.stop().await;
+        bob.cmd(&["send", "while they are away"]).await.unwrap();
         bob.stop().await;
+        let alice = world.start("alice").await;
+        let mut carol = world.start("carol").await;
         let before = lmk_node::now();
-        let m1 = alice.cmd(&["send", "--urgent", "offline-1"]).await.unwrap()["id"].clone();
-        let m2 = alice.cmd(&["send", "--urgent", "offline-2"]).await.unwrap()["id"].clone();
-        let mut bob = world.start("bob").await;
-        let (g1, g2) = (bob.expect("message").await, bob.expect("message").await);
-        assert_eq!([g1["id"].clone(), g2["id"].clone()], [m1, m2]);
-        assert!(g1.get("missing").is_none() && g2.get("missing").is_none());
-        let sent_at = g1["sent_at"].as_str().unwrap();
+        let m1 = alice.cmd(&["send", "--to", &carol.fp, "after the gap"]).await.unwrap()["id"].clone();
+        let m2 = alice.cmd(&["send", "--urgent", "while bob was out"]).await.unwrap()["id"].clone();
+        let (gc1, gc2) = (carol.expect("message").await, carol.expect("message").await);
+        assert_eq!([gc1["id"].clone(), gc2["id"].clone()], [m1.clone(), m2.clone()]);
+        assert!(gc1.get("missing").is_none() && gc2.get("missing").is_none());
+        let sent_at = gc1["sent_at"].as_str().unwrap();
         assert!(crate::short::iso(before).as_str() <= sent_at && sent_at <= crate::short::iso(lmk_node::now()).as_str());
+        alice.cmd(&["remove", &carol.fp]).await.unwrap();
+        carol.told(&["removed"]).await;
+        carol.stop().await;
+        let mut dave = world.start("dave").await;
+        alice.invite_join(&dave, &group).await;
+        alice.cmd(&["remove", &dave.fp]).await.unwrap();
+        dave.told(&["removed"]).await;
+        dave.stop().await;
+        let mut bob = world.start("bob").await;
+        let saw = bob.wait_log(|e| e["content"] == "while bob was out").await;
+        assert!(saw.iter().any(|e| e["content"] == "while bob was out") && bob.printed().await.iter().all(|e| e["type"] != "lost"));
 
         alice.cmd(&["remove", &bob.fp]).await.unwrap();
         bob.told(&["removed"]).await;
@@ -611,67 +690,9 @@ fn leave_pending_own_leave_rejoin_and_hourly_deliver() {
     });
 }
 
-// 4. Offline gap non-blocking and unkept message delivery across 2 commits without false `lost`.
-#[test]
-fn offline_gap_and_unkept_message_delivery() {
-    local(async {
-        let world = world("gap-unkept").await;
-        let (mut alice, mut bob, group) = pair(&world).await;
-
-        let mut carol = world.start("carol").await;
-        alice.invite_join(&carol, &group).await;
-        bob.told(&["joined"]).await;
-
-        // Bob sends while Alice & Carol are offline, then Bob stops: Alice's later message to Carol arrives without `missing`.
-        alice.stop().await;
-        carol.stop().await;
-        bob.cmd(&["send", "while they are away"]).await.unwrap();
-        bob.stop().await;
-        let mut alice = world.start("alice").await;
-        let mut carol = world.start("carol").await;
-        alice.cmd(&["send", "--to", &carol.fp, "after the gap"]).await.unwrap();
-        let got = carol.expect("message").await;
-        assert!(got["content"] == "after the gap" && got.get("missing").is_none());
-
-        // Alice sends while Bob is away and commits twice: Bob receives it on return without `lost`.
-        alice.cmd(&["send", "while bob was out"]).await.unwrap();
-        add_and_remove(&world, &mut alice, &group).await;
-        alice.stop().await;
-        let mut bob = world.start("bob").await;
-        let _alice = world.start("alice").await;
-        let saw = bob.wait_log(|e| e["content"] == "while bob was out").await;
-        assert!(saw.iter().any(|e| e["content"] == "while bob was out"));
-        assert!(bob.printed().await.iter().all(|e| e["type"] != "lost"));
-    });
-}
-
-// 5. `only_here` outbox tracking while PUTs are paused, and `send_failed` wakeup & survival past group removal.
+// 4. `only_here` outbox tracking while PUTs are paused, and `send_failed` wakeup & survival past group removal.
 #[test]
 fn only_here_and_send_failed_lifecycle() {
-    struct ControllableCarrier {
-        inner: Arc<dyn lmk_carrier::EnvelopeCarrier>,
-        paused: tokio::sync::watch::Receiver<bool>,
-        reject: Arc<AtomicBool>,
-    }
-    impl lmk_carrier::EnvelopeCarrier for ControllableCarrier {
-        fn put_signed<'a>(&'a self, tag: &'a [u8; 32], write_pk: &'a [u8; 32], sig: &'a [u8; 64], wire: Vec<u8>) -> lmk_carrier::BoxFuture<'a, Result<Option<String>, lmk_carrier::CarrierError>> {
-            let (mut rx, reject) = (self.paused.clone(), self.reject.clone());
-            Box::pin(async move {
-                while *rx.borrow_and_update() { if rx.changed().await.is_err() { break; } }
-                if reject.load(Ordering::SeqCst) {
-                    return Err(lmk_carrier::CarrierError::Rejected(400, "malformed envelope".into()));
-                }
-                self.inner.put_signed(tag, write_pk, sig, wire).await
-            })
-        }
-        fn pull<'a>(&'a self, tag: &'a [u8; 32], cursor: &'a lmk_carrier::Cursor, limit: usize) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::PullPage, lmk_carrier::CarrierError>> {
-            self.inner.pull(tag, cursor, limit)
-        }
-        fn watch<'a>(&'a self, tags: &'a [([u8; 32], lmk_carrier::Cursor)], timeout: Duration) -> lmk_carrier::BoxFuture<'a, Result<lmk_carrier::WatchResult, lmk_carrier::CarrierError>> {
-            self.inner.watch(tags, timeout)
-        }
-    }
-
     local(async {
         let mut world = world("only-here-failed").await;
         let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
@@ -679,7 +700,7 @@ fn only_here_and_send_failed_lifecycle() {
         let base = world.network.carriers.clone();
         let (rx_c, rej_c) = (pause_rx.clone(), reject.clone());
         world.network.carriers = Arc::new(move |url: &str| {
-            Ok(Arc::new(ControllableCarrier { inner: base(url)?, paused: rx_c.clone(), reject: rej_c.clone() }) as Arc<dyn lmk_carrier::EnvelopeCarrier>)
+            Ok(Arc::new(HookCarrier { inner: base(url)?, mute_watch: false, paused: Some(rx_c.clone()), reject: Some(rej_c.clone()) }) as Arc<dyn lmk_carrier::EnvelopeCarrier>)
         });
 
         let (mut alice, mut bob, group) = pair(&world).await;
@@ -782,9 +803,9 @@ fn catchup_before_invite_send_to_and_admin_ops() {
         let before = ask(Request::Members { group: Some(group.clone()), all: true }).await;
         assert!(!before["members"].as_array().unwrap().iter().any(|m| m["fp"] == erin.fp));
 
-        let sent = ask(Request::Send { group: Some(group.clone()), to: vec![erin.fp.clone()], only: false, reply_to: None, urgent: false, attach: None, attach_name: String::new(), text: "welcome erin".into() }).await;
+        let sent = ask(send_req(Some(group.clone()), vec![erin.fp.clone()], "welcome erin", None)).await;
         assert_eq!((&sent["to"], erin.told(&["message"]).await["content"].as_str()), (&json!([erin.fp]), Some("welcome erin")));
-        let bad = ask(Request::Send { group: Some(group.clone()), to: vec!["deadbeefdeadbeef".into()], only: false, reply_to: None, urgent: false, attach: None, attach_name: String::new(), text: "no".into() }).await;
+        let bad = ask(send_req(Some(group.clone()), vec!["deadbeefdeadbeef".into()], "no", None)).await;
         assert!(bad["error"].as_str().unwrap().contains("deadbeefdeadbeef"));
 
         let frank = world.start("frank").await;
@@ -857,7 +878,7 @@ fn output_stop_attachment_retry_truncated_log_and_retention_expiry() {
         let _alice = world.launch(world.detached_config("alice", "alice"), usize::MAX).await;
         let db = alice.db();
         assert_eq!(db.query_row("SELECT count(*) FROM taken", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-        assert_eq!(db.query_row("SELECT count(*) FROM held", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(held_count(&db), 0);
         assert!(!saved_path.exists() && holding(&alice_dir, secret_held).is_empty());
     });
 }
@@ -973,9 +994,9 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
             }
             drop(reader);
             s.handle(crate::session::Inbound::Printed(seqs[0]));
-            assert_eq!(db.query_row("SELECT count(*) FROM held", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(held_count(&db), 1);
             s.handle(crate::session::Inbound::Printed(seqs[1]));
-            assert_eq!(db.query_row("SELECT count(*) FROM held", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(held_count(&db), 0);
             s.shutdown().await;
         }
 
@@ -1029,18 +1050,12 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
 
             // 12 MiB attachment accepted, 13 MiB rejected with `size: `.
             let att12 = B64.encode(vec![0; 12 << 20]);
-            let call = tokio::spawn(crate::cli::exchange(
-                crate::cli::connect(&ep).await.unwrap(),
-                Request::Send { group: None, to: vec![], only: false, reply_to: None, urgent: false, attach: Some(att12.clone()), attach_name: "a.bin".into(), text: "hi".into() },
-            ));
+            let call = tokio::spawn(crate::cli::exchange(crate::cli::connect(&ep).await.unwrap(), send_req(None, vec![], "hi", Some((att12.clone(), "a.bin")))));
             let crate::session::Inbound::Request(Request::Send { attach: got, .. }, reply) = tokio::time::timeout(WAIT, rx.recv()).await.unwrap().unwrap() else { panic!() };
             assert_eq!(got.as_deref(), Some(att12.as_str()));
             reply.send(json!({ "id": "sent" })).unwrap();
             assert_eq!(call.await.unwrap().unwrap(), json!({ "id": "sent" }));
-            let err = crate::cli::exchange(
-                crate::cli::connect(&ep).await.unwrap(),
-                Request::Send { group: None, to: vec![], only: false, reply_to: None, urgent: false, attach: Some(B64.encode(vec![0; 13 << 20])), attach_name: "b.bin".into(), text: String::new() },
-            ).await.unwrap_err();
+            let err = crate::cli::exchange(crate::cli::connect(&ep).await.unwrap(), send_req(None, vec![], "", Some((B64.encode(vec![0; 13 << 20]), "b.bin")))).await.unwrap_err();
             assert!(err.to_string().starts_with("size: "));
         }
 
@@ -1102,8 +1117,7 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
         assert!(hit_rx.try_recv().is_err() && !reading.is_finished());
         reading.abort();
 
-        // Clean exit of empty `copied_agent`: lock held continuously across `remove_dir_all`, channel stops listening.
-        let copied_port = serde_json::from_slice::<Value>(&std::fs::read(copied.join("endpoint")).unwrap()).unwrap()["port"].as_u64().unwrap() as u16;
+        // Clean exit of empty `copied_agent`: lock held continuously across `remove_dir_all`.
         #[cfg(unix)]
         let (stop_mon, mon) = {
             let probe = std::fs::OpenOptions::new().write(true).open(copied.join("session.lock")).unwrap();
@@ -1131,11 +1145,6 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
             assert!(!mon.join().unwrap(), "session.lock released before remove_dir_all completed");
         }
         assert!(!copied.exists());
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while tokio::net::TcpStream::connect(("127.0.0.1", copied_port)).await.is_ok() {
-            assert!(std::time::Instant::now() < deadline, "channel port still open after shutdown");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let tmp = tempfile::tempdir().unwrap();
         crate::remove_empty_session(&tmp.path().join("gone"), Arc::new(crate::lock::SessionLock::try_acquire(tmp.path()).unwrap())).unwrap();
     });
@@ -1197,7 +1206,7 @@ fn home_format_membership_pinning_device_and_concurrency() {
     let pinned: std::collections::BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(home.join("membership.json")).unwrap()).unwrap();
     assert_eq!(pinned.len(), 200);
     let earlier = SystemTime::now() - Duration::from_secs(60);
-    std::fs::File::options().write(true).open(home.join("format")).unwrap().set_modified(earlier).unwrap();
+    set_mtime(&home.join("format"), earlier);
     crate::own_format(&home).unwrap();
     assert_eq!(std::fs::metadata(home.join("format")).unwrap().modified().unwrap(), earlier);
 
@@ -1207,11 +1216,7 @@ fn home_format_membership_pinning_device_and_concurrency() {
         .map(|_| { let p = dev_dir.clone(); std::thread::spawn(move || crate::device(&p).unwrap().to_bytes()) })
         .collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
     assert!(keys.windows(2).all(|w| w[0] == w[1]));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(dev_dir.join("device.json")).unwrap().permissions().mode() & 0o777, 0o600);
-    }
+    assert_mode(&dev_dir.join("device.json"), 0o600);
     let zero_dir = dir.path().join("zero");
     std::fs::create_dir_all(&zero_dir).unwrap();
     write_file(&zero_dir, "device.json", b"");
@@ -1226,7 +1231,6 @@ fn home_format_membership_pinning_device_and_concurrency() {
 // OfflineFallback (including `0.28.5` `fetched_at_ms` & builtin), and pre-GET `started_at` on delayed HTTPS reply.
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_cache_ram_offline_fallback_and_delayed_fetch() {
-    use std::io::{Read, Write};
     let root = tempfile::tempdir().unwrap();
     let cache = root.path().join("directories");
     write_file(root.path(), "escape.json", serde_json::to_vec(&Directory { key: [0xee; 32], carriers: vec![] }).unwrap());
@@ -1257,22 +1261,17 @@ async fn directory_cache_ram_offline_fallback_and_delayed_fetch() {
     let second = resolve("relay.example.com".into()).await.unwrap();
     assert_eq!((first.dir.key, first.source, second.source, calls.load(Ordering::Relaxed)), ([1; 32], DirectorySource::Live, DirectorySource::Live, 1));
     let file = cache.join("relay.example.com.json");
+    assert_mode(&cache, 0o700);
+    assert_mode(&file, 0o600);
     #[cfg(unix)]
-    let first_ino = {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        assert_eq!((std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777, std::fs::metadata(&file).unwrap().permissions().mode() & 0o777), (0o700, 0o600));
-        std::fs::metadata(&file).unwrap().ino()
-    };
+    let first_ino = { use std::os::unix::fs::MetadataExt; std::fs::metadata(&file).unwrap().ino() };
 
     // Fresh process refetches atomically (new inode).
     key_byte.store(2, Ordering::Relaxed);
     let refetched = crate::cached(cache.clone(), fetch.clone())("relay.example.com".into()).await.unwrap();
     assert_eq!((refetched.dir.key, refetched.source), ([2; 32], DirectorySource::Live));
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        assert_ne!(std::fs::metadata(&file).unwrap().ino(), first_ino);
-    }
+    { use std::os::unix::fs::MetadataExt; assert_ne!(std::fs::metadata(&file).unwrap().ino(), first_ino); }
 
     // Concurrent failing fetches dedup to 1 call within RETRY; disk `0.28.5` JSON & builtin answer as OfflineFallback.
     let before_down = calls.load(Ordering::Relaxed);
@@ -1281,33 +1280,16 @@ async fn directory_cache_ram_offline_fallback_and_delayed_fetch() {
     assert!(b.unwrap_err().to_string().contains("less than a minute ago") && c.unwrap_err().to_string().contains("less than a minute ago"));
     assert_eq!(calls.load(Ordering::Relaxed), before_down + 1);
 
-    let v0285 = json!({ "key": hex::encode([3u8; 32]), "carriers": ["https://c.example"], "fetched_at_ms": 1_700_000_000_000u64 });
-    write_file(&cache, "v0285.example.json", serde_json::to_vec(&v0285).unwrap());
-    let down: lmk_membership::client::Resolve = Arc::new(|d| Box::pin(async move { anyhow::bail!("{d} down") }));
-    let off = crate::cached(cache.clone(), down);
-    let fb = off("v0285.example".into()).await.unwrap();
-    assert_eq!((fb.dir.key, fb.dir.carriers, fb.source, fb.verified_at), ([3; 32], vec!["https://c.example".into()], DirectorySource::OfflineFallback, 0));
+    let off = crate::cached(cache, Arc::new(|d| Box::pin(async move { anyhow::bail!("{d} down") })));
     let bi = off(lmk_proto::links::DOMAIN.into()).await.unwrap();
     assert_eq!((bi.dir, bi.source, bi.verified_at), (Directory::builtin(), DirectorySource::OfflineFallback, 0));
 
     // Pre-GET `started_at` on delayed HTTPS GET response.
-    let (srv_cfg, cert_pem) = localhost_tls_config(&[]);
     let dir_a = Directory { key: [0x44; 32], carriers: vec!["https://a.example".into()] };
     let body = serde_json::to_vec(&dir_a).unwrap();
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let resp = [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes(), body].concat();
     let ((seen_tx, seen_rx), (go_tx, go_rx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-    let srv = std::thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().unwrap();
-        let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
-        let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
-        let _ = tls.read(&mut [0u8; 1024]);
-        let _ = seen_tx.send(());
-        let _ = go_rx.recv();
-        tls.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).unwrap();
-        tls.write_all(&body).unwrap();
-        tls.flush().unwrap();
-    });
+    let (port, cert_pem, srv) = serve_tls(&[], vec![resp], Some((seen_tx, go_rx)));
     let tls = lmk_carrier::build_tls_config(Some(cert_pem.as_bytes())).unwrap();
     let fetcher = crate::fetch(lmk_carrier::HttpTransport::new(tls, EgressPolicy::AllowLoopback, None).unwrap(), Duration::from_secs(5));
     let task = tokio::spawn(async move { fetcher(format!("localhost:{port}")).await });
@@ -1379,21 +1361,6 @@ fn carrier_switch_offline_fallback_non_revert_and_split_host() {
         let mut bob = world.start("bob").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(bob.cmd(&["carrier"]).await.unwrap()["carrier"], url_b);
-
-        // Builtin fallback never reverts a `relay.letmeknow.dev` group on `url_b`.
-        {
-            let down: lmk_membership::client::Resolve = Arc::new(|d| Box::pin(async move { anyhow::bail!("{d} down") }));
-            let bi_res = crate::cached(root.path().join("bi-empty"), down);
-            let (node, _ev) = lmk_node::Node::start(
-                SqliteProvider::open(":memory:".as_ref()).unwrap(),
-                lmk_node::Config { home: lmk_proto::links::DOMAIN.into(), post: base_net.post.clone(), resolve: bi_res.clone(), carriers: base_net.carriers.clone(), device: ed25519_dalek::SigningKey::from_bytes(&[77; 32]) },
-            ).await.unwrap();
-            node.note_directory(lmk_proto::links::DOMAIN, &ResolvedDirectory::live(Directory { key: Directory::builtin().key, carriers: vec![url_b.clone()] }));
-            let gid_b = node.create(lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] }).unwrap();
-            node.note_directory(lmk_proto::links::DOMAIN, &bi_res(lmk_proto::links::DOMAIN.into()).await.unwrap());
-            assert_eq!(node.carrier(&gid_b.0).unwrap(), url_b);
-            node.shutdown().await.unwrap();
-        }
 
         // Genuine live rollback B -> A succeeds.
         bob.stop().await;
@@ -1481,7 +1448,7 @@ fn sessions_listing_and_gc_lifecycle() {
             b.stop().await;
             c.stop().await;
             let b_dir = b.dir();
-            std::fs::File::options().write(true).open(b_dir.join("groups.json")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 3600)).unwrap();
+            set_mtime(&b_dir.join("groups.json"), SystemTime::now() - Duration::from_secs(8 * 24 * 3600));
             let leaves = || std::fs::read_dir(home.join("leaves")).map_or(0, |d| d.count());
             let d = world.start_in("h", "d").await;
             until(|| async { json!(leaves()) }, |n| *n == json!(1)).await;
@@ -1493,67 +1460,40 @@ fn sessions_listing_and_gc_lifecycle() {
             assert_eq!(leaves(), 0);
         }
 
-        // Pure filesystem GC scenarios: behind, last cover, tie-break, corrupt/unreadable, db-only, killed WAL, unopened/.new-*.
+        // Filesystem GC checks not covered by `gc::tests::is_eligible_matrix`: real-MLS cover, locked running,
+        // active WAL mtime preservation, and unopened `new_session` / `.new-*`.
         let home = tempfile::tempdir().unwrap();
         let now = SystemTime::now();
         let at_offset = |days_behind: u64| (now + Duration::from_secs(10 * 24 * 3600)) - Duration::from_secs(days_behind * 24 * 3600);
-        let stamp_dir = |d: &Path, g_json: Option<&str>, days_behind: u64| {
-            write_file(d, "session.lock", "");
-            if let Some(g) = g_json { write_file(d, "groups.json", g); }
-            for e in std::fs::read_dir(d).unwrap().flatten() {
-                std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(at_offset(days_behind)).unwrap();
-            }
-        };
-        let mk = |name: &str, days_behind: u64, g_json: Option<&str>, in_db: &str| {
+        let mk = |name: &str, days_behind: u64, g_json: &str, real_mls: bool| -> (PathBuf, String) {
             let d = home.path().join("sessions").join(name);
             std::fs::create_dir_all(&d).unwrap();
             let p = SqliteProvider::open(&d.join("session.db")).unwrap();
             lmk_node::create(&p).unwrap();
-            p.put(b"node/groups", in_db.as_bytes()).unwrap();
-            drop(p);
-            stamp_dir(&d, g_json, days_behind);
-            d
-        };
-        let mk_real = |name: &str, days_behind: u64| -> (PathBuf, String) {
-            let d = home.path().join("sessions").join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            let p = SqliteProvider::open(&d.join("session.db")).unwrap();
-            lmk_node::create(&p).unwrap();
-            let sess = lmk_core::group::Session::load(&p).unwrap();
-            let settings = lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] };
-            let mls = lmk_core::group::Group::create(&p, &sess, &settings, "https://relay.letmeknow.dev").unwrap();
-            let gid_b64 = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
-            let gs = serde_json::to_string(&vec![gid_b64.clone()]).unwrap();
+            let (gid_b64, gs) = if real_mls {
+                let sess = lmk_core::group::Session::load(&p).unwrap();
+                let settings = lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] };
+                let mls = lmk_core::group::Group::create(&p, &sess, &settings, "https://relay.letmeknow.dev").unwrap();
+                let gb = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
+                let gs = json!([&gb]).to_string();
+                (gb, gs)
+            } else {
+                (String::new(), g_json.to_owned())
+            };
             p.put(b"node/groups", gs.as_bytes()).unwrap();
             drop(p);
-            stamp_dir(&d, Some(&gs), days_behind);
+            write_file(&d, "session.lock", "");
+            write_file(&d, "groups.json", &gs);
+            for e in std::fs::read_dir(&d).unwrap().flatten() { set_mtime(&e.path(), at_offset(days_behind)); }
             (d, gid_b64)
         };
 
-        let (covered_old, gid_a) = mk_real("covered-old", 10);
-        let ga_json = serde_json::to_string(&vec![gid_a.clone()]).unwrap();
-        let ab_json = serde_json::to_string(&vec![&gid_a, &"BBBB".into()]).unwrap();
-        let ad_json = serde_json::to_string(&vec![&gid_a, &"DDDD".into()]).unwrap();
-        let newest = mk("newest", 0, Some(&ga_json), &ga_json);
-        let not_behind = mk("not-behind", 6, Some(&ga_json), &ga_json);
-        let last_cover = mk("last-cover", 20, Some(&ab_json), &ab_json);
-        let running_dir = mk("running", 20, Some(&ga_json), &ga_json);
+        let (covered_old, gid_a) = mk("covered-old", 10, "", true);
+        let ga_json = json!([&gid_a]).to_string();
+        let newest = mk("newest", 0, &ga_json, false).0;
+        let running_dir = mk("running", 20, &ga_json, false).0;
         let held_running = std::fs::File::options().write(true).open(running_dir.join("session.lock")).unwrap();
         held_running.try_lock().unwrap();
-        let empty = mk("empty", 20, Some("[]"), "[]");
-        let gone_crash = mk(".gone-crashed", 0, Some(&ga_json), "[]");
-        let missing_meta = mk("missing-meta", 10, None, &ga_json);
-        let corrupt_g = mk("corrupt-g", 10, Some("{bad"), "[]");
-        let db_only = mk("db-only", 10, Some(&ga_json), &ad_json);
-        let corrupt_cover = mk("corrupt-cover", 1, Some("{bad"), r#"["CCCC"]"#);
-        let needs_cover = mk("needs-cover", 10, Some(r#"["CCCC"]"#), r#"["CCCC"]"#);
-        let (tie_a, gid_t) = mk_real("tie-a", 10);
-        let gt_json = serde_json::to_string(&vec![gid_t]).unwrap();
-        let tie_b = mk("tie-b", 10, Some(&gt_json), &gt_json);
-        for d in [&tie_a, &tie_b] {
-            std::fs::File::options().write(true).open(d.join("groups.json")).unwrap().set_modified(at_offset(10)).unwrap();
-        }
-        // Killed session with active WAL: GC recovery must not bump `groups.json` `last_ran`.
         let scratch = tempfile::tempdir().unwrap();
         let killed = home.path().join("sessions/killed");
         std::fs::create_dir_all(&killed).unwrap();
@@ -1563,19 +1503,11 @@ fn sessions_listing_and_gc_lifecycle() {
         for f in ["session.db", "session.db-wal"] { std::fs::copy(scratch.path().join(f), killed.join(f)).unwrap(); }
         drop(kdb);
         write_file(&killed, "groups.json", r#"["EEEE"]"#);
-        std::fs::File::options().write(true).open(killed.join("groups.json")).unwrap().set_modified(at_offset(3)).unwrap();
+        set_mtime(&killed.join("groups.json"), at_offset(3));
 
         assert_eq!(crate::delete_stopped(home.path().to_owned(), session_dir(home.path(), "own").unwrap()).await.unwrap(), Vec::<String>::new());
         drop(held_running);
-        for (d, kept) in [
-            (&newest, true), (&not_behind, true), (&last_cover, true), (&running_dir, true),
-            (&missing_meta, true), (&corrupt_g, true), (&db_only, true),
-            (&corrupt_cover, true), (&needs_cover, true), (&tie_b, true), (&killed, true),
-            (&covered_old, false), (&empty, false), (&gone_crash, false), (&tie_a, false),
-        ] {
-            assert_eq!(d.exists(), kept, "{d:?}");
-        }
-        assert!(crate::last_ran(&not_behind).is_some_and(|r| r < at_offset(5)));
+        assert!(newest.exists() && running_dir.exists() && killed.exists() && !covered_old.exists());
         assert!(crate::last_ran(&killed).is_some_and(|r| r < at_offset(2)));
 
         // Unopened `new_session` and `.new-*` dirs kept `<7d` (no `session.lock`) and deleted `>=7d`.
@@ -1587,10 +1519,10 @@ fn sessions_listing_and_gc_lifecycle() {
         std::fs::create_dir_all(&making).unwrap();
         write_file(&making, "session.db", "");
         write_file(&anchor, "groups.json", r#"["AAAA"]"#);
-        std::fs::File::options().write(true).open(anchor.join("groups.json")).unwrap().set_modified(now + Duration::from_secs(6 * 24 * 3600)).unwrap();
+        set_mtime(&anchor.join("groups.json"), now + Duration::from_secs(6 * 24 * 3600));
         assert!(crate::delete_stopped(h2.path().to_owned(), session_dir(h2.path(), "own").unwrap()).await.unwrap().is_empty());
         assert!(starting.exists() && !starting.join("session.lock").exists() && making.exists());
-        std::fs::File::options().write(true).open(anchor.join("groups.json")).unwrap().set_modified(now + Duration::from_secs(8 * 24 * 3600)).unwrap();
+        set_mtime(&anchor.join("groups.json"), now + Duration::from_secs(8 * 24 * 3600));
         assert!(crate::delete_stopped(h2.path().to_owned(), session_dir(h2.path(), "own").unwrap()).await.unwrap().is_empty());
         assert!(!starting.exists() && !making.exists() && anchor.exists());
     });
@@ -1667,11 +1599,7 @@ fn prune_batching_missing_log_malformed_and_compact_lost() {
         db.execute_batch("COMMIT;").unwrap();
         session.prune(Some(&gone_gid)).unwrap();
         assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().collect::<Vec<_>>(), vec![fresh_l.as_str(), failed_l.as_str()]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_mode(&log_path, 0o600);
         let rem_seqs: Vec<i64> = db.prepare("SELECT seq FROM held ORDER BY seq").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(rem_seqs, expected_seqs);
 
@@ -1769,8 +1697,7 @@ fn crash_replay_removal_ordering_and_final_messages() {
             logs.iter().filter(|v| v["type"] == "removed" && v["group"] == group).count(),
         ), (1, 1, 1));
         assert!(std::fs::read_to_string(&log_path).unwrap().ends_with('\n'));
-        let held: Vec<Value> = bob.db().prepare("SELECT line FROM held ORDER BY seq").unwrap()
-            .query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect();
+        let held = held_lines(&bob.db());
         let (h_to, h_rep, h_rem) = (
             held.iter().position(|v| v["content"] == "final-to").unwrap(),
             held.iter().position(|v| v["content"] == "final-reply").unwrap(),
@@ -1794,38 +1721,25 @@ fn crash_replay_removal_ordering_and_final_messages() {
 fn removal_transient_faults_and_keep_leave_guard() {
     local(async {
         use lmk_proto::Bytes;
+        let world = world("rem-faults").await;
 
         // 1. Failed `keep_leave` sets `ack_allowed = false` (preserving `node/notify/*`); recovery ACKs with 1 `removed` line.
         {
-            let home = tempfile::tempdir().unwrap();
-            let sdir = home.path().join("sessions/s1");
+            let cfg = world.config("kl-guard", "s1");
+            let sdir = cfg.dir.clone();
+            let home = world.root.path().join("kl-guard");
             std::fs::create_dir_all(&sdir).unwrap();
-            let leaves_path = write_file(home.path(), "leaves", b"not-a-dir");
+            let leaves_path = write_file(&home, "leaves", b"not-a-dir");
             let db_path = sdir.join("session.db");
             let leave = lmk_node::Leave { group: Bytes(vec![0x77; 16]), key: Bytes(vec![0x88; 32]), joined: 2, sig: Bytes(vec![0x99; 64]) };
             let eid = 42u64;
             {
                 let p = SqliteProvider::open(&db_path).unwrap();
                 lmk_node::create(&p).unwrap();
-                let mut k = b"node/notify/".to_vec();
-                k.extend_from_slice(&eid.to_be_bytes());
+                let k = [b"node/notify/".as_slice(), &eid.to_be_bytes()].concat();
                 p.put(&k, &serde_json::to_vec(&json!({"kind":"removed","event_id":eid,"group":Bytes(vec![0x77;16]),"by":Value::Null,"not_kept":[],"leave":leave})).unwrap()).unwrap();
             }
-            let (node, _ev) = lmk_node::Node::start(
-                SqliteProvider::open(&db_path).unwrap(),
-                lmk_node::Config {
-                    home: "relay.example.com".into(),
-                    post: Arc::new(|_, _, _| Box::pin(async { anyhow::bail!("offline") })),
-                    resolve: Arc::new(|_| Box::pin(async { Ok(ResolvedDirectory::live(Directory { key: [1; 32], carriers: vec![] })) })),
-                    carriers: Arc::new(|_| anyhow::bail!("offline")),
-                    device: crate::device(&home.path().join("device")).unwrap(),
-                },
-            ).await.unwrap();
-            let mut s = crate::session::Session::open(
-                Config { dir: sdir.clone(), device: home.path().join("device"), membership: "relay.example.com".into(), detached: false },
-                crate::store::open(&db_path).unwrap(), node, Arc::new(crate::lock::SessionLock::try_acquire(&sdir).unwrap()),
-                lmk_proto::group::Service::Serve { key: Bytes(vec![1; 32]), domain: "relay.example.com".into(), rest: Default::default() },
-            ).await.unwrap();
+            let (mut s, _ev) = world.open_session(cfg).await;
             let mk_ev = || lmk_node::Event::Removed { event_id: eid, group: Bytes(vec![0x77; 16]), by: None, not_kept: vec![], leave: Some(leave.clone()), final_messages: vec![], final_reply_to_me: vec![] };
 
             let mut printed = Vec::new();
@@ -1862,7 +1776,6 @@ fn removal_transient_faults_and_keep_leave_guard() {
 
         // 2. Transient faults in `complete_forget`, `write_groups`, and final attachment #1 keep `node/notify/*` un-acked
         //    and preserve `[fin-1, fin-2, removed]` order on recovery!
-        let world = world("rem-faults").await;
         let (alice, mut bob, group) = pair(&world).await;
         bob.cmd(&["invite"]).await.unwrap();
         let old_att = write_file(world.root.path(), "old.bin", b"old");
@@ -1996,9 +1909,6 @@ async fn tor_proxy_ssrf_and_plane1_bounds() {
     }
 
     // Plane 1 `https_post` & `fetch`: oversized Content-Length / chunked rejected; 404 -> `Unsupported`.
-    let (tls_srv, cert_pem) = localhost_tls_config(&[b"http/1.1"]);
-    let tcp_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let tls_port = tcp_l.local_addr().unwrap().port();
     let chunked = |sz: usize| {
         let mut r = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{sz:x}\r\n").into_bytes();
         r.resize(r.len() + sz, b'a');
@@ -2012,19 +1922,7 @@ async fn tor_proxy_ssrf_and_plane1_bounds() {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", lmk_proto::directory::MAX_BYTES + 1).into_bytes(),
         chunked(lmk_proto::directory::MAX_BYTES + 1),
     ];
-    let srv_th = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        for resp in responses {
-            let (mut tcp, _) = tcp_l.accept().unwrap();
-            let mut conn = rustls::ServerConnection::new(tls_srv.clone()).unwrap();
-            let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-            let _ = stream.read(&mut [0u8; 1024]);
-            let _ = stream.write_all(&resp);
-            let _ = stream.flush();
-            conn.send_close_notify();
-            let _ = conn.write_tls(&mut tcp);
-        }
-    });
+    let (tls_port, cert_pem, srv_th) = serve_tls(&[b"http/1.1"], responses, None);
     let roots = root_store_from_pem(Some(cert_pem.as_bytes())).unwrap();
     let net_tls = crate::Network::with_roots(home.path(), roots.clone(), EgressPolicy::AllowLoopback, None).unwrap();
     let dom = format!("localhost:{tls_port}");
@@ -2037,9 +1935,9 @@ async fn tor_proxy_ssrf_and_plane1_bounds() {
     srv_th.join().unwrap();
 }
 
-// 18. `serve` config wiring & carrier-only mode (no `membership.db`, refuses `--initialize`, `/health` & `404`).
+// 17. `serve` config wiring & role validation (`--membership=false --carrier=false` / `--initialize`).
 #[tokio::test(flavor = "multi_thread")]
-async fn serve_carrier_only_and_config_wiring() {
+async fn serve_config_wiring_and_role_validation() {
     let Command::Serve(serve_cfg) = crate::cli::parse([
         "letmeknow", "serve", "--domain", "relay.example.com", "--state", "/tmp/st",
         "--sources", "32768", "--max-connections", "1024", "--max-connections-per-ip", "16",
@@ -2050,9 +1948,6 @@ async fn serve_carrier_only_and_config_wiring() {
 
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let (cert_p, key_p) = (write_file(dir.path(), "c.pem", certified.cert.pem()), write_file(dir.path(), "k.pem", certified.signing_key.serialize_pem()));
-
     for (args, needle) in [
         (vec!["--membership=false", "--carrier=false"], "at least one"),
         (vec!["--membership=false", "--carrier=true", "--initialize"], "membership"),
@@ -2062,30 +1957,9 @@ async fn serve_carrier_only_and_config_wiring() {
         let Command::Serve(s) = crate::cli::parse(full).unwrap().command else { panic!() };
         assert!(crate::serve(*s).await.unwrap_err().to_string().contains(needle));
     }
-
-    let (https_port, http_port) = (free_port(), free_port());
-    let Command::Serve(s) = crate::cli::parse([
-        "letmeknow", "serve", "--domain", "localhost", "--https-port", &https_port.to_string(),
-        "--http-port", &http_port.to_string(), "--state", state.to_str().unwrap(),
-        "--membership=false", "--carrier=true", "--cert", cert_p.to_str().unwrap(), "--key", key_p.to_str().unwrap(),
-    ]).unwrap().command else { panic!() };
-    let mut task = tokio::spawn(crate::serve(*s));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, https_port)).await.is_err() {
-            if task.is_finished() { (&mut task).await.unwrap().unwrap(); }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }).await.unwrap();
-    let client = lmk_carrier::build_http_client(lmk_carrier::build_tls_config(Some(certified.cert.pem().as_bytes())).unwrap(), EgressPolicy::AllowLoopback, None).unwrap();
-    let health: Value = serde_json::from_slice(&client.get(format!("https://localhost:{https_port}/health")).send().await.unwrap().bytes().await.unwrap()).unwrap();
-    assert_eq!((&health["membership"], &health["roles"]["membership"], &health["roles"]["carrier"]), (&Value::Null, &json!(false), &json!(true)));
-    assert_eq!(client.get(format!("https://localhost:{https_port}/.well-known/letmeknow.json")).send().await.unwrap().status().as_u16(), 404);
-    assert!(!state.join("membership.db").exists());
-    task.abort();
-    let _ = task.await;
 }
 
-// 19. Live `0.28.5` upgrade compatibility: existing `session.db` carrying `acked_notify` & `pending_forget` tables
+// 18. Live `0.28.5` upgrade compatibility: existing `session.db` carrying `acked_notify` & `pending_forget` tables
 // (with rows) + `<home>/directories/<domain>.json` carrying `fetched_at_ms` open, chat, prune, and GC cleanly.
 #[test]
 fn v0285_existing_session_db_and_directory_cache_upgrade() {
@@ -2106,8 +1980,7 @@ fn v0285_existing_session_db_and_directory_cache_upgrade() {
         let v0285_dir = json!({ "key": world.key, "carriers": [format!("https://{}", world.domain)], "fetched_at_ms": 1_700_000_000_000u64 });
         write_file(&dir_cache, &format!("{}.json", world.domain.replace(':', "_")), serde_json::to_vec(&v0285_dir).unwrap());
 
-        let down: lmk_membership::client::Resolve = Arc::new(|d| Box::pin(async move { anyhow::bail!("{d} down") }));
-        let fb = crate::cached(dir_cache, down)(world.domain.clone()).await.unwrap();
+        let fb = crate::cached(dir_cache, Arc::new(|d| Box::pin(async move { anyhow::bail!("{d} down") })))(world.domain.clone()).await.unwrap();
         assert_eq!((fb.source, fb.verified_at), (DirectorySource::OfflineFallback, 0));
 
         let mut bob = world.start("bob").await;

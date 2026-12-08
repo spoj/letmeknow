@@ -24,16 +24,13 @@ struct TagBucket {
 
 struct StoredItem {
     seq: u64,
-    sha256: [u8; 32],
     wire: Vec<u8>,
 }
 
 struct State {
     epoch_counter: u64,
     next_seq: u64,
-    offline: bool,
     full_tags: HashSet<[u8; 32]>,
-    storage_full: Option<(StorageFullScope, Option<Duration>)>,
     tags: HashMap<[u8; 32], TagBucket>,
 }
 
@@ -42,9 +39,7 @@ impl State {
         Self {
             epoch_counter: 1,
             next_seq: 1,
-            offline: false,
             full_tags: HashSet::new(),
-            storage_full: None,
             tags: HashMap::new(),
         }
     }
@@ -59,7 +54,7 @@ impl State {
         let bucket = self.tags.entry(*tag).or_default();
         bucket.head_seq = seq;
         bucket.dedup.insert(sha256, seq);
-        bucket.items.push(StoredItem { seq, sha256, wire });
+        bucket.items.push(StoredItem { seq, wire });
         seq
     }
 
@@ -80,7 +75,7 @@ struct Inner {
 }
 
 /// Full in-memory [`EnvelopeCarrier`] with global monotonic `seq`, `(tag, sha256)` idempotent dedup,
-/// race-free `watch()` wakeups, and test fault-injection helpers (`wipe`, `set_offline`, `evict_tag`).
+/// race-free `watch()` wakeups, and test fault-injection helpers (`wipe`, `set_tag_full`, `evict_tag`).
 #[derive(Clone)]
 pub struct MemoryCarrier {
     inner: Arc<Inner>,
@@ -98,7 +93,6 @@ impl std::fmt::Debug for MemoryCarrier {
         let total: usize = st.tags.values().map(|b| b.items.len()).sum();
         f.debug_struct("MemoryCarrier")
             .field("store_epoch", &st.store_epoch())
-            .field("offline", &st.offline)
             .field("item_count", &total)
             .finish()
     }
@@ -146,32 +140,6 @@ impl MemoryCarrier {
         }
     }
 
-    /// Toggles simulated carrier-wide `507 Insufficient Storage` on non-duplicate PUTs with the
-    /// given `scope` (`Tag` or `Other`) and optional `retry_after`, while `pull` and `watch`
-    /// continue working normally. Pass `None` to clear.
-    pub fn set_storage_full(
-        &self,
-        scope: Option<StorageFullScope>,
-        retry_after: Option<Duration>,
-    ) {
-        let mut st = self.inner.state.lock().unwrap();
-        st.storage_full = scope.map(|s| (s, retry_after));
-    }
-
-    /// Toggles simulated transport outage (`CarrierError::Transport` on all operations) and wakes watchers.
-    pub fn set_offline(&self, offline: bool) {
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            st.offline = offline;
-        }
-        self.inner.notify.notify_waiters();
-    }
-
-    /// Returns whether this carrier is currently simulated offline.
-    pub fn is_offline(&self) -> bool {
-        self.inner.state.lock().unwrap().offline
-    }
-
     /// Evicts all stored items for `tag` while preserving `head_seq` and `store_epoch` (simulating LRU/fair-share eviction).
     /// Returns the number of evicted items.
     pub fn evict_tag(&self, tag: &[u8; 32]) -> usize {
@@ -183,20 +151,6 @@ impl MemoryCarrier {
         bucket.items.clear();
         bucket.dedup.clear();
         removed
-    }
-
-    /// Evicts up to `count` oldest items for `tag` while preserving `head_seq` and `store_epoch`.
-    /// Returns the number of evicted items.
-    pub fn evict_oldest(&self, tag: &[u8; 32], count: usize) -> usize {
-        let mut st = self.inner.state.lock().unwrap();
-        let Some(bucket) = st.tags.get_mut(tag) else {
-            return 0;
-        };
-        let n = count.min(bucket.items.len());
-        for item in bucket.items.drain(..n) {
-            bucket.dedup.remove(&item.sha256);
-        }
-        n
     }
 
     /// Returns the total number of envelopes currently stored across all tags.
@@ -257,14 +211,9 @@ impl MemoryCarrier {
 
         let (epoch, inserted) = {
             let mut st = self.inner.state.lock().unwrap();
-            if st.offline {
-                return Err(CarrierError::Transport("memory carrier offline".into()));
-            }
             let epoch = st.store_epoch();
             if st.tags.get(tag).and_then(|b| b.dedup.get(&sha256)).is_some() {
                 (epoch, false)
-            } else if let Some((scope, retry_after)) = st.storage_full {
-                return Err(CarrierError::StorageFull { scope, retry_after });
             } else if st.full_tags.contains(tag) {
                 return Err(CarrierError::StorageFull {
                     scope: StorageFullScope::Tag,
@@ -295,9 +244,6 @@ impl MemoryCarrier {
         let effective_limit = limit.min(sf::SF_PULL_MAX_LIMIT as usize);
 
         let st = self.inner.state.lock().unwrap();
-        if st.offline {
-            return Err(CarrierError::Transport("memory carrier offline".into()));
-        }
         let store_epoch = Some(st.store_epoch());
         let Some(bucket) = st.tags.get(tag) else {
             return Ok(PullPage {
@@ -382,9 +328,6 @@ impl MemoryCarrier {
 
             {
                 let st = self.inner.state.lock().unwrap();
-                if st.offline {
-                    return Err(CarrierError::Transport("memory carrier offline".into()));
-                }
                 let ready = st.ready_tags(&parsed);
                 if !ready.is_empty()
                     || st.epoch_counter != initial_epoch
@@ -399,9 +342,6 @@ impl MemoryCarrier {
                 () = &mut notified => {}
                 () = tokio::time::sleep_until(deadline) => {
                     let st = self.inner.state.lock().unwrap();
-                    if st.offline {
-                        return Err(CarrierError::Transport("memory carrier offline".into()));
-                    }
                     return Ok(WatchResult { ready: st.ready_tags(&parsed), store_epoch: Some(st.store_epoch()) });
                 }
             }
@@ -447,22 +387,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_dedup_paged_pull_max_bucket_and_watch_wakeup() {
+    async fn put_dedup_pull_watch_wipe_eviction_and_tag_full() {
         let mem = MemoryCarrier::new();
-        let (k1, k2) = (sf::CarrierKeys::from_ikm(&[0x01; 32]), sf::CarrierKeys::from_ikm(&[0x02; 32]));
+        let (k1, k2, k3) = (sf::CarrierKeys::from_ikm(&[0x01; 32]), sf::CarrierKeys::from_ikm(&[0x02; 32]), sf::CarrierKeys::from_ikm(&[0x11; 32]));
         let (w1, w2, w3) = (seal(&k1, 1, b"m1"), seal(&k2, 1, b"m2"), seal(&k1, 1, b"m3"));
 
         let e0 = mem.store_epoch();
         let (pk1, sig1) = sf::put_signature_bytes(&k1.write_sk, &k1.tag, &w1);
         assert_eq!(mem.put_signed(&k1.tag, &pk1, &sig1, w1.clone()).await.unwrap(), Some(e0.clone()));
-        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0));
+        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(e0.clone()));
         assert_eq!(mem.item_count(), 1);
         let mut bad_sig = sig1;
         bad_sig[0] ^= 1;
         assert!(matches!(mem.put_signed(&k1.tag, &pk1, &bad_sig, w1.clone()).await, Err(CarrierError::Rejected(403, _))));
         assert!(matches!(mem.put(&k1.tag, &k2.write_sk, w1.clone()).await, Err(CarrierError::Rejected(403, _))));
 
-        mem.put(&k2.tag, &k2.write_sk, w2).await.unwrap();
+        mem.put(&k2.tag, &k2.write_sk, w2.clone()).await.unwrap();
         mem.put(&k1.tag, &k1.write_sk, w3.clone()).await.unwrap();
         assert_eq!((mem.item_count(), mem.tag_item_count(&k1.tag)), (3, 2));
 
@@ -472,7 +412,6 @@ mod tests {
         assert!(!p2.has_more && p2.items.len() == 1 && p2.items[0].cursor == Cursor::from_u64(3) && p2.items[0].wire == w3 && p2.next_cursor == Cursor::from_u64(3));
 
         // Watch timeout & live wake.
-        let k3 = sf::CarrierKeys::from_ikm(&[0x11; 32]);
         assert!(mem.watch(&[(k3.tag, Cursor::empty())], Duration::from_millis(30)).await.unwrap().ready.is_empty());
         let (mw, t1, t3) = (mem.clone(), k1.tag, k3.tag);
         let h = tokio::spawn(async move { mw.watch(&[(t1, Cursor::from_u64(3)), (t3, Cursor::empty())], Duration::from_secs(5)).await });
@@ -489,56 +428,32 @@ mod tests {
         let mp1 = mem.pull(&km.tag, &Cursor::empty(), 10).await.unwrap();
         let mp2 = mem.pull(&km.tag, &mp1.next_cursor, 10).await.unwrap();
         assert!(mp1.has_more && mp1.items.len() == 1 && !mp2.has_more && mp2.items.len() == 1);
-    }
 
-    #[tokio::test]
-    async fn wipe_eviction_offline_and_storage_full_fault_injection() {
-        let mem = MemoryCarrier::new();
-        let (k, k2) = (sf::CarrierKeys::from_ikm(&[0x55; 32]), sf::CarrierKeys::from_ikm(&[0x82; 32]));
-        let (w1, w2, w3) = (seal(&k, 1, b"a"), seal(&k, 1, b"b"), seal(&k2, 1, b"c"));
+        // Eviction preserves head_seq; wipe wakes active watcher on store_epoch rotation and resets seq to 1.
+        assert_eq!(mem.evict_tag(&k1.tag), 2);
+        let ae = mem.pull(&k1.tag, &Cursor::empty(), 10).await.unwrap();
+        assert!(ae.items.is_empty() && ae.next_cursor == Cursor::from_u64(3) && ae.store_epoch.as_deref() == Some(e0.as_str()));
+        mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap();
+        assert_eq!(mem.pull(&k1.tag, &Cursor::from_u64(3), 10).await.unwrap().items[0].cursor, Cursor::from_u64(7));
 
-        let epoch1 = mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap().unwrap();
-        mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap();
-        assert_eq!((mem.evict_tag(&k.tag), mem.item_count()), (2, 0));
-        let ae = mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap();
-        assert!(ae.items.is_empty() && ae.next_cursor == Cursor::from_u64(2) && ae.store_epoch.as_deref() == Some(epoch1.as_str()));
-
-        mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap();
-        assert_eq!(mem.pull(&k.tag, &Cursor::from_u64(2), 10).await.unwrap().items[0].cursor, Cursor::from_u64(3));
-
-        // Wipe wakes active watcher immediately on store_epoch rotation and resets seq to 1.
-        let (mw, tw) = (mem.clone(), k.tag);
-        let wipe_watch = tokio::spawn(async move { mw.watch(&[(tw, Cursor::from_u64(3))], Duration::from_secs(25)).await });
+        let (mw, tw) = (mem.clone(), k1.tag);
+        let wipe_watch = tokio::spawn(async move { mw.watch(&[(tw, Cursor::from_u64(7))], Duration::from_secs(25)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let epoch2 = mem.wipe();
         let woke = tokio::time::timeout(Duration::from_secs(2), wipe_watch).await.expect("wipe wake").unwrap().unwrap();
-        assert!(woke.ready.is_empty() && woke.store_epoch.as_deref() == Some(epoch2.as_str()) && epoch1 != epoch2 && mem.item_count() == 0);
-        assert_eq!(mem.put(&k.tag, &k.write_sk, w1.clone()).await.unwrap(), Some(epoch2));
-        assert_eq!(mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap().items[0].cursor, Cursor::from_u64(1));
+        assert!(woke.ready.is_empty() && woke.store_epoch.as_deref() == Some(epoch2.as_str()) && e0 != epoch2 && mem.item_count() == 0);
+        assert_eq!(mem.put(&k1.tag, &k1.write_sk, w1.clone()).await.unwrap(), Some(epoch2));
+        assert_eq!(mem.pull(&k1.tag, &Cursor::empty(), 10).await.unwrap().items[0].cursor, Cursor::from_u64(1));
 
-        // Offline wakes watcher with Transport error.
-        let (mw, tw) = (mem.clone(), k.tag);
-        let off_watch = tokio::spawn(async move { mw.watch(&[(tw, Cursor::from_u64(1))], Duration::from_secs(5)).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        mem.set_offline(true);
-        assert!(mem.is_offline() && matches!(off_watch.await.unwrap(), Err(CarrierError::Transport(_))) && matches!(mem.pull(&k.tag, &Cursor::empty(), 10).await, Err(CarrierError::Transport(_))));
-        mem.set_offline(false);
-
-        // Tag-scoped vs Other-scoped 507 StorageFull keep dedup/other tags/reads alive.
-        mem.set_tag_full(&k.tag, true);
-        let err = mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap_err();
+        // Tag-scoped 507 StorageFull keeps dedup, other tags, pull, and watch alive.
+        mem.set_tag_full(&k1.tag, true);
+        let err = mem.put(&k1.tag, &k1.write_sk, w3.clone()).await.unwrap_err();
         assert_eq!(err, CarrierError::StorageFull { scope: StorageFullScope::Tag, retry_after: Some(Duration::from_secs(60)) });
         assert!(!err.is_breaker_trip() && err.is_tag_full());
-        assert!(mem.put(&k.tag, &k.write_sk, w1).await.is_ok() && mem.put(&k2.tag, &k2.write_sk, w3).await.is_ok());
-        assert_eq!(mem.pull(&k.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
+        assert!(mem.put(&k1.tag, &k1.write_sk, w1).await.is_ok() && mem.put(&k2.tag, &k2.write_sk, w2).await.is_ok());
+        assert_eq!(mem.pull(&k1.tag, &Cursor::empty(), 10).await.unwrap().items.len(), 1);
         assert_eq!(mem.watch(&[(k2.tag, Cursor::empty())], Duration::from_millis(50)).await.unwrap().ready.len(), 1);
-
-        mem.set_tag_full(&k.tag, false);
-        mem.set_storage_full(Some(StorageFullScope::Other), Some(Duration::from_secs(30)));
-        let err = mem.put(&k.tag, &k.write_sk, w2.clone()).await.unwrap_err();
-        assert_eq!(err, CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(30)) });
-        assert!(!err.is_breaker_trip() && !err.is_tag_full() && mem.pull(&k2.tag, &Cursor::empty(), 10).await.unwrap().items.len() == 1);
-        mem.set_storage_full(None, None);
-        assert!(mem.put(&k.tag, &k.write_sk, w2).await.is_ok());
+        mem.set_tag_full(&k1.tag, false);
+        assert!(mem.put(&k1.tag, &k1.write_sk, w3).await.is_ok());
     }
 }

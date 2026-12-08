@@ -13,22 +13,12 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::*;
 use crate::test_support::{
-    MockCarrier, TestNet, dev_key, eventually, exec_sql, msg, shutdown_all, stop_node_tasks, wait_event,
+    MockCarrier, TestNet, admit_dev, eventually, exec_sql, msg, seal_payload, shutdown_all, stop_node_tasks, wait_event,
 };
 use crate::{INVITE_VALID, Node};
 
-fn seal_manual(node: &Node, gid: &Bytes, seq: u64, epoch: u64, prev: Option<(Bytes, u64)>, text: &str) -> (Bytes, Vec<u8>) {
-    let mut st = node.inner.lock();
-    let author = Bytes(st.me().to_vec());
-    let joined = st.group(&gid.0).unwrap().mls.joined(&author.0).unwrap();
-    let header = Header {
-        group: gid.clone(), author, joined, seq, epoch, epoch_seq: seq, prior_epoch: 0, prev,
-        deps: vec![], reply_to: None, payload: msg(text),
-    };
-    let pt = header.encode();
-    let State { provider, session, groups, .. } = &mut *st;
-    let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
-    (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+fn seal_manual(node: &Node, gid: &Bytes, seq: u64, prev: Option<(Bytes, u64)>, text: &str) -> (Bytes, Vec<u8>) {
+    seal_payload(node, gid, None, seq, seq, 0, prev, vec![], msg(text))
 }
 
 fn mark_cur_drained(node: &Node, st: &mut State, gid: &[u8]) -> u64 {
@@ -141,10 +131,9 @@ async fn evict_state_machine_wait_bounds_and_past_window_preservation() {
     let bob = net.start_mem(9).await.0;
     let gid = net.join_pair(&bob, &alice).await;
     let ep = alice.epoch(&gid.0).unwrap();
-    let (id501, past) = seal_manual(&alice, &gid, 501, ep, Some((Bytes(vec![0; 32]), ep)), "501");
-    let (_, first) = seal_manual(&alice, &gid, 1, ep, None, "1");
-    let dev = dev_key(7);
-    bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    let (id501, past) = seal_manual(&alice, &gid, 501, Some((Bytes(vec![0; 32]), ep)), "501");
+    let (_, first) = seal_manual(&alice, &gid, 1, None, "1");
+    admit_dev(&bob, &gid.0, 7).await;
     stop_node_tasks(&alice).await;
     stop_node_tasks(&bob).await;
 
@@ -326,8 +315,7 @@ async fn apply_savepoint_rollback_and_caught_up_recovery() {
     assert_eq!(alice.epoch(&gid2.0).unwrap(), ep_b + 1);
 
     // 2. `b"node/logs"` and `node/group/` roll back with zero phantom logs & restored `self_rotate`.
-    let dev = dev_key(81);
-    bob.change_settings(&gid1.0, |s| s.admitted.push(dev.clone())).await.unwrap();
+    admit_dev(&bob, &gid1.0, 81).await;
     let (ep1_b, logs_b, log1_b) = {
         let mut st = alice.inner.lock();
         let (ep, lb) = { let g = st.group_mut(&gid1.0).unwrap(); g.self_rotate = true; (g.mls.epoch(), g.rec.log.0.clone()) };
@@ -354,8 +342,7 @@ async fn apply_savepoint_rollback_and_caught_up_recovery() {
     let lb2 = alice2.inner.read_state().group(&gid1.0).unwrap().rec.log.0.clone();
     let lb2_hex = crate::hex(&crate::logs::log_key(&lb2)).to_uppercase();
     exec_sql(&db, &format!("CREATE TRIGGER f_b BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,9)=X'6e6f64652f6c6f672f' AND hex(NEW.key)!='{lb2_hex}' BEGIN SELECT RAISE(ABORT,'part b'); END;"));
-    let dev3 = dev_key(83);
-    bob.change_settings(&gid1.0, |s| s.admitted.push(dev3.clone())).await.unwrap();
+    admit_dev(&bob, &gid1.0, 83).await;
     let _ = alice2.inner.read(&lb2).await;
     eventually("unapplied entry stored", Duration::from_secs(5), || {
         let st = alice2.inner.read_state();
@@ -380,9 +367,9 @@ async fn removal_quiescence_final_seqs_and_strict_removed_keys() {
     let ep = alice.epoch(&gid.0).unwrap();
     let (bk, ck) = (bob.key(), carol.key());
     let cj = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&ck.0).unwrap();
-    let (b_id501, b_ct501) = seal_manual(&bob, &gid, 501, ep, Some((Bytes(vec![1; 32]), ep)), "b501");
-    let (b_id502, b_ct502) = seal_manual(&bob, &gid, 502, ep, Some((Bytes(vec![2; 32]), ep)), "b502");
-    let (c_id501, c_ct501) = seal_manual(&carol, &gid, 501, ep, Some((Bytes(vec![3; 32]), ep)), "c501");
+    let (b_id501, b_ct501) = seal_manual(&bob, &gid, 501, Some((Bytes(vec![1; 32]), ep)), "b501");
+    let (b_id502, b_ct502) = seal_manual(&bob, &gid, 502, Some((Bytes(vec![2; 32]), ep)), "b502");
+    let (c_id501, c_ct501) = seal_manual(&carol, &gid, 501, Some((Bytes(vec![3; 32]), ep)), "c501");
     let carol_leave = { let st = carol.inner.read_state(); st.group(&gid.0).unwrap().mls.leave(&st.session).unwrap() };
 
     // Admin Alice removes Bob with `final_seqs = [(bob, 501)]` while Carol ALSO has a held Leave ->
@@ -657,8 +644,7 @@ async fn self_removal_delivery_and_forget_retry_across_restart_and_ended_author(
 
     // 3-commit sequence while Carol is offline: remove Bob (`final_seq=2`), ordinary update, Alice final msg + remove Carol!
     assert!(alice.remove(&gid1.0, std::slice::from_ref(&bk)).await.unwrap());
-    let d1 = dev_key(95);
-    assert!(alice.change_settings(&gid1.0, |s| s.admitted.push(d1.clone())).await.unwrap());
+    admit_dev(&alice, &gid1.0, 95).await;
     let msg_final = alice.send(&gid1.0, &msg("final-a"), None).await.unwrap();
     eventually("final-a uploaded", Duration::from_secs(5), || alice.only_here(&gid1.0).unwrap().is_empty()).await;
     assert!(alice.remove(&gid1.0, std::slice::from_ref(&ck)).await.unwrap());
@@ -750,8 +736,7 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         // Failed hint `/read` resets `next_heads_check_at` so `heads_safety_loop` recovers promptly!
         { let mut st = bob.inner.lock(); let m = st.mono_ms(); st.group_mut(&gid.0).unwrap().next_heads_check_at = m + 900_000; st.quiet = true; }
         fail_reads.store(1, Ordering::SeqCst);
-        let d2 = dev_key(92);
-        alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
+        admit_dev(&alice, &gid.0, 92).await;
         let m_e2 = alice.send(&gid.0, &msg("e2-msg"), None).await.unwrap();
         eventually("heads_safety_loop recovered after failed hint read", Duration::from_secs(10), || {
             bob.epoch(&gid.0).unwrap() == e0 + 2 && bob.inner.read_state().group(&gid.0).unwrap().at_log_head && bob.messages(&gid.0).unwrap().iter().any(|m| m.id == m_e2)
@@ -777,24 +762,16 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
                     .then(|| Err(CarrierError::Transport("prior tag failing".into())))
             })));
         }
-        let mk_cfg = |seed: u8, c: Arc<dyn EnvelopeCarrier>| {
-            let mut cfg = net.config(seed);
-            let (base, u) = (cfg.carriers.clone(), url.clone());
-            cfg.carriers = Arc::new(move |t: &str| if t == u { Ok(c.clone()) } else { (base)(t) });
-            cfg
-        };
-        let sh_arc: Arc<dyn EnvelopeCarrier> = Arc::new(shared);
-        let c_arc: Arc<dyn EnvelopeCarrier> = Arc::new(carol_mock);
-        let alice = net.start_cfg(mk_cfg(1, sh_arc.clone())).await.0;
-        let bob = net.start_cfg(mk_cfg(2, sh_arc.clone())).await.0;
-        let carol = net.start_db_cfg(&carol_db, mk_cfg(3, c_arc.clone())).await.0;
-        let dave = net.start_cfg(mk_cfg(4, sh_arc)).await.0;
+        let sh_mock = MockCarrier::wrap(shared);
+        let alice = net.start_cfg(net.config_single_mock(1, &url, sh_mock.clone())).await.0;
+        let bob = net.start_cfg(net.config_single_mock(2, &url, sh_mock.clone())).await.0;
+        let carol = net.start_db_cfg(&carol_db, net.config_single_mock(3, &url, carol_mock.clone())).await.0;
+        let dave = net.start_cfg(net.config_single_mock(4, &url, sh_mock)).await.0;
 
         let gid = net.open_group(&alice, net.mailbox_settings(&url), &[&bob, &carol, &dave]).await;
         let ep_prev = carol.epoch(&gid.0).unwrap();
         *fail_tag.lock().unwrap() = Some(carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag);
-        let d92 = dev_key(92);
-        alice.change_settings(&gid.0, |s| s.admitted.push(d92.clone())).await.unwrap();
+        admit_dev(&alice, &gid.0, 92).await;
         for n in [&alice, &bob, &carol, &dave] { n.caught_up(&gid.0).await.unwrap(); }
         let ep_cur = carol.epoch(&gid.0).unwrap();
         let (bk, dk) = (bob.key(), dave.key());
@@ -808,7 +785,7 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         let ep_2 = alice.epoch(&gid.0).unwrap();
 
         fail_active.store(true, Ordering::SeqCst);
-        let carol = net.start_db_cfg(&carol_db, mk_cfg(3, c_arc)).await.0;
+        let carol = net.start_db_cfg(&carol_db, net.config_single_mock(3, &url, carol_mock)).await.0;
         eventually("Commit 1 drained healthy tag_cur", Duration::from_secs(10), || {
             let st = carol.inner.read_state();
             let g = st.group(&gid.0).unwrap();

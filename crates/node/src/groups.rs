@@ -479,49 +479,16 @@ mod tests {
         TestNet, dummy_pending_join, eventually, exec_sql, msg, shutdown_all, stop_node_tasks, wait_event,
     };
 
-    /// If SQLite fails mid-`forget()`, the savepoint rolls back every mutation, preserves full in-memory `G`, and
-    /// keeps restart reload intact.
+    /// If SQLite fails mid-`forget()` (either on `node/groups` or `openmls_key_packages`), the savepoint rolls back
+    /// every mutation, preserves full in-memory `G` + `pending_joins`, and keeps restart reload & retry intact.
     #[tokio::test(flavor = "multi_thread")]
-    async fn f48_forget_rolls_back_savepoint_and_preserves_group_on_sqlite_error() {
+    async fn forget_rolls_back_savepoint_on_groups_and_key_package_errors() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("node.db");
         let net = TestNet::new();
         let node = net.start_db(&db_path, 1).await.0;
         let gid = node.create(net.settings()).unwrap();
         let msg_id = node.send(&gid.0, &msg("persist-across-rollback"), None).await.unwrap();
-
-        exec_sql(&db_path, "CREATE TRIGGER fail_node_groups_write BEFORE INSERT ON lmk WHEN NEW.key = X'6e6f64652f67726f757073' BEGIN SELECT RAISE(ABORT, 'injected forget failure'); END;");
-        {
-            let mut st = node.inner.lock();
-            {
-                let g = st.group_mut(&gid.0).unwrap();
-                g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
-                g.last_pull_started_mono.insert(0, 77_777);
-                g.next_heads_check_at = 99_999;
-                while g.sending.take(0, 1.0, 1_000) {}
-            }
-            assert!(format!("{:#}", node.inner.forget(&mut st, &gid.0).unwrap_err()).contains("injected forget failure"));
-            let g = st.groups.get_mut(&gid.0).expect("in-memory group restored");
-            assert!(g.evict.is_drained(1, 0) && g.last_pull_started_mono.get(&0) == Some(&77_777) && g.next_heads_check_at == 99_999 && !g.sending.take(0, 1.0, 1_000));
-            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some());
-        }
-
-        exec_sql(&db_path, "DROP TRIGGER fail_node_groups_write;");
-        node.shutdown().await.unwrap();
-
-        let reopened = net.start_db(&db_path, 1).await.0;
-        assert!(reopened.groups().contains(&gid) && reopened.message(&gid.0, &msg_id.0).unwrap().is_some());
-        reopened.shutdown().await.unwrap();
-    }
-
-    /// `forget_db_in()` propagates `delete_key_package` SQLite errors through the outer savepoint.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r2_astra_m9_forget_rolls_back_on_key_package_delete_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("node.db");
-        let net = TestNet::new();
-        let node = net.start_db(&db_path, 1).await.0;
-        let gid = node.create(net.settings()).unwrap();
         stop_node_tasks(&node).await;
 
         let secret_hash = [0x5Au8; 32];
@@ -531,8 +498,25 @@ mod tests {
             let pj = dummy_pending_join(&net.domain, gid.0.clone().try_into().unwrap(), net.default_url(), kp, [0x55; 32]);
             crate::put(&st.provider, &crate::admission::joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);
+            let g = st.group_mut(&gid.0).unwrap();
+            g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
+            g.last_pull_started_mono.insert(0, 77_777);
+            g.next_heads_check_at = 99_999;
+            while g.sending.take(0, 1.0, 1_000) {}
         }
 
+        // 1. Failure on `node/groups` rolls back in-memory + DB state.
+        exec_sql(&db_path, "CREATE TRIGGER fail_node_groups_write BEFORE INSERT ON lmk WHEN NEW.key = X'6e6f64652f67726f757073' BEGIN SELECT RAISE(ABORT, 'injected forget failure'); END;");
+        {
+            let mut st = node.inner.lock();
+            assert!(format!("{:#}", node.inner.forget(&mut st, &gid.0).unwrap_err()).contains("injected forget failure"));
+            let g = st.groups.get_mut(&gid.0).expect("in-memory group restored");
+            assert!(g.evict.is_drained(1, 0) && g.last_pull_started_mono.get(&0) == Some(&77_777) && g.next_heads_check_at == 99_999 && !g.sending.take(0, 1.0, 1_000));
+            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some());
+        }
+        exec_sql(&db_path, "DROP TRIGGER fail_node_groups_write;");
+
+        // 2. Failure on `openmls_key_packages` delete also rolls back through the outer savepoint.
         exec_sql(&db_path, "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages BEGIN SELECT RAISE(ABORT, 'injected key package delete failure'); END;");
         {
             let mut st = node.inner.lock();
@@ -541,29 +525,42 @@ mod tests {
             assert!(st.provider.get(&crate::admission::joining_key(&secret_hash)).unwrap().is_some());
         }
         exec_sql(&db_path, "DROP TRIGGER fail_kp_delete;");
+        node.shutdown().await.unwrap();
+
+        // 3. Restart reload sees intact group + message, then clean `forget()` removes both group and pending join.
+        let reopened = net.start_db(&db_path, 1).await.0;
+        assert!(reopened.groups().contains(&gid) && reopened.message(&gid.0, &msg_id.0).unwrap().is_some());
         {
-            let mut st = node.inner.lock();
-            node.inner.forget(&mut st, &gid.0).unwrap();
+            let mut st = reopened.inner.lock();
+            reopened.inner.forget(&mut st, &gid.0).unwrap();
             assert!(!st.groups.contains_key(&gid.0) && !st.pending_joins.contains_key(&secret_hash));
         }
-        node.shutdown().await.unwrap();
+        reopened.shutdown().await.unwrap();
     }
 
-    /// If `load_notify_messages` fails right after `forget_with_removed()` commits, `gone_checked()` resets
+    /// `gone_checked()` live event matches persisted `PersistedNotification::into_event()` (including `final_reply_to_me`);
+    /// if `load_notify_messages` fails right after `forget_with_removed()`, `gone_checked()` resets
     /// `st.notifications_replayed = false` so `polling` automatically replays `Event::Removed` in-process on recovery.
     #[tokio::test(flavor = "multi_thread")]
-    async fn r11_astra_m2_neon_l2_load_notify_messages_error_retries_in_process() {
+    async fn gone_checked_matches_persisted_replay_and_retries_notify_load() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("bob.db");
         let net = TestNet::new();
         let alice = net.start_mem(1).await.0;
         let (bob, mut bob_events) = net.start_db(&db_path, 2).await;
-        let gid = net.join_pair(&alice, &bob).await;
+        let gid1 = net.join_pair(&alice, &bob).await;
+        let gid2 = net.join_pair(&alice, &bob).await;
 
-        let msg_id = alice.send(&gid.0, &msg("r11-m2-final"), None).await.unwrap();
-        eventually("Bob delivers msg", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id)).await;
+        let msg_id = alice.send(&gid1.0, &msg("final-msg"), None).await.unwrap();
+        eventually("Bob delivers msg", Duration::from_secs(10), || bob.messages(&gid1.0).unwrap().iter().any(|m| m.id == msg_id)).await;
         assert!(bob.inner.read_state().notifications_replayed);
 
+        let bob_msg = bob.send(&gid2.0, &msg("bob-orig"), None).await.unwrap();
+        eventually("Alice got bob_msg", Duration::from_secs(10), || alice.messages(&gid2.0).unwrap().iter().any(|m| m.id == bob_msg)).await;
+        let alice_reply = alice.send(&gid2.0, &msg("alice-reply"), Some(&bob_msg.0)).await.unwrap();
+        eventually("Bob got alice_reply", Duration::from_secs(10), || bob.messages(&gid2.0).unwrap().iter().any(|m| m.id == alice_reply)).await;
+
+        // 1. Corrupt `notify_msg` during `gone_checked(&gid1)` -> resets `notifications_replayed`, retries in-process!
         exec_sql(&db_path,
             "CREATE TABLE saved_notify_msg (key BLOB PRIMARY KEY, value BLOB NOT NULL);
              CREATE TRIGGER corrupt_notify_msg_once AFTER INSERT ON lmk
@@ -574,42 +571,28 @@ mod tests {
              END;");
         {
             let mut st = bob.inner.lock();
-            bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
-            assert!(!st.groups.contains_key(&gid.0) && !st.notifications_replayed);
+            bob.inner.gone_checked(&mut st, &gid1.0, None).unwrap();
+            assert!(!st.groups.contains_key(&gid1.0) && !st.notifications_replayed);
         }
         exec_sql(&db_path,
             "DROP TRIGGER corrupt_notify_msg_once;
              UPDATE lmk SET value = (SELECT value FROM saved_notify_msg WHERE saved_notify_msg.key = lmk.key)
              WHERE key IN (SELECT key FROM saved_notify_msg);");
         bob.inner.poke.notify_one();
-
         let removed = wait_event(&mut bob_events, Duration::from_secs(5), |ev| match ev {
-            crate::Event::Removed { group, final_messages, .. } if group == gid => Some(final_messages),
+            crate::Event::Removed { group, final_messages, .. } if group == gid1 => Some(final_messages),
             _ => None,
         }).await;
         assert!(removed.iter().any(|m| m.id == msg_id));
-        shutdown_all([alice, bob]).await;
-    }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn gone_matches_into_event_live_and_replayed() {
-        let net = TestNet::new();
-        let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
-        let gid = net.join_pair(&alice, &bob).await;
-
-        let bob_msg = bob.send(&gid.0, &msg("bob-orig"), None).await.unwrap();
-        eventually("Alice got bob_msg", Duration::from_secs(10), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg)).await;
-        let alice_reply = alice.send(&gid.0, &msg("alice-reply"), Some(&bob_msg.0)).await.unwrap();
-        eventually("Bob got alice_reply", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == alice_reply)).await;
+        // 2. Live `gone_checked(&gid2)` matches persisted replay identically (including `final_reply_to_me`).
         stop_node_tasks(&bob).await;
-
         let gone_eid = {
             let mut st = bob.inner.lock();
-            bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
-            let live = st.events.iter().rev().find(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == gid)).expect("live Event::Removed");
+            bob.inner.gone_checked(&mut st, &gid2.0, None).unwrap();
+            let live = st.events.iter().rev().find(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == gid2)).expect("live Event::Removed");
             let crate::Event::Removed { event_id, final_messages, final_reply_to_me, .. } = live else { unreachable!() };
             assert!(*event_id > 0 && !final_messages.is_empty() && final_reply_to_me.contains(&alice_reply));
-
             let raw = st.provider.get(&crate::carrier::notify_key(*event_id)).unwrap().unwrap();
             let replayed = serde_json::from_slice::<crate::sending::PersistedNotification>(&raw).unwrap().into_event(&st.provider).unwrap();
             assert_eq!(format!("{live:?}"), format!("{replayed:?}"));

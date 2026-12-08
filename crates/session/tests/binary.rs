@@ -94,57 +94,36 @@ fn binary_cli_errors_format_guards_and_device_reuse() {
 }
 
 #[test]
-fn binary_listen_logging_and_termux_exe() {
-    for (rust_log, quiet, termux) in [(None, true, Some("/data/data/com.termux/files/home/letmeknow")), (Some("debug"), false, None)] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_letmeknow"));
-        command.arg("--home").arg(seeded_home(dir.path())).args(["listen", "--membership", "localhost:1"]).env_remove("LETMEKNOW_SESSION").env_remove("RUST_LOG");
-        if let Some(level) = rust_log {
-            command.env("RUST_LOG", level);
-        }
-        if let Some(exe) = termux {
-            command.env("TERMUX_EXEC__PROC_SELF_EXE", exe);
-        }
-        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
-        assert!(ready.contains(r#""type":"ready""#), "{ready}");
-        if let Some(exe) = termux {
-            assert!(ready.contains(&format!(r#""bin":"{exe}""#)), "{ready}");
-        }
-        child.kill().unwrap();
-        let stderr = String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap();
-        assert_eq!(stderr.is_empty(), quiet, "{stderr}");
-        assert!(!stderr.contains('\x1b'), "{stderr}");
-    }
-}
-
-#[test]
-fn binary_attaches_one_reader_to_detached_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = seeded_home(dir.path());
-    let spawn = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_letmeknow"))
-            .arg("--home").arg(&home).args(args)
-            .env_remove("LETMEKNOW_SESSION")
-            .stdout(Stdio::piped()).stderr(Stdio::null())
-            .spawn().unwrap()
-    };
-    let read_ready = |child: &mut std::process::Child| -> serde_json::Value {
+fn binary_listen_logging_termux_and_detached_attach() {
+    let read_ready = |child: &mut std::process::Child| -> String {
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+        line
     };
-    let mut listen = spawn(&["listen", "--detached", "--membership", "localhost:1"]);
-    let fp = read_ready(&mut listen)["fp"].as_str().unwrap().to_owned();
-    let mut reader = spawn(&["--session", &fp, "attach"]);
-    assert_eq!(read_ready(&mut reader)["fp"], fp.as_str());
-    let again = letmeknow(&home, &["--session", &fp, "attach"]);
-    assert!(String::from_utf8(again.stderr).unwrap().contains("has a reader attached already"));
-    for child in [&mut reader, &mut listen] {
+    for (rust_log, quiet, termux) in [(None, true, Some("/data/data/com.termux/files/home/letmeknow")), (Some("debug"), false, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_letmeknow"));
+        cmd.arg("--home").arg(seeded_home(dir.path())).args(["listen", "--membership", "localhost:1"]).env_remove("LETMEKNOW_SESSION").env_remove("RUST_LOG");
+        if let Some(level) = rust_log { cmd.env("RUST_LOG", level); }
+        if let Some(exe) = termux { cmd.env("TERMUX_EXEC__PROC_SELF_EXE", exe); }
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let ready = read_ready(&mut child);
+        assert!(ready.contains(r#""type":"ready""#), "{ready}");
+        if let Some(exe) = termux { assert!(ready.contains(&format!(r#""bin":"{exe}""#)), "{ready}"); }
         child.kill().unwrap();
-        child.wait().unwrap();
+        let stderr = String::from_utf8(child.wait_with_output().unwrap().stderr).unwrap();
+        assert!(stderr.is_empty() == quiet && !stderr.contains('\x1b'), "{stderr}");
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = seeded_home(dir.path());
+    let spawn = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_letmeknow")).arg("--home").arg(&home).args(args).env_remove("LETMEKNOW_SESSION").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut listen = spawn(&["listen", "--detached", "--membership", "localhost:1"]);
+    let fp = serde_json::from_str::<serde_json::Value>(&read_ready(&mut listen)).unwrap()["fp"].as_str().unwrap().to_owned();
+    let mut reader = spawn(&["--session", &fp, "attach"]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&read_ready(&mut reader)).unwrap()["fp"], fp.as_str());
+    assert!(String::from_utf8(letmeknow(&home, &["--session", &fp, "attach"]).stderr).unwrap().contains("has a reader attached already"));
+    for child in [&mut reader, &mut listen] { child.kill().unwrap(); child.wait().unwrap(); }
 }
 
 #[cfg(unix)]

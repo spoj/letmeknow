@@ -654,38 +654,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn domain_separation_strings_are_distinct() {
+    fn domain_separation_and_bucket_boundaries() {
         let domains: &[&[u8]] = &[
-            CARRIER_LABEL.as_bytes(),
-            SF_HKDF_SALT,
-            SF_WRITE_KEY_INFO,
-            SF_OUTER_KEY_INFO,
-            SF_NONCE_KEY_INFO,
-            SF_TAG_DOMAIN,
-            SF_ENVELOPE_DOMAIN,
-            SF_DETNONCE_DOMAIN,
-            SF_PUT_DOMAIN,
-            SF_JOIN_REQ_DOMAIN,
-            SF_JOIN_RESP_DOMAIN,
-            crate::group::DEVICE,
-            crate::group::LEAVE,
-            crate::held::SEALING,
-            crate::peer::INTRO,
+            CARRIER_LABEL.as_bytes(), SF_HKDF_SALT, SF_WRITE_KEY_INFO, SF_OUTER_KEY_INFO, SF_NONCE_KEY_INFO,
+            SF_TAG_DOMAIN, SF_ENVELOPE_DOMAIN, SF_DETNONCE_DOMAIN, SF_PUT_DOMAIN, SF_JOIN_REQ_DOMAIN,
+            SF_JOIN_RESP_DOMAIN, crate::group::DEVICE, crate::group::LEAVE, crate::held::SEALING, crate::peer::INTRO,
         ];
-        let unique: BTreeSet<&[u8]> = domains.iter().copied().collect();
-        assert_eq!(unique.len(), domains.len());
-    }
+        assert_eq!(domains.iter().copied().collect::<BTreeSet<_>>().len(), domains.len());
 
-    #[test]
-    fn bucket_boundaries_and_max_message_fit() {
         assert_eq!(canonical_bucket(0), Some(4 << 10));
         assert_eq!(canonical_bucket((4 << 10) - SF_OVERHEAD_V1), Some(4 << 10));
         assert_eq!(canonical_bucket((4 << 10) - SF_OVERHEAD_V1 + 1), Some(16 << 10));
-        // Unified 16 MiB MAX_MESSAGE fits cleanly in the top bucket (16 MiB + 64 KiB).
         assert_eq!(canonical_bucket(16 << 20), Some((16 << 20) + (64 << 10)));
         assert_eq!(canonical_bucket((16 << 20) + (64 << 10) - SF_OVERHEAD_V1), Some((16 << 20) + (64 << 10)));
         assert_eq!(canonical_bucket((16 << 20) + (64 << 10) - SF_OVERHEAD_V1 + 1), None);
-
         assert_eq!(canonical_bucket_v2(0), Some(4 << 10));
         assert_eq!(canonical_bucket_v2((4 << 10) - SF_OVERHEAD_V2), Some(4 << 10));
         assert_eq!(canonical_bucket_v2((4 << 10) - SF_OVERHEAD_V2 + 1), Some(16 << 10));
@@ -898,15 +880,9 @@ mod tests {
         assert!(over_limit.len() <= SF_PULL_MAX_BYTES);
         assert!(decode_pull_response(&over_limit).is_err(), "1025 items exceeds SF_PULL_MAX_LIMIT");
         assert!(decode_pull_response(&encoded[..encoded.len() - 1]).is_err(), "truncated body");
-        let oversized = vec![0u8; SF_PULL_MAX_BYTES + 1];
-        assert!(decode_pull_response(&oversized).is_err(), "exceeds SF_PULL_MAX_BYTES");
-    }
+        assert!(decode_pull_response(&vec![0u8; SF_PULL_MAX_BYTES + 1]).is_err(), "exceeds SF_PULL_MAX_BYTES");
 
-    #[test]
-    fn inner_control_structs_round_trip() {
-        let sk = SigningKey::from_bytes(&[7; 32]);
-        let head = Head::sign(&sk, &[1; 32], 3, [2; 32], 1234);
-        let moved = EpochMoved { epoch: 5, head };
+        let moved = EpochMoved { epoch: 5, head: Head::sign(&SigningKey::from_bytes(&[7; 32]), &[1; 32], 3, [2; 32], 1234) };
         assert_eq!(serde_json::from_slice::<EpochMoved>(&serde_json::to_vec(&moved).unwrap()).unwrap(), moved);
     }
 }

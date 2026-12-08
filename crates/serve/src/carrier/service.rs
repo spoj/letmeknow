@@ -71,7 +71,6 @@ pub const SF_PULL_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SF_PULL_RESP_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SF_PULL_CHUNK_STALL: Duration = Duration::from_secs(20);
 pub const SF_WATCH_BODY_TIMEOUT: Duration = Duration::from_secs(2);
-pub const SF_WATCH_REQ_TIMEOUT: Duration = SF_WATCH_BODY_TIMEOUT;
 pub const SF_WATCH_RESP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const DB_WAIT: Duration = Duration::from_secs(2);

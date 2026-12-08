@@ -58,11 +58,6 @@ pub fn carrier_url(domain: &str) -> String {
     format!("https://{domain}")
 }
 
-/// The base HTTPS URL of a service at `domain`.
-pub fn relay_url(domain: &str) -> String {
-    format!("https://{domain}")
-}
-
 /// Checks a service's domain as it is written: `host` or `host:port`, lowercase LDH labels, no trailing dot, no IP
 /// literal, no port 443 (the default) or other non-canonical port, `<= MAX_CARRIER_URL_LEN - 8` bytes, fully-qualified
 /// (or exact `localhost`), and not using a reserved/internal suffix (including `*.localhost`).
@@ -119,45 +114,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_round_trips() {
+    fn builtin_url_and_directory_parsing() {
         let builtin = Directory::builtin();
         assert_eq!(builtin.carriers, vec!["https://relay.letmeknow.dev"]);
         assert_eq!(Directory::parse(&serde_json::to_vec(&builtin).unwrap()).unwrap(), builtin);
-    }
+        assert_eq!(Directory::url("relay.letmeknow.dev"), "https://relay.letmeknow.dev/.well-known/letmeknow.json");
+        assert_eq!(Directory::url("localhost:8443"), "https://localhost:8443/.well-known/letmeknow.json");
 
-    #[test]
-    fn parses_what_serve_publishes() {
         let key = "ab".repeat(32);
         let dir = Directory::parse(format!(r#"{{"key":"{key}"}}"#).as_bytes()).unwrap();
-        assert_eq!(dir.key, [0xab; 32]);
-        assert!(dir.carriers.is_empty());
+        assert!(dir.key == [0xab; 32] && dir.carriers.is_empty());
         let empty_carriers = Directory::parse(format!(r#"{{"key":"{key}","carriers":[]}}"#).as_bytes()).unwrap();
-        assert!(empty_carriers.carriers.is_empty());
         let with_carriers = Directory::parse(format!(r#"{{"key":"{key}","carriers":["https://sf.example"]}}"#).as_bytes()).unwrap();
         assert_eq!(with_carriers.carriers, vec!["https://sf.example"]);
         assert_eq!(dir.carrier("relay.example"), "https://relay.example");
         assert_eq!(empty_carriers.carrier("relay.example:8443"), "https://relay.example:8443");
         assert_eq!(with_carriers.carrier("relay.example"), "https://sf.example");
-        let v027_multi = Directory::parse(
-            format!(r#"{{"key":"{key}","carriers":["https://sf1.example","https://sf2.example"]}}"#).as_bytes(),
-        )
-        .unwrap();
+        let v027_multi = Directory::parse(format!(r#"{{"key":"{key}","carriers":["https://sf1.example","https://sf2.example"]}}"#).as_bytes()).unwrap();
         assert_eq!(v027_multi.carrier("relay.example"), "https://sf1.example");
+
         let refused = |text: String| Directory::parse(text.as_bytes()).unwrap_err().to_string();
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "ab".repeat(31))).contains("32 bytes of hex"));
         assert!(refused(format!(r#"{{"key":"{}"}}"#, "zz".repeat(32))).contains("32 bytes of hex"));
         assert!(refused(format!(r#"{{"key":"{key}","pad":"{}"}}"#, "x".repeat(MAX_BYTES))).contains("64 KB"));
         for bad_carriers in [
-            r#"["https://127.0.0.1"]"#,
-            r#"["https://metadata"]"#,
-            r#"["https://box.local"]"#,
+            r#"["https://127.0.0.1"]"#, r#"["https://metadata"]"#, r#"["https://box.local"]"#,
             r#"["https://sf.example","https://sf.example"]"#,
             r#"["https://a.example","https://b.example","https://c.example","https://d.example","https://e.example"]"#,
         ] {
-            assert!(
-                Directory::parse(format!(r#"{{"key":"{key}","carriers":{bad_carriers}}}"#).as_bytes()).is_err(),
-                "expected rejection for carriers {bad_carriers}"
-            );
+            assert!(Directory::parse(format!(r#"{{"key":"{key}","carriers":{bad_carriers}}}"#).as_bytes()).is_err(), "{bad_carriers}");
         }
     }
 
@@ -171,7 +156,6 @@ mod tests {
             "Relay.example", "relay.example.", "a..b", "-a.example", "a-.example", "a_b.example", "127.0.0.1", "127.0.0.1:8443",
             "[::1]:8443", "u@h.example", "h.example/x", "h.example?x", "h.example#x", "h.example:8443/x", "h .example",
             "h.example:8443:1", "0x7f000001", "0x7f000001:8443", "a.0x7f", "a.0x", "1.2.3",
-            // Single-label non-localhost hosts and reserved/internal suffixes (aligned with carrier URL syntax).
             "metadata", "vault:8443", "local", "sub.localhost", "sub.localhost:8443",
             "box.local", "meta.internal", "1.0.0.127.in-addr.arpa", "host.home.arpa",
             "host.localdomain", "nas.lan", "git.corp", "wiki.intranet", "abc123.onion",
@@ -184,19 +168,9 @@ mod tests {
         // Domain length bound: MAX_CARRIER_URL_LEN - 8 (248 bytes) so `https://<domain>` <= 256 bytes.
         let max_ok = format!("{}.{}.{}.{}.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(61));
         assert_eq!(max_ok.len(), crate::carrier::MAX_CARRIER_URL_LEN - 8);
-        assert!(check_domain(&max_ok).is_ok());
-        assert!(crate::carrier::check_carrier_url_syntax(&carrier_url(&max_ok)).is_ok());
+        assert!(check_domain(&max_ok).is_ok() && crate::carrier::check_carrier_url_syntax(&carrier_url(&max_ok)).is_ok());
         let too_long = format!("{}.{}.{}.{}.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(62));
-        assert_eq!(too_long.len(), crate::carrier::MAX_CARRIER_URL_LEN - 7);
-        assert!(check_domain(&too_long).is_err());
-        let too_long_with_port = format!("{}.{}.{}.{}.com:8443", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(57));
-        assert_eq!(too_long_with_port.len(), crate::carrier::MAX_CARRIER_URL_LEN - 7);
-        assert!(check_domain(&too_long_with_port).is_err());
-    }
-
-    #[test]
-    fn url_names_the_well_known_file() {
-        assert_eq!(Directory::url("relay.letmeknow.dev"), "https://relay.letmeknow.dev/.well-known/letmeknow.json");
-        assert_eq!(Directory::url("localhost:8443"), "https://localhost:8443/.well-known/letmeknow.json");
+        let too_long_port = format!("{}.{}.{}.{}.com:8443", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(57));
+        assert!(check_domain(&too_long).is_err() && check_domain(&too_long_port).is_err());
     }
 }

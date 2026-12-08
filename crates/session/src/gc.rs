@@ -360,7 +360,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_stopped_preserves_mtime_when_probe_fails() {
+    async fn gc_preserves_probe_errors_outbox_notifications_held_and_lock_ordering() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
         let own = sessions.join("own");
@@ -372,15 +372,14 @@ mod tests {
             }
         };
 
+        // 1. Corrupt / unreadable DB probe preserves mtime without deleting.
         let corrupt_db = sessions.join("corrupt-db");
         std::fs::create_dir_all(&corrupt_db).unwrap();
         std::fs::write(corrupt_db.join("groups.json"), "[]").unwrap();
         std::fs::write(corrupt_db.join("session.db"), b"not sqlite").unwrap();
         backdate(&corrupt_db);
-
         let corrupt_groups = mk_db_session(&sessions, "corrupt-groups-db", b"{corrupt", "[]", |_| {});
         backdate(&corrupt_groups);
-
         #[cfg(unix)]
         let unreadable = {
             use std::os::unix::fs::PermissionsExt;
@@ -393,7 +392,38 @@ mod tests {
             dir
         };
 
-        let warnings = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        // 2. Active-group outbox_meta, notifications, held lines preserved; orphan outbox & unlocked `.gone-*` deleted with leave rescued.
+        let gid = b"active-group-id!";
+        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec())).unwrap().as_str().unwrap().to_owned();
+        let groups_json = serde_json::to_string(&vec![&gid_b64]).unwrap();
+        let cover = sessions.join("cover");
+        std::fs::create_dir_all(&cover).unwrap();
+        std::fs::write(cover.join("groups.json"), &groups_json).unwrap();
+        let mut outbox_key = b"node/outbox_meta/".to_vec();
+        outbox_key.extend_from_slice(gid);
+        outbox_key.extend_from_slice(b"/\x00\x00\x00\x00\x00\x00\x00\x00/\x00\x00\x00\x00\x00\x00\x00\x01");
+        let old_meta = serde_json::json!({ "created_at": lmk_node::now().saturating_sub(10 * DAY * 1000) }).to_string();
+        let active_ob = mk_db_session(&sessions, "active-ob", &serde_json::to_vec(&vec![lmk_proto::Bytes(gid.to_vec())]).unwrap(), &groups_json, |p| {
+            p.put(&outbox_key, old_meta.as_bytes()).unwrap();
+        });
+        backdate(&active_ob);
+        let orphan_ob = mk_db_session(&sessions, "orphan-ob", b"[]", "[]", |p| p.put(&outbox_key, old_meta.as_bytes()).unwrap());
+
+        let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![0xAA; 16]), key: lmk_proto::Bytes(vec![0xBB; 32]), joined: 3, sig: lmk_proto::Bytes(vec![0xCC; 64]) };
+        let put_notify = |p: &SqliteProvider, eid: u64, val: serde_json::Value| {
+            p.put(&[b"node/notify/".as_slice(), &eid.to_be_bytes()].concat(), &serde_json::to_vec(&val).unwrap()).unwrap();
+        };
+        let rem_val = serde_json::json!({"kind":"removed","event_id":1u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"by":serde_json::Value::Null,"not_kept":[lmk_proto::Bytes(vec![0xDD;32])],"leave":leave});
+        let fail_val = serde_json::json!({"kind":"send_failed","event_id":2u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"id":lmk_proto::Bytes(vec![0xEE;32]),"reason":"epoch closed"});
+        let rem_dir = mk_db_session(&sessions, "notify-removed", b"[]", "[]", |p| put_notify(p, 1, rem_val.clone()));
+        let fail_dir = mk_db_session(&sessions, "notify-failed", b"[]", "[]", |p| put_notify(p, 2, fail_val));
+        let aside_dir = mk_db_session(&sessions, ".gone-rescued", b"[]", "[]", |p| put_notify(p, 1, rem_val));
+        let locked_aside = mk_db_session(&sessions, ".gone-lock-order", b"[]", "[]", |_| {});
+        let held_aside = SessionLock::try_acquire(&locked_aside).unwrap();
+        let held_dir = mk_db_session(&sessions, "detached-held", b"[]", "[]", |_| {});
+        crate::store::open(&held_dir.join("session.db")).unwrap().execute("INSERT INTO held (seq, line) VALUES (1, '{\"type\":\"removed\"}')", []).unwrap();
+
+        let warnings = delete_stopped(home.path().to_owned(), own.clone()).await.unwrap();
         assert!(warnings.iter().any(|w| w.contains("corrupt-db")) && warnings.iter().any(|w| w.contains("corrupt-groups-db")), "{warnings:?}");
         for dir in [&corrupt_db, &corrupt_groups] {
             let ran = last_ran(dir).unwrap();
@@ -408,78 +438,48 @@ mod tests {
                 assert!(ran.duration_since(ten_days_ago).or_else(|_| ten_days_ago.duration_since(ran)).unwrap() < Duration::from_secs(2));
             }
         }
-    }
-
-    #[tokio::test]
-    async fn delete_stopped_preserves_pending_outbox_rows() {
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-        let now_ms = lmk_node::now();
-
-        // Ordinary active-group outbox_meta preserved regardless of age; orphan outbox_meta deleted.
-        let gid = b"active-group-id!";
-        let gid_b64 = serde_json::to_value(lmk_proto::Bytes(gid.to_vec())).unwrap().as_str().unwrap().to_owned();
-        let groups_json = serde_json::to_string(&vec![&gid_b64]).unwrap();
-        let cover = sessions.join("cover");
-        std::fs::create_dir_all(&cover).unwrap();
-        std::fs::write(cover.join("groups.json"), &groups_json).unwrap();
-
-        let mut outbox_key = b"node/outbox_meta/".to_vec();
-        outbox_key.extend_from_slice(gid);
-        outbox_key.extend_from_slice(b"/\x00\x00\x00\x00\x00\x00\x00\x00/\x00\x00\x00\x00\x00\x00\x00\x01");
-        let old_meta = serde_json::json!({ "created_at": now_ms.saturating_sub(10 * DAY * 1000) }).to_string();
-        let active_ob = mk_db_session(&sessions, "active-ob", &serde_json::to_vec(&vec![lmk_proto::Bytes(gid.to_vec())]).unwrap(), &groups_json, |p| {
-            p.put(&outbox_key, old_meta.as_bytes()).unwrap();
-        });
-        std::fs::File::options().write(true).open(active_ob.join("groups.json")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(10 * DAY)).unwrap();
-        let orphan_ob = mk_db_session(&sessions, "orphan-ob", b"[]", "[]", |p| {
-            p.put(&outbox_key, old_meta.as_bytes()).unwrap();
-        });
-
-        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
-        assert!(active_ob.exists() && !orphan_ob.exists());
-    }
-
-    #[tokio::test]
-    async fn gc_and_teardown_preserve_notifications_held_and_rescue_leaves() {
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-
-        let leave = lmk_node::Leave { group: lmk_proto::Bytes(vec![0xAA; 16]), key: lmk_proto::Bytes(vec![0xBB; 32]), joined: 3, sig: lmk_proto::Bytes(vec![0xCC; 64]) };
-        let put_notify = |p: &SqliteProvider, eid: u64, val: serde_json::Value| {
-            let mut k = b"node/notify/".to_vec();
-            k.extend_from_slice(&eid.to_be_bytes());
-            p.put(&k, &serde_json::to_vec(&val).unwrap()).unwrap();
-        };
-        let rem_val = serde_json::json!({"kind":"removed","event_id":1u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"by":serde_json::Value::Null,"not_kept":[lmk_proto::Bytes(vec![0xDD;32])],"leave":leave});
-        let fail_val = serde_json::json!({"kind":"send_failed","event_id":2u64,"group":lmk_proto::Bytes(vec![0xAA;16]),"id":lmk_proto::Bytes(vec![0xEE;32]),"reason":"epoch closed"});
-
-        let rem_dir = mk_db_session(&sessions, "notify-removed", b"[]", "[]", |p| put_notify(p, 1, rem_val.clone()));
-        let fail_dir = mk_db_session(&sessions, "notify-failed", b"[]", "[]", |p| put_notify(p, 2, fail_val));
-        let aside_dir = mk_db_session(&sessions, ".gone-rescued", b"[]", "[]", |p| put_notify(p, 1, rem_val));
-        let held_dir = mk_db_session(&sessions, "detached-held", b"[]", "[]", |_| {});
-        crate::store::open(&held_dir.join("session.db")).unwrap().execute("INSERT INTO held (seq, line) VALUES (1, '{\"type\":\"removed\"}')", []).unwrap();
-
-        assert!(delete_stopped(home.path().to_owned(), own.clone()).await.unwrap().is_empty());
-        assert!(rem_dir.exists() && fail_dir.exists() && held_dir.exists() && !aside_dir.exists());
-
-        // Rescued signed leave from `.gone-rescued`'s `node/notify/*` matches verbatim.
+        assert!(active_ob.exists() && !orphan_ob.exists() && rem_dir.exists() && fail_dir.exists() && held_dir.exists() && !aside_dir.exists() && locked_aside.exists());
         let rescued: lmk_node::Leave = serde_json::from_slice(&std::fs::read(home.path().join("leaves").join(lmk_node::fp(&leave.sig.0))).unwrap()).unwrap();
         assert_eq!(rescued, leave);
 
-        // `remove_empty_session` preserves both un-acked notifications and unprinted held lines.
+        // 3. `remove_empty_session` preserves un-acked notifications & held lines; once drained, GC removes both `held_dir` and `locked_aside` holding lock across `remove_dir_all`.
         for dir in [&rem_dir, &held_dir] {
             crate::remove_empty_session(dir, std::sync::Arc::new(SessionLock::try_acquire(dir).unwrap())).unwrap();
             assert!(dir.exists());
         }
-        // Once `held` drains, GC removes the 0-group session.
         crate::store::open(&held_dir.join("session.db")).unwrap().execute("DELETE FROM held", []).unwrap();
-        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
-        assert!(!held_dir.exists());
+        let _ = delete_stopped(home.path().to_owned(), own).await.unwrap();
+        assert!(!held_dir.exists() && locked_aside.exists());
+        drop(held_aside);
+        #[cfg(unix)]
+        let (stop_monitor, monitor) = {
+            let probe = std::fs::OpenOptions::new().write(true).open(locked_aside.join("session.lock")).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (flag, dir_clone) = (stop.clone(), locked_aside.clone());
+            let monitor = std::thread::spawn(move || {
+                let (mut seen_locked, mut raced) = (false, false);
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    match probe.try_lock() {
+                        Ok(()) => { let exists = dir_clone.exists(); let _ = probe.unlock(); if seen_locked && exists { raced = true; break; } }
+                        Err(std::fs::TryLockError::WouldBlock) => seen_locked = true,
+                        Err(_) => break,
+                    }
+                    std::thread::yield_now();
+                }
+                raced
+            });
+            (stop, monitor)
+        };
+        for _ in 0..20 {
+            if !locked_aside.exists() { break; }
+            finish_aside(home.path(), &sessions, &mut Vec::new()).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            stop_monitor.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(!monitor.join().unwrap(), "finish_aside released session.lock before remove_dir_all completed");
+        }
+        assert!(!locked_aside.exists());
     }
 
     #[tokio::test]
@@ -506,13 +506,9 @@ mod tests {
                 "key_package":lmk_proto::Bytes(vec![6u8;32]),"key_package_ref":([7u8;32]),"joiner_eph_sk":([8u8;32]),
                 "joiner_eph_pk":([9u8;32]),"join_req_tag":([10u8;32]),"join_resp_tag":([11u8;32]),"expires":expires,
             });
-            if let Some(ts) = created_local_ms {
-                row["created_local_ms"] = serde_json::json!(ts);
-            }
+            if let Some(ts) = created_local_ms { row["created_local_ms"] = serde_json::json!(ts); }
             mk_db_session(&sessions, name, b"[]", "[]", |p| {
-                let mut k = b"node/joining/".to_vec();
-                k.extend_from_slice(&[0x11u8; 32]);
-                p.put(&k, &serde_json::to_vec(&row).unwrap()).unwrap();
+                p.put(&[b"node/joining/".as_slice(), &[0x11u8; 32]].concat(), &serde_json::to_vec(&row).unwrap()).unwrap();
             })
         };
 
@@ -522,60 +518,11 @@ mod tests {
         let legacy_2h = put_join("join-legacy-2h", t_local.saturating_sub(2 * 3600 * 1000), None);
         let legacy_old = put_join("join-legacy-old", t_local.saturating_sub(lmk_proto::clock::MAX_OFFSET + 2 * 3600 * 1000), None);
 
-        // Collector runs with +2h clock offset: active, skewed, and legacy-2h stay; expired and legacy-old go.
         let t_gc = lmk_proto::clock::now();
         lmk_proto::clock::heard(t_gc, t_gc, t_gc.saturating_add(2 * 3600 * 1000));
         assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
-        assert!(active.exists() && skewed.exists() && legacy_2h.exists());
-        assert!(!expired.exists() && !legacy_old.exists());
-
+        assert!(active.exists() && skewed.exists() && legacy_2h.exists() && !expired.exists() && !legacy_old.exists());
         crate::remove_empty_session(&active, std::sync::Arc::new(SessionLock::try_acquire(&active).unwrap())).unwrap();
         assert!(active.exists(), "remove_empty_session must preserve unexpired PendingJoin");
-    }
-
-    #[tokio::test]
-    async fn finish_aside_keeps_lock_ordered_during_dir_removal() {
-        let home = tempfile::tempdir().unwrap();
-        let sessions = home.path().join("sessions");
-        let own = sessions.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-        let aside_dir = mk_db_session(&sessions, ".gone-lock-order", b"[]", "[]", |_| {});
-
-        let held = SessionLock::try_acquire(&aside_dir).unwrap();
-        assert!(delete_stopped(home.path().to_owned(), own.clone()).await.unwrap().is_empty());
-        assert!(aside_dir.exists(), "finish_aside must skip locked .gone-* dir");
-        drop(held);
-
-        #[cfg(unix)]
-        let (stop_monitor, monitor) = {
-            let probe = std::fs::OpenOptions::new().write(true).open(aside_dir.join("session.lock")).unwrap();
-            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (flag, dir_clone) = (stop.clone(), aside_dir.clone());
-            let monitor = std::thread::spawn(move || {
-                let (mut seen_locked, mut raced) = (false, false);
-                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    match probe.try_lock() {
-                        Ok(()) => {
-                            let exists = dir_clone.exists();
-                            let _ = probe.unlock();
-                            if seen_locked && exists { raced = true; break; }
-                        }
-                        Err(std::fs::TryLockError::WouldBlock) => seen_locked = true,
-                        Err(_) => break,
-                    }
-                    std::thread::yield_now();
-                }
-                raced
-            });
-            (stop, monitor)
-        };
-
-        assert!(delete_stopped(home.path().to_owned(), own).await.unwrap().is_empty());
-        #[cfg(unix)]
-        {
-            stop_monitor.store(true, std::sync::atomic::Ordering::Relaxed);
-            assert!(!monitor.join().unwrap(), "finish_aside released session.lock before remove_dir_all completed");
-        }
-        assert!(!aside_dir.exists());
     }
 }

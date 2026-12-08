@@ -397,7 +397,7 @@ mod tests {
     /// Injecting a SQLite write failure on `node/group/` inside `Node::create` rolls back BOTH SQLite (MLS group,
     /// epoch keys, log) AND in-memory `st.groups`/`st.logs` atomically so subsequent `create()` + restart succeeds.
     #[tokio::test(flavor = "multi_thread")]
-    async fn r3_astra_h1_create_failed_rec_write_rolls_back_atomically_and_restart_succeeds() {
+    async fn create_failed_rec_write_rolls_back_atomically_and_restart_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("alice.db");
         let net = TestNet::new();

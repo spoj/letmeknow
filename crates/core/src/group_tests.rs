@@ -55,7 +55,7 @@ pub(crate) struct Member {
 }
 
 impl Member {
-    pub fn new(provider: SqliteProvider, _name: &str) -> Self {
+    pub fn new(provider: SqliteProvider) -> Self {
         let session = Session::create(&provider, |_| leaf()).unwrap();
         let mut member = Member { provider, session, group: None, pos: 0, sent: Vec::new() };
         member.on(Some(&device(0)));
@@ -286,8 +286,8 @@ struct World {
 }
 
 impl World {
-    fn new(names: &[&str]) -> Self {
-        World { m: names.iter().map(|name| Member::new(memory(), name)).collect(), log: Vec::new() }
+    fn n(count: usize) -> Self {
+        World { m: (0..count).map(|_| Member::new(memory())).collect(), log: Vec::new() }
     }
 
     fn post(&mut self, entry: Vec<u8>) -> usize {
@@ -356,6 +356,17 @@ impl World {
         }
     }
 
+    fn refused_settings(&mut self, i: usize, s: &Settings, readers: &[usize], why: &str) {
+        let carrier = self.m[i].carrier();
+        self.refused_past_rules(i, Aad { carrier, ..Aad::default() }, |b| b.propose_group_context_extensions(context_extensions(s).unwrap()).unwrap(), readers, why);
+    }
+
+    fn stage_add(&mut self, joiner: usize, extra: impl for<'a> FnOnce(CommitBuilder<'a, Initial>) -> CommitBuilder<'a, Initial>) -> (Vec<u8>, Admission, Vec<u8>) {
+        let (pkg, ended, added, carrier) = (self.key_package(joiner), self.m[0].memberships(), vec![self.m[joiner].key_bytes()], self.m[0].carrier());
+        let (entry, adm) = stage_raw_add(&mut self.m[0], &[&pkg], ended, added.clone(), added, &carrier, &carrier, true, extra);
+        (entry, adm, pkg)
+    }
+
     fn agree(&mut self, who: &[usize]) {
         let first = (
             self.m[who[0]].g().epoch(),
@@ -386,6 +397,21 @@ impl Drop for TempDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
+fn disk_pair(tag: &str, b_on_disk: bool) -> (TempDir, std::path::PathBuf, std::path::PathBuf, Member, Member, Vec<Vec<u8>>) {
+    let dir = TempDir::new(tag);
+    let (pa, pb) = (dir.join("a.db"), dir.join("b.db"));
+    let mut a = Member::new(SqliteProvider::open(&pa).unwrap());
+    let mut b = Member::new(if b_on_disk { SqliteProvider::open(&pb).unwrap() } else { memory() });
+    a.create();
+    let kp = b.session.key_package(&b.provider).unwrap();
+    let commit = a.commit_add(vec![kp.clone()]);
+    let (inner, admission) = (a.open_inner(&commit.entry), commit.admission.clone().unwrap());
+    let log = vec![commit.entry];
+    a.read(&log);
+    b.join(&inner, &admission, 1, &kp);
+    (dir, pa, pb, a, b, log)
+}
+
 fn ok_verdict(carrier_changed: bool) -> Verdict {
     Verdict::Commit { has_removals: false, self_removed: false, carrier_changed, removed_keys: vec![], final_seqs: vec![] }
 }
@@ -395,7 +421,7 @@ fn applied(read: &Read) -> &Applied { read.1.as_ref().expect("a commit") }
 
 #[test]
 fn commit_race() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1, 2]);
     let e = w.m[0].g().epoch();
     let a = w.m[0].commit_update();
@@ -430,7 +456,7 @@ fn commit_race() {
 
 #[test]
 fn junk_is_skipped() {
-    let mut w = World::new(&["A", "B", "C", "D", "X"]);
+    let mut w = World::n(5);
     w.found(0, &[1, 2, 3]);
     let old = w.m[1].commit_update().entry;
     let p_old = w.post(old);
@@ -467,7 +493,7 @@ fn junk_is_skipped() {
 /// A commit entry requires its committer's signature, holds no Welcome, and never applies through `Group::open`.
 #[test]
 fn commit_entry_requires_signature_and_never_opens_as_message() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1, 2]);
     let kp = w.key_package(3);
     let commit = w.m[1].commit_add(vec![kp]);
@@ -483,14 +509,23 @@ fn commit_entry_requires_signature_and_never_opens_as_message() {
     w.agree(&[0, 1, 2]);
 }
 
-/// Proof: `max_past_epochs(1)` retains 1 past epoch, and OpenMLS's out-of-order window is 1,000 generations
-/// (999 behind opens, 1,000 behind is lost, ascending past 1,000 opens cleanly).
+/// Proof: `max_past_epochs(1)` retains 1 past epoch, OpenMLS's out-of-order window is 1,000 generations, and a
+/// message that OpenMLS rejects leaves no trace so real messages still open.
 #[test]
-fn two_epochs_of_keys_and_out_of_order_window() {
-    let mut w = World::new(&["A", "B", "C"]);
+fn two_epochs_of_keys_out_of_order_window_and_forged_no_trace() {
+    let mut w = World::n(3);
     w.found(0, &[1, 2]);
     let e0 = w.m[0].g().epoch();
     let (m1, m2) = (w.m[0].send("m1"), w.m[0].send("m2"));
+    // Forged message rejected by OpenMLS leaves no trace on receiver state.
+    let mut forger = w.m[1].copy();
+    let forged = forger.group.as_mut().unwrap().mls.create_message(&forger.provider, &stranger(), &serde_json::to_vec(&message("forged")).unwrap()).unwrap().to_bytes().unwrap();
+    let (f1, f2) = (w.m[1].send("first"), w.m[1].send("second"));
+    let fmsg = parse::<MlsMessageIn>(&forged).unwrap().try_into_protocol_message().unwrap();
+    let a = &mut w.m[0];
+    assert!(a.group.as_mut().unwrap().mls.process_message(&a.provider, fmsg).is_err());
+    assert_eq!((text(&a.open(&f2).unwrap()), text(&a.open(&f1).unwrap())), ("second", "first"));
+
     w.step_update(1, &[0, 1, 2]);
     let opened = w.m[1].open(&m1).unwrap();
     assert_eq!((text(&opened), opened.epoch, opened.id), ("m1", e0, held::id(&opened.plaintext)));
@@ -499,7 +534,6 @@ fn two_epochs_of_keys_and_out_of_order_window() {
     assert!(w.m[1].open(&m2).is_err() && w.m[2].open(&m1).is_err(), "two commits on, epoch keys are gone");
 
     let batch: Vec<_> = (1..=1_100).map(|i| w.m[0].send(&format!("n{i}"))).collect();
-    // 1000 behind fails; 999 behind opens; in-order past 1000 opens cleanly.
     let mut boundary_999 = w.m[1].copy();
     for bytes in &batch[1..1_000] { boundary_999.open(bytes).unwrap(); }
     assert_eq!(text(&boundary_999.open(&batch[0]).unwrap()), "n1");
@@ -515,33 +549,10 @@ fn two_epochs_of_keys_and_out_of_order_window() {
     }
 }
 
-/// Proof: a message that openmls rejects leaves no trace, so the sender's real messages still open.
-#[test]
-fn a_forged_message_leaves_no_trace() {
-    let mut w = World::new(&["A", "B"]);
-    w.found(0, &[1]);
-    let first = w.m[1].send("first");
-    let mut forger = w.m[1].copy();
-    let forged = forger.group.as_mut().unwrap().mls.create_message(&forger.provider, &stranger(), &serde_json::to_vec(&message("forged")).unwrap()).unwrap().to_bytes().unwrap();
-    let second = w.m[1].send("second");
-    let message = parse::<MlsMessageIn>(&forged).unwrap().try_into_protocol_message().unwrap();
-    let a = &mut w.m[0];
-    assert!(a.group.as_mut().unwrap().mls.process_message(&a.provider, message).is_err());
-    assert_eq!((text(&a.open(&second).unwrap()), text(&a.open(&first).unwrap())), ("second", "first"));
-}
-
 /// Proof: one SQLite connection, openmls storage borrowing it; savepoint rollback & crash undo both openmls and lmk writes.
 #[test]
 fn a_step_commits_or_rolls_back_with_openmls() {
-    let dir = TempDir::new("step");
-    let mut a = Member::new(SqliteProvider::open(&dir.join("a.db")).unwrap(), "A");
-    let mut b = Member::new(memory(), "B");
-    a.create();
-    let kp = b.session.key_package(&b.provider).unwrap();
-    let commit = a.commit_add(vec![kp.clone()]);
-    let (inner, admission) = (a.open_inner(&commit.entry), commit.admission.clone().unwrap());
-    a.read(&[commit.entry]);
-    b.join(&inner, &admission, 1, &kp);
+    let (_dir, path, _, mut a, mut b, _) = disk_pair("step", false);
     let id = a.g().id().to_vec();
     let (one, two) = (b.send("one"), b.send("two"));
 
@@ -560,7 +571,7 @@ fn a_step_commits_or_rolls_back_with_openmls() {
     assert_eq!(text(&a.open(&two).unwrap()), "two");
     a.provider.put(b"opened", b"two").unwrap();
     drop(a);
-    let provider = SqliteProvider::open(&dir.join("a.db")).unwrap();
+    let provider = SqliteProvider::open(&path).unwrap();
     let (session, group) = (Session::load(&provider).unwrap(), Group::load(&provider, &id).unwrap());
     let mut a = Member { provider, session, group: Some(group), pos: 1, sent: Vec::new() };
     assert_eq!((a.provider.get(b"opened").unwrap().unwrap(), text(&a.open(&two).unwrap())), (b"one".to_vec(), "two"));
@@ -570,7 +581,7 @@ fn a_step_commits_or_rolls_back_with_openmls() {
 /// Proof: own commit, copied state's commit, and stranger-signed junk under own leaf index are told apart.
 #[test]
 fn commits_from_ones_own_leaf_are_told_apart() {
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.found(0, &[1]);
     let mut copy = w.m[0].copy();
     let junk = copy.commit_update();
@@ -585,7 +596,7 @@ fn commits_from_ones_own_leaf_are_told_apart() {
     assert!(matches!(&read[1][0].0, Verdict::Skipped { reason, .. } if reason.contains("did not sign")));
     assert!(is_commit(&read[1][1]));
 
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     w.found(0, &[1]);
     let mut copy = w.m[0].copy();
     let own = w.m[0].commit_update();
@@ -599,10 +610,10 @@ fn commits_from_ones_own_leaf_are_told_apart() {
 
 #[test]
 fn settings_leaf_data_and_key_packages() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1, 2]);
     assert!(w.m[2].g().mls.extensions().required_capabilities().is_some());
-    // KeyPackage lifetime is unbounded and deletion restores exact rows.
+    // KeyPackage lifetime is unbounded, bounded lifetimes are refused, and deletion restores exact rows.
     let kp_peek = key_package_in(&w.m[0].provider, &w.key_package(0)).unwrap();
     assert_eq!((kp_peek.life_time().not_before(), kp_peek.life_time().not_after()), (0, u64::MAX));
     let before = w.m[0].provider.rows();
@@ -610,6 +621,22 @@ fn settings_leaf_data_and_key_packages() {
     assert_ne!(w.m[0].provider.rows(), before);
     delete_key_package(&w.m[0].provider, &temp_kp).unwrap();
     assert_eq!(w.m[0].provider.rows(), before);
+
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for lifetime in [Lifetime::init(0, now_s + 300), Lifetime::init(1, u64::MAX)] {
+        let m = &w.m[3];
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
+            .leaf_node_extensions(leaf_extensions(&m.session.leaf).unwrap())
+            .key_package_lifetime(lifetime)
+            .build(CIPHERSUITE, &m.provider, &m.session.signer, m.session.with_key()).unwrap();
+        let bytes = MlsMessageOut::from(bundle.key_package().clone()).to_bytes().unwrap();
+        assert!(key_package_leaf(&w.m[0].provider, &bytes).unwrap_err().to_string().contains("bounded lifetime"));
+        let carrier = w.m[0].carrier();
+        assert!(w.m[0].refused_with(|c| { c.add = vec![bytes]; c.invite = Some(invite()); }).contains("bounded lifetime"));
+        w.refused_past_rules(0, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([bundle.key_package().clone()]), &[1, 2], "bounded lifetime");
+        w.read(&[0]);
+    }
 
     // Settings survive Welcome.
     w.add(2, 3, &[0, 1, 2]);
@@ -630,7 +657,7 @@ fn settings_leaf_data_and_key_packages() {
 /// Commits that break the app's rules (settings mutation, proposal by reference) are skipped by everyone.
 #[test]
 fn rules_bind_everyone() {
-    let mut w = World::new(&["A", "B", "C", "E"]);
+    let mut w = World::n(4);
     w.found(0, &[1, 2]);
     let mut changed = w.m[1].g().settings();
     changed.protocol = PROTOCOL + 1;
@@ -673,7 +700,7 @@ fn rules_bind_everyone() {
 /// still open; also verifies `is_storage_error` chain walk.
 #[test]
 fn removed_member_silenced_before_mls_decrypt_while_active_past_epoch_opens() {
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     w.found(0, &[1, 2]);
     let (from_c, from_b) = (w.m[2].send("before removal"), w.m[1].send("in flight from active B"));
     let (c_idx, c_key) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[2].key_bytes());
@@ -697,159 +724,51 @@ fn removed_member_silenced_before_mls_decrypt_while_active_past_epoch_opens() {
     assert!(is_storage_error(&wrapped) && !is_storage_error(&anyhow::anyhow!("invalid wire").context("outer")));
 }
 
+/// Held sealing limits (16 MiB), publish-once epoch binding, claim/header validation, and replay rejection.
 #[test]
-fn another_protocol_is_refused_at_join_and_load() {
-    let mut w = World::new(&["A", "B"]);
-    w.m[0].create();
-    let mut future = w.m[0].g().settings();
-    future.protocol = PROTOCOL + 1;
-    let (package, ended, added, carrier) = (w.key_package(1), w.m[0].memberships(), vec![w.m[1].key_bytes()], w.m[0].carrier());
-    let (entry, admission) = stage_raw_add(&mut w.m[0], &[&package], ended, added.clone(), added, &carrier, &carrier, true, |b| {
-        b.propose_group_context_extensions(context_extensions(&future).unwrap()).unwrap()
-    });
-    let a = &mut w.m[0];
-    a.group.as_mut().unwrap().mls.merge_pending_commit(&a.provider).unwrap();
-    let id = a.g().id().to_vec();
-    assert!(join_error(&w.m[1], &entry, &admission, &package).contains(&format!("protocol {}", PROTOCOL + 1)));
-    assert!(Group::load(&w.m[0].provider, &id).err().unwrap().to_string().contains(&format!("protocol {}", PROTOCOL + 1)));
-
-    let mut v16 = Member::new(memory(), "V16");
-    let v16_s = Settings { protocol: 16, admins: vec![v16.key_bytes()], ..settings() };
-    let v16_leaf = v16.session.leaf.clone();
-    let v16_id = raw_group(&mut v16, &v16_s, &v16_leaf);
-    assert!(Group::load(&v16.provider, &v16_id).err().unwrap().to_string().contains("protocol 16"));
-}
-
-#[test]
-fn state_survives_a_restart() {
-    let dir = TempDir::new("restart");
-    let mut log = Vec::new();
-    let mut a = Member::new(SqliteProvider::open(&dir.join("a.db")).unwrap(), "A");
-    let mut b = Member::new(SqliteProvider::open(&dir.join("b.db")).unwrap(), "B");
-    a.create();
-    let kp = b.session.key_package(&b.provider).unwrap();
-    let commit = a.commit_add(vec![kp.clone()]);
-    let (inner, admission) = (a.open_inner(&commit.entry), commit.admission.clone().unwrap());
-    log.push(commit.entry);
-    a.read(&log);
-    let id = a.g().id().to_vec();
-    b.join(&inner, &admission, 1, &kp);
-    let mut c = Member::new(memory(), "C");
-    let c_package = c.session.key_package(&c.provider).unwrap();
-    let c_ref = key_package_reference(&c.provider, &c_package).unwrap();
-    let pending = b.commit_add(vec![c_package.clone()]);
-    let pending_admission = pending.admission.clone().unwrap();
-    let inner = a.open_inner(&pending.entry);
-    let rewrapped = a.seal_inner(&inner);
-    assert_ne!(rewrapped, pending.entry);
-    log.push(rewrapped);
-    drop(b);
-    let provider = SqliteProvider::open(&dir.join("b.db")).unwrap();
-    let (session, group) = (Session::load(&provider).unwrap(), Group::load(&provider, &id).unwrap());
-    assert_eq!((group.posted().unwrap(), &group.state.scratch.pending.as_ref().unwrap().posted.add_refs), (pending.entry.as_slice(), &vec![c_ref]));
-    let mut b = Member { provider, session, group: Some(group), pos: 1, sent: Vec::new() };
-    assert!(applied(&b.read(&log)[0]).own);
-    a.read(&log);
-    assert_eq!(a.g().epoch_authenticator(), b.g().epoch_authenticator());
-    assert_eq!((a.g().added().last().unwrap().key_package_ref, b.g().added().last().unwrap().key_package_ref), (c_ref, c_ref));
-    c.join(&inner, &pending_admission, log.len(), &c_package);
-    assert_eq!(a.g().epoch_authenticator(), c.g().epoch_authenticator());
-    let hi = b.send("after a restart");
-    assert_eq!(text(&a.open(&hi).unwrap()), "after a restart");
-}
-
-#[test]
-fn a_payload_that_could_seal_over_the_limit_is_refused() {
-    let mut w = World::new(&["A", "B"]);
-    w.found(0, &[1]);
-    let (id, joined, epoch) = (w.m[0].gr().id().to_vec(), w.m[0].gr().joined(w.m[0].session.key()).unwrap(), w.m[0].gr().epoch());
+fn held_seal_limits_claims_headers_and_publish_once() {
+    let mut w = World::n(3);
+    w.found(0, &[1, 2]);
+    let (gid, joined, e) = (w.m[0].gr().id().to_vec(), w.m[0].gr().joined(w.m[0].session.key()).unwrap(), w.m[0].gr().epoch());
+    // 16 MiB message limit enforced at seal boundary.
     let sized = |len: usize| {
-        let base = Header { payload: message(""), ..header_at(&w.m[0], &id, joined, epoch) }.encode().len();
-        Header { payload: message(&"x".repeat(len - base)), ..header_at(&w.m[0], &id, joined, epoch) }.encode()
+        let base = Header { payload: message(""), ..header_at(&w.m[0], &gid, joined, e) }.encode().len();
+        Header { payload: message(&"x".repeat(len - base)), ..header_at(&w.m[0], &gid, joined, e) }.encode()
     };
     let (over, most) = (sized(MAX_MESSAGE - FRAMING + 1), sized(MAX_MESSAGE - FRAMING));
-    let a = &mut w.m[0];
-    let err = a.group.as_mut().unwrap().seal(&a.provider, &a.session, &over).unwrap_err();
-    assert_eq!(err.to_string(), format!("the message is {} bytes, over the 16 MiB members take", MAX_MESSAGE + 1));
-    assert!(a.group.as_mut().unwrap().seal(&a.provider, &a.session, &most).unwrap().len() <= MAX_MESSAGE);
-}
-
-#[test]
-fn publish_once_rejects_resealing_and_mismatched_epoch_at_seal_and_open() {
-    let mut w = World::new(&["A", "B"]);
-    w.found(0, &[1]);
-    let e = w.m[0].g().epoch();
-    let hi = w.m[0].send("hi");
-    let first = w.m[1].open(&hi).unwrap();
-    assert_eq!((text(&first), first.epoch, first.header.seq, first.header.epoch_seq, first.header.prior_epoch, first.id), ("hi", e, 1, 1, 0, held::id(&first.plaintext)));
-    let c = w.m[0].commit_update();
-    w.post(c.entry);
-    w.read(&[0, 1]);
-    let next_epoch = w.m[0].g().epoch();
-    assert_eq!(next_epoch, e + 1);
-
-    let a = &mut w.m[0];
-    assert!(a.group.as_mut().unwrap().seal(&a.provider, &a.session, &first.plaintext).unwrap_err().to_string().contains("another epoch"));
-
-    let gid = w.m[0].g().id().to_vec();
-    let seal_raw = |m: &mut Member, c: &Claim| {
-        let g = m.group.as_mut().unwrap();
-        g.mls.set_aad(serde_json::to_vec(c).unwrap());
-        let bytes = g.mls.create_message(&m.provider, &m.session.signer, &first.plaintext).unwrap().to_bytes().unwrap();
-        let sig = m.session.sign(&[SEALING, &held::sealing(&gid, c, &Sha256::digest(&bytes))].concat());
-        [bytes, sig].concat()
+    let seal = |w: &mut World, i: usize, pt: &[u8]| {
+        let m = &mut w.m[i];
+        m.group.as_mut().unwrap().seal(&m.provider, &m.session, pt)
     };
-    let fake_claim = Claim { key: first.header.author.clone(), joined: first.header.joined, seq: first.header.seq, epoch_seq: first.header.epoch_seq, id: Bytes(first.id.to_vec()), epoch: next_epoch };
-    let resealed = seal_raw(&mut w.m[0], &fake_claim);
-    assert!(w.m[1].open(&resealed).unwrap_err().to_string().contains("sealed in another epoch"));
+    assert_eq!(seal(&mut w, 0, &over).unwrap_err().to_string(), format!("the message is {} bytes, over the 16 MiB members take", MAX_MESSAGE + 1));
+    assert!(seal(&mut w, 0, &most).unwrap().len() <= MAX_MESSAGE);
 
-    let spoofed = seal_raw(&mut w.m[0], &Claim { epoch: e, ..fake_claim });
-    assert!(claim_unverified(&spoofed).unwrap_err().to_string().contains("claimed epoch"));
-    assert!(claim(&gid, &spoofed).unwrap_err().to_string().contains("claimed epoch"));
-    assert!(w.m[1].open(&spoofed).unwrap_err().to_string().contains("claimed epoch"));
-}
-
-#[test]
-fn held_headers_and_claims_are_checked() {
-    let mut w = World::new(&["A", "B", "C"]);
-    w.found(0, &[1, 2]);
-    let (id, joined, epoch) = (w.m[0].gr().id().to_vec(), w.m[0].gr().joined(w.m[0].session.key()).unwrap(), w.m[0].gr().epoch());
-    let plaintext = header_at(&w.m[0], &id, joined, epoch).encode();
-    let base_claim = Claim { key: Bytes(w.m[0].session.key().to_vec()), joined, seq: 1, epoch_seq: 1, id: Bytes(held::id(&plaintext).to_vec()), epoch };
-
-    {
-        let b = &mut w.m[1];
-        assert!(b.group.as_mut().unwrap().seal(&b.provider, &b.session, &plaintext).unwrap_err().to_string().contains("authored by another session"));
-    }
-    let wrong_group = header_at(&w.m[0], &[9; 16], joined, epoch).encode();
-    let wrong_joined = header_at(&w.m[0], &id, joined + 1, epoch + 1).encode();
-    {
-        let a = &mut w.m[0];
-        assert!(a.group.as_mut().unwrap().seal(&a.provider, &a.session, &wrong_group).unwrap_err().to_string().contains("of another group"));
-        assert!(a.group.as_mut().unwrap().seal(&a.provider, &a.session, &wrong_joined).unwrap_err().to_string().contains("another membership"));
-    }
+    // Header author/group/membership checks and claim verification.
+    let plaintext = header_at(&w.m[0], &gid, joined, e).encode();
+    let base_claim = Claim { key: Bytes(w.m[0].session.key().to_vec()), joined, seq: 1, epoch_seq: 1, id: Bytes(held::id(&plaintext).to_vec()), epoch: e };
+    assert!(seal(&mut w, 1, &plaintext).unwrap_err().to_string().contains("authored by another session"));
+    let (wrong_group, wrong_joined) = (header_at(&w.m[0], &[9; 16], joined, e).encode(), header_at(&w.m[0], &gid, joined + 1, e + 1).encode());
+    assert!(seal(&mut w, 0, &wrong_group).unwrap_err().to_string().contains("of another group"));
+    assert!(seal(&mut w, 0, &wrong_joined).unwrap_err().to_string().contains("another membership"));
 
     let signed_by_a = |w: &mut World, by: usize, c: &Claim, pt: &[u8]| {
         let m = &mut w.m[by];
         let g = m.group.as_mut().unwrap();
         g.mls.set_aad(serde_json::to_vec(c).unwrap());
         let bytes = g.mls.create_message(&m.provider, &m.session.signer, pt).unwrap().to_bytes().unwrap();
-        let sig = w.m[0].session.sign(&[SEALING, &held::sealing(&id, c, &Sha256::digest(&bytes))].concat());
+        let sig = w.m[0].session.sign(&[SEALING, &held::sealing(&gid, c, &Sha256::digest(&bytes))].concat());
         [bytes, sig].concat()
     };
 
     let sealed = signed_by_a(&mut w, 1, &base_claim, &plaintext);
     assert!(w.m[2].open(&sealed).unwrap_err().to_string().contains("did not author"));
-
     let sealed = signed_by_a(&mut w, 0, &Claim { seq: 2, ..base_claim.clone() }, &plaintext);
-    let claimed = claim(&id, &sealed).unwrap();
-    assert_eq!((claimed.seq, claimed.epoch_seq, claimed.epoch), (2, 1, epoch));
+    let claimed = claim(&gid, &sealed).unwrap();
+    assert_eq!((claimed.seq, claimed.epoch_seq, claimed.epoch), (2, 1, e));
     assert!(claim(&[9; 16], &sealed).unwrap_err().to_string().contains("another group"));
     assert!(w.m[1].open(&sealed).unwrap_err().to_string().contains("claimed otherwise"));
-
     let sealed = signed_by_a(&mut w, 0, &Claim { seq: 2, epoch_seq: 2, ..base_claim.clone() }, &plaintext);
     assert!(w.m[1].open(&sealed).unwrap_err().to_string().contains("claimed otherwise"));
-
     for bad in [
         Claim { id: Bytes(vec![1; 31]), ..base_claim.clone() },
         Claim { key: Bytes(vec![1; 31]), ..base_claim.clone() },
@@ -857,64 +776,102 @@ fn held_headers_and_claims_are_checked() {
         Claim { seq: (i64::MAX as u64) + 1, ..base_claim.clone() },
         Claim { seq: 1, epoch_seq: 0, ..base_claim.clone() },
         Claim { seq: 1, epoch_seq: 2, ..base_claim.clone() },
-        Claim { joined: epoch + 1, ..base_claim.clone() },
+        Claim { joined: e + 1, ..base_claim },
     ] {
         let forged = signed_by_a(&mut w, 0, &bad, &plaintext);
-        assert!(claim_unverified(&forged).is_err() && claim(&id, &forged).is_err(), "{bad:?}");
+        assert!(claim_unverified(&forged).is_err() && claim(&gid, &forged).is_err(), "{bad:?}");
     }
 
+    // Valid open, tampered sig rejected, replay rejected, and resealing across epoch refused.
     let hi = w.m[0].send("hi");
     let mut bad_sig = hi.clone();
     *bad_sig.last_mut().unwrap() ^= 1;
-    assert!(claim_unverified(&bad_sig).is_ok());
-    assert!(claim(&id, &bad_sig).unwrap_err().to_string().contains("did not sign"));
-    assert_eq!(text(&w.m[1].open(&hi).unwrap()), "hi");
+    assert!(claim_unverified(&bad_sig).is_ok() && claim(&gid, &bad_sig).unwrap_err().to_string().contains("did not sign"));
+    let first = w.m[1].open(&hi).unwrap();
+    assert_eq!((text(&first), first.epoch, first.header.seq, first.header.epoch_seq, first.header.prior_epoch, first.id), ("hi", e, 1, 1, 0, held::id(&first.plaintext)));
     assert!(w.m[1].open(&hi).is_err());
+
+    w.step_update(0, &[0, 1, 2]);
+    let next_epoch = w.m[0].g().epoch();
+    assert_eq!(next_epoch, e + 1);
+    assert!(seal(&mut w, 0, &first.plaintext).unwrap_err().to_string().contains("another epoch"));
+    let fake_claim = Claim { key: first.header.author.clone(), joined: first.header.joined, seq: first.header.seq, epoch_seq: first.header.epoch_seq, id: Bytes(first.id.to_vec()), epoch: next_epoch };
+    let resealed = signed_by_a(&mut w, 0, &fake_claim, &first.plaintext);
+    assert!(w.m[1].open(&resealed).unwrap_err().to_string().contains("sealed in another epoch"));
+    let spoofed = signed_by_a(&mut w, 0, &Claim { epoch: e, ..fake_claim }, &first.plaintext);
+    assert!(claim_unverified(&spoofed).unwrap_err().to_string().contains("claimed epoch"));
+    assert!(claim(&gid, &spoofed).unwrap_err().to_string().contains("claimed epoch"));
+    assert!(w.m[1].open(&spoofed).unwrap_err().to_string().contains("claimed epoch"));
 }
 
+/// Carrier AAD validation, `final_seqs` admin-only/completeness/order rules, and sorted unique `removed_keys` verdicts.
 #[test]
-fn aad_carrier_and_final_seqs_validation() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
-    w.found(0, &[1, 2]);
-    let (b_key, c_key) = (w.m[1].key_bytes(), w.m[2].key_bytes());
-    let (b_idx, c_idx) = (w.m[0].index_of_key(&b_key.0), w.m[0].index_of_key(&c_key.0));
+fn aad_carrier_and_final_seqs_rules_and_removal_verdicts() {
+    let mut w = World::n(5);
+    for m in &mut w.m[1..] { m.on(None); }
+    w.found(0, &[1, 2, 3, 4]);
+    let (b_key, c_key, d_key, e_key) = (w.m[1].key_bytes(), w.m[2].key_bytes(), w.m[3].key_bytes(), w.m[4].key_bytes());
+    let (b_idx, c_idx, d_idx, e_idx) = (w.m[0].index_of_key(&b_key.0), w.m[0].index_of_key(&c_key.0), w.m[0].index_of_key(&d_key.0), w.m[0].index_of_key(&e_key.0));
+    let (c_leave, d_leave) = (w.m[2].group.as_ref().unwrap().leave(&w.m[2].session).unwrap(), w.m[3].group.as_ref().unwrap().leave(&w.m[3].session).unwrap());
 
     assert!(refused(&mut w.m[0], Change::default()).contains("empty"));
     assert!(w.m[0].refused_with(|c| c.carrier = "https://127.0.0.1".into()).contains("canonical"));
-    w.refused_past_rules(0, Aad { carrier: "https://box.local".into(), ..Aad::default() }, |b| b, &[1, 2], "reserved suffix");
+    w.refused_past_rules(0, Aad { carrier: "https://box.local".into(), ..Aad::default() }, |b| b, &[1, 2, 3, 4], "reserved suffix");
     w.read(&[0]);
 
     let new_url = "https://sf-next.example".to_owned();
-    for r in w.step(0, |c| c.carrier = new_url.clone(), &[0, 1, 2]) {
+    for r in w.step(0, |c| c.carrier = new_url.clone(), &[0, 1, 2, 3, 4]) {
         assert_eq!((&r[0].0, &applied(&r[0]).carrier), (&ok_verdict(true), &new_url));
     }
-    w.agree(&[0, 1, 2]);
+    w.agree(&[0, 1, 2, 3, 4]);
 
-    let mut pair = vec![(b_key.clone(), 1), (c_key.clone(), 2)];
+    // Non-admin cannot set final_seqs; admin cannot omit, misorder, duplicate, or target unremoved members.
+    assert!(w.m[1].refused_with(|c| c.final_seqs = vec![(c_key.clone(), 0)]).contains("only an admin sets final_seqs"));
+    assert!(w.m[1].refused_with(|c| { c.remove = vec![c_idx]; c.left = vec![c_leave.clone()]; c.final_seqs = vec![(c_key.clone(), 0)]; }).contains("only an admin sets final_seqs"));
+    w.refused_past_rules(1, Aad { carrier: new_url.clone(), left: vec![c_leave.clone()], final_seqs: vec![(c_key.clone(), 0)], ..Aad::default() }, |b| b.propose_removals([LeafNodeIndex::new(c_idx)]), &[0, 2, 3, 4], "only an admin sets final_seqs");
+    w.read(&[1]);
+    let mut pair = vec![(b_key.clone(), 1), (e_key.clone(), 2)];
     pair.sort_by(|x, y| x.0.cmp(&y.0));
     for (remove, final_seqs, why) in [
         (vec![], vec![(b_key.clone(), 5)], "does not remove"),
         (vec![b_idx], vec![(c_key.clone(), 1)], "does not remove"),
         (vec![b_idx], vec![(b_key.clone(), (i64::MAX as u64) + 1)], "out-of-range"),
-        (vec![b_idx, c_idx], vec![pair[1].clone(), pair[0].clone()], "once, in order"),
+        (vec![b_idx, e_idx], vec![pair[1].clone(), pair[0].clone()], "once, in order"),
         (vec![b_idx], vec![(b_key.clone(), 1), (b_key.clone(), 2)], "once, in order"),
+        (vec![c_idx], vec![], "every removed member"),
+        (vec![c_idx, d_idx], vec![(c_key.clone(), 1)], "every removed member"),
     ] {
         let err = w.m[0].refused_with(|c| { c.remove = remove; c.final_seqs = final_seqs; });
         assert!(err.contains(why), "{err}");
     }
-    w.refused_past_rules(0, Aad { carrier: new_url, final_seqs: vec![(b_key, 1)], ..Aad::default() }, |b| b, &[1, 2], "does not remove");
+    w.refused_past_rules(0, Aad { carrier: new_url.clone(), final_seqs: vec![(b_key.clone(), 1)], ..Aad::default() }, |b| b, &[1, 2, 3, 4], "does not remove");
+    w.refused_past_rules(0, Aad { carrier: new_url, final_seqs: vec![(c_key.clone(), 1)], ..Aad::default() }, |b| b.propose_removals([LeafNodeIndex::new(c_idx), LeafNodeIndex::new(d_idx)]), &[1, 2, 3, 4], "every removed member");
     w.read(&[0]);
 
-    let read = w.step(0, |c| { c.remove = vec![b_idx, c_idx]; c.final_seqs = pair.clone(); }, &[0, 1, 2]);
-    let expected_removed: Vec<Bytes> = pair.iter().map(|(k, _)| k.clone()).collect();
-    assert_eq!(read[0][0].0, Verdict::Commit { has_removals: true, self_removed: false, carrier_changed: false, removed_keys: expected_removed, final_seqs: pair.clone() });
+    // Multi-member non-admin leave removal (descending key order) -> sorted unique `removed_keys`, empty `final_seqs`.
+    let remove = if c_key > d_key { vec![c_idx, d_idx] } else { vec![d_idx, c_idx] };
+    let mut expected_cd = vec![c_key, d_key];
+    expected_cd.sort();
+    let read = w.step(1, |c| { c.remove = remove; c.left = vec![c_leave, d_leave]; }, &[0, 1, 2, 3, 4]);
+    for (pos, self_removed) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+        assert_eq!(read[pos][0].0, Verdict::Commit { has_removals: true, self_removed, carrier_changed: false, removed_keys: expected_cd.clone(), final_seqs: vec![] });
+    }
+    assert!(!w.m[2].g().active() && !w.m[3].g().active() && w.m[4].g().active());
+    w.agree(&[0, 1, 4]);
+
+    // Admin multi-removal of B and E with explicit sorted `final_seqs`.
+    let read = w.step(0, |c| { c.remove = vec![b_idx, e_idx]; c.final_seqs = pair.clone(); }, &[0, 1, 4]);
+    let expected_be: Vec<Bytes> = pair.iter().map(|(k, _)| k.clone()).collect();
+    for (pos, self_removed) in [(0, false), (1, true), (2, true)] {
+        assert_eq!(read[pos][0].0, Verdict::Commit { has_removals: true, self_removed, carrier_changed: false, removed_keys: expected_be.clone(), final_seqs: pair.clone() });
+    }
     assert_eq!(applied(&read[0][0]).final_seqs, pair);
-    assert!(!w.m[1].g().active() && !w.m[2].g().active() && w.m[0].memberships().len() == 1);
+    assert!(!w.m[1].g().active() && !w.m[4].g().active() && w.m[0].memberships().len() == 1);
 }
 
 #[test]
-fn members_skip_an_add_that_binds_wrong_memberships_or_carrier() {
-    let mut w = World::new(&["A", "B", "C"]);
+fn add_binds_memberships_and_carrier_for_members_and_joiners() {
+    let mut w = World::n(3);
     w.found(0, &[1]);
     let package = key_package_in(&w.m[2].provider, &w.key_package(2)).unwrap();
     let added = vec![Bytes(w.m[2].session.key().to_vec())];
@@ -934,12 +891,8 @@ fn members_skip_an_add_that_binds_wrong_memberships_or_carrier() {
     }
     w.read(&[0]);
     w.agree(&[0, 1]);
-}
 
-#[test]
-fn a_joiner_starts_at_the_commits_memberships_and_carrier() {
-    let mut w = World::new(&["A", "B", "C"]);
-    w.found(0, &[1]);
+    // Joiner verifies commit + Welcome signatures and starts at the commit's memberships and carrier.
     let (c_key, next, kp_c) = (w.m[2].session.key().to_vec(), w.m[0].g().epoch() + 1, w.key_package(2));
     let new_carrier = "https://sf-join.example".to_owned();
     let commit = w.m[0].commit(Change { carrier: new_carrier.clone(), add: vec![kp_c.clone()], invite: Some(invite()), ..Change::default() });
@@ -983,7 +936,7 @@ fn a_joiner_starts_at_the_commits_memberships_and_carrier() {
 /// Add/invite coupling, secret hiding in AAD, invite hash consumption, removed-key re-add refusal, and committer Welcome retention.
 #[test]
 fn invite_and_add_rules() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1]);
     // Removed key cannot be re-added in the same commit; Add and invite must be paired.
     let (kp_b, kp_c, b_idx) = (w.key_package(1), w.key_package(2), w.m[0].index_of_key(w.m[1].session.key()));
@@ -992,7 +945,7 @@ fn invite_and_add_rules() {
     assert!(w.m[0].refused_with(|c| c.invite = Some(invite())).contains("an invite with no Add"));
     assert!(w.m[0].g().posted().is_none());
 
-    // Invite secret is hidden from AAD, hash only consumed by matching secret, and only committer keeps Welcome.
+    // Invite secret hidden from AAD, hash consumed by matching secret, Add-alone goes without update path, only committer keeps Welcome.
     let by = w.m[0].key_bytes();
     let secret = [3u8; 16];
     let hash = Invited::new(by.clone(), 0, &secret).hash(w.m[0].g().id());
@@ -1004,49 +957,25 @@ fn invite_and_add_rules() {
         let shown = String::from_utf8(msg.aad().to_vec()).unwrap();
         assert!(!shown.contains(&serde_json::to_string(&Bytes(sec.to_vec())).unwrap()), "{shown}");
         let pos = w.post(commit.entry);
-        let read = w.read(&[0, 1]);
-        assert!(applied(&read[0][0]).admission.is_none());
+        let readers: Vec<usize> = (0..joiner).collect();
+        let read = w.read(&readers);
+        assert!(!applied(&read[0][0]).updated && !applied(&read[1][0]).updated && applied(&read[0][0]).admission.is_none());
         let adm = applied(&read[1][0]).admission.clone().expect("committer keeps Welcome");
         w.m[joiner].join(&inner, &adm, pos, &package);
         w.agree(&[0, 1, joiner]);
         assert_eq!([w.m[0].g().used(&hash.0), w.m[1].g().used(&hash.0)], [used; 2]);
     }
+    assert!(w.step_update(2, &[0, 1, 2, 3]).iter().all(|r| applied(&r[0]).updated));
+    w.agree(&[0, 1, 2, 3]);
 }
 
 #[test]
-fn a_credential_that_names_another_key_is_refused() {
-    let mut w = World::new(&["M", "B", "C"]);
-    w.found(0, &[1]);
-    let forger = stranger();
-    let b = &w.m[1];
-    let naming_b = |key: &[u8]| CredentialWithKey { credential: BasicCredential::new(b.session.key().to_vec()).into(), signature_key: key.into() };
-    let bad_kp = KeyPackage::builder()
-        .leaf_node_capabilities(capabilities())
-        .leaf_node_extensions(leaf_extensions(&leaf()).unwrap())
-        .key_package_lifetime(Lifetime::init(0, u64::MAX))
-        .build(CIPHERSUITE, &b.provider, &forger, naming_b(forger.public())).unwrap();
-    let bad_kp = MlsMessageOut::from(bad_kp.key_package().clone()).to_bytes().unwrap();
-    let forged = naming_b(w.m[0].session.key());
-    let carrier = w.m[0].carrier();
-    assert!(w.m[0].refused_with(|c| { c.add = vec![bad_kp]; c.invite = Some(invite()); }).contains("a credential that names another key"));
-
-    let (package, ended, added) = (w.key_package(2), w.m[0].memberships(), vec![w.m[2].key_bytes()]);
-    let (entry, admission) = stage_raw_add(&mut w.m[0], &[&package], ended, added.clone(), added, &carrier, &carrier, true, |b| {
-        b.force_self_update(true).leaf_node_parameters(LeafNodeParameters::builder().with_credential_with_key(forged).build())
-    });
-    assert!(join_error(&w.m[2], &entry, &admission, &package).contains("a member whose credential names another key"));
-    let wire = w.m[0].seal_inner(&entry);
-    w.post(wire);
-    assert!(matches!(&w.read(&[1])[0][0].0, Verdict::Skipped { reason, .. } if reason.contains("a credential that names another key")));
-}
-
-#[test]
-fn a_commit_bringing_an_unproven_leaf_or_duplicate_session_key_is_refused() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
+fn unproven_leaves_mismatched_credentials_and_duplicate_keys_are_refused() {
+    let mut w = World::n(4);
     w.found(0, &[1, 2]);
-    let bad_device = Leaf { device: Some(Device::sign(&device(0), w.m[2].session.key())) };
     let carrier = w.m[1].carrier();
-
+    // 1. Unproven device leaf in self-update or Add, and duplicate session keys.
+    let bad_device = Leaf { device: Some(Device::sign(&device(0), w.m[2].session.key())) };
     assert!(w.m[1].refused_with(|c| c.leaf = Some(bad_device.clone())).contains("device did not certify"));
     let update = LeafNodeParameters::builder().with_extensions(leaf_extensions(&bad_device).unwrap()).build();
     w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.leaf_node_parameters(update), &[0, 2], "device did not certify");
@@ -1068,14 +997,33 @@ fn a_commit_bringing_an_unproven_leaf_or_duplicate_session_key_is_refused() {
     let (d1, d2) = (w.key_package(3), w.key_package(3));
     let err = w.m[0].refused_with(|c| { c.add = vec![d1, d2]; c.invite = Some(invite()); });
     assert!(err.to_lowercase().contains("duplicate") || err.contains("share one session key"), "{err}");
-    w.agree(&[0, 1, 2]);
+
+    // 2. Credential naming another key is refused at Add, Join, and Judge.
+    let forger = stranger();
+    let b = &w.m[1];
+    let naming_b = |key: &[u8]| CredentialWithKey { credential: BasicCredential::new(b.session.key().to_vec()).into(), signature_key: key.into() };
+    let bad_kp = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities())
+        .leaf_node_extensions(leaf_extensions(&leaf()).unwrap())
+        .key_package_lifetime(Lifetime::init(0, u64::MAX))
+        .build(CIPHERSUITE, &b.provider, &forger, naming_b(forger.public())).unwrap();
+    let bad_kp = MlsMessageOut::from(bad_kp.key_package().clone()).to_bytes().unwrap();
+    let forged = naming_b(w.m[0].session.key());
+    assert!(w.m[0].refused_with(|c| { c.add = vec![bad_kp]; c.invite = Some(invite()); }).contains("a credential that names another key"));
+
+    let (entry, admission, package) = w.stage_add(3, |b| {
+        b.force_self_update(true).leaf_node_parameters(LeafNodeParameters::builder().with_credential_with_key(forged).build())
+    });
+    assert!(join_error(&w.m[3], &entry, &admission, &package).contains("a member whose credential names another key"));
+    let wire = w.m[0].seal_inner(&entry);
+    w.post(wire);
+    assert!(matches!(&w.read(&[1])[0][0].0, Verdict::Skipped { reason, .. } if reason.contains("a credential that names another key")));
 }
 
-/// F46 + joiner validation: `Group::create` validates `admitted` and `leaf.device`, and `Group::join` refuses unproven
-/// leaves, empty `admins`, and invalid `Settings.carrier`/`carry` built past `rules()`.
+/// F46 + joiner/load validation: `Group::create`, `Group::join`, and `Group::load` enforce leaves, admins, settings, and protocol version.
 #[test]
-fn create_and_join_validate_leaves_admins_and_settings() {
-    let mut w = World::new(&["A", "B"]);
+fn create_join_and_load_validate_leaves_admins_settings_and_protocol() {
+    let mut w = World::n(2);
     // 1. Group::create rejects invalid keys in `settings.admitted` and uncertified/invalid `leaf.device`.
     for bad_key in [Bytes(vec![1; 10]), Bytes(vec![4; 65]), Bytes(vec![0; 33])] {
         assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { admitted: vec![bad_key], ..settings() }, DEFAULT_CARRIER).err().unwrap().to_string().contains("neither Ed25519 nor compressed P-256"));
@@ -1091,7 +1039,7 @@ fn create_and_join_validate_leaves_admins_and_settings() {
         assert!(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).err().unwrap().to_string().contains("device did not certify"));
     }
 
-    // 2. Malicious creator bypassing Group::create with bad leaf or empty admins is refused by joiner.
+    // 2. Malicious creator bypassing Group::create with bad leaf, empty admins, or wrong protocol is refused by joiner/load.
     let bad_leaf = Leaf { device: Some(Device::sign(&device(0), &b_key)) };
     let s = Settings { admins: vec![Bytes(w.m[0].session.key().to_vec())], ..settings() };
     raw_group(&mut w.m[0], &s, &bad_leaf);
@@ -1102,119 +1050,103 @@ fn create_and_join_validate_leaves_admins_and_settings() {
     w.m[0].on(Some(&device(0)));
     let a_leaf = w.m[0].session.leaf.clone();
     raw_group(&mut w.m[0], &Settings { admins: vec![], ..settings() }, &a_leaf);
-    let (pkg, ended, added) = (w.key_package(1), w.m[0].memberships(), vec![Bytes(w.m[1].session.key().to_vec())]);
-    let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, DEFAULT_CARRIER, DEFAULT_CARRIER, true, |b| b);
+    let (entry, adm, pkg) = w.stage_add(1, |b| b);
     assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains("no admin"));
 
-    // 3. Invalid carrier, carry, or Mailbox URL mismatch built past `rules()` is refused by joiner.
-    for (bad_s, expected) in [
-        (Settings { carrier: Carrier::Newer(serde_json::json!({"future": true})), ..settings() }, "unsupported carrier kind"),
-        (Settings { carry: 0, ..settings() }, "settings carry 0"),
-        (Settings { carrier: Carrier::Mailbox { url: "https://other-mb.example".into(), rest: Default::default() }, ..settings() }, "does not match Mailbox settings"),
+    let mut v16 = Member::new(memory());
+    let v16_s = Settings { protocol: 16, admins: vec![v16.key_bytes()], ..settings() };
+    let v16_leaf = v16.session.leaf.clone();
+    let v16_id = raw_group(&mut v16, &v16_s, &v16_leaf);
+    assert!(Group::load(&v16.provider, &v16_id).err().unwrap().to_string().contains("protocol 16"));
+
+    // 3. Invalid carrier, carry, Mailbox mismatch, or future protocol built past `rules()` is refused by joiner/load.
+    let next_proto = format!("protocol {}", PROTOCOL + 1);
+    for (bad_s, expected, check_load) in [
+        (Settings { carrier: Carrier::Newer(serde_json::json!({"future": true})), ..settings() }, "unsupported carrier kind", false),
+        (Settings { carry: 0, ..settings() }, "settings carry 0", false),
+        (Settings { carrier: Carrier::Mailbox { url: "https://other-mb.example".into(), rest: Default::default() }, ..settings() }, "does not match Mailbox settings", false),
+        (Settings { protocol: PROTOCOL + 1, ..settings() }, next_proto.as_str(), true),
     ] {
-        let mut w = World::new(&["A", "B"]);
-        w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+        let mut w = World::n(2);
+        w.m[0].create();
         let mut mutated = w.m[0].g().settings();
-        mutated.carrier = bad_s.carrier;
-        mutated.carry = bad_s.carry;
-        let (pkg, ended, added, carrier) = (w.key_package(1), w.m[0].memberships(), vec![Bytes(w.m[1].session.key().to_vec())], w.m[0].carrier());
-        let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, &carrier, &carrier, true, |b| {
-            b.propose_group_context_extensions(context_extensions(&mutated).unwrap()).unwrap()
-        });
+        (mutated.carrier, mutated.carry, mutated.protocol) = (bad_s.carrier, bad_s.carry, bad_s.protocol);
+        let (entry, adm, pkg) = w.stage_add(1, |b| b.propose_group_context_extensions(context_extensions(&mutated).unwrap()).unwrap());
         assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains(expected));
+        if check_load {
+            let a = &mut w.m[0];
+            a.group.as_mut().unwrap().mls.merge_pending_commit(&a.provider).unwrap();
+            let id = a.g().id().to_vec();
+            assert!(Group::load(&a.provider, &id).err().unwrap().to_string().contains(expected));
+        }
     }
 }
 
 #[test]
-fn a_key_package_with_a_bounded_lifetime_is_refused() {
-    let mut w = World::new(&["A", "B", "C", "D"]);
-    w.found(0, &[1]);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    for (joiner, lifetime) in [(2, Lifetime::init(0, now + 300)), (3, Lifetime::init(1, u64::MAX))] {
-        let m = &w.m[joiner];
-        let bundle = KeyPackage::builder()
-            .leaf_node_capabilities(capabilities())
-            .leaf_node_extensions(leaf_extensions(&m.session.leaf).unwrap())
-            .key_package_lifetime(lifetime)
-            .build(CIPHERSUITE, &m.provider, &m.session.signer, m.session.with_key()).unwrap();
-        let bytes = MlsMessageOut::from(bundle.key_package().clone()).to_bytes().unwrap();
-        assert!(key_package_leaf(&w.m[0].provider, &bytes).unwrap_err().to_string().contains("bounded lifetime"));
-        let carrier = w.m[0].carrier();
-        assert!(w.m[0].refused_with(|c| { c.add = vec![bytes]; c.invite = Some(invite()); }).contains("bounded lifetime"));
-        w.refused_past_rules(0, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([bundle.key_package().clone()]), &[1], "bounded lifetime");
-        w.read(&[0]);
-        w.agree(&[0, 1]);
-    }
-}
+fn sqlite_restart_pending_state_and_forget_erases_epoch_keys() {
+    let (_dir, path, pb, mut a, mut b, mut log) = disk_pair("restart-forget", true);
+    let id = a.g().id().to_vec();
+    let mut c = Member::new(memory());
+    let c_package = c.session.key_package(&c.provider).unwrap();
+    let c_ref = key_package_reference(&c.provider, &c_package).unwrap();
+    let pending = b.commit_add(vec![c_package.clone()]);
+    let pending_admission = pending.admission.clone().unwrap();
+    let inner = a.open_inner(&pending.entry);
+    let rewrapped = a.seal_inner(&inner);
+    assert_ne!(rewrapped, pending.entry);
+    log.push(rewrapped);
+    drop(b);
 
-#[test]
-fn a_forgotten_group_leaves_no_epoch_keys() {
-    let dir = TempDir::new("forget");
-    let (path, other) = (dir.join("a.db"), dir.join("b.db"));
-    let mut a = Member::new(SqliteProvider::open(&path).unwrap(), "A");
-    let mut b = Member::new(SqliteProvider::open(&other).unwrap(), "B");
-    a.create();
-    let kp = b.session.key_package(&b.provider).unwrap();
-    let commit = a.commit_add(vec![kp.clone()]);
-    let (inner, admission) = (a.open_inner(&commit.entry), commit.admission.clone().unwrap());
-    let mut log = vec![commit.entry];
+    let provider = SqliteProvider::open(&pb).unwrap();
+    let (session, group) = (Session::load(&provider).unwrap(), Group::load(&provider, &id).unwrap());
+    assert_eq!((group.posted().unwrap(), &group.state.scratch.pending.as_ref().unwrap().posted.add_refs), (pending.entry.as_slice(), &vec![c_ref]));
+    let mut b = Member { provider, session, group: Some(group), pos: 1, sent: Vec::new() };
+    assert!(applied(&b.read(&log)[0]).own);
     a.read(&log);
-    b.join(&inner, &admission, 1, &kp);
-    for _ in 0..3 {
+    assert_eq!(a.g().epoch_authenticator(), b.g().epoch_authenticator());
+    assert_eq!((a.g().added().last().unwrap().key_package_ref, b.g().added().last().unwrap().key_package_ref), (c_ref, c_ref));
+    c.join(&inner, &pending_admission, log.len(), &c_package);
+    assert_eq!(a.g().epoch_authenticator(), c.g().epoch_authenticator());
+    let hi = b.send("after a restart");
+    assert_eq!(text(&a.open(&hi).unwrap()), "after a restart");
+
+    for _ in 0..2 {
         log.push(a.commit_update().entry);
         a.read(&log);
         b.read(&log);
     }
     let keys = |p: &Path| -> i64 { rusqlite::Connection::open(p).unwrap().query_row("SELECT COUNT(*) FROM openmls_epoch_keys_pairs", [], |r| r.get(0)).unwrap() };
-    assert!(a.g().epoch() == 4 && keys(&path) > 0 && keys(&other) > 0);
+    assert!(a.g().epoch() == 4 && keys(&path) > 0 && keys(&pb) > 0);
     let (remove, b_key) = (a.index_of_key(b.session.key()), b.key_bytes());
-    log.push(a.commit_with(|c| { c.remove = vec![remove]; c.final_seqs = vec![(b_key, 0)]; }).entry);
+    log.push(a.commit_with(|ch| { ch.remove = vec![remove]; ch.final_seqs = vec![(b_key, 0)]; }).entry);
     a.read(&log);
     b.read(&log);
-    assert!(!b.g().active() && keys(&other) > 0);
+    assert!(!b.g().active() && keys(&pb) > 0);
     a.group.take().unwrap().delete(&a.provider).unwrap();
     b.group.take().unwrap().delete(&b.provider).unwrap();
-    assert_eq!((keys(&path), keys(&other)), (0, 0));
+    assert_eq!((keys(&path), keys(&pb)), (0, 0));
 }
 
 #[path = "group_epoch_tests.rs"]
 mod epoch;
 
 #[test]
-fn only_an_add_alone_goes_without_an_update_path() {
-    let mut w = World::new(&["A", "B", "C"]);
-    w.found(0, &[1]);
-    let package = w.key_package(2);
-    let carrier = w.m[0].carrier();
-    let add = w.m[0].commit(Change { carrier, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
-    let (admission, inner) = (add.admission.clone().unwrap(), w.m[0].open_inner(&add.entry));
-    let pos = w.post(add.entry);
-    let read = w.read(&[0, 1]);
-    assert!(!applied(&read[0][0]).updated && !applied(&read[1][0]).updated);
-    w.m[2].join(&inner, &admission, pos, &package);
-    let update = w.m[2].commit_update();
-    w.post(update.entry);
-    assert!(w.read(&[0, 1, 2]).iter().all(|r| applied(&r[0]).updated));
-    w.agree(&[0, 1, 2]);
-}
-
-#[test]
 fn admin_device_admission_leave_and_settings_governance() {
     // 1. Founder + device start as admins.
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     w.m[2].on(None);
     w.found(0, &[1, 2]);
     let [a, b, c] = [0, 1, 2].map(|i| w.m[i].session.key().to_vec());
     assert_eq!(w.m[2].g().settings().admins, [Bytes(a), key_of(&device(0))]);
     assert!(w.m[2].g().admin(&b) && !w.m[0].g().admin(&c));
-    let mut x = Member::new(memory(), "X");
+    let mut x = Member::new(memory());
     x.on(None);
     x.group = Some(Group::create(&x.provider, &x.session, &Settings { admins: vec![Bytes(vec![9; 32])], ..settings() }, DEFAULT_CARRIER).unwrap());
     assert_eq!(x.g().settings().admins, [Bytes(x.session.key().to_vec())]);
 
     // 2. Non-admin adds only admitted devices or admin-certified sessions; admin adds any and admits devices.
     let (admins, admitted) = (device(1), device(4));
-    let mut w = World::new(&["A", "B", "C", "D", "E", "F"]);
+    let mut w = World::n(6);
     for (i, d) in [(0, &admins), (1, &device(2)), (2, &device(3)), (3, &admitted), (4, &admins)] {
         w.m[i].on(Some(d));
     }
@@ -1236,7 +1168,7 @@ fn admin_device_admission_leave_and_settings_governance() {
     assert!(!w.m[3].gr().admits(&w.m[2].session.leaf));
 
     // 3. Non-admin removes only members who signed Leave for current membership; admin removes any.
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     for m in &mut w.m[1..] { m.on(None); }
     w.found(0, &[1, 2, 3]);
     let (c, d) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[0].index_of_key(w.m[3].session.key()));
@@ -1259,14 +1191,14 @@ fn admin_device_admission_leave_and_settings_governance() {
 
 #[test]
 fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     for (i, m) in w.m.iter_mut().enumerate().skip(1) { m.on(Some(&device(i as u8))); }
     w.found(0, &[1, 2]);
-    let (b, c, carrier) = (w.m[1].key_bytes(), w.m[2].key_bytes(), w.m[1].carrier());
+    let (b, c) = (w.m[1].key_bytes(), w.m[2].key_bytes());
     let mut changed = w.m[1].g().settings();
     changed.admitted.push(key_of(&device(2)));
     assert!(w.m[1].refused_with(|ch| ch.settings = Some(changed.clone())).contains("no admin"));
-    w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap(), &[0, 2], "by a member that is no admin");
+    w.refused_settings(1, &changed, &[0, 2], "by a member that is no admin");
 
     w.settle(0, |s| s.admins = vec![b.clone()], &[0, 1, 2]);
     let a_key = w.m[0].session.key().to_vec();
@@ -1278,12 +1210,12 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
         let mut s = w.m[1].g().settings();
         change(&mut s);
         assert!(w.m[1].refused_with(|ch| ch.settings = Some(s.clone())).contains("more than the admins, admitted devices, and carrier"));
-        w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.propose_group_context_extensions(context_extensions(&s).unwrap()).unwrap(), &[0, 2], "more than the admins, admitted devices, and carrier");
+        w.refused_settings(1, &s, &[0, 2], "more than the admins, admitted devices, and carrier");
     }
     let mut empty = w.m[1].g().settings();
     empty.admins.clear();
     assert!(w.m[1].refused_with(|ch| ch.settings = Some(empty.clone())).contains("no admin"));
-    w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.propose_group_context_extensions(context_extensions(&empty).unwrap()).unwrap(), &[0, 2], "leaves the group no admin");
+    w.refused_settings(1, &empty, &[0, 2], "leaves the group no admin");
     w.read(&[1]);
     w.agree(&[0, 1, 2]);
 
@@ -1294,13 +1226,13 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
         let mut s = w.m[1].g().settings();
         edit(&mut s, uncompressed.clone());
         assert!(w.m[1].refused_with(|ch| ch.settings = Some(s.clone())).contains("neither Ed25519 nor compressed P-256"));
-        w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.propose_group_context_extensions(context_extensions(&s).unwrap()).unwrap(), &[0, 2], "neither Ed25519 nor compressed P-256");
+        w.refused_settings(1, &s, &[0, 2], "neither Ed25519 nor compressed P-256");
     }
     w.read(&[1]);
     assert!(w.step_update(0, &[0, 1, 2]).iter().all(|r| applied(r.last().unwrap()).updated));
     w.agree(&[0, 1, 2]);
 
-    let mut w2 = World::new(&["A", "B"]);
+    let mut w2 = World::n(2);
     let bad_s = Settings { admins: vec![w2.m[0].key_bytes()], admitted: vec![uncompressed], ..settings() };
     let a_leaf = w2.m[0].session.leaf.clone();
     raw_group(&mut w2.m[0], &bad_s, &a_leaf);
@@ -1310,29 +1242,8 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
 }
 
 #[test]
-fn a_storage_failure_while_judging_is_no_verdict() {
-    let dir = TempDir::new("judge");
-    let path = dir.join("c.db");
-    let mut w = World::new(&["A", "B", "C"]);
-    w.m[2] = Member::new(SqliteProvider::open(&path).unwrap(), "C");
-    w.found(0, &[1, 2]);
-    let (winner, loser) = (w.m[0].commit_update(), w.m[1].commit_update());
-    w.post(winner.entry);
-    w.post(loser.entry);
-    w.read(&[0, 1]);
-    let other = rusqlite::Connection::open(&path).unwrap();
-    other.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON openmls_psks BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;").unwrap();
-    let c = &mut w.m[2];
-    let verdict = c.group.as_mut().unwrap().judge(&c.provider, &w.log[c.pos]);
-    other.execute_batch("DROP TRIGGER fail").unwrap();
-    assert!(verdict.is_err(), "judged as {verdict:?}");
-    c.read(&w.log);
-    w.agree(&[0, 1, 2]);
-}
-
-#[test]
 fn settings_carrier_and_carry_bounds_are_enforced() {
-    let mut w = World::new(&["A", "B"]);
+    let mut w = World::n(2);
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 0, ..settings() }, DEFAULT_CARRIER).is_err());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: 8, ..settings() }, DEFAULT_CARRIER).is_err());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { carry: MIN_CARRY, ..settings() }, DEFAULT_CARRIER).is_ok());
@@ -1353,6 +1264,15 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
 
     w.m[1].on(Some(&device(1)));
     w.found(0, &[1]);
+    // Non-admin cannot move carrier on Directory; admin can.
+    let (evil, next_dir) = ("https://evil.example".to_owned(), "https://sf2.example".to_owned());
+    assert!(w.m[1].refused_with(|c| c.carrier = evil.clone()).contains("only an admin moves the carrier"));
+    w.refused_past_rules(1, Aad { carrier: evil, ..Aad::default() }, |b| b, &[0], "only an admin moves the carrier");
+    w.read(&[1]);
+    assert_eq!(w.step_update(1, &[0, 1])[0][0].0, ok_verdict(false));
+    for r in w.step(0, |c| c.carrier = next_dir.clone(), &[0, 1]) { assert_eq!(r[0].0, ok_verdict(true)); }
+    assert_eq!((w.m[0].carrier(), w.m[1].carrier()), (next_dir.clone(), next_dir));
+
     let mb_url = "https://sf1.example:8443".to_owned();
     let mailbox = Carrier::Mailbox { url: mb_url.clone(), rest: Default::default() };
     let next = Settings { carrier: mailbox.clone(), ..w.m[0].g().settings() };
@@ -1370,10 +1290,11 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     w.agree(&[0, 1]);
 }
 
+/// F19-F21: Resumption/foreign PSKs, 0-PSK/forged-membership/carrier Welcomes, and `u64::MAX` epoch are rejected cleanly.
 #[test]
-fn f19_resumption_psk_and_foreign_psk_rejected_for_creator_and_joiner() {
+fn psk_binding_and_join_validation_rejects_forged_and_overflow_commits() {
     use openmls::schedule::psk::{ResumptionPsk, ResumptionPskUsage};
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     w.found(0, &[1]);
     let aad = Aad { invite: Some(invite()), carrier: DEFAULT_CARRIER.into(), added: vec![Bytes(w.m[2].session.key().to_vec())], ..Aad::default() };
 
@@ -1396,53 +1317,41 @@ fn f19_resumption_psk_and_foreign_psk_rejected_for_creator_and_joiner() {
         assert!(matches!(&r[0].0, Verdict::Skipped { reason } if reason.contains("unexpected PSK proposal")));
     }
     w.agree(&[0, 1]);
-}
 
-/// F20 + F21: `Group::join()` validates PSK, memberships, surviving members, carrier, and rejects `u64::MAX` epoch cleanly.
-#[test]
-fn f20_f21_join_validates_psk_memberships_carrier_and_u64_max_epoch() {
-    // 1. 0-PSK Welcome rejected with KeyPackage rollback.
-    let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
-    let (pkg, ended_ok, added_ok) = (w.key_package(1), w.m[0].memberships(), vec![Bytes(w.m[1].session.key().to_vec())]);
-    let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended_ok, added_ok.clone(), added_ok, DEFAULT_CARRIER, DEFAULT_CARRIER, false, |b| b);
-    let before = w.m[1].provider.rows();
-    assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains("Welcome does not bind the members PSK"));
-    assert_eq!(w.m[1].provider.rows(), before);
-
-    // 2. Table of forged 1-PSK Welcomes.
-    type ForgedEnded = fn(&[u8], &[u8]) -> Vec<Membership>;
-    let cases: &[(ForgedEnded, &str, &str, &str)] = &[
-        (|_, _| vec![Membership { key: Bytes(vec![2; 32]), joined: 0 }, Membership { key: Bytes(vec![1; 32]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, "once, in order"),
-        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 0 }, Membership { key: Bytes(a.to_vec()), joined: 1 }], DEFAULT_CARRIER, DEFAULT_CARRIER, "once, in order"),
-        (|_, _| vec![Membership { key: Bytes(vec![1; 31]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, "not 32 bytes"),
-        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 1 }], DEFAULT_CARRIER, DEFAULT_CARRIER, "not before the group's"),
-        (|_, _| vec![Membership { key: Bytes(vec![9; 32]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, "committer is not in admitted memberships"),
-        (|a, b| { let mut v = vec![Membership { key: Bytes(a.to_vec()), joined: 0 }, Membership { key: Bytes(b.to_vec()), joined: 0 }]; v.sort(); v }, DEFAULT_CARRIER, DEFAULT_CARRIER, "joiner's own key"),
-        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 0 }], "https://aad-only.example", DEFAULT_CARRIER, "commit AAD carrier"),
-    ];
-    for &(ended_fn, aad_c, adm_c, expected) in cases {
-        let mut w = World::new(&["A", "B"]);
-        w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
-        let pkg = w.key_package(1);
-        let ended = ended_fn(w.m[0].session.key(), w.m[1].session.key());
-        let added = vec![Bytes(w.m[1].session.key().to_vec())];
-        let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, aad_c, adm_c, true, |b| b);
-        assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains(expected), "{expected}");
-    }
-
-    // 3. Surviving pre-Add member omitted from `ended`.
-    let mut w = World::new(&["A", "B", "C"]);
-    w.found(0, &[1]);
+    // 1. 0-PSK Welcome + surviving pre-Add member omission rejected with KeyPackage rollback.
     let (pkg_c, only_a, added_c) = (w.key_package(2), vec![Membership { key: Bytes(w.m[0].session.key().to_vec()), joined: 0 }], vec![Bytes(w.m[2].session.key().to_vec())]);
     let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg_c], only_a, added_c.clone(), added_c, DEFAULT_CARRIER, DEFAULT_CARRIER, true, |b| b);
     let before = w.m[2].provider.rows();
     assert!(join_error(&w.m[2], &entry, &adm, &pkg_c).contains("surviving member is missing"));
     assert_eq!(w.m[2].provider.rows(), before);
 
-    // 4. F21: `u64::MAX` commit epoch rejected without overflow.
-    let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    // 2. Table of 0-PSK & forged 1-PSK Welcomes.
+    type ForgedEnded = fn(&[u8], &[u8]) -> Vec<Membership>;
+    let cases: &[(ForgedEnded, &str, &str, bool, &str)] = &[
+        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, false, "Welcome does not bind the members PSK"),
+        (|_, _| vec![Membership { key: Bytes(vec![2; 32]), joined: 0 }, Membership { key: Bytes(vec![1; 32]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, true, "once, in order"),
+        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 0 }, Membership { key: Bytes(a.to_vec()), joined: 1 }], DEFAULT_CARRIER, DEFAULT_CARRIER, true, "once, in order"),
+        (|_, _| vec![Membership { key: Bytes(vec![1; 31]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, true, "not 32 bytes"),
+        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 1 }], DEFAULT_CARRIER, DEFAULT_CARRIER, true, "not before the group's"),
+        (|_, _| vec![Membership { key: Bytes(vec![9; 32]), joined: 0 }], DEFAULT_CARRIER, DEFAULT_CARRIER, true, "committer is not in admitted memberships"),
+        (|a, b| { let mut v = vec![Membership { key: Bytes(a.to_vec()), joined: 0 }, Membership { key: Bytes(b.to_vec()), joined: 0 }]; v.sort(); v }, DEFAULT_CARRIER, DEFAULT_CARRIER, true, "joiner's own key"),
+        (|a, _| vec![Membership { key: Bytes(a.to_vec()), joined: 0 }], "https://aad-only.example", DEFAULT_CARRIER, true, "commit AAD carrier"),
+    ];
+    for &(ended_fn, aad_c, adm_c, bind_psk, expected) in cases {
+        let mut w = World::n(2);
+        w.m[0].create();
+        let pkg = w.key_package(1);
+        let ended = ended_fn(w.m[0].session.key(), w.m[1].session.key());
+        let added = vec![Bytes(w.m[1].session.key().to_vec())];
+        let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, aad_c, adm_c, bind_psk, |b| b);
+        let before = w.m[1].provider.rows();
+        assert!(join_error(&w.m[1], &entry, &adm, &pkg).contains(expected), "{expected}");
+        assert_eq!(w.m[1].provider.rows(), before);
+    }
+
+    // 3. F21: `u64::MAX` commit epoch rejected without overflow.
+    let mut w = World::n(2);
+    w.m[0].create();
     let (pkg, carrier) = (w.key_package(1), w.m[0].carrier());
     let commit = w.m[0].commit(Change { carrier, add: vec![pkg.clone()], invite: Some(invite()), ..Change::default() });
     let (inner, adm) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
@@ -1457,10 +1366,10 @@ fn f20_f21_join_validates_psk_memberships_carrier_and_u64_max_epoch() {
 }
 
 #[test]
-fn f22_cancel_and_judge_invalid_posted_are_atomic_on_save_failure() {
+fn cancel_and_judge_storage_failures_are_atomic_with_no_verdict() {
     let dir = TempDir::new("f22-atomic");
-    let path = dir.join("a.db");
-    let mut a = Member::new(SqliteProvider::open(&path).unwrap(), "A");
+    let (path, c_path) = (dir.join("a.db"), dir.join("c.db"));
+    let mut a = Member::new(SqliteProvider::open(&path).unwrap());
     a.create();
     let (id, carrier) = (a.g().id().to_vec(), a.carrier());
     let pending = a.commit_update();
@@ -1483,11 +1392,28 @@ fn f22_cancel_and_judge_invalid_posted_are_atomic_on_save_failure() {
     assert!(a.g().posted().is_some() && a.g().mls.pending_commit().is_some());
     let reloaded = Group::load(&a.provider, &id).unwrap();
     assert!(reloaded.posted().is_some() && reloaded.mls.pending_commit().is_some());
+
+    // OpenMLS storage failure during `judge()` produces no verdict and leaves state ready to replay cleanly.
+    let mut w = World::n(3);
+    w.m[2] = Member::new(SqliteProvider::open(&c_path).unwrap());
+    w.found(0, &[1, 2]);
+    let (winner, loser) = (w.m[0].commit_update(), w.m[1].commit_update());
+    w.post(winner.entry);
+    w.post(loser.entry);
+    w.read(&[0, 1]);
+    let c_conn = rusqlite::Connection::open(&c_path).unwrap();
+    c_conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON openmls_psks BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;").unwrap();
+    let c = &mut w.m[2];
+    let verdict = c.group.as_mut().unwrap().judge(&c.provider, &w.log[c.pos]);
+    c_conn.execute_batch("DROP TRIGGER fail").unwrap();
+    assert!(verdict.is_err(), "judged as {verdict:?}");
+    c.read(&w.log);
+    w.agree(&[0, 1, 2]);
 }
 
 #[test]
 fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
-    let mut w = World::new(&["A", "B", "C"]);
+    let mut w = World::n(3);
     w.found(0, &[1]);
     let epoch0 = w.m[0].g().epoch();
     let c1 = w.m[0].commit_update();
@@ -1530,68 +1456,9 @@ fn f23_cancelled_commit_appended_later_merges_without_copied_verdict() {
 }
 
 #[test]
-fn non_admin_cannot_move_carrier_on_directory() {
-    let mut w = World::new(&["A", "B"]);
-    w.m[1].on(Some(&device(1)));
-    w.found(0, &[1]);
-    let (evil, next_url) = ("https://evil.example".to_owned(), "https://sf2.example".to_owned());
-    assert!(w.m[1].refused_with(|c| c.carrier = evil.clone()).contains("only an admin moves the carrier"));
-    w.refused_past_rules(1, Aad { carrier: evil, ..Aad::default() }, |b| b, &[0], "only an admin moves the carrier");
-    w.read(&[1]);
-    assert_eq!(w.step_update(1, &[0, 1])[0][0].0, ok_verdict(false));
-    for r in w.step(0, |c| c.carrier = next_url.clone(), &[0, 1]) {
-        assert_eq!(r[0].0, ok_verdict(true));
-    }
-    assert_eq!((w.m[0].carrier(), w.m[1].carrier()), (next_url.clone(), next_url));
-    w.agree(&[0, 1]);
-}
-
-#[test]
-fn final_seqs_admin_only_complete_and_verdict_removed_keys_sorted_unique() {
-    let mut w = World::new(&["A", "B", "C", "D", "E"]);
-    for m in &mut w.m[1..] { m.on(None); }
-    w.found(0, &[1, 2, 3, 4]);
-    let carrier = w.m[0].carrier();
-    let (c_idx, d_idx, e_idx) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[0].index_of_key(w.m[3].session.key()), w.m[0].index_of_key(w.m[4].session.key()));
-    let (c_key, d_key, e_key) = (w.m[2].key_bytes(), w.m[3].key_bytes(), w.m[4].key_bytes());
-    let (c_leave, d_leave) = (w.m[2].group.as_ref().unwrap().leave(&w.m[2].session).unwrap(), w.m[3].group.as_ref().unwrap().leave(&w.m[3].session).unwrap());
-    let _e_leave = w.m[4].group.as_ref().unwrap().leave(&w.m[4].session).unwrap();
-
-    // Non-admin cannot set final_seqs; admin cannot omit or partially supply final_seqs.
-    assert!(w.m[1].refused_with(|c| c.final_seqs = vec![(c_key.clone(), 0)]).contains("only an admin sets final_seqs"));
-    assert!(w.m[1].refused_with(|c| { c.remove = vec![c_idx]; c.left = vec![c_leave.clone()]; c.final_seqs = vec![(c_key.clone(), 0)]; }).contains("only an admin sets final_seqs"));
-    w.refused_past_rules(1, Aad { carrier: carrier.clone(), left: vec![c_leave.clone()], final_seqs: vec![(c_key.clone(), 0)], ..Aad::default() }, |b| b.propose_removals([LeafNodeIndex::new(c_idx)]), &[0, 2, 3, 4], "only an admin sets final_seqs");
-    w.read(&[1]);
-    assert!(w.m[0].refused_with(|c| c.remove = vec![c_idx]).contains("every removed member"));
-    assert!(w.m[0].refused_with(|c| { c.remove = vec![c_idx, d_idx]; c.final_seqs = vec![(c_key.clone(), 1)]; }).contains("every removed member"));
-    w.refused_past_rules(0, Aad { carrier, final_seqs: vec![(c_key.clone(), 1)], ..Aad::default() }, |b| b.propose_removals([LeafNodeIndex::new(c_idx), LeafNodeIndex::new(d_idx)]), &[1, 2, 3, 4], "every removed member");
-    w.read(&[0]);
-
-    // Multi-member non-admin leave removal (passed in descending key order) produces sorted unique `removed_keys`, empty `final_seqs`, leaving E active.
-    let remove = if c_key > d_key { vec![c_idx, d_idx] } else { vec![d_idx, c_idx] };
-    let mut expected = vec![c_key, d_key];
-    expected.sort();
-    let read = w.step(1, |c| { c.remove = remove; c.left = vec![c_leave, d_leave]; }, &[0, 1, 2, 3, 4]);
-    for (pos, self_removed) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
-        assert_eq!(read[pos][0].0, Verdict::Commit { has_removals: true, self_removed, carrier_changed: false, removed_keys: expected.clone(), final_seqs: vec![] });
-    }
-    assert!(!w.m[2].g().active() && !w.m[3].g().active() && w.m[4].g().active());
-    w.agree(&[0, 1, 4]);
-
-    // Admin removal of E with explicit `final_seqs = [(e_key, 0)]`.
-    let read = w.step(0, |c| { c.remove = vec![e_idx]; c.final_seqs = vec![(e_key.clone(), 0)]; }, &[0, 1, 4]);
-    for (pos, self_removed) in [(0, false), (1, false), (2, true)] {
-        assert_eq!(read[pos][0].0, Verdict::Commit { has_removals: true, self_removed, carrier_changed: false, removed_keys: vec![e_key.clone()], final_seqs: vec![(e_key.clone(), 0)] });
-    }
-    assert_eq!(applied(&read[0][0]).final_seqs, vec![(e_key, 0)]);
-    assert!(!w.m[4].g().active());
-    w.agree(&[0, 1]);
-}
-
-#[test]
 fn multi_add_with_surviving_keypackage_leaf_classifies_joined_epochs_and_rejects_mismatched_added() {
     use openmls::treesync::LeafNodeSource;
-    let mut w = World::new(&["A", "B", "C", "D"]);
+    let mut w = World::n(4);
     w.found(0, &[1]);
     let b_idx = LeafNodeIndex::new(w.m[0].index_of_key(w.m[1].session.key()));
     assert!(matches!(w.m[0].g().mls.public_group().leaf(b_idx).unwrap().leaf_node_source(), LeafNodeSource::KeyPackage(_)));
@@ -1615,7 +1482,7 @@ fn multi_add_with_surviving_keypackage_leaf_classifies_joined_epochs_and_rejects
     assert_eq!((text(&w.m[2].open(&from_b).unwrap()), text(&w.m[3].open(&from_b).unwrap())), ("hello from un-updated B", "hello from un-updated B"));
 
     // Existing member skips commit swapping surviving KeyPackage leaf B with co-joiner C in `aad.added`.
-    let mut w2 = World::new(&["A", "B", "C", "D"]);
+    let mut w2 = World::n(4);
     w2.found(0, &[1]);
     let mut swapped = vec![Bytes(w2.m[1].session.key().to_vec()), Bytes(w2.m[3].session.key().to_vec())];
     swapped.sort();
@@ -1634,7 +1501,7 @@ fn multi_add_with_surviving_keypackage_leaf_classifies_joined_epochs_and_rejects
         (|e, c, d| { let mut ep = e.to_vec(); ep.push(Membership { key: Bytes(vec![0xee; 32]), joined: 0 }); ep.sort(); let mut v = vec![Bytes(c.to_vec()), Bytes(d.to_vec())]; v.sort(); (ep, v.clone(), v) }, 2, "absent from the joined group"),
     ];
     for &(make, who, expected) in cases {
-        let mut w3 = World::new(&["A", "B", "C", "D"]);
+        let mut w3 = World::n(4);
         w3.found(0, &[1]);
         let (pkg_c, pkg_d) = (w3.key_package(2), w3.key_package(3));
         let (ended, adm_added, aad_added) = make(&w3.m[0].memberships(), w3.m[2].session.key(), w3.m[3].session.key());

@@ -225,10 +225,6 @@ impl Refusal {
         }
     }
 
-    pub fn from_code(code: &str) -> Option<Self> {
-        [Self::Policy, Self::Size, Self::Rate, Self::Busy, Self::Quota].into_iter().find(|r| r.code() == code)
-    }
-
     /// Whether this refusal is transient (capacity/rate/busy) rather than permanent (`Policy`/`Size`).
     pub fn is_transient(self) -> bool {
         matches!(self, Self::Busy | Self::Rate | Self::Quota)
@@ -240,56 +236,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_are_bounded_while_decoding() {
+    fn membership_wire_bounds_signatures_and_limits() {
         let entries = |n| format!("[{}]", vec!["\"\""; n].join(","));
         let text = format!(r#"{{"capability":"{}","entries":{}}}"#, URL_SAFE_NO_PAD.encode([7; 32]), entries(100_000));
-        let Err(error) = serde_json::from_str::<Append>(&text) else { panic!("an oversized append decoded") };
-        assert!(error.column() < 512, "must stop before decoding the oversized list");
+        let Err(err) = serde_json::from_str::<Append>(&text) else { panic!("oversized append decoded") };
+        assert!(err.column() < 512);
         let text = format!(r#"{{"ok":{{"after":0,"entries":{}}}}}"#, entries(100_000));
-        assert!(serde_json::from_str::<Answer<Page>>(&text).unwrap_err().column() < 4096,
-            "answer decoding must not buffer the unbounded list before invoking its visitor");
-    }
+        assert!(serde_json::from_str::<Answer<Page>>(&text).unwrap_err().column() < 4096);
 
-    #[test]
-    fn heads_are_bounded_and_refusals_carry_a_64_byte_signature() {
         let log = format!(r#"["{}",1]"#, URL_SAFE_NO_PAD.encode([7; 32]));
         let logs = |n: usize| format!(r#"{{"logs":[{}]}}"#, vec![log.as_str(); n].join(","));
-        assert!(serde_json::from_str::<Heads>(&logs(HEAD_LOGS)).is_ok());
-        assert!(serde_json::from_str::<Heads>(&logs(HEAD_LOGS + 1)).is_err());
+        assert!(serde_json::from_str::<Heads>(&logs(HEAD_LOGS)).is_ok() && serde_json::from_str::<Heads>(&logs(HEAD_LOGS + 1)).is_err());
+
         let sig = URL_SAFE_NO_PAD.encode([9; 64]);
         let refused = format!(r#"{{"refused":{{"refusal":"rate","sig":"{sig}"}}}}"#);
         assert!(matches!(serde_json::from_str::<Answer<()>>(&refused).unwrap(), Answer::Refused { refusal: Refusal::Rate, .. }));
-        let short = URL_SAFE_NO_PAD.encode([9; 63]);
-        assert!(serde_json::from_str::<Answer<()>>(&refused.replace(&sig, &short)).is_err());
-        assert_eq!(Refusal::from_code("quota").map(Refusal::code), Some("quota"));
-        assert!(Refusal::from_code("nope").is_none());
+        assert!(serde_json::from_str::<Answer<()>>(&refused.replace(&sig, &URL_SAFE_NO_PAD.encode([9; 63]))).is_err());
         assert!(refusal_message(Refusal::Rate, b"a").starts_with(b"letmeknow refusal v1\0rate"));
         assert!(expiry_message(&[7; 32]).starts_with(b"letmeknow expired v1\0"));
-        let expired = format!(r#"{{"expired":{{"sig":"{sig}"}}}}"#);
-        assert!(matches!(serde_json::from_str::<Answer<()>>(&expired).unwrap(), Answer::Expired { .. }));
+        assert!(matches!(serde_json::from_str::<Answer<()>>(&format!(r#"{{"expired":{{"sig":"{sig}"}}}}"#)).unwrap(), Answer::Expired { .. }));
         assert_ne!(refusal_message(Refusal::Rate, b"a"), refusal_message(Refusal::Busy, b"a"));
         assert_ne!(refusal_message(Refusal::Rate, b"a"), refusal_message(Refusal::Rate, b"b"));
-    }
 
-    #[test]
-    fn an_expiry_holds_by_its_services_signature_of_its_log() {
         use ed25519_dalek::{Signer, SigningKey};
         let key = SigningKey::from_bytes(&[7; 32]);
         let expiry = Expiry { log_ref: [1; 32], sig: Bytes(key.sign(&expiry_message(&[1; 32])).to_bytes().to_vec()) };
         assert!(expiry.verify(&key.verifying_key()));
-        assert!(!expiry.verify(&SigningKey::from_bytes(&[8; 32]).verifying_key()), "another service's key");
-        assert!(!Expiry { log_ref: [2; 32], ..expiry }.verify(&key.verifying_key()), "another log");
-    }
+        assert!(!expiry.verify(&SigningKey::from_bytes(&[8; 32]).verifying_key()));
+        assert!(!Expiry { log_ref: [2; 32], ..expiry }.verify(&key.verifying_key()));
 
-    #[test]
-    fn the_largest_append_fits_a_body() {
         let append = Append { capability: [7; 32], entries: vec![Bytes(vec![9; MAX_ENTRY])] };
         let body = serde_json::to_vec(&append).unwrap();
-        assert!(body.len() < MAX_BODY);
-        assert!(serde_json::from_slice::<Append>(&body).unwrap() == append);
-        assert!(!valid_append(&vec![Bytes(vec![1]); APPEND_ROWS + 1]));
-        assert!(!valid_append(&[Bytes(vec![1; MAX_ENTRY + 1])]));
-        assert!(!valid_append(&vec![Bytes(vec![1; MAX_ENTRY]); 3]));
+        assert!(body.len() < MAX_BODY && serde_json::from_slice::<Append>(&body).unwrap() == append);
+        assert!(!valid_append(&vec![Bytes(vec![1]); APPEND_ROWS + 1]) && !valid_append(&[Bytes(vec![1; MAX_ENTRY + 1])]) && !valid_append(&vec![Bytes(vec![1; MAX_ENTRY]); 3]));
         assert!(serde_json::from_str::<Read>(r#"{"capability":"AQ","after":0}"#).is_err());
     }
 }

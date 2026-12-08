@@ -99,85 +99,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn valid_carrier_urls_pass() {
+    fn carrier_url_syntax_and_list_validation() {
         for url in [
-            "https://relay.letmeknow.dev",
-            "https://sf1.example.com",
-            "https://sf-2.example.org:8443",
-            "https://localhost",
-            "https://localhost:8443",
+            "https://relay.letmeknow.dev", "https://sf1.example.com",
+            "https://sf-2.example.org:8443", "https://localhost", "https://localhost:8443",
         ] {
             assert_eq!(check_carrier_url_syntax(url).unwrap(), url);
         }
-    }
 
-    #[test]
-    fn invalid_carrier_urls_are_rejected() {
         let too_long = format!("https://{}.example.com", "a".repeat(250));
-        let cases = [
-            "",
-            "http://relay.letmeknow.dev",
-            "HTTPS://relay.letmeknow.dev",
-            "https://Relay.letmeknow.dev",
-            "https://relay.letmeknow.dev/",
-            "https://relay.letmeknow.dev/sf",
-            "https://relay.letmeknow.dev:443",
-            "https://relay.letmeknow.dev:0",
-            "https://relay.letmeknow.dev?a=1",
-            "https://relay.letmeknow.dev#frag",
-            "https://user:pass@relay.letmeknow.dev",
-            "https://user@relay.letmeknow.dev",
-            "https://127.0.0.1",
-            "https://127.0.0.1:8443",
-            "https://169.254.169.254",
-            "https://[::1]:8443",
-            "https://0x7f000001",
-            "https://2130706433",
-            "https://0177.0.0.1",
-            "https://017700000001",
-            "https://127.1",
-            "https://0x7f.0.0.1",
-            "https://metadata",
-            "https://vault:8443",
-            "https://relay.letmeknow.dev.",
-            "https://box.local",
-            "https://local",
-            "https://meta.internal",
-            "https://1.0.0.127.in-addr.arpa",
-            "https://host.home.arpa",
-            "https://host.localdomain",
-            "https://nas.lan",
-            "https://git.corp",
-            "https://wiki.intranet",
-            "https://abc123.onion",
-            "https://relay.test",
-            "https://relay.invalid",
-            "https://box.home",
-            "https://relay.alt",
-            &too_long,
-        ];
-        for url in cases {
+        for url in [
+            "", "http://relay.letmeknow.dev", "HTTPS://relay.letmeknow.dev", "https://Relay.letmeknow.dev",
+            "https://relay.letmeknow.dev/", "https://relay.letmeknow.dev/sf", "https://relay.letmeknow.dev:443",
+            "https://relay.letmeknow.dev:0", "https://relay.letmeknow.dev?a=1", "https://relay.letmeknow.dev#frag",
+            "https://user:pass@relay.letmeknow.dev", "https://user@relay.letmeknow.dev", "https://127.0.0.1",
+            "https://127.0.0.1:8443", "https://169.254.169.254", "https://[::1]:8443", "https://0x7f000001",
+            "https://2130706433", "https://0177.0.0.1", "https://017700000001", "https://127.1", "https://0x7f.0.0.1",
+            "https://metadata", "https://vault:8443", "https://relay.letmeknow.dev.", "https://box.local",
+            "https://local", "https://meta.internal", "https://1.0.0.127.in-addr.arpa", "https://host.home.arpa",
+            "https://host.localdomain", "https://nas.lan", "https://git.corp", "https://wiki.intranet",
+            "https://abc123.onion", "https://relay.test", "https://relay.invalid", "https://box.home",
+            "https://relay.alt", &too_long,
+        ] {
             assert!(check_carrier_url_syntax(url).is_err(), "expected rejection for {url}");
         }
-    }
 
-    #[test]
-    fn carrier_url_list_checks_count_and_uniqueness() {
+        let mk = |n: usize| (0..n).map(|i| format!("https://{}.example", (b'a' + i as u8) as char)).collect::<Vec<_>>();
         assert!(check_carrier_urls(&[]).is_err());
-        assert!(check_carrier_urls(&["https://a.example".into()]).is_ok());
-        assert!(check_carrier_urls(&[
-            "https://a.example".into(),
-            "https://b.example".into(),
-            "https://c.example".into(),
-            "https://d.example".into(),
-        ]).is_ok());
-        assert!(check_carrier_urls(&[
-            "https://a.example".into(),
-            "https://b.example".into(),
-            "https://c.example".into(),
-            "https://d.example".into(),
-            "https://e.example".into(),
-        ]).is_err());
+        assert!(check_carrier_urls(&mk(1)).is_ok() && check_carrier_urls(&mk(4)).is_ok());
+        assert!(check_carrier_urls(&mk(5)).is_err());
         assert!(check_carrier_urls(&["https://a.example".into(), "https://a.example".into()]).is_err());
     }
 }

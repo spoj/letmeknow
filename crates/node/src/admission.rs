@@ -1026,32 +1026,26 @@ mod tests {
     use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier};
 
     #[test]
-    fn admit_refusal_display_and_downcast_classification() {
-        assert_eq!(AdmitRefusal::Unknown.to_string(), "unknown, used or expired invite");
-        assert_eq!(AdmitRefusal::InviterLeft.to_string(), "its inviter left the group");
-        assert_eq!(AdmitRefusal::MemberAlready.to_string(), "this session is a member already");
-        assert_eq!(AdmitRefusal::ForAnother.to_string(), "this invite is for another member");
-        assert_eq!(
-            AdmitRefusal::NotAdmitted.to_string(),
-            "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"
-        );
+    fn admit_refusal_and_pending_join_expiry_with_legacy_compat() {
+        for (r, want) in [
+            (AdmitRefusal::Unknown, "unknown, used or expired invite"),
+            (AdmitRefusal::InviterLeft, "its inviter left the group"),
+            (AdmitRefusal::MemberAlready, "this session is a member already"),
+            (AdmitRefusal::ForAnother, "this invite is for another member"),
+            (AdmitRefusal::NotAdmitted, "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"),
+        ] {
+            assert_eq!(r.to_string(), want);
+        }
         let wrapped = anyhow::Error::new(AdmitRefusal::Unknown).context("extra context");
         assert!(matches!(classify_admit_commit_error(wrapped), AdmitError::Policy(AdmitRefusal::Unknown)));
-    }
 
-    #[test]
-    fn n3_local_clock_pending_join_and_saved_invite_sk_expiry_with_legacy_compat() {
         let t = now();
         let mut pj = dummy_pending_join("example.test", [3; 16], "https://example.test".into(), vec![1], [6; 32]);
         (pj.expires, pj.created_local_ms) = (0, t);
         assert!(!pj.is_expired(t + JOIN_PENDING_TTL_MS - 1) && pj.is_expired(t + JOIN_PENDING_TTL_MS));
+        (pj.created_local_ms, pj.expires) = (0, t);
+        assert!(!pj.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1) && pj.is_expired(t + lmk_proto::clock::MAX_OFFSET));
 
-        // Legacy 0.28.5 row lacking `created_local_ms` falls back to `expires + MAX_OFFSET`.
-        let mut legacy_pj = pj.clone();
-        (legacy_pj.created_local_ms, legacy_pj.expires) = (0, t);
-        assert!(!legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1) && legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET));
-
-        // SavedInviteSk deserializes 0.28.5 rows containing removed `issued_local_only` field cleanly.
         let legacy_sk: SavedInviteSk = serde_json::from_value(serde_json::json!({
             "sk": vec![1u8; 32], "pk": vec![2u8; 32], "carrier_url": "https://example.test",
             "expires": t, "expires_local_ms": 0, "issued_local_only": true,
@@ -1107,10 +1101,10 @@ mod tests {
         shutdown_all([alice, bob]).await;
     }
 
-    /// SQLite failure on `node/groups` inside `welcome_commit()` rolls back KeyPackage consumption, preserves
-    /// `PendingJoin`, resets `WatchCursors[join_resp_tag]` + sleeps 1 s, and completes on recovery.
+    /// SQLite errors roll back KeyPackage consumption in `welcome_commit()` (preserving `PendingJoin` and retrying
+    /// cleanly) AND propagate `delete_key_package` errors atomically in `cancel_pending_join()`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn r2_astra_h3_welcomed_storage_failure_preserves_key_package_and_retries() {
+    async fn welcome_and_cancel_pending_join_roll_back_on_sqlite_errors() {
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.db");
         let net = TestNet::new();
@@ -1118,6 +1112,7 @@ mod tests {
         let gid = alice.create(net.settings()).unwrap();
         let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
 
+        // 1. `welcome_commit()` rolls back on `node/groups` failure, preserves KeyPackage, and retries on recovery.
         exec_sql(&bob_db, "CREATE TRIGGER fail_bob_node_groups BEFORE INSERT ON lmk WHEN NEW.key = X'6e6f64652f67726f757073' BEGIN SELECT RAISE(ABORT, 'injected welcomed node/groups failure'); END;");
         let (bob_cl, inv) = (bob.clone(), invite.clone());
         let bob_join = tokio::spawn(async move { bob_cl.join(&inv, None).await });
@@ -1131,17 +1126,8 @@ mod tests {
         exec_sql(&bob_db, "DROP TRIGGER fail_bob_node_groups;");
         assert_eq!(timeout(Duration::from_secs(15), bob_join).await.unwrap().unwrap().unwrap(), gid);
         assert!(bob.groups().contains(&gid) && bob.inner.read_state().pending_joins.is_empty());
-        shutdown_all([alice, bob]).await;
-    }
 
-    /// `cancel_pending_join` propagates OpenMLS `delete_key_package` errors and rolls back atomically.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r3_opus_l13a_cancel_pending_join_propagates_key_package_delete_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let bob_db = dir.path().join("bob.db");
-        let net = TestNet::new();
-        let bob = net.start_db(&bob_db, 2).await.0;
-
+        // 2. `cancel_pending_join()` propagates `delete_key_package` errors and rolls back atomically.
         let secret_hash = [0x5Au8; 32];
         {
             let mut st = bob.inner.lock();
@@ -1151,7 +1137,6 @@ mod tests {
             put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);
         }
-
         exec_sql(&bob_db, "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages BEGIN SELECT RAISE(ABORT, 'injected key_package delete failure'); END;");
         {
             let mut st = bob.inner.lock();
@@ -1164,13 +1149,13 @@ mod tests {
             st.cancel_pending_join(&secret_hash).unwrap();
             assert!(!st.pending_joins.contains_key(&secret_hash) && st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
         }
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
     /// Delayed Welcome starts with `initial_head_checked = false` so joiner verifies current head before subscribing
     /// to carrier tags or delivering peer messages above a winning removal's `final_seq`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn r3_astra_h2_delayed_welcome_gated_on_initial_head_check() {
+    async fn delayed_welcome_gated_on_initial_head_check() {
         let net = TestNet::new();
         let alice = net.start_mem(1).await.0;
         let (block_bob_p1, block_carol_p1) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));

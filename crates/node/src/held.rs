@@ -1723,22 +1723,6 @@ fn control_lost_in_parts(
     Ok(Some(Lost { group: Bytes(gid.to_vec()), member, messages }))
 }
 
-#[cfg(test)]
-pub(crate) fn control_in_parts(
-    provider: &SqliteProvider,
-    me: &[u8],
-    g: &mut G,
-    events: &mut Vec<Event>,
-    gid: &[u8],
-    h: &Header,
-) -> Result<bool> {
-    let wake = control_on_open_in_parts(g, h);
-    if let Some(lost) = control_lost_in_parts(provider, me, g, gid, h)? {
-        events.push(Event::Lost(lost));
-    }
-    Ok(wake)
-}
-
 pub(crate) fn deliver_in_parts(
     provider: &SqliteProvider,
     me: &[u8],

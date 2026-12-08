@@ -125,14 +125,19 @@ impl Drop for TestServer {
 
 impl TestServer {
     async fn start(with_http: bool, customize: impl FnOnce(&mut ServeConfig, &Path)) -> Self {
+        Self::start_with(with_http, true, customize).await
+    }
+
+    async fn start_with(with_http: bool, init_membership: bool, customize: impl FnOnce(&mut ServeConfig, &Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        init_store(&state, true);
-        let (cert_cfg, cert) = write_cert_files(&state);
+        if init_membership { init_store(&state, true); }
+        let (cert_cfg, cert) = write_cert_files(if init_membership { &state } else { dir.path() });
         let mut config = ServeConfig::new("localhost", &state);
         config.https_port = free_port();
         config.http_port = with_http.then(free_port);
         config.certificate = cert_cfg;
+        if !init_membership { config.membership = None; }
         config.carrier = Some(CarrierPolicy::ram_only_default());
         #[cfg(debug_assertions)]
         { config.fast_sqlite_for_test = true; }
@@ -215,6 +220,29 @@ async fn http_get(port: u16, req: &str) -> String {
     resp
 }
 
+fn small_recv_tcp(port: u16) -> TcpStream {
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.set_recv_buffer_size(4 << 10).unwrap();
+    sock.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into()).unwrap();
+    sock.set_nonblocking(true).unwrap();
+    TcpStream::from_std(sock.into()).unwrap()
+}
+
+async fn assert_stalled_408(conns: Vec<tokio_rustls::client::TlsStream<TcpStream>>) {
+    for mut tls in conns {
+        let mut buf = Vec::new();
+        let _ = timeout(Duration::from_secs(2), tls.read_to_end(&mut buf)).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"));
+    }
+}
+
+fn assert_507(r: &reqwest::Response, scope: &str) {
+    assert_eq!(
+        (r.status().as_u16(), r.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()), r.headers().get("retry-after").and_then(|v| v.to_str().ok())),
+        (507, Some(scope), Some("60")),
+    );
+}
+
 async fn h2_send(sender: &mut hyper::client::conn::http2::SendRequest<Full<Bytes>>, method: Method, uri: &str, body: Vec<u8>) -> hyper::Response<hyper::body::Incoming> {
     sender.send_request(Request::builder().method(method).uri(uri).header("host", "localhost").body(Full::new(Bytes::from(body))).unwrap()).await.unwrap()
 }
@@ -235,6 +263,10 @@ fn post_raw(path: &str, origin: Option<&str>, body: &[u8]) -> Vec<u8> {
 
 fn answer<T: DeserializeOwned>(resp: &str) -> Answer<T> {
     serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+async fn resp_json<T: DeserializeOwned>(r: reqwest::Response) -> T {
+    serde_json::from_slice(&r.bytes().await.unwrap()).unwrap()
 }
 
 async fn read_h1_response(tls: &mut tokio_rustls::client::TlsStream<TcpStream>) -> String {
@@ -404,20 +436,20 @@ async fn serves_membership_and_carrier_routing_and_csrf_guards() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stalled_handshakes_idle_keepalive_and_stalled_drain() {
+async fn stalled_handshakes_idle_keepalive_stalled_drain_and_h2_zero_window() {
     let srv = TestServer::start(true, |cfg, state| {
         cfg.handshake_timeout = Duration::from_millis(250);
         cfg.headers_timeout = Duration::from_millis(700);
         cfg.drain_timeout = Duration::from_millis(350);
         cfg.small_drain_timeout = Duration::from_millis(250);
+        cfg.h2_idle_timeout = Duration::from_millis(200);
         let store = open_store_fast(state);
         store.append(&store.log(&[3; 32]), &[ProtoBytes(vec![1; 1 << 20]), ProtoBytes(vec![2; 1 << 20])]).unwrap();
     }).await;
 
     for port in [srv.https, srv.http.unwrap()] {
         let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
-        let mut rest = Vec::new();
-        assert!(timeout(Duration::from_secs(2), silent.read_to_end(&mut rest)).await.is_ok(), "port {port} hung");
+        assert!(timeout(Duration::from_secs(2), silent.read_to_end(&mut Vec::new())).await.is_ok(), "port {port} hung");
     }
 
     // Idle HTTP/1.1 survives past handshake_timeout (320ms > 250ms) and after membership drain (350ms).
@@ -435,35 +467,47 @@ async fn stalled_handshakes_idle_keepalive_and_stalled_drain() {
     // Membership answer that does not drain closes after drain_timeout (350ms).
     let read = post_raw("/membership/6/read", None, &read_json(3));
     let page_len = srv.raw("127.0.0.1", &read).await.len();
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    sock.set_recv_buffer_size(4 << 10).unwrap();
-    sock.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, srv.https)).into()).unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let (mut reader, mut writer) = tokio::io::split(tls_over(TcpStream::from_std(sock.into()).unwrap(), &srv.cert, &[b"http/1.1"]).await);
+    let (mut reader, mut writer) = tokio::io::split(tls_over(small_recv_tcp(srv.https), &srv.cert, &[b"http/1.1"]).await);
     writer.write_all(String::from_utf8(read).unwrap().replace("Connection: close\r\n", "").repeat(8).as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
     let mut received = Vec::new();
     let _ = timeout(Duration::from_secs(3), reader.read_to_end(&mut received)).await.expect("stalled conn kept open");
     assert!(received.len() < 8 * page_len);
+
+    // H2 zero-window full-body (/health & 404) resets stream on small_drain_timeout and fires h2_idle_timeout.
+    let srv_ref = &srv;
+    let probe = |path: &'static str, expected: u16| async move {
+        let (mut sender, conn_task) = srv_ref.h2(Some(0), None).await;
+        let mut resp = h2_send(&mut sender, Method::GET, path, Vec::new()).await;
+        assert_eq!(resp.status().as_u16(), expected, "{path}");
+        assert!(timeout(Duration::from_secs(3), conn_task).await.is_ok(), "{path}: H2 pinned");
+        assert!(timeout(Duration::from_secs(2), resp.body_mut().collect()).await.unwrap().is_err());
+        drop(sender);
+    };
+    tokio::join!(probe("/health", 200), probe("/does-not-exist", 404));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn port_80_enforces_caps_and_times_out_stalled_301() {
+async fn connection_caps_port_80_stalled_301_chunked_put_and_h2_idle_timeout() {
     let srv = TestServer::start(true, |cfg, _| {
         cfg.max_connections = 3;
         cfg.max_connections_per_ip = 2;
         cfg.handshake_timeout = Duration::from_millis(300);
+        cfg.h2_idle_timeout = Duration::from_millis(250);
     }).await;
     let http = srv.http.unwrap();
 
+    // 1. Port-80 per-IP (2) and global (3) caps, ::1 isolation, and stalled 301 drain timeout.
     let (_h1, _h2) = (TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap(), TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap());
     tokio::time::sleep(Duration::from_millis(40)).await;
-
-    let mut blocked = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
-    let _ = blocked.write_all(b"GET /cap HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    let mut buf = Vec::new();
-    let _ = timeout(Duration::from_secs(2), blocked.read_to_end(&mut buf)).await.unwrap();
-    assert!(buf.is_empty());
+    let check_closed = |port: u16, path: &'static str| async move {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await;
+        let mut buf = Vec::new();
+        let _ = timeout(Duration::from_secs(2), s.read_to_end(&mut buf)).await.unwrap();
+        assert!(buf.is_empty(), "{path} was not refused");
+    };
+    check_closed(http, "/cap").await;
 
     let mut v6 = TcpStream::connect((Ipv6Addr::LOCALHOST, http)).await.unwrap();
     v6.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -473,19 +517,11 @@ async fn port_80_enforces_caps_and_times_out_stalled_301() {
 
     let _h3 = TcpStream::connect((Ipv6Addr::LOCALHOST, http)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
-    let mut gblocked = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).await.unwrap();
-    let _ = gblocked.write_all(b"GET /global HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    let mut gbuf = Vec::new();
-    let _ = timeout(Duration::from_secs(2), gblocked.read_to_end(&mut gbuf)).await.unwrap();
-    assert!(gbuf.is_empty());
+    check_closed(http, "/global").await;
     drop((_h1, _h2, _h3));
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    sock.set_recv_buffer_size(4 << 10).unwrap();
-    sock.connect(&SocketAddr::from((Ipv4Addr::LOCALHOST, http)).into()).unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let mut writer = TcpStream::from_std(sock.into()).unwrap();
+    let mut writer = small_recv_tcp(http);
     let req = format!("GET /{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "a".repeat(300 << 10));
     let received = timeout(Duration::from_secs(3), async {
         let _ = writer.write_all(req.as_bytes()).await;
@@ -496,6 +532,24 @@ async fn port_80_enforces_caps_and_times_out_stalled_301() {
     }).await.expect("stalled port-80 301 hung");
     assert!(received.len() < req.len());
     assert!(http_get(http, "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.starts_with("HTTP/1.1 301"));
+
+    // 2. Chunked PUT without Content-Length returns 411; HTTPS per-IP cap (2) rejects 3rd pre-TLS while ::1 passes; idle H2 closes.
+    let (keys, _, sig) = signed_bucket(0x77, 0);
+    let chunked = format!("POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nConnection: close\r\n\r\n0\r\n\r\n", hex::encode(keys.tag), hex::encode(keys.write_pk), hex::encode(sig));
+    assert!(srv.raw("127.0.0.1", chunked.as_bytes()).await.starts_with("HTTP/1.1 411"));
+
+    let h1_conn = tokio_rustls::TlsConnector::from(Arc::new(client_tls_config(&srv.cert, &[b"http/1.1"])));
+    let held = (srv.tls_h1("127.0.0.1").await, srv.tls_h1("127.0.0.1").await);
+    assert!(h1_conn.connect(ServerName::try_from("localhost").unwrap(), TcpStream::connect((Ipv4Addr::LOCALHOST, srv.https)).await.unwrap()).await.is_err());
+    assert!(srv.raw("::1", b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.starts_with("HTTP/1.1 200"));
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (mut sender, conn_task) = srv.h2(None, None).await;
+    let ping = h2_send(&mut sender, Method::GET, "/ping", Vec::new()).await;
+    assert_eq!(ping.status(), 200);
+    let _ = ping.into_body().collect().await.unwrap();
+    assert!(timeout(Duration::from_secs(2), conn_task).await.is_ok(), "idle H2 connection not closed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -515,7 +569,7 @@ async fn plane1_concurrency_stalled_bodies_and_append_floor() {
             tasks.push(tokio::spawn(async move {
                 let r = http.post(&url).body(read_json(42)).send().await.unwrap();
                 assert_eq!(r.status(), 200);
-                assert!(matches!(serde_json::from_slice::<Answer<Page>>(&r.bytes().await.unwrap()).unwrap(), Answer::Ok(p) if p.entries.len() == 1));
+                assert!(matches!(resp_json::<Answer<Page>>(r).await, Answer::Ok(p) if p.entries.len() == 1));
             }));
         }
         for t in tasks { t.await.unwrap(); }
@@ -547,11 +601,7 @@ async fn plane1_concurrency_stalled_bodies_and_append_floor() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let h_resp = srv.raw("::1", &post_raw("/membership/6/heads", None, &serde_json::to_vec(&Heads { logs: vec![] }).unwrap())).await;
         assert!(h_resp.starts_with("HTTP/1.1 200") && matches!(answer::<Moved>(&h_resp), Answer::Ok(_)));
-        for mut tls in stalled {
-            let mut buf = Vec::new();
-            let _ = timeout(Duration::from_secs(2), tls.read_to_end(&mut buf)).await.unwrap();
-            assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"));
-        }
+        assert_stalled_408(stalled).await;
         assert!(srv.raw("127.0.0.1", &post_raw("/membership/6/read", None, &read_json(5))).await.starts_with("HTTP/1.1 429"));
     }
 
@@ -764,9 +814,9 @@ async fn carrier_put_pull_watch_round_trip_and_modes() {
         assert_eq!((put0.status().as_u16(), put0.version(), put0.headers().get("cache-control").unwrap().to_str().unwrap()), (200, reqwest::Version::HTTP_2, "no-store"));
         let store_epoch = put0.headers().get(HEADER_STORE_EPOCH).unwrap().to_str().unwrap().to_owned();
         assert_eq!(store_epoch.len(), 16);
-        let put0_json: PutResponse = serde_json::from_slice(&put0.bytes().await.unwrap()).unwrap();
+        let put0_json: PutResponse = resp_json(put0).await;
         assert!(put0_json.seq >= 1 && put0_json.sha256 == hex::encode(sha256(&wire0)));
-        assert_eq!(serde_json::from_slice::<PutResponse>(&srv.sf_put(&client, &keys, sig0, wire0).await.bytes().await.unwrap()).unwrap(), put0_json);
+        assert_eq!(resp_json::<PutResponse>(srv.sf_put(&client, &keys, sig0, wire0).await).await, put0_json);
 
         for i in 1..5u8 {
             let w = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_HELD_INLINE, format!("msg-{i}").as_bytes()).unwrap();
@@ -792,49 +842,36 @@ async fn carrier_put_pull_watch_round_trip_and_modes() {
         assert_eq!((ns, hm, its.len()), (after, false, 0));
 
         // Watch: immediate ready, live wake, and timeout.
-        let imm: WatchResponse = serde_json::from_slice(&srv.sf_watch(&client, &keys.tag, 0, 5_000).await.bytes().await.unwrap()).unwrap();
+        let imm: WatchResponse = resp_json(srv.sf_watch(&client, &keys.tag, 0, 5_000).await).await;
         assert_eq!((imm.ready.len(), imm.ready[0].head), (1, after));
 
         let watch_task = tokio::spawn({
             let (c, base, tag_hex) = (client.clone(), srv.base.clone(), tag_hex);
             async move {
-                let r = c.post(format!("{base}/sf/1/watch")).body(serde_json::to_vec(&WatchRequest { tags: vec![WatchTag { tag: tag_hex, after }], timeout_ms: 5_000 }).unwrap()).send().await.unwrap();
-                serde_json::from_slice::<WatchResponse>(&r.bytes().await.unwrap()).unwrap()
+                resp_json::<WatchResponse>(c.post(format!("{base}/sf/1/watch")).body(serde_json::to_vec(&WatchRequest { tags: vec![WatchTag { tag: tag_hex, after }], timeout_ms: 5_000 }).unwrap()).send().await.unwrap()).await
             }
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
         let w5 = seal_v1(&keys.tag, &keys.outer_aead_key, &keys.nonce_key, SF_KIND_HELD_INLINE, b"msg-live").unwrap();
-        let put5: PutResponse = serde_json::from_slice(&srv.sf_put(&client, &keys, sign_put(&keys.write_sk, &keys.tag, &w5), w5).await.bytes().await.unwrap()).unwrap();
+        let put5: PutResponse = resp_json(srv.sf_put(&client, &keys, sign_put(&keys.write_sk, &keys.tag, &w5), w5).await).await;
         let woken = timeout(Duration::from_secs(3), watch_task).await.unwrap().unwrap();
         assert_eq!((woken.ready.len(), woken.ready[0].head), (1, put5.seq));
-        let timed: WatchResponse = serde_json::from_slice(&srv.sf_watch(&client, &keys.tag, put5.seq, 50).await.bytes().await.unwrap()).unwrap();
-        assert!(timed.ready.is_empty());
+        assert!(resp_json::<WatchResponse>(srv.sf_watch(&client, &keys.tag, put5.seq, 50).await).await.ready.is_empty());
     }
 
     // 2. Carrier-only + ram_only mode: no membership.db / carrier.db created, /health reports null membership.
     {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("carrier-only-ram");
-        let (cert_cfg, cert) = write_cert_files(dir.path());
-        let mut cfg = ServeConfig::new("localhost", &state);
-        cfg.https_port = free_port();
-        cfg.http_port = None;
-        cfg.certificate = cert_cfg;
-        cfg.membership = None;
-        cfg.carrier = Some(CarrierPolicy { ram_only: true, disk: 32 << 20, ..CarrierPolicy::default() });
-        let https = cfg.https_port;
-        let server = tokio::spawn(serve(cfg));
-        wait_for_https(https).await;
-        let client = reqwest::Client::builder().tls_backend_preconfigured(client_tls_config(&cert, &[b"h2", b"http/1.1"])).no_proxy().build().unwrap();
-        let base = format!("https://localhost:{https}");
-        assert_eq!(client.get(format!("{base}/.well-known/letmeknow.json")).send().await.unwrap().status(), 404);
-        assert_eq!(client.post(format!("{base}/membership/6/heads")).body(r#"{"logs":[]}"#).send().await.unwrap().status(), 404);
-        let h: serde_json::Value = serde_json::from_slice(&client.get(format!("{base}/health")).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let srv = TestServer::start_with(false, false, |cfg, _| {
+            cfg.carrier = Some(CarrierPolicy { ram_only: true, disk: 32 << 20, ..CarrierPolicy::default() });
+        }).await;
+        let client = srv.client();
+        assert_eq!(client.get(format!("{}/.well-known/letmeknow.json", srv.base)).send().await.unwrap().status(), 404);
+        assert_eq!(client.post(format!("{}/membership/6/heads", srv.base)).body(r#"{"logs":[]}"#).send().await.unwrap().status(), 404);
+        let h: serde_json::Value = resp_json(client.get(format!("{}/health", srv.base)).send().await.unwrap()).await;
         assert!(h["membership"].is_null() && h["roles"]["membership"] == false && h["roles"]["carrier"] == true);
         let (keys, wire, sig) = signed_bucket(0xa7, 0);
-        assert_eq!(sf_put(&client, &base, &keys, sig, wire).await.status(), 200);
-        assert!(!state.join("carrier.db").exists() && !state.join("membership.db").exists());
-        server.abort();
+        assert_eq!(srv.sf_put(&client, &keys, sig, wire).await.status(), 200);
+        assert!(!srv.state.join("carrier.db").exists() && !srv.state.join("membership.db").exists());
     }
 }
 
@@ -897,137 +934,118 @@ fn carrier_sqlite_query_plans_have_zero_fullscan_and_zero_sort_at_50k_rows() {
 }
 
 #[test]
-fn carrier_store_ttl_gc_reopen_dedup_and_high_bit_after() {
+fn carrier_store_ttl_gc_reopen_caps_and_source_key() {
+    let t0 = 10_000_000u64;
+
+    // 1. TTL expiry, idle-tag GC, dedup, high-bit after, and power-loss seq bump on reopen.
     let dir = tempfile::tempdir().unwrap();
     let cfg = StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(0), sf_ttl: Duration::from_secs(3_600), ..Default::default() };
     let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
     let (tag, blob1, blob2) = ([0x42u8; 32], vec![1u8; SF_BUCKETS[0]], vec![2u8; SF_BUCKETS[0]]);
-    let (sha1, sha2, t0) = (sha256(&blob1), sha256(&blob2), 10_000_000u64);
-
+    let (sha1, sha2) = (sha256(&blob1), sha256(&blob2));
     let r1 = store.put(&tag, &sha1, &blob1, t0, || true).unwrap();
     assert!(r1.is_new_tag && !r1.deduplicated && r1.seq == 1);
-    let r_dup = store.put(&tag, &sha1, &blob1, t0 + 40 * 60_000, || true).unwrap();
-    assert!(r_dup.deduplicated && r_dup.seq == r1.seq);
+    assert!(store.put(&tag, &sha1, &blob1, t0 + 40 * 60_000, || true).unwrap().deduplicated);
     assert_eq!(store.maintain(t0 + 70 * 60_000).unwrap().expired_rows, 0);
     let r_ghost = store.put(&tag, &sha1, &blob1, t0 + 200 * 60_000, || true).unwrap();
     assert!(!r_ghost.deduplicated && r_ghost.seq > r1.seq);
-
     for after in [u64::MAX, (i64::MAX as u64) + 1] {
         let p = store.pull(&tag, after, 16).unwrap();
         assert!(p.items.is_empty() && !p.has_more && p.next_seq == after);
     }
-
     let t_exp = t0 + 300 * 60_000;
-    assert_eq!(store.maintain(t_exp).unwrap().expired_rows, 1);
-    assert_eq!(store.heads(&[tag]).unwrap(), vec![(tag, r_ghost.seq)]);
+    assert_eq!((store.maintain(t_exp).unwrap().expired_rows, store.heads(&[tag]).unwrap()), (1, vec![(tag, r_ghost.seq)]));
     let t_gc = t_exp + 31 * 86_400 * 1_000;
-    assert_eq!(store.maintain(t_gc).unwrap().gc_tags, 1);
-    assert!(store.heads(&[tag]).unwrap().is_empty());
+    assert_eq!((store.maintain(t_gc).unwrap().gc_tags, store.heads(&[tag]).unwrap().is_empty()), (1, true));
     let r_after_gc = store.put(&tag, &sha2, &blob2, t_gc + 1_000, || true).unwrap();
     assert!(r_after_gc.is_new_tag && r_after_gc.seq > r_ghost.seq);
     drop(store);
 
     let reopened = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
     assert!(reopened.put(&tag, &sha1, &blob1, t_gc + 2_000, || true).unwrap().seq >= r_after_gc.seq + POWER_LOSS_SEQ_BUMP);
-
     let dir_empty = tempfile::tempdir().unwrap();
     drop(MailboxStore::open(Some(dir_empty.path().to_path_buf()), cfg.clone()).unwrap());
-    let empty_reopen = MailboxStore::open(Some(dir_empty.path().to_path_buf()), cfg).unwrap();
-    assert!(empty_reopen.put(&tag, &sha1, &blob1, t0, || true).unwrap().seq > POWER_LOSS_SEQ_BUMP);
-}
+    assert!(MailboxStore::open(Some(dir_empty.path().to_path_buf()), cfg).unwrap().put(&tag, &sha1, &blob1, t0, || true).unwrap().seq > POWER_LOSS_SEQ_BUMP);
 
-#[test]
-fn carrier_store_caps_min_free_and_source_key() {
-    let t0 = 10_000_000u64;
+    // 2. Global sf_disk, per-tag items/bytes, and per-source /32 + /48 caps return 507 without evicting unexpired rows.
+    let dir = tempfile::tempdir().unwrap();
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 4 << 20, sf_min_free: Some(0), sf_ttl: Duration::from_secs(3_600), tag_items: 3, tag_bytes: 2 << 20, max_source_bytes: Some(2 << 20), ..Default::default() }).unwrap();
+    let src_a = store.source_key_for_ip("192.0.2.10".parse().unwrap());
+    assert_eq!(src_a, store.source_key_for_ip("::ffff:192.0.2.10".parse().unwrap()));
+    let src_v6 = store.source_key_for_ip("2001:db8:1:2::1".parse().unwrap());
+    assert_eq!(src_v6, store.source_key_for_ip("2001:db8:1:99::99".parse().unwrap()));
+    assert_ne!(src_v6, store.source_key_for_ip("2001:db8:2:1::1".parse().unwrap()));
 
-    // 1. Global sf_disk, per-tag items/bytes, and per-source /32 + /48 caps return 507 without evicting unexpired rows.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 4 << 20, sf_min_free: Some(0), sf_ttl: Duration::from_secs(3_600), tag_items: 3, tag_bytes: 2 << 20, max_source_bytes: Some(2 << 20), ..Default::default() }).unwrap();
-        let src_a = store.source_key_for_ip("192.0.2.10".parse().unwrap());
-        assert_eq!(src_a, store.source_key_for_ip("::ffff:192.0.2.10".parse().unwrap()));
-        let src_v6 = store.source_key_for_ip("2001:db8:1:2::1".parse().unwrap());
-        assert_eq!(src_v6, store.source_key_for_ip("2001:db8:1:99::99".parse().unwrap()));
-        assert_ne!(src_v6, store.source_key_for_ip("2001:db8:2:1::1".parse().unwrap()));
+    let ((t1, w1), (t2, w2), (t3, w3)) = (([1u8; 32], vec![1u8; SF_BUCKETS[4]]), ([2u8; 32], vec![2u8; SF_BUCKETS[4]]), ([3u8; 32], vec![3u8; SF_BUCKETS[4]]));
+    let r1 = store.put_for_source(Some(&src_a), &t1, &sha256(&w1), &w1, t0, || true).unwrap();
+    store.put_for_source(Some(&src_a), &t2, &sha256(&w2), &w2, t0 + 60_000, || true).unwrap();
+    assert_eq!(store.source_live_bytes(&src_a).unwrap(), 2 << 20);
 
-        let ((t1, w1), (t2, w2), (t3, w3)) = (([1u8; 32], vec![1u8; SF_BUCKETS[4]]), ([2u8; 32], vec![2u8; SF_BUCKETS[4]]), ([3u8; 32], vec![3u8; SF_BUCKETS[4]]));
-        let r1 = store.put_for_source(Some(&src_a), &t1, &sha256(&w1), &w1, t0, || true).unwrap();
-        store.put_for_source(Some(&src_a), &t2, &sha256(&w2), &w2, t0 + 60_000, || true).unwrap();
-        assert_eq!(store.source_live_bytes(&src_a).unwrap(), 2 << 20);
+    let calls = AtomicUsize::new(0);
+    let err = store.put_for_source(Some(&src_a), &t3, &sha256(&w3), &w3, t0 + 120_000, || { calls.fetch_add(1, Ordering::Relaxed); true }).unwrap_err();
+    assert!(matches!(err, PutError::StorageFull { scope: FullScope::Source }) && calls.load(Ordering::Relaxed) == 0);
+    assert_eq!(store.put_for_source(Some(&src_a), &t1, &sha256(&w1), &w1, t0 + 120_000, || panic!("dedup")).unwrap().seq, r1.seq);
 
-        let calls = AtomicUsize::new(0);
-        let err = store.put_for_source(Some(&src_a), &t3, &sha256(&w3), &w3, t0 + 120_000, || { calls.fetch_add(1, Ordering::Relaxed); true }).unwrap_err();
-        assert!(matches!(err, PutError::StorageFull { scope: FullScope::Source }) && calls.load(Ordering::Relaxed) == 0);
-        assert_eq!(store.put_for_source(Some(&src_a), &t1, &sha256(&w1), &w1, t0 + 120_000, || panic!("dedup")).unwrap().seq, r1.seq);
+    let (t4, w4, w5, w6) = ([4u8; 32], vec![4u8; SF_BUCKETS[4]], vec![5u8; SF_BUCKETS[4]], vec![6u8; SF_BUCKETS[0]]);
+    store.put_for_source(Some(&src_v6), &t4, &sha256(&w4), &w4, t0 + 120_000, || true).unwrap();
+    store.put_for_source(Some(&src_v6), &t4, &sha256(&w5), &w5, t0 + 120_000, || true).unwrap();
+    assert_eq!(store.logical_bytes(), 4 << 20);
+    assert!(matches!(store.put(&[6u8; 32], &sha256(&w6), &w6, t0 + 180_000, || panic!("full")), Err(PutError::StorageFull { scope: FullScope::Disk })));
 
-        let (t4, w4, w5, w6) = ([4u8; 32], vec![4u8; SF_BUCKETS[4]], vec![5u8; SF_BUCKETS[4]], vec![6u8; SF_BUCKETS[0]]);
-        store.put_for_source(Some(&src_v6), &t4, &sha256(&w4), &w4, t0 + 120_000, || true).unwrap();
-        store.put_for_source(Some(&src_v6), &t4, &sha256(&w5), &w5, t0 + 120_000, || true).unwrap();
-        assert_eq!(store.logical_bytes(), 4 << 20);
-        assert!(matches!(store.put(&[6u8; 32], &sha256(&w6), &w6, t0 + 180_000, || panic!("full")), Err(PutError::StorageFull { scope: FullScope::Disk })));
+    let t_rec = t0 + 3_600_000 + 70_000;
+    let r3 = store.put_for_source(Some(&src_a), &t3, &sha256(&w3), &w3, t_rec, || { calls.fetch_add(1, Ordering::Relaxed); true }).unwrap();
+    assert!(r3.is_new_tag && calls.load(Ordering::Relaxed) == 1);
+    assert!(store.pull(&t2, 0, 10).unwrap().items.is_empty() && store.pull(&t1, 0, 10).unwrap().items.len() == 1);
 
-        let t_rec = t0 + 3_600_000 + 70_000;
-        let r3 = store.put_for_source(Some(&src_a), &t3, &sha256(&w3), &w3, t_rec, || { calls.fetch_add(1, Ordering::Relaxed); true }).unwrap();
-        assert!(r3.is_new_tag && calls.load(Ordering::Relaxed) == 1);
-        assert!(store.pull(&t2, 0, 10).unwrap().items.is_empty() && store.pull(&t1, 0, 10).unwrap().items.len() == 1);
+    let tag_items_t = [0x99u8; 32];
+    assert_eq!((store.maintain(t_rec + 2 * 3_600_000).unwrap().expired_rows, store.source_live_bytes(&src_a).unwrap()), (4, 0));
+    for i in 0..3u8 {
+        let w = vec![i; SF_BUCKETS[0]];
+        store.put(&tag_items_t, &sha256(&w), &w, t_rec + 2 * 3_600_000 + u64::from(i) * 10, || true).unwrap();
+    }
+    let w_over = vec![9u8; SF_BUCKETS[0]];
+    assert!(matches!(store.put(&tag_items_t, &sha256(&w_over), &w_over, t_rec + 2 * 3_600_000 + 50, || true), Err(PutError::StorageFull { scope: FullScope::Tag })));
+    let db_path = store.db_path().unwrap().to_path_buf();
+    drop(store);
+    assert_eq!(Connection::open(&db_path).unwrap().query_row("SELECT COUNT(*) FROM source_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
-        let tag_items_t = [0x99u8; 32];
-        assert_eq!(store.maintain(t_rec + 2 * 3_600_000).unwrap().expired_rows, 4);
-        assert_eq!(store.source_live_bytes(&src_a).unwrap(), 0);
-        for i in 0..3u8 {
-            let w = vec![i; SF_BUCKETS[0]];
-            store.put(&tag_items_t, &sha256(&w), &w, t_rec + 2 * 3_600_000 + u64::from(i) * 10, || true).unwrap();
-        }
-        let w_over = vec![9u8; SF_BUCKETS[0]];
-        assert!(matches!(store.put(&tag_items_t, &sha256(&w_over), &w_over, t_rec + 2 * 3_600_000 + 50, || true), Err(PutError::StorageFull { scope: FullScope::Tag })));
+    // 3. Startup capacity check, --sf-min-free hard floor, ram_only default disk, and source.key 0600 secret.
+    let dir = tempfile::tempdir().unwrap();
+    let (fs_free, fs_total) = lmk_serve::carrier::fs_space(dir.path()).unwrap();
+    assert!(MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: fs_total.saturating_add(1 << 20), sf_min_free: Some(0), ..Default::default() }).is_err());
 
-        let db_path = store.db_path().unwrap().to_path_buf();
-        drop(store);
-        assert_eq!(Connection::open(&db_path).unwrap().query_row("SELECT COUNT(*) FROM source_meta", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let cfg = StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(0), ..Default::default() };
+    let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
+    let key_path = store.source_key_path().unwrap();
+    let secret = std::fs::read(&key_path).unwrap();
+    assert_eq!(secret.len(), 32);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&key_path).unwrap().permissions()) & 0o777, 0o600);
+    let (ip4, ip6): (IpAddr, IpAddr) = ("203.0.113.7".parse().unwrap(), "2001:db8:feed:1::42".parse().unwrap());
+    let (k4, k6) = (store.source_key_for_ip(ip4), store.source_key_for_ip(ip6));
+    let legacy: [u8; 32] = Sha256::new().chain_update(b"letmeknow sf source v1\0").chain_update(store.store_epoch()).chain_update([4u8, 203, 0, 113, 7]).finalize().into();
+    assert_ne!(k4, legacy);
+    let seed_w = vec![1u8; SF_BUCKETS[0]];
+    store.put_for_source(Some(&k6), &[1u8; 32], &sha256(&seed_w), &seed_w, t0, || true).unwrap();
+    store.checkpoint().unwrap();
+    let db_path = store.db_path().unwrap().to_path_buf();
+    drop(store);
+    assert!(!std::fs::read(&db_path).unwrap().windows(32).any(|w| w == secret.as_slice()));
+
+    let reopened = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
+    assert_eq!((reopened.source_key_for_ip(ip4), reopened.source_key_for_ip(ip6)), (k4, k6));
+    drop(reopened);
+
+    if fs_total > fs_free.saturating_add(32 << 20) {
+        let floored = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(fs_free.saturating_add(16 << 20)), ..Default::default() }).unwrap();
+        let w2 = vec![2u8; SF_BUCKETS[0]];
+        assert!(matches!(floored.put(&[2u8; 32], &sha256(&w2), &w2, t0 + 1_000, || panic!("floored")), Err(PutError::StorageFull { scope: FullScope::Disk })));
+        assert!(floored.put(&[1u8; 32], &sha256(&seed_w), &seed_w, t0 + 1_000, || true).unwrap().deduplicated);
     }
 
-    // 2. Startup capacity check, --sf-min-free hard floor, ram_only default disk, and source.key 0600 secret.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let (fs_free, fs_total) = lmk_serve::carrier::fs_space(dir.path()).unwrap();
-        assert!(MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: fs_total.saturating_add(1 << 20), sf_min_free: Some(0), ..Default::default() }).is_err());
-
-        let cfg = StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(0), ..Default::default() };
-        let store = MailboxStore::open(Some(dir.path().to_path_buf()), cfg.clone()).unwrap();
-        let key_path = store.source_key_path().unwrap();
-        let secret = std::fs::read(&key_path).unwrap();
-        assert_eq!(secret.len(), 32);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let (ip4, ip6): (IpAddr, IpAddr) = ("203.0.113.7".parse().unwrap(), "2001:db8:feed:1::42".parse().unwrap());
-        let (k4, k6) = (store.source_key_for_ip(ip4), store.source_key_for_ip(ip6));
-        let legacy: [u8; 32] = Sha256::new().chain_update(b"letmeknow sf source v1\0").chain_update(store.store_epoch()).chain_update([4u8, 203, 0, 113, 7]).finalize().into();
-        assert_ne!(k4, legacy);
-        let seed_w = vec![1u8; SF_BUCKETS[0]];
-        store.put_for_source(Some(&k6), &[1u8; 32], &sha256(&seed_w), &seed_w, t0, || true).unwrap();
-        store.checkpoint().unwrap();
-        let db_path = store.db_path().unwrap().to_path_buf();
-        drop(store);
-        assert!(!std::fs::read(&db_path).unwrap().windows(32).any(|w| w == secret.as_slice()));
-
-        let reopened = MailboxStore::open(Some(dir.path().to_path_buf()), cfg).unwrap();
-        assert_eq!((reopened.source_key_for_ip(ip4), reopened.source_key_for_ip(ip6)), (k4, k6));
-        drop(reopened);
-
-        if fs_total > fs_free.saturating_add(32 << 20) {
-            let floored = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(fs_free.saturating_add(16 << 20)), ..Default::default() }).unwrap();
-            let w2 = vec![2u8; SF_BUCKETS[0]];
-            assert!(matches!(floored.put(&[2u8; 32], &sha256(&w2), &w2, t0 + 1_000, || panic!("floored")), Err(PutError::StorageFull { scope: FullScope::Disk })));
-            assert!(floored.put(&[1u8; 32], &sha256(&seed_w), &seed_w, t0 + 1_000, || true).unwrap().deduplicated);
-        }
-
-        let (ram1, ram2) = (MailboxStore::open(None, StoreConfig { ram_only: true, ..Default::default() }).unwrap(), MailboxStore::open(None, StoreConfig { ram_only: true, ..Default::default() }).unwrap());
-        assert_eq!((ram1.config().sf_disk, CarrierPolicy::ram_only_default().disk), (SF_RAM_DISK_DEFAULT, SF_RAM_DISK_DEFAULT));
-        assert!(ram1.source_key_path().is_none() && ram1.source_key_for_ip(ip4) != ram2.source_key_for_ip(ip4));
-    }
+    let (ram1, ram2) = (MailboxStore::open(None, StoreConfig { ram_only: true, ..Default::default() }).unwrap(), MailboxStore::open(None, StoreConfig { ram_only: true, ..Default::default() }).unwrap());
+    assert_eq!((ram1.config().sf_disk, CarrierPolicy::ram_only_default().disk), (SF_RAM_DISK_DEFAULT, SF_RAM_DISK_DEFAULT));
+    assert!(ram1.source_key_path().is_none() && ram1.source_key_for_ip(ip4) != ram2.source_key_for_ip(ip4));
 }
 
 #[test]
@@ -1096,53 +1114,65 @@ async fn h2_stalled_pull_resets_only_its_stream_while_membership_append_succeeds
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn h2_zero_window_full_body_health_and_404_timeout_and_fire_idle_timeout() {
+async fn carrier_disk_exhaustion_507_scopes_and_membership_isolation() {
+    // 1. max_source_bytes: Some(0) disables source cap; global disk cap emits X-Lmk-Full: disk without affecting membership.
     let srv = TestServer::start(false, |cfg, _| {
-        cfg.small_drain_timeout = Duration::from_millis(250);
-        cfg.h2_idle_timeout = Duration::from_millis(200);
-    }).await;
-    let srv_ref = &srv;
-    let probe = |path: &'static str, expected: u16| async move {
-        let (mut sender, conn_task) = srv_ref.h2(Some(0), None).await;
-        let mut resp = h2_send(&mut sender, Method::GET, path, Vec::new()).await;
-        assert_eq!(resp.status().as_u16(), expected, "{path}");
-        assert!(timeout(Duration::from_secs(3), conn_task).await.is_ok(), "{path}: H2 pinned");
-        assert!(timeout(Duration::from_secs(2), resp.body_mut().collect()).await.unwrap().is_err());
-        drop(sender);
-    };
-    tokio::join!(probe("/health", 200), probe("/does-not-exist", 404));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn carrier_disk_exhaustion_never_impacts_membership_plane() {
-    let srv = TestServer::start(false, |cfg, _| {
-        cfg.carrier = Some(CarrierPolicy { disk: 1024, min_free: Some(0), max_source_bytes: Some(0), ..CarrierPolicy::ram_only_default() });
+        cfg.carrier = Some(CarrierPolicy { disk: 3 << 20, min_free: Some(0), max_source_bytes: Some(0), ..CarrierPolicy::ram_only_default() });
     }).await;
     let client = srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    for seed in [0xc1u8, 0xc2, 0xc3] {
+        let (k, w, s) = signed_bucket(seed, 4);
+        assert_eq!(srv.sf_put(&client, &k, s, w).await.status(), 200);
+    }
     let keys = CarrierKeys::from_ikm(&[0x57; 32]);
-
     let flood = tokio::spawn({
         let (c, base, k) = (client.clone(), srv.base.clone(), keys);
         async move {
             for i in 0u8..16 {
                 let w = vec![i; SF_BUCKETS[0]];
                 let r = sf_put(&c, &base, &k, sign_put(&k.write_sk, &k.tag, &w), w).await;
-                assert!(r.status() == 507 && r.text().await.unwrap().contains("storage_full"));
+                assert_507(&r, "disk");
+                assert!(r.text().await.unwrap().contains("storage_full"));
             }
             16usize
         }
     });
     for i in 0u8..16 {
         let r = client.post(format!("{}{APPEND}", srv.base)).body(append_json(0x21, &[i; 64])).send().await.unwrap();
-        assert!(r.status() == 200 && matches!(serde_json::from_slice::<Answer<Appended>>(&r.bytes().await.unwrap()).unwrap(), Answer::Ok(_)));
+        assert!(r.status() == 200 && matches!(resp_json::<Answer<Appended>>(r).await, Answer::Ok(_)));
     }
-    let read = client.post(format!("{}/membership/6/read", srv.base)).body(read_json(0x21)).send().await.unwrap();
-    let Answer::Ok(p) = serde_json::from_slice::<Answer<Page>>(&read.bytes().await.unwrap()).unwrap() else { panic!() };
+    let Answer::Ok(p) = resp_json::<Answer<Page>>(client.post(format!("{}/membership/6/read", srv.base)).body(read_json(0x21)).send().await.unwrap()).await else { panic!() };
     assert_eq!((p.entries.len(), flood.await.unwrap()), (16, 16));
+    drop(srv);
+
+    // 2. On-disk carrier: X-Lmk-Full: tag & source, dedup at cap, ::1 isolation, source.key & no raw IPs.
+    let srv = TestServer::start(false, |cfg, _| {
+        cfg.carrier = Some(CarrierPolicy { disk: 16 << 20, min_free: Some(0), tag_bytes: 1 << 20, max_source_bytes: Some(2 << 20), ..CarrierPolicy::default() });
+    }).await;
+    let (v4, v6) = (srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))), srv.client_ip(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
+    let (k1, w1, s1) = signed_bucket(0xa1, 4);
+    let r1 = srv.sf_put(&v4, &k1, s1, w1.clone()).await;
+    assert_eq!(r1.status(), 200);
+    let r1_json: PutResponse = resp_json(r1).await;
+    let w1b = vec![0xb1; SF_BUCKETS[4]];
+    assert_507(&srv.sf_put(&v4, &k1, sign_put(&k1.write_sk, &k1.tag, &w1b), w1b).await, "tag");
+
+    let ((k2, w2, s2), (k3, w3, s3), (k4, w4, s4)) = (signed_bucket(0xa2, 4), signed_bucket(0xa3, 4), signed_bucket(0xa4, 4));
+    assert_eq!(srv.sf_put(&v4, &k2, s2, w2).await.status(), 200);
+    assert_507(&srv.sf_put(&v4, &k3, s3, w3).await, "source");
+    assert_eq!(resp_json::<PutResponse>(srv.sf_put(&v4, &k1, s1, w1).await).await, r1_json);
+    assert_eq!(srv.sf_put(&v6, &k4, s4, w4).await.status(), 200);
+
+    assert_eq!(std::fs::read(srv.state.join("source.key")).unwrap().len(), 32);
+    let conn = Connection::open_with_flags(srv.state.join("carrier.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let rows: Vec<(Vec<u8>, i64)> = conn.prepare("SELECT source_key, total_bytes FROM source_meta ORDER BY total_bytes DESC").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!((rows.len(), rows[0].1 as u64, rows[1].1 as u64), (2, 2 << 20, 1 << 20));
+    for (src_key, _) in &rows { assert!(src_key.len() == 32 && !src_key.windows(4).any(|w| w == [127, 0, 0, 1])); }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn put_and_watch_rate_quotas_and_watch_concurrency() {
+async fn put_watch_rate_quotas_concurrency_and_stalled_408() {
     for (use_good_sig, expected_initial) in [(false, 403u16), (true, 200u16)] {
         let srv = TestServer::start(false, |cfg, _| {
             cfg.carrier = Some(CarrierPolicy { puts_per_minute: 3, ..CarrierPolicy::ram_only_default() });
@@ -1167,44 +1197,50 @@ async fn put_and_watch_rate_quotas_and_watch_concurrency() {
     }).collect();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(v4.post(&url).body(long_w.clone()).send().await.unwrap().status(), 429);
-
     held.push(tokio::spawn({ let (c, u, b) = (v6.clone(), url.clone(), long_w.clone()); async move { c.post(u).body(b).send().await.unwrap().status() } }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(v6.post(&url).body(long_w).send().await.unwrap().status(), 503);
     for h in held { h.abort(); }
     tokio::time::sleep(Duration::from_millis(40)).await;
-
     for _ in 0..2 { assert_eq!(srv.sf_watch(&v6, &[0x44; 32], 0, 0).await.status(), 200); }
     let r429 = srv.sf_watch(&v6, &[0x44; 32], 0, 0).await;
     assert!(r429.status() == 429 && r429.headers().contains_key("retry-after"));
-}
+    drop(srv);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn put_requires_content_length_connection_caps_and_h2_idle_timeout() {
+    // Stalled watch & slow-trickle PUT abort with 408 and charge per-minute quotas.
     let srv = TestServer::start(false, |cfg, _| {
-        cfg.max_connections_per_ip = 2;
-        cfg.h2_idle_timeout = Duration::from_millis(250);
+        cfg.carrier = Some(CarrierPolicy {
+            watches_per_source: 1, watches_total: 1, watches_per_minute: 3, watch_body_timeout: Duration::from_millis(200),
+            puts_per_minute: 2, put_req_timeout: Duration::from_millis(350), put_chunk_stall: Duration::from_millis(150),
+            ..CarrierPolicy::ram_only_default()
+        });
     }).await;
+    let client = srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let mut stalled_w = Vec::new();
+    for _ in 0..2 {
+        let mut tls = srv.tls_h1("127.0.0.1").await;
+        tls.write_all(b"POST /sf/1/watch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n").await.unwrap();
+        stalled_w.push(tls);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!((srv.sf_watch(&client, &[0x55; 32], 0, 0).await.status().as_u16(), srv.sf_watch(&client, &[0x55; 32], 0, 0).await.status().as_u16()), (200, 429));
+    assert_stalled_408(stalled_w).await;
 
-    // 1. Chunked PUT without Content-Length returns 411.
-    let (keys, _, sig) = signed_bucket(0x77, 0);
-    let chunked = format!("POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nConnection: close\r\n\r\n0\r\n\r\n", hex::encode(keys.tag), hex::encode(keys.write_pk), hex::encode(sig));
-    assert!(srv.raw("127.0.0.1", chunked.as_bytes()).await.starts_with("HTTP/1.1 411"));
-
-    // 2. Per-IP connection cap (2): 3rd from 127.0.0.1 refused before TLS; ::1 gets 200 /ping.
-    let h1_conn = tokio_rustls::TlsConnector::from(Arc::new(client_tls_config(&srv.cert, &[b"http/1.1"])));
-    let held = (srv.tls_h1("127.0.0.1").await, srv.tls_h1("127.0.0.1").await);
-    assert!(h1_conn.connect(ServerName::try_from("localhost").unwrap(), TcpStream::connect((Ipv4Addr::LOCALHOST, srv.https)).await.unwrap()).await.is_err());
-    assert!(srv.raw("::1", b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.starts_with("HTTP/1.1 200"));
-    drop(held);
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    // 3. Idle H2 connection closes after h2_idle_timeout (250ms).
-    let (mut sender, conn_task) = srv.h2(None, None).await;
-    let ping = h2_send(&mut sender, Method::GET, "/ping", Vec::new()).await;
-    assert_eq!(ping.status(), 200);
-    let _ = ping.into_body().collect().await.unwrap();
-    assert!(timeout(Duration::from_secs(2), conn_task).await.is_ok(), "idle H2 connection not closed");
+    let (keys, wire, sig) = signed_bucket(0x91, 4); // 1 MiB
+    let (mut reader, mut writer) = tokio::io::split(srv.tls_h1("127.0.0.1").await);
+    let hdr = format!("POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", hex::encode(keys.tag), hex::encode(keys.write_pk), hex::encode(sig), wire.len());
+    writer.write_all(hdr.as_bytes()).await.unwrap();
+    let trickle = tokio::spawn(async move {
+        for _ in 0..20 {
+            if writer.write_all(&[0u8]).await.is_err() { break; }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    });
+    let mut rbuf = Vec::new();
+    let _ = timeout(Duration::from_secs(3), reader.read_to_end(&mut rbuf)).await.expect("trickle PUT hung");
+    trickle.abort();
+    assert!(String::from_utf8_lossy(&rbuf).starts_with("HTTP/1.1 408"));
+    assert_eq!((srv.sf_put(&client, &keys, sig, wire.clone()).await.status().as_u16(), srv.sf_put(&client, &keys, sig, wire).await.status().as_u16()), (200, 429));
 }
 
 /// Uses single-thread Tokio runtime + fixed injectable clock so `pull_bytes_per_minute` never crosses a minute boundary.
@@ -1254,98 +1290,4 @@ async fn pull_503_refuses_without_uncharged_sqlite_read_amplification() {
         let _ = r.bytes().await.unwrap();
     }
     assert_eq!(srv.sf_pull(&client, &keys.tag, 0, 16).await.status(), 429);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn stalled_watch_and_slow_trickle_put_abort_with_408_and_charge_quota() {
-    let srv = TestServer::start(false, |cfg, _| {
-        cfg.carrier = Some(CarrierPolicy {
-            watches_per_source: 1, watches_total: 1, watches_per_minute: 3, watch_body_timeout: Duration::from_millis(200),
-            puts_per_minute: 2, put_req_timeout: Duration::from_millis(350), put_chunk_stall: Duration::from_millis(150),
-            ..CarrierPolicy::ram_only_default()
-        });
-    }).await;
-    let client = srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-
-    let mut stalled_w = Vec::new();
-    for _ in 0..2 {
-        let mut tls = srv.tls_h1("127.0.0.1").await;
-        tls.write_all(b"POST /sf/1/watch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n").await.unwrap();
-        stalled_w.push(tls);
-    }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(srv.sf_watch(&client, &[0x55; 32], 0, 0).await.status(), 200);
-    assert_eq!(srv.sf_watch(&client, &[0x55; 32], 0, 0).await.status(), 429);
-    for mut tls in stalled_w {
-        let mut buf = Vec::new();
-        let _ = timeout(Duration::from_secs(2), tls.read_to_end(&mut buf)).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"));
-    }
-
-    let (keys, wire, sig) = signed_bucket(0x91, 4); // 1 MiB
-    let (mut reader, mut writer) = tokio::io::split(srv.tls_h1("127.0.0.1").await);
-    let hdr = format!("POST /sf/1/put HTTP/1.1\r\nHost: localhost\r\n{HEADER_TAG}: {}\r\n{HEADER_PK}: {}\r\n{HEADER_SIG}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", hex::encode(keys.tag), hex::encode(keys.write_pk), hex::encode(sig), wire.len());
-    writer.write_all(hdr.as_bytes()).await.unwrap();
-    let trickle = tokio::spawn(async move {
-        for _ in 0..20 {
-            if writer.write_all(&[0u8]).await.is_err() { break; }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-    });
-    let mut rbuf = Vec::new();
-    let _ = timeout(Duration::from_secs(3), reader.read_to_end(&mut rbuf)).await.expect("trickle PUT hung");
-    trickle.abort();
-    assert!(String::from_utf8_lossy(&rbuf).starts_with("HTTP/1.1 408"));
-    assert_eq!(srv.sf_put(&client, &keys, sig, wire.clone()).await.status(), 200);
-    assert_eq!(srv.sf_put(&client, &keys, sig, wire).await.status(), 429);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn per_source_live_byte_cap_and_507_scopes_over_https() {
-    let assert_507 = |r: &reqwest::Response, scope: &str| {
-        assert_eq!((r.status().as_u16(), r.headers().get(HEADER_FULL).and_then(|v| v.to_str().ok()), r.headers().get("retry-after").and_then(|v| v.to_str().ok())), (507, Some(scope), Some("60")));
-    };
-
-    // 1. On-disk carrier: X-Lmk-Full: tag & source, dedup at cap, ::1 isolation, source.key & no raw IPs.
-    {
-        let srv = TestServer::start(false, |cfg, _| {
-            cfg.carrier = Some(CarrierPolicy { disk: 16 << 20, min_free: Some(0), tag_bytes: 1 << 20, max_source_bytes: Some(2 << 20), ..CarrierPolicy::default() });
-        }).await;
-        let (v4, v6) = (srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))), srv.client_ip(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
-
-        let (k1, w1, s1) = signed_bucket(0xa1, 4);
-        let r1 = srv.sf_put(&v4, &k1, s1, w1.clone()).await;
-        assert_eq!(r1.status(), 200);
-        let r1_json: PutResponse = serde_json::from_slice(&r1.bytes().await.unwrap()).unwrap();
-
-        let w1b = vec![0xb1; SF_BUCKETS[4]];
-        assert_507(&srv.sf_put(&v4, &k1, sign_put(&k1.write_sk, &k1.tag, &w1b), w1b).await, "tag");
-
-        let ((k2, w2, s2), (k3, w3, s3), (k4, w4, s4)) = (signed_bucket(0xa2, 4), signed_bucket(0xa3, 4), signed_bucket(0xa4, 4));
-        assert_eq!(srv.sf_put(&v4, &k2, s2, w2).await.status(), 200);
-        assert_507(&srv.sf_put(&v4, &k3, s3, w3).await, "source");
-        assert_eq!(serde_json::from_slice::<PutResponse>(&srv.sf_put(&v4, &k1, s1, w1).await.bytes().await.unwrap()).unwrap(), r1_json);
-        assert_eq!(srv.sf_put(&v6, &k4, s4, w4).await.status(), 200);
-
-        assert_eq!(std::fs::read(srv.state.join("source.key")).unwrap().len(), 32);
-        let conn = Connection::open_with_flags(srv.state.join("carrier.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        let rows: Vec<(Vec<u8>, i64)> = conn.prepare("SELECT source_key, total_bytes FROM source_meta ORDER BY total_bytes DESC").unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!((rows.len(), rows[0].1 as u64, rows[1].1 as u64), (2, 2 << 20, 1 << 20));
-        for (src_key, _) in &rows { assert!(src_key.len() == 32 && !src_key.windows(4).any(|w| w == [127, 0, 0, 1])); }
-    }
-
-    // 2. max_source_bytes: Some(0) disables source cap; global disk cap emits X-Lmk-Full: disk.
-    {
-        let srv = TestServer::start(false, |cfg, _| {
-            cfg.carrier = Some(CarrierPolicy { disk: 3 << 20, min_free: Some(0), max_source_bytes: Some(0), ..CarrierPolicy::ram_only_default() });
-        }).await;
-        let client = srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        for seed in [0xc1u8, 0xc2, 0xc3] {
-            let (k, w, s) = signed_bucket(seed, 4);
-            assert_eq!(srv.sf_put(&client, &k, s, w).await.status(), 200);
-        }
-        let (k4, w4, s4) = signed_bucket(0xc4, 4);
-        assert_507(&srv.sf_put(&client, &k4, s4, w4).await, "disk");
-    }
 }

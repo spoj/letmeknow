@@ -21,6 +21,8 @@ mod tasks;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod integration_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -970,7 +972,7 @@ mod tests {
             Event::Warning { group, text } => Some((group, text)),
             _ => None,
         }).await;
-        assert_eq!(group, Some(gid));
+        assert_eq!(group.as_ref(), Some(&gid));
         assert_eq!(text, format!(
             "the membership service showed this session another version of the group's log: length 1 with hash {} here, length 1 with hash {} there",
             hex(&ours.hash), hex(&theirs.hash)
@@ -980,16 +982,21 @@ mod tests {
             let st = alice.inner.lock();
             assert_eq!((st.log(&id).unwrap().head.as_ref(), st.entry(&id, 1).unwrap().as_deref()), (Some(&ours), Some(b"ours".as_slice())));
         }
+        // Contradicted + fenced `refresh()` fails closed immediately with `SendError::Unverified` without looping.
+        alice.inner.lock().group_mut(&gid.0).unwrap().catchup_fence_at = Some(tokio::time::Instant::now());
+        let err = tokio::time::timeout(Duration::from_secs(2), alice.inner.refresh(&gid.0, logs::Check::Cached))
+            .await
+            .expect("refresh() must not loop when contradicted and fenced")
+            .expect_err("refresh() must fail closed on contradicted+fenced log");
+        assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))), "{err:#}");
         alice.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_refused_for_good_is_no_longer_pending() {
         let net = TestNet::new();
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let service = Service::Serve { key: Bytes(key.verifying_key().to_bytes().to_vec()), domain: net.domain.clone(), rest: Default::default() };
         for refusal in [Refusal::Policy, Refusal::Size] {
-            let signing = key.clone();
+            let signing = net.service_sk.clone();
             let post: Post = Arc::new(move |_, route, body| {
                 let answer = if route.ends_with("/append") {
                     let append: Append = serde_json::from_slice(&body).unwrap();
@@ -1006,7 +1013,7 @@ mod tests {
                 Box::pin(async move { Ok(serde_json::to_vec(&answer).unwrap()) })
             });
             let alice = net.start_cfg(Config { post, ..net.config(9) }).await.0;
-            let gid = alice.create(lmk_proto::group::Settings { membership: service.clone(), ..net.settings() }).unwrap();
+            let gid = alice.create(net.settings()).unwrap();
             let (before, epoch) = (alice.settings(&gid.0).unwrap(), alice.epoch(&gid.0).unwrap());
             for device in [8, 9] {
                 let admitted = dev_key(device);
@@ -1028,33 +1035,24 @@ mod tests {
         enum Fault { Refuse(Refusal), Lost }
 
         let net = TestNet::new();
-        let store_dir = tempfile::tempdir().unwrap();
-        let store = crate::test_support::init_membership_store(&store_dir.path().join("s"));
-        let service_key = store.key().clone();
-        let service = Service::Serve { key: Bytes(service_key.verifying_key().to_bytes().to_vec()), domain: net.domain.clone(), rest: Default::default() };
-        let mem_svc = lmk_membership::service::Service::new(store, lmk_membership::service::Policy::default());
         let faults: Arc<Mutex<VecDeque<Fault>>> = Arc::default();
-        let queued = faults.clone();
-        let post: Post = Arc::new(move |_, route, body| {
-            let (mem_svc, service_key) = (mem_svc.clone(), service_key.clone());
+        let (base, signing, queued) = (net.post(), net.service_sk.clone(), faults.clone());
+        let post: Post = Arc::new(move |dom, route, body| {
+            let (base, signing) = (base.clone(), signing.clone());
             let fault = if route.ends_with("/append") { queued.lock().unwrap().pop_front() } else { None };
             Box::pin(async move {
                 match fault {
                     Some(Fault::Refuse(refusal)) => {
-                        let sig = Bytes(service_key.sign(&refusal_message(refusal, &body)).to_bytes().to_vec());
+                        let sig = Bytes(signing.sign(&refusal_message(refusal, &body)).to_bytes().to_vec());
                         Ok(serde_json::to_vec(&Answer::<()>::Refused { refusal, sig }).unwrap())
                     }
                     Some(Fault::Lost) => anyhow::bail!("lost append reply"),
-                    None => {
-                        let parsed = lmk_membership::service::Route::parse(route).unwrap();
-                        let admission = mem_svc.admit(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), parsed, body.len()).unwrap();
-                        mem_svc.post(parsed, &admission, &body).await
-                    }
+                    None => base(dom, route, body).await,
                 }
             })
         });
         let alice = net.start_cfg(Config { post, ..net.config(9) }).await.0;
-        let gid = alice.create(lmk_proto::group::Settings { membership: service, ..net.settings() }).unwrap();
+        let gid = alice.create(net.settings()).unwrap();
         let device = dev_key(8);
         // First post refused transiently: never landed before, so cancelled.
         faults.lock().unwrap().push_back(Fault::Refuse(Refusal::Busy));
@@ -1120,10 +1118,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn in_step_warnings_wait_for_step_drop_commit() {
+    async fn read_only_getters_and_step_warning_commit_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("node.db");
         let net = TestNet::new();
-        let (node, mut events) = net.start_mem(1).await;
+        let (node, mut events) = net.start_db(&db_path, 1).await;
         let gid = node.create(net.settings()).unwrap();
+        let msg_id = node.send(&gid.0, &msg("hello"), None).await.unwrap();
+
+        // In-step warnings wait for `Step::drop` before publishing.
+        while events.try_recv().is_ok() {}
         {
             let mut st = node.inner.lock();
             st.warn(Some(&gid.0), "first warning".into());
@@ -1134,17 +1138,6 @@ mod tests {
         let second = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
         assert!(matches!(first, Event::Warning { group: Some(ref g), ref text } if *g == gid && text == "first warning"));
         assert!(matches!(second, Event::Warning { group: None, ref text } if text == "second warning"));
-        node.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn read_only_getters_do_not_wake_polling_or_open_write_transaction() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("node.db");
-        let net = TestNet::new();
-        let node = net.start_db(&db_path, 1).await.0;
-        let gid = node.create(net.settings()).unwrap();
-        let msg_id = node.send(&gid.0, &msg("hello"), None).await.unwrap();
 
         stop_node_tasks(&node).await;
         let _ = tokio::time::timeout(Duration::from_millis(1), node.inner.poke.notified()).await;
@@ -1169,31 +1162,9 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
         drop(writer);
 
-        // Sanity control: a transactional `lock()` Step DOES wake `poke`.
         drop(node.inner.lock());
         tokio::time::timeout(Duration::from_secs(1), &mut notified).await.unwrap();
         node.shutdown().await.unwrap();
-    }
-
-    /// When a group's log is both `contradicted` AND `catchup_fence_at` is set, `refresh()` fails closed immediately
-    /// with `SendError::Unverified` instead of looping endlessly between `/heads` and `caught_up_with`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r9_opus_l2_refresh_fails_closed_when_contradicted_and_fenced() {
-        let net = TestNet::new();
-        let alice = net.start_mem(1).await.0;
-        let gid = alice.create(net.settings()).unwrap();
-        {
-            let mut st = alice.inner.lock();
-            let log_id = st.group(&gid.0).unwrap().rec.log.0.clone();
-            st.logs.get_mut(&log_id).unwrap().contradicted = true;
-            st.group_mut(&gid.0).unwrap().catchup_fence_at = Some(tokio::time::Instant::now());
-        }
-        let err = tokio::time::timeout(Duration::from_secs(2), alice.inner.refresh(&gid.0, logs::Check::Cached))
-            .await
-            .expect("refresh() must not loop when contradicted and fenced")
-            .expect_err("refresh() must fail closed on contradicted+fenced log");
-        assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))), "{err:#}");
-        alice.shutdown().await.unwrap();
     }
 
     /// `Node::shutdown()` fences new task spawns and awaits all background node + carrier tasks BEFORE closing `provider`.

@@ -455,7 +455,7 @@ mod tests {
     use super::*;
     use crate::Event;
     use crate::held::{CONTROL_EPOCH_HEADROOM_SEQS, MAX_AUTHOR_EPOCH_MSGS};
-    use crate::test_support::{TestNet, eventually, msg, shutdown_all, stop_node_tasks, wait_event};
+    use crate::test_support::{TestNet, eventually, msg, shutdown_all, wait_event};
     use lmk_proto::clock::heard;
     use lmk_proto::membership::STALE;
     use lmk_proto::peer::Seqs;
@@ -537,12 +537,26 @@ mod tests {
         alice.shutdown().await.unwrap();
     }
 
+    /// Update interval scaling & per-member offset, stale-log pass timing by local clock, and `expire()` using
+    /// service-clock `corrected()` for `rule.expires`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_pass_for_a_log_turning_stale_is_timed_by_the_sessions_own_clock() {
+    async fn update_schedule_stale_pass_and_corrected_clock_expiry() {
+        let day_s = 24 * 3600;
+        assert_eq!((interval(day_s, 3), interval(day_s, 48), interval(day_s, 1000)), (interval(day_s, 24), 2 * interval(day_s, 24), 3 * interval(day_s, 24)));
+        let day_ms = u64::from(day_s) * 1000;
+        let (a, b) = (next_update(0, day_ms, b"a"), next_update(0, day_ms, b"b"));
+        assert!(a != b && a <= day_ms && b <= day_ms);
+        for updated in [1, a - 1, a, a + 1, a + 5 * 3600 * 1000] {
+            let next = next_update(updated, day_ms, b"a");
+            assert!(next > updated && next <= updated + day_ms && next % day_ms == a % day_ms, "{updated}: {next}");
+        }
+
+        let _reset = crate::Defer::new(|| { let t = now(); heard(t, t, t); });
         let net = TestNet::new();
         let alice = net.start_mem(9).await.0;
         for task in alice.inner.tasks.lock().unwrap().drain(..) { task.abort(); }
         let gid = alice.create(net.settings()).unwrap();
+
         heard(now(), now(), now() - days(1));
         alice.inner.pass(&gid.0).await.unwrap();
         let stale = {
@@ -550,39 +564,8 @@ mod tests {
             let log = st.log(&st.group(&gid.0).unwrap().rec.log.0).unwrap();
             log.at.max(log.since) + STALE
         };
-        let due = alice.inner.timers.lock().unwrap().get(&gid.0).copied();
-        assert!(due.is_some_and(|due| due.abs_diff(stale + days(1)) < 5_000), "{due:?}, stale at {stale}");
-        let t = now();
-        heard(t, t, t);
-        alice.shutdown().await.unwrap();
-    }
+        assert!(alice.inner.timers.lock().unwrap().get(&gid.0).copied().is_some_and(|due| due.abs_diff(stale + days(1)) < 5_000));
 
-    #[test]
-    fn t_grows_with_the_group_from_24_members_up_to_three_times() {
-        let day = 24 * 3600;
-        assert_eq!(interval(day, 3), interval(day, 24));
-        assert_eq!(interval(day, 48), 2 * interval(day, 24));
-        assert_eq!(interval(day, 1000), 3 * interval(day, 24));
-    }
-
-    #[test]
-    fn each_member_updates_every_t_at_an_offset_of_its_own() {
-        let day = 24 * 3600 * 1000;
-        let (a, b) = (next_update(0, day, b"a"), next_update(0, day, b"b"));
-        assert!(a != b && a <= day && b <= day);
-        for updated in [1, a - 1, a, a + 1, a + 5 * 3600 * 1000] {
-            let next = next_update(updated, day, b"a");
-            assert!(next > updated && next <= updated + day && next % day == a % day, "{updated}: {next}");
-        }
-    }
-
-    /// `expire()` compares service-clock `rule.expires` against `corrected() - carry`, not local `now() - carry`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn f48_expire_uses_corrected_clock_for_service_clock_rules() {
-        let net = TestNet::new();
-        let alice = net.start_mem(1).await.0;
-        for task in alice.inner.tasks.lock().unwrap().drain(..) { task.abort(); }
-        let gid = alice.create(net.settings()).unwrap();
         let local_now = now();
         heard(local_now, local_now, local_now - days(2));
         let rule_exp = corrected().saturating_sub(days(6));
@@ -595,43 +578,13 @@ mod tests {
             st.expire(&gid.0).unwrap();
             assert!(st.group(&gid.0).unwrap().rec.invites.iter().any(|r| r.hash.0 == vec![0x42; 32]));
         }
-        let t = now();
-        heard(t, t, t);
         alice.shutdown().await.unwrap();
     }
 
-    /// Exhausting full epoch + control headroom rotates `e -> e+1` first and sends pending Lost/Leave cleanly in `e+1`.
+    /// Exhausting epoch + control headroom honors `RETRY` backoff when Plane 1 is down, then rotates `e -> e+1` and
+    /// sends pending Lost/Leave cleanly once recovered.
     #[tokio::test(flavor = "multi_thread")]
-    async fn r2_astra_h12_epoch_cap_rotates_before_control() {
-        let net = TestNet::new();
-        let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
-        let gid = net.join_pair(&alice, &bob).await;
-
-        let ep_before = alice.epoch(&gid.0).unwrap();
-        let max_total = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
-        {
-            let mut st = alice.inner.lock();
-            let g = st.group_mut(&gid.0).unwrap();
-            g.rec.own_epoch_state = (ep_before, max_total, 0, 0);
-            g.rec.lost.push(Seqs { key: bob.key(), joined: 1, seqs: Ranges::range(1, 1) });
-            g.rec.leaving = true;
-            st.save(&gid.0).unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(10), alice.inner.pass(&gid.0)).await.unwrap().unwrap();
-        assert_eq!(alice.epoch(&gid.0).unwrap(), ep_before + 1);
-        let alice_key = alice.key();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while { let st = alice.inner.read_state(); let g = st.group(&gid.0).unwrap(); !g.rec.lost.is_empty() || g.left(&alice_key.0).is_none() } {
-                let _ = alice.inner.pass(&gid.0).await;
-                sleep(Duration::from_millis(25)).await;
-            }
-        }).await.expect("pending Lost and Leave must send cleanly in e+1");
-        shutdown_all([alice, bob]).await;
-    }
-
-    /// Failed `EpochCap` rotation honors `RETRY` backoff instead of spinning `passing` via `Work::Duties`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn r3_astra_m4_opus_l8_epoch_cap_duties_honors_retry_backoff() {
+    async fn epoch_cap_rotation_and_retry_backoff() {
         let net = TestNet::new();
         let (fail_post, post_calls) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
         let mut cfg = net.config(1);
@@ -651,30 +604,48 @@ mod tests {
         let (alice, mut events) = net.start_cfg(cfg).await;
         let bob = net.start_mem(2).await.0;
         let gid = net.join_pair(&alice, &bob).await;
-
         let bob_key = bob.key();
-        bob.shutdown().await.unwrap();
-        stop_node_tasks(&alice).await;
-        eventually("pre-test pass done", Duration::from_secs(2), || !alice.inner.passing.lock().unwrap().contains_key(&gid.0)).await;
-        while events.try_recv().is_ok() {}
-        alice.inner.timers.lock().unwrap().clear();
-
-        let ep = alice.epoch(&gid.0).unwrap();
         let max_total = u64::from(MAX_AUTHOR_EPOCH_MSGS + CONTROL_EPOCH_HEADROOM_SEQS);
+
+        // 1. Live Plane 1: exhausting epoch + control headroom rotates `e -> e+1` and sends pending Lost & Leave cleanly.
+        let ep0 = alice.epoch(&gid.0).unwrap();
         {
             let mut st = alice.inner.lock();
             let g = st.group_mut(&gid.0).unwrap();
-            g.rec.own_epoch_state = (ep, max_total, 0, 0);
+            g.rec.own_epoch_state = (ep0, max_total, 0, 0);
+            g.rec.lost.push(Seqs { key: bob_key.clone(), joined: 1, seqs: Ranges::range(1, 1) });
+            g.rec.leaving = true;
+            st.save(&gid.0).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10), alice.inner.pass(&gid.0)).await.unwrap().unwrap();
+        assert_eq!(alice.epoch(&gid.0).unwrap(), ep0 + 1);
+        let alice_key = alice.key();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while { let st = alice.inner.read_state(); let g = st.group(&gid.0).unwrap(); !g.rec.lost.is_empty() || g.left(&alice_key.0).is_none() } {
+                let _ = alice.inner.pass(&gid.0).await;
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("pending Lost and Leave must send cleanly in e+1");
+
+        // 2. Plane 1 down: failed EpochCap rotation warns, sets RETRY timer + `self_rotate`, and does not spin.
+        bob.shutdown().await.unwrap();
+        for task in alice.inner.tasks.lock().unwrap().drain(..) { task.abort(); }
+        eventually("pre-test pass done", Duration::from_secs(2), || !alice.inner.passing.lock().unwrap().contains_key(&gid.0)).await;
+        while events.try_recv().is_ok() {}
+        alice.inner.timers.lock().unwrap().clear();
+        let ep1 = alice.epoch(&gid.0).unwrap();
+        {
+            let mut st = alice.inner.lock();
+            let g = st.group_mut(&gid.0).unwrap();
+            g.rec.own_epoch_state = (ep1, max_total, 0, 0);
             g.rec.lost.push(Seqs { key: bob_key, joined: 1, seqs: Ranges::range(1, 1) });
             st.save(&gid.0).unwrap();
         }
         fail_post.store(true, Ordering::SeqCst);
-
         alice.inner.duties(&gid.0);
         let warn = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
         assert!(matches!(&warn, Event::Warning { group: Some(group), text } if *group == gid && text.contains("injected plane1 outage")), "{warn:?}");
         eventually("duties exits", Duration::from_secs(2), || !alice.inner.passing.lock().unwrap().contains_key(&gid.0)).await;
-
         let calls_after_exit = post_calls.load(Ordering::SeqCst);
         assert!((1..=2).contains(&calls_after_exit), "got {calls_after_exit}");
         assert!(alice.inner.timers.lock().unwrap().get(&gid.0).copied().is_some_and(|due| due.abs_diff(now() + RETRY) < 5_000));
@@ -686,7 +657,7 @@ mod tests {
 
     /// Outgoing `Control::Lost` is chunked at receiver limits (`MAX_CONTROL_LOST_AUTHORS`, `MAX_CONTROL_LOST_RANGES`).
     #[tokio::test(flavor = "multi_thread")]
-    async fn r3_astra_m5_outgoing_control_lost_chunked_at_receiver_limits() {
+    async fn outgoing_control_lost_chunked_at_receiver_limits() {
         let mut isolated_513 = Ranges::default();
         for i in 0..513u64 { isolated_513 = isolated_513.union(&Ranges::range(1 + i * 2, 1 + i * 2)); }
         assert_eq!(isolated_513.ranges().len(), 513);
