@@ -277,28 +277,23 @@ impl CarrierBudgets {
         }
     }
 
-    fn fit_put_quotas(
-        &mut self,
-        at: u64,
-        sources: &[(Source, u64)],
-        bytes: u64,
-    ) -> Result<(), u64> {
-        if !self.puts.fits(at, sources, 1) {
+    fn fit_put_quotas(&mut self, at: u64, source: Source, bytes: u64) -> Result<(), u64> {
+        if !self.puts.fits(at, source, 1) {
             return Err(self.puts.retry_after_secs(at));
         }
-        if !self.put_bytes_hour.fits(at, sources, bytes) {
+        if !self.put_bytes_hour.fits(at, source, bytes) {
             return Err(self.put_bytes_hour.retry_after_secs(at));
         }
-        if !self.put_bytes_day.fits(at, sources, bytes) {
+        if !self.put_bytes_day.fits(at, source, bytes) {
             return Err(self.put_bytes_day.retry_after_secs(at));
         }
         Ok(())
     }
 
-    fn charge_put_unconditional(&mut self, at: u64, sources: &[(Source, u64)], bytes: u64) {
-        self.puts.charge(at, sources, 1);
-        self.put_bytes_hour.charge(at, sources, bytes);
-        self.put_bytes_day.charge(at, sources, bytes);
+    fn charge_put_unconditional(&mut self, at: u64, source: Source, bytes: u64) {
+        self.puts.charge(at, source, 1);
+        self.put_bytes_hour.charge(at, source, bytes);
+        self.put_bytes_day.charge(at, source, bytes);
     }
 }
 
@@ -309,7 +304,7 @@ impl CarrierBudgets {
 #[must_use]
 struct PutHold<'a> {
     budgets: &'a Mutex<CarrierBudgets>,
-    sources: &'a [(Source, u64)],
+    source: Source,
     bytes: u64,
 }
 
@@ -317,13 +312,13 @@ impl<'a> PutHold<'a> {
     fn pre_check(
         budgets: &'a Mutex<CarrierBudgets>,
         at: u64,
-        sources: &'a [(Source, u64)],
+        source: Source,
         bytes: u64,
     ) -> Result<Self, u64> {
-        budgets.lock().unwrap().fit_put_quotas(at, sources, bytes)?;
+        budgets.lock().unwrap().fit_put_quotas(at, source, bytes)?;
         Ok(Self {
             budgets,
-            sources,
+            source,
             bytes,
         })
     }
@@ -332,13 +327,13 @@ impl<'a> PutHold<'a> {
         self.budgets
             .lock()
             .unwrap()
-            .charge_put_unconditional(at, self.sources, self.bytes);
+            .charge_put_unconditional(at, self.source, self.bytes);
     }
 
     fn commit(self, at: u64) -> Result<(), u64> {
         let mut budgets = self.budgets.lock().unwrap();
-        budgets.fit_put_quotas(at, self.sources, self.bytes)?;
-        budgets.charge_put_unconditional(at, self.sources, self.bytes);
+        budgets.fit_put_quotas(at, self.source, self.bytes)?;
+        budgets.charge_put_unconditional(at, self.source, self.bytes);
         Ok(())
     }
 }
@@ -569,8 +564,8 @@ impl CarrierService {
 
         // Pre-check PUT quotas BEFORE reading the body so rate-limited floods are rejected at 0 B.
         let pre_at = now();
-        let sources: Vec<(Source, u64)> = admission.sources().to_vec();
-        let hold = match PutHold::pre_check(&self.0.budgets, pre_at, &sources, content_len as u64) {
+        let source = admission.source();
+        let hold = match PutHold::pre_check(&self.0.budgets, pre_at, source, content_len as u64) {
             Ok(hold) => hold,
             Err(retry_after) => {
                 return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
@@ -602,7 +597,7 @@ impl CarrierService {
             hold.fail(now());
             return self.empty_response(StatusCode::BAD_REQUEST);
         }
-        admission.keep(body_bytes.len());
+        let _ = admission.try_resize((body_bytes.len() as u64).min(admission.bytes()));
 
         // Charge PUT rate, hourly byte, and daily byte quotas BEFORE SHA-256/Ed25519 verify
         // and including dedup hits (plan.md C6).
@@ -649,7 +644,7 @@ impl CarrierService {
                 &sha256,
                 &body_bytes,
                 at,
-                || inner.budgets.lock().unwrap().new_tags.take(at, &sources, 1),
+                || inner.budgets.lock().unwrap().new_tags.take(at, source, 1),
             ) {
                 Ok(res) => {
                     // Notify watchers & maintenance inside the blocking commit task so HTTP
@@ -701,7 +696,7 @@ impl CarrierService {
             Ok(bytes) => bytes,
             Err(_) => return self.empty_response(StatusCode::INTERNAL_SERVER_ERROR),
         };
-        admission.keep(resp_body.len());
+        let _ = admission.try_resize((resp_body.len() as u64).min(admission.bytes()));
 
         self.base_response(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
@@ -740,8 +735,8 @@ impl CarrierService {
         };
 
         let at = now();
-        let sources: Vec<(Source, u64)> = req_admission.sources().to_vec();
-        if let Err(retry_after) = self.check_and_charge_pull_req(at, &sources) {
+        let source = req_admission.source();
+        if let Err(retry_after) = self.check_and_charge_pull_req(at, source) {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
 
@@ -782,7 +777,7 @@ impl CarrierService {
             .lock()
             .unwrap()
             .pull_bytes
-            .charge(at, &sources, encoded.len() as u64);
+            .charge(at, source, encoded.len() as u64);
 
         // Atomically resize the 4 KiB request admission to exact encoded response bytes without
         // releasing the in-flight request slot.
@@ -814,8 +809,8 @@ impl CarrierService {
         // Charge per-source watch request rate quota FIRST, before reading the body or taking a
         // watch_gate slot, so stalled or malformed watch floods still burn quota and cannot pin
         // concurrency slots.
-        let peer_sources = lmk_membership::quota::sources(peer);
-        if let Err(retry_after) = self.charge_watch_quota(now(), &peer_sources) {
+        let peer_source = Source::from_ip(peer);
+        if let Err(retry_after) = self.charge_watch_quota(now(), peer_source) {
             return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
         }
 
@@ -918,21 +913,21 @@ impl CarrierService {
             ))
     }
 
-    fn check_and_charge_pull_req(&self, at: u64, sources: &[(Source, u64)]) -> Result<(), u64> {
+    fn check_and_charge_pull_req(&self, at: u64, source: Source) -> Result<(), u64> {
         let mut budgets = self.0.budgets.lock().unwrap();
-        if !budgets.pulls.fits(at, sources, 1) {
+        if !budgets.pulls.fits(at, source, 1) {
             return Err(budgets.pulls.retry_after_secs(at));
         }
-        if !budgets.pull_bytes.fits(at, sources, 0) {
+        if !budgets.pull_bytes.fits(at, source, 0) {
             return Err(budgets.pull_bytes.retry_after_secs(at));
         }
-        budgets.pulls.charge(at, sources, 1);
+        budgets.pulls.charge(at, source, 1);
         Ok(())
     }
 
-    fn charge_watch_quota(&self, at: u64, sources: &[(Source, u64)]) -> Result<(), u64> {
+    fn charge_watch_quota(&self, at: u64, source: Source) -> Result<(), u64> {
         let mut budgets = self.0.budgets.lock().unwrap();
-        if !budgets.watches.take(at, sources, 1) {
+        if !budgets.watches.take(at, source, 1) {
             return Err(budgets.watches.retry_after_secs(at));
         }
         Ok(())
@@ -1286,24 +1281,24 @@ mod tests {
             ..CarrierPolicy::default()
         };
         let budgets = Mutex::new(CarrierBudgets::new(&policy));
-        let sources = lmk_membership::quota::sources(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let source = Source::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
         // Dropping PutHold without commit/fail must NOT charge (mid-upload client disconnect).
-        let hold = PutHold::pre_check(&budgets, 1_000, &sources, 4096).expect("fits");
+        let hold = PutHold::pre_check(&budgets, 1_000, source, 4096).expect("fits");
         drop(hold);
 
         // Quota still fits because the dropped hold did not charge.
-        let hold2 = PutHold::pre_check(&budgets, 1_000, &sources, 4096).expect("still fits");
+        let hold2 = PutHold::pre_check(&budgets, 1_000, source, 4096).expect("still fits");
         hold2.commit(1_001).expect("commit charges");
 
         // Now exhausted.
-        assert!(PutHold::pre_check(&budgets, 1_002, &sources, 4096).is_err());
+        assert!(PutHold::pre_check(&budgets, 1_002, source, 4096).is_err());
 
         // Separate budgets: `.fail` unconditionally charges and exhausts the 1/min budget.
         let budgets2 = Mutex::new(CarrierBudgets::new(&policy));
-        let hold3 = PutHold::pre_check(&budgets2, 1_000, &sources, 4096).expect("fits");
+        let hold3 = PutHold::pre_check(&budgets2, 1_000, source, 4096).expect("fits");
         hold3.fail(1_001);
-        assert!(PutHold::pre_check(&budgets2, 1_002, &sources, 4096).is_err());
+        assert!(PutHold::pre_check(&budgets2, 1_002, source, 4096).is_err());
     }
 
     async fn start_pull_request(
@@ -1497,7 +1492,7 @@ mod tests {
         let service = CarrierService::open(PathBuf::from("unused"), policy).unwrap();
         let (tag, _wire) = seed_1mib_blob(&service, [0xd5; 32]);
         let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
-        let peer_sources = lmk_membership::quota::sources(peer);
+        let peer_source = Source::from_ip(peer);
 
         // Pause `handle_pull` at `read_work` AFTER `available_bytes` sees full 2 MiB headroom.
         let read_permits = service
@@ -1527,7 +1522,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pulls
-                .fits(now(), &peer_sources, 10);
+                .fits(now(), peer_source, 10);
             if charged {
                 break;
             }

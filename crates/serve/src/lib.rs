@@ -24,7 +24,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lmk_membership::{
-    quota::{Source, sources},
+    quota::Source,
     service::{Admission, Policy, Route, Service},
     store::Store,
 };
@@ -79,8 +79,8 @@ const HTTP_MAX_CONNECTIONS: usize = 256;
 pub const H2_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Default global concurrent TLS connection limit.
 pub const MAX_CONNECTIONS_DEFAULT: usize = 4_096;
-/// Default per-IP concurrent TLS connection limit.
-pub const MAX_CONNECTIONS_PER_IP_DEFAULT: usize = 32;
+/// Default per-IP (or IPv6 `/48`) concurrent TLS connection limit.
+pub const MAX_CONNECTIONS_PER_IP_DEFAULT: usize = 64;
 /// HTTP/2 PING keepalive cadence, timeout, concurrency, and memory-bounded flow-control windows.
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -211,7 +211,7 @@ where
     }
 
     if let Some((adm, min_keep)) = admission {
-        adm.keep(bytes_read.max(min_keep));
+        let _ = adm.try_resize((bytes_read.max(min_keep) as u64).min(adm.bytes()));
     }
 
     Ok(match chunks.len() {
@@ -333,7 +333,7 @@ impl Body for StreamBody {
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         if self.data.is_empty() {
             if let Some(admission) = self.admission.as_mut() {
-                admission.keep(0);
+                let _ = admission.try_resize(0);
             }
             return Poll::Ready(None);
         }
@@ -348,9 +348,9 @@ impl Body for StreamBody {
 
         // Release bytes already consumed by Hyper on prior `poll_frame` calls before yielding the
         // next chunk, keeping the currently buffered chunk accounted until Hyper polls again.
-        let remaining = self.data.len();
+        let remaining = self.data.len() as u64;
         if let Some(admission) = self.admission.as_mut() {
-            admission.keep(remaining);
+            let _ = admission.try_resize(remaining.min(admission.bytes()));
         }
 
         let n = self.data.len().min(CHUNK);
@@ -537,12 +537,10 @@ impl ServeConfig {
     }
 }
 
-/// Subnet-aware concurrent connection tracker (IPv4 `/32`, IPv6 `/64`, and IPv6 `/48` at `16x`,
-/// capped at `max(max_per_source, max_total / 8)`) with RAII drop guard and redacted `Debug`
-/// (zero PII).
+/// Per-source concurrent connection tracker (IPv4 `/32` or IPv6 `/48`) with RAII drop guard
+/// and redacted `Debug` (zero PII).
 pub struct IpConnLimiter {
     max_per_source: usize,
-    max_total: usize,
     counts: Mutex<HashMap<Source, usize>>,
 }
 
@@ -550,41 +548,29 @@ impl fmt::Debug for IpConnLimiter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IpConnLimiter")
             .field("max_per_source", &self.max_per_source)
-            .field("max_total", &self.max_total)
             .field("tracked_sources", &self.counts.lock().unwrap().len())
             .finish()
     }
 }
 
 impl IpConnLimiter {
-    pub fn new(max_per_source: usize, max_total: usize) -> Arc<Self> {
+    pub fn new(max_per_source: usize, _max_total: usize) -> Arc<Self> {
         Arc::new(Self {
             max_per_source: max_per_source.max(1),
-            max_total: max_total.max(1),
             counts: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn try_acquire(self: &Arc<Self>, raw_ip: IpAddr) -> Option<IpConnGuard> {
-        let keys = sources(raw_ip);
+        let source = Source::from_ip(raw_ip);
         let mut counts = self.counts.lock().unwrap();
-        for &(source, scale) in &keys {
-            let scaled = self.max_per_source.saturating_mul(scale as usize);
-            let limit = if scale > 1 {
-                scaled.min((self.max_total / 8).max(self.max_per_source))
-            } else {
-                scaled
-            };
-            if counts.get(&source).copied().unwrap_or(0) >= limit {
-                return None;
-            }
+        if counts.get(&source).copied().unwrap_or(0) >= self.max_per_source {
+            return None;
         }
-        for &(source, _) in &keys {
-            *counts.entry(source).or_insert(0) += 1;
-        }
+        *counts.entry(source).or_insert(0) += 1;
         Some(IpConnGuard {
             limiter: self.clone(),
-            sources: keys,
+            source,
         })
     }
 
@@ -596,18 +582,16 @@ impl IpConnLimiter {
 
 pub struct IpConnGuard {
     limiter: Arc<IpConnLimiter>,
-    sources: Vec<(Source, u64)>,
+    source: Source,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
         let mut counts = self.limiter.counts.lock().unwrap();
-        for &(source, _) in &self.sources {
-            if let Some(count) = counts.get_mut(&source) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    counts.remove(&source);
-                }
+        if let Some(count) = counts.get_mut(&self.source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.source);
             }
         }
     }

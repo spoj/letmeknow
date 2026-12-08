@@ -12,7 +12,7 @@ use tokio::{sync::Semaphore, time::timeout};
 pub use crate::quota::Admission;
 use crate::{
     Expired, Refused,
-    quota::{InFlightGate, Quota, Source, sources},
+    quota::{InFlightGate, Quota, Source},
     store::{DAY_MS, DISK_BYTES, Log, Store},
 };
 
@@ -33,7 +33,7 @@ pub struct Policy {
     pub reads_per_minute: u32,
     pub read_bytes_per_minute: u64,
     pub new_logs_per_day: u64,
-    /// Per source: an IPv4 address, a /64, and a /48 at `WIDE` times as many.
+    /// Per source: an IPv4 address or an IPv6 `/48` prefix.
     pub requests_at_once: usize,
     /// In-flight bytes across request bodies as received and response answers as streamed.
     pub bytes_at_once: u64,
@@ -173,12 +173,12 @@ impl Service {
     /// Checks whether `from` still has Plane 1 rate budget available for `route` before reading a request body.
     pub fn fits(&self, from: IpAddr, route: Route) -> bool {
         let at = now();
-        let sources = sources(from);
+        let source = Source::from_ip(from);
         let mut budgets = self.0.budgets.lock().unwrap();
         match route {
-            Route::Append => budgets.appends.fits(at, &sources, 1),
+            Route::Append => budgets.appends.fits(at, source, 1),
             Route::Read | Route::Heads => {
-                budgets.reads.fits(at, &sources, 1) && budgets.read_bytes.fits(at, &sources, 0)
+                budgets.reads.fits(at, source, 1) && budgets.read_bytes.fits(at, source, 0)
             }
         }
     }
@@ -187,65 +187,64 @@ impl Service {
     /// fails (timeout, stall, oversized, or transport error) before reaching [`Self::post`].
     pub fn charge_aborted(&self, from: IpAddr, route: Route) {
         let at = now();
-        let sources = sources(from);
+        let source = Source::from_ip(from);
         let mut budgets = self.0.budgets.lock().unwrap();
         match route {
-            Route::Append => budgets.appends.charge(at, &sources, 1),
-            Route::Read | Route::Heads => budgets.reads.charge(at, &sources, 1),
+            Route::Append => budgets.appends.charge(at, source, 1),
+            Route::Read | Route::Heads => budgets.reads.charge(at, source, 1),
         }
     }
 
     /// Answers one request on the HTTPS routes: the body is the route's, and the answer is an `Answer` as JSON. An error
     /// is the service's own failure, which is no answer.
     pub async fn post(&self, route: Route, admission: &Admission, body: &[u8]) -> Result<Vec<u8>> {
-        let sources = admission.sources();
+        let source = admission.source();
         let at = now();
         let answer = match route {
-            Route::Append => self.answer(body, self.append(sources, at, body).await),
-            Route::Read => self.answer(body, self.read(sources, at, body).await),
-            Route::Heads => self.answer(body, self.heads(sources, at, body).await),
+            Route::Append => self.answer(body, self.append(source, at, body).await),
+            Route::Read => self.answer(body, self.read(source, at, body).await),
+            Route::Heads => self.answer(body, self.heads(source, at, body).await),
         }?;
         if !matches!(route, Route::Append) {
-            self.0.budgets.lock().unwrap().read_bytes.charge(at, sources, answer.len() as u64);
+            self.0.budgets.lock().unwrap().read_bytes.charge(at, source, answer.len() as u64);
         }
         Ok(answer)
     }
 
-    async fn append(&self, sources: &[(Source, u64)], at: u64, body: &[u8]) -> Result<Appended> {
+    async fn append(&self, source: Source, at: u64, body: &[u8]) -> Result<Appended> {
         let Append { capability, entries } = decode(body)?;
         let log = self.0.store.log(&capability);
         let bytes: u64 = entries.iter().map(|e| e.0.len() as u64).sum();
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.appends.take(at, sources, 1) && budgets.append_bytes.take(at, sources, bytes), Refused(Refusal::Rate));
+            ensure!(budgets.appends.take(at, source, 1) && budgets.append_bytes.take(at, source, bytes), Refused(Refusal::Rate));
         }
-        let sources = sources.to_vec();
         // A log that starts is charged in the work, which goes on once its request is gone, and before its append, so that
         // no append holds the budgets.
         self.work(move |inner| {
             if !inner.store.records(&log)? {
-                ensure!(inner.budgets.lock().unwrap().new_logs.take(at, &sources, 1), Refused(Refusal::Rate));
+                ensure!(inner.budgets.lock().unwrap().new_logs.take(at, source, 1), Refused(Refusal::Rate));
             }
             inner.store.append(&log, &entries)
         }).await
     }
 
-    async fn read(&self, sources: &[(Source, u64)], at: u64, body: &[u8]) -> Result<Page> {
+    async fn read(&self, source: Source, at: u64, body: &[u8]) -> Result<Page> {
         let Read { capability, after } = decode(body)?;
         let log = self.0.store.log(&capability);
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused(Refusal::Rate));
+            ensure!(budgets.reads.take(at, source, 1) && budgets.read_bytes.fits(at, source, 0), Refused(Refusal::Rate));
         }
         self.work(move |inner| inner.store.read(&log, after)).await
     }
 
-    async fn heads(&self, sources: &[(Source, u64)], at: u64, body: &[u8]) -> Result<Moved> {
+    async fn heads(&self, source: Source, at: u64, body: &[u8]) -> Result<Moved> {
         let Heads { logs } = decode(body)?;
         let logs: Vec<(Log, u64)> = logs.iter().map(|Known(capability, length)| (self.0.store.log(capability), *length)).collect();
         {
             let mut budgets = self.0.budgets.lock().unwrap();
-            ensure!(budgets.reads.take(at, sources, 1) && budgets.read_bytes.fits(at, sources, 0), Refused(Refusal::Rate));
+            ensure!(budgets.reads.take(at, source, 1) && budgets.read_bytes.fits(at, source, 0), Refused(Refusal::Rate));
         }
         let (heads, gone) = self.work(move |inner| inner.store.moved(&logs)).await?;
         let expired = gone.iter().map(|log_ref| Expiry { log_ref: *log_ref, sig: self.expiry(log_ref) }).collect();
@@ -284,11 +283,10 @@ mod tests {
     use lmk_proto::membership::MAX_BODY;
 
     use super::*;
-    use crate::quota::WIDE;
 
     fn service(policy: Policy) -> (tempfile::TempDir, Service) {
         let dir = tempfile::tempdir().unwrap();
-        let service = Service::new(Store::initialize(&dir.path().join("state")).unwrap(), policy);
+        let service = Service::new(Store::initialize_fast_for_test(&dir.path().join("state")).unwrap(), policy);
         service.0.expiry.lock().unwrap().take();
         (dir, service)
     }
@@ -303,10 +301,10 @@ mod tests {
         assert!(admit("192.0.2.2").is_some());
         drop(held);
         assert!(admit("192.0.2.1").is_some());
-        let wide: Vec<_> = (0..WIDE).map(|i| admit(&format!("2001:db8:0:{i:x}::1")).unwrap()).collect();
-        assert!(admit(&format!("2001:db8:0:{WIDE:x}::1")).is_none());
+        let v6 = admit("2001:db8:0:1::1").unwrap();
+        assert!(admit("2001:db8:0:2::1").is_none(), "same IPv6 /48 shares per-source slot");
         assert!(admit("2001:db9::1").is_some());
-        drop(wide);
+        drop(v6);
     }
 
     #[tokio::test]
@@ -316,10 +314,10 @@ mod tests {
         let mut held: Vec<_> = (0..4).map(|_| service.admit(one, Route::Append, MAX_BODY).unwrap()).collect();
         assert!(service.admit(one, Route::Append, MAX_BODY).is_none());
         assert!(service.admit("192.0.2.2".parse().unwrap(), Route::Append, MAX_BODY).is_some());
-        held[3].keep(100);
+        held[3].try_resize(100).unwrap();
         let mut extra = service.admit(one, Route::Read, 100).unwrap();
         assert!(extra.try_resize(MAX_BODY as u64).is_err());
-        held[0].keep(0);
+        held[0].try_resize(0).unwrap();
         extra.try_resize(MAX_BODY as u64).unwrap();
         drop((held, extra));
     }
@@ -339,7 +337,7 @@ mod tests {
     async fn refused_reads_track_no_sources_past_capacity() {
         lmk_proto::clock::set(|| 0);
         let (_dir, service) = service(Policy {
-            sources: 2,
+            sources: 1,
             read_bytes_per_minute: 1,
             ..Policy::default()
         });
@@ -353,32 +351,13 @@ mod tests {
         assert!(matches!(read("2001:db8:0:1::1", b"{}").await, Answer::Refused { refusal: Refusal::Policy, .. }));
         let valid = serde_json::to_vec(&Read { capability: [1; 32], after: 0 }).unwrap();
         assert!(matches!(read("2001:db8:0:2::1", &valid).await, Answer::Refused { refusal: Refusal::Rate, .. }));
-        assert!(matches!(read("2001:db8:0:2::1", &valid).await, Answer::Refused { refusal: Refusal::Rate, .. }));
         let heads = serde_json::to_vec(&Heads { logs: vec![] }).unwrap();
         for i in 1..=10 {
             let answer: Answer<Moved> = serde_json::from_slice(&post(Route::Heads, &format!("192.0.2.{i}"), &heads).await).unwrap();
             assert!(matches!(answer, Answer::Refused { refusal: Refusal::Rate, .. }));
         }
         let budgets = service.0.budgets.lock().unwrap();
-        let tracked = sources("2001:db8:0:1::1".parse().unwrap());
-        assert_eq!((budgets.read_bytes.spent().len(), budgets.read_bytes.nets().values().sum::<u64>()), (2, 1));
-        assert!(budgets.read_bytes.spent()[&tracked[1].0] > budgets.read_bytes.spent()[&tracked[0].0]);
-        assert!(budgets.read_bytes.overflow() > 0);
-    }
-
-    #[tokio::test]
-    async fn service_admission_keep_clamps_oversized_answers() {
-        let (_dir, service) = service(Policy::default());
-        let ip: IpAddr = "192.0.2.1".parse().unwrap();
-        let mut held = service.admit(ip, Route::Append, 64).unwrap();
-        let reserved = held.bytes();
-        held.keep(MAX_BODY * 4);
-        assert_eq!(held.bytes(), reserved);
-        assert_eq!(service.0.in_flight.in_flight_bytes(), reserved);
-        drop(held);
-        assert_eq!(service.0.in_flight.in_flight_bytes(), 0);
-        assert_eq!(service.0.in_flight.in_flight_requests(), 0);
-        assert_eq!(service.0.in_flight.tracked_sources(), 0);
+        assert_eq!(budgets.read_bytes.spent().len(), 1);
     }
 
     #[tokio::test]
@@ -398,12 +377,12 @@ mod tests {
     #[tokio::test]
     async fn concurrent_appends_share_the_new_log_budget() {
         let (_dir, service) = service(Policy { new_logs_per_day: 1, db_work: 1, ..Policy::default() });
-        let sources = sources("192.0.2.1".parse().unwrap());
+        let source = Source::from_ip("192.0.2.1".parse().unwrap());
         let body = |capability| serde_json::to_vec(&Append { capability: [capability; 32], entries: vec![Bytes(vec![1])] }).unwrap();
         let (one, two) = (body(1), body(2));
         let held = service.0.work.acquire().await.unwrap();
-        let first = service.append(&sources, 0, &one);
-        let second = service.append(&sources, 0, &two);
+        let first = service.append(source, 0, &one);
+        let second = service.append(source, 0, &two);
         tokio::pin!(first, second);
         tokio::select! {
             biased;
@@ -422,7 +401,7 @@ mod tests {
     fn cancelled_appends_charge_the_new_log_budget() {
         tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
             let (_dir, service) = service(Policy { new_logs_per_day: 1, db_work: 1, ..Policy::default() });
-            let sources = sources("192.0.2.1".parse().unwrap());
+            let source = Source::from_ip("192.0.2.1".parse().unwrap());
             let body = |capability| serde_json::to_vec(&Append { capability: [capability; 32], entries: vec![Bytes(vec![1])] }).unwrap();
             let (entered, inside) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -431,7 +410,7 @@ mod tests {
             let one = body(1);
             tokio::select! {
                 biased;
-                _ = service.append(&sources, 0, &one) => panic!("the blocking thread is occupied"),
+                _ = service.append(source, 0, &one) => panic!("the blocking thread is occupied"),
                 () = std::future::ready(()) => {}
             }
             assert_eq!(service.0.work.available_permits(), 0);
@@ -439,7 +418,7 @@ mod tests {
             blocker.await.unwrap();
             drop(service.0.work.acquire().await.unwrap());
             assert!(service.0.store.records(&service.0.store.log(&[1; 32])).unwrap());
-            assert_eq!(service.append(&sources, 0, &body(2)).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
+            assert_eq!(service.append(source, 0, &body(2)).await.unwrap_err().downcast::<Refused>().unwrap().0, Refusal::Rate);
         });
     }
 

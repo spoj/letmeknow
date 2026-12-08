@@ -154,9 +154,7 @@ impl Store {
              CREATE INDEX forgetting ON expired(at);
              CREATE TABLE doomed (reference BLOB PRIMARY KEY CHECK(length(reference)=32)) WITHOUT ROWID;
              CREATE TABLE records (reference BLOB NOT NULL, position INTEGER NOT NULL, sealed BLOB NOT NULL,
-                 PRIMARY KEY(reference,position)) WITHOUT ROWID;
-             CREATE VIEW logs AS SELECT reference,at FROM anchors;
-             CREATE VIEW entries AS SELECT reference,position FROM records;",
+                 PRIMARY KEY(reference,position)) WITHOUT ROWID;",
         )?;
         db.execute("INSERT INTO metadata VALUES(1,?,?)", params![FORMAT, key.verifying_key().as_bytes()])?;
         if durable {
@@ -193,8 +191,6 @@ impl Store {
         let check = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let (format, authority): (u32, Vec<u8>) = check.query_row("SELECT format,authority FROM metadata WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         ensure!(format == FORMAT && authority == key.verifying_key().as_bytes(), "incompatible membership store or authority");
-        let guards: u32 = check.query_row("SELECT count(*) FROM sqlite_schema WHERE type='view' AND name IN ('logs','entries')", [], |r| r.get(0))?;
-        ensure!(guards == 2, "incompatible membership schema");
         drop(check);
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure_pragmas(&db, durable)?;
@@ -624,21 +620,22 @@ mod tests {
     }
 
     #[test]
-    fn opaque_schema_and_structural_legacy_refusal() {
+    fn opaque_schema_and_existing_028_views_open_cleanly() {
         let (_dir, path) = state();
         let store = Store::initialize(&path).unwrap();
         let capability = lmk_proto::random::random::<32>();
         let d = store.log(&capability);
         store.append(&d, &[Bytes(vec![42])]).unwrap();
-        let db = store.db.lock().unwrap();
-        assert!(db.execute_batch("CREATE TABLE IF NOT EXISTS logs(id BLOB PRIMARY KEY, length INTEGER NOT NULL, hash BLOB NOT NULL, public INTEGER NOT NULL DEFAULT 0, appended INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS entries(log BLOB NOT NULL, position INTEGER NOT NULL, entry BLOB NOT NULL, hash BLOB NOT NULL,time INTEGER NOT NULL, PRIMARY KEY(log,position)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS entries_time ON entries(time);").is_err());
-        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table'", [], |r| r.get::<_, u64>(0)).unwrap(), 5);
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-        assert!(!fs::read(path.join("membership.db")).unwrap().windows(32).any(|w| w == capability));
-        drop(db);
-        assert_eq!(store.read(&d, 0).unwrap().entries, [Bytes(vec![42])]);
+        {
+            let db = store.db.lock().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table'", [], |r| r.get::<_, u64>(0)).unwrap(), 5);
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            assert!(!fs::read(path.join("membership.db")).unwrap().windows(32).any(|w| w == capability));
+            // Existing 0.28.5 membership.db files with legacy `logs`/`entries` views still open cleanly.
+            db.execute_batch("CREATE VIEW logs AS SELECT reference,at FROM anchors; CREATE VIEW entries AS SELECT reference,position FROM records;").unwrap();
+        }
         drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.read(&d, 0).unwrap().entries, [Bytes(vec![42])]);
     }
 }

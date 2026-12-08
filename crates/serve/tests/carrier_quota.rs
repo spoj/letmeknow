@@ -780,49 +780,28 @@ async fn h2_zero_window_full_body_health_and_404_timeout_and_fire_idle_timeout()
     server.abort();
 }
 
-/// F06 + F45(c): Two IPv6 `/128` addresses inside the same `/64` share a single per-source
-/// connection cap, distinct `/64`s in the same `/48` share `16x` the per-source cap, and
-/// IPv4-mapped IPv6 addresses share their IPv4 cap.
+/// IPv6 addresses in the same `/48` share a single per-source connection cap, distinct `/48`s
+/// have independent caps, and IPv4-mapped IPv6 addresses share their IPv4 cap.
 #[test]
-fn ipv6_same_64_shares_connection_cap_and_48_scales_16x() {
+fn ipv6_same_48_and_v4_mapped_share_connection_cap() {
     let limiter = IpConnLimiter::new(2, 256);
 
-    // Two distinct /128s in the same /64 share one cap of 2.
     let g1 = limiter
         .try_acquire("2001:db8:1:2::1".parse().unwrap())
-        .expect("1st /128 in /64");
+        .expect("1st in /48");
     let g2 = limiter
-        .try_acquire("2001:db8:1:2::2".parse().unwrap())
-        .expect("2nd /128 in same /64");
-    assert!(
-        limiter
-            .try_acquire("2001:db8:1:2::3".parse().unwrap())
-            .is_none(),
-        "3rd /128 in same /64 must be refused"
-    );
-
-    // Remaining 15 /64s in the same /48 can each hold 2 connections (32 total = 16x).
-    let mut wide = Vec::new();
-    for subnet in 3u16..18 {
-        for host in 1u16..=2 {
-            let ip: std::net::IpAddr = format!("2001:db8:1:{subnet:x}::{host}").parse().unwrap();
-            wide.push(limiter.try_acquire(ip).expect("within /48 16x cap"));
-        }
-    }
-    assert_eq!(2 + wide.len(), 32);
-    // 17th /64 in the same /48 hits the /48 cap (32).
+        .try_acquire("2001:db8:1:99::2".parse().unwrap())
+        .expect("2nd in same /48");
     assert!(
         limiter
             .try_acquire("2001:db8:1:ff::1".parse().unwrap())
             .is_none(),
-        "33rd connection in same /48 must be refused"
+        "3rd connection in same /48 must be refused"
     );
-    // A different /48 is unaffected.
     let other_48 = limiter
         .try_acquire("2001:db8:2:0::1".parse().unwrap())
         .expect("different /48 must succeed");
 
-    // IPv4-mapped IPv6 shares its IPv4 cap.
     let v4_1 = limiter
         .try_acquire("192.0.2.10".parse().unwrap())
         .expect("v4 #1");
@@ -836,53 +815,8 @@ fn ipv6_same_64_shares_connection_cap_and_48_scales_16x() {
         "3rd connection across v4 and v4-mapped must be refused"
     );
 
-    drop((g1, g2, wide, other_48, v4_1, v4_2));
+    drop((g1, g2, other_48, v4_1, v4_2));
     assert_eq!(limiter.tracked_sources(), 0);
-}
-
-/// H1: A single IPv6 `/48` is capped at `max_total / 8` (128 on deployed `max_total = 1024`,
-/// not `32 * 16 = 512`), while at `max_total = 4096` it still reaches `512 = 32 * 16`.
-#[test]
-fn ipv6_48_connection_cap_is_bounded_by_one_eighth_of_max_total() {
-    let deployed = IpConnLimiter::new(32, 1_024);
-    let mut guards = Vec::new();
-    for subnet in 0u16..4 {
-        for host in 1u16..=32 {
-            let ip: std::net::IpAddr = format!("2001:db8:1:{subnet:x}::{host}").parse().unwrap();
-            guards.push(deployed.try_acquire(ip).expect("within 1024 / 8 = 128 cap"));
-        }
-    }
-    assert_eq!(guards.len(), 128);
-    assert!(
-        deployed
-            .try_acquire("2001:db8:1:4::1".parse().unwrap())
-            .is_none(),
-        "129th connection in same /48 must be refused when max_total = 1024"
-    );
-    let other_48 = deployed
-        .try_acquire("2001:db8:2:0::1".parse().unwrap())
-        .expect("different /48 must still acquire");
-    drop((guards, other_48));
-    assert_eq!(deployed.tracked_sources(), 0);
-
-    // At default max_total = 4096, max_total / 8 == 512 == 32 * 16.
-    let default_cap = IpConnLimiter::new(32, 4_096);
-    let mut wide = Vec::new();
-    for subnet in 0u16..16 {
-        for host in 1u16..=32 {
-            let ip: std::net::IpAddr = format!("2001:db8:a:{subnet:x}::{host}").parse().unwrap();
-            wide.push(default_cap.try_acquire(ip).expect("within 512 cap"));
-        }
-    }
-    assert_eq!(wide.len(), 512);
-    assert!(
-        default_cap
-            .try_acquire("2001:db8:a:10::1".parse().unwrap())
-            .is_none(),
-        "513th connection in same /48 must be refused"
-    );
-    drop(wide);
-    assert_eq!(default_cap.tracked_sources(), 0);
 }
 
 /// F29 + F45(d): `/sf/1/pull` encodes in a single buffer, refuses with `503` BEFORE reading large
