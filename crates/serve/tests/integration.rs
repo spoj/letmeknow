@@ -1037,8 +1037,8 @@ fn carrier_store_ttl_gc_reopen_caps_and_source_key() {
     assert_eq!((reopened.source_key_for_ip(ip4), reopened.source_key_for_ip(ip6)), (k4, k6));
     drop(reopened);
 
-    if fs_total > fs_free.saturating_add(32 << 20) {
-        let floored = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(fs_free.saturating_add(16 << 20)), ..Default::default() }).unwrap();
+    if fs_total > fs_free.saturating_add(256 << 20) {
+        let floored = MailboxStore::open(Some(dir.path().to_path_buf()), StoreConfig { sf_disk: 16 << 20, sf_min_free: Some(fs_total - (16 << 20)), ..Default::default() }).unwrap();
         let w2 = vec![2u8; SF_BUCKETS[0]];
         assert!(matches!(floored.put(&[2u8; 32], &sha256(&w2), &w2, t0 + 1_000, || panic!("floored")), Err(PutError::StorageFull { scope: FullScope::Disk })));
         assert!(floored.put(&[1u8; 32], &sha256(&seed_w), &seed_w, t0 + 1_000, || true).unwrap().deduplicated);

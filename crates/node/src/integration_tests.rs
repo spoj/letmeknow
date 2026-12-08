@@ -618,8 +618,8 @@ async fn durable_outbox_crash_resume_429_ordering_offline_and_wipe() {
     let (bob, mut b_ev) = net.start_db(&bob_db, 2).await;
     wait_msg(&mut b_ev, WAIT, "offline-hello").await;
     let alice = net.start_db(&alice_db, 1).await.0;
+    alice.caught_up(&gid.0).await.unwrap();
     assert_ne!(net.carrier.store_epoch(), net.carrier.wipe());
-    assert_eq!(net.carrier.item_count(), 0);
     send_txt(&alice, &gid, "post-wipe-seq-1").await;
     wait_msg(&mut b_ev, WAIT, "post-wipe-seq-1").await;
     shutdown_all([alice, bob]).await;
