@@ -4,13 +4,11 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use lmk_core::group::{Change, Group};
-use lmk_membership::Expired;
 use lmk_proto::Bytes;
-use lmk_proto::directory::{self, Directory};
 use lmk_proto::group::{Carrier, Control, Service, Settings};
 use serde_json::Value;
 
-use crate::logs::Check;
+use crate::logs::{Check, map_expired_let_go};
 use crate::{G, Leave, Member, Message, Node, Rec, Seen, SendError, State, Work, now};
 
 /// What a member that is no admin is told as it asks what only admins do.
@@ -90,38 +88,17 @@ impl Node {
     }
 
     /// A new group with this session its only member.
-    ///
-    /// Resolves the initial consensus-bound single carrier URL:
-    /// - `Carrier::Mailbox { url }`: uses `url`.
-    /// - `Carrier::Directory`: uses persisted verified `dir_carrier` for `domain`, or `Directory::builtin` (when
-    ///   matching `lmk_proto::links::DOMAIN`), or `https://<domain>`.
     pub fn create(&self, settings: Settings) -> Result<Bytes> {
         let (gid, uses_directory) = {
             let mut st = self.inner.lock();
-            let st = &mut *st;
-            let initial_carrier = match &settings.carrier {
-                Carrier::Mailbox { url, .. } => url.clone(),
-                Carrier::Directory => {
-                    let Service::Serve { domain, key, .. } = &settings.membership else {
-                        bail!("unsupported membership service authority");
-                    };
-                    let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
-                    if let Some(key_arr) = key_arr
-                        && let Some(dc) = st.dir_carriers.get(&(domain.clone(), key_arr))
-                    {
-                        dc.url.clone()
-                    } else if domain == lmk_proto::links::DOMAIN {
-                        Directory::builtin().carrier(domain)
-                    } else {
-                        directory::carrier_url(domain)
-                    }
-                }
-                Carrier::Newer(_) => bail!("unsupported carrier kind"),
-            };
+            let initial_carrier = st.resolve_initial_carrier(&settings, None)?;
             let now = now();
             let gid = st.add_group_atomic(
                 |provider, session| Group::create(provider, session, &settings, &initial_carrier),
                 Rec { updated: now, created: now, ..Rec::default() },
+                true,
+                None,
+                "creating a group",
             )?;
             let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory));
             (gid, uses_directory)
@@ -258,18 +235,10 @@ impl Node {
             return Ok(None);
         }
         let joined = g.mls.joined(&me).context("a member of its group")?;
-        let current_epoch = g.mls.epoch();
-        let live_id = match g.left(&me) {
-            Some((seq, _)) => match st.record_at(gid, &me, joined, seq)? {
-                Some(rec) if !rec.send_failed && rec.header.epoch.saturating_add(1) >= current_epoch => Some(rec.id),
-                _ => None,
-            },
-            None => None,
-        };
-        let id = match live_id {
+        let id = match st.own_leave_live(gid, &me, joined)? {
             Some(id) => id,
             None => {
-                let leave = serde_json::to_value(Control::Leave { sig: g.mls.leave(&st.session)? })?;
+                let leave = serde_json::to_value(Control::Leave { sig: st.group(gid)?.mls.leave(&st.session)? })?;
                 let saved_leaves = st.group(gid)?.rec.leaves.clone();
                 st.group_mut(gid)?.rec.leaves.retain(|(by, at, _, _)| by.0 != me || *at != joined);
                 match self.inner.send(&mut st, gid, &leave, None, None) {
@@ -341,7 +310,7 @@ impl Node {
                 id == cleared.log && (!st.at_head(gid) || fenced || log.behind_seen())
             };
             if retry_behind {
-                self.inner.caught_up(gid).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
+                self.inner.caught_up(gid).await.map_err(map_expired_let_go)?;
             }
         }
     }

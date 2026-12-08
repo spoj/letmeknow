@@ -201,11 +201,7 @@ impl ServerRegistry {
         } else {
             None
         };
-        match (rl, open) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        rl.into_iter().chain(open).max()
     }
 
     /// Closes the breaker for `url`, validates `token`, and atomically detects a store-epoch rotation (raising
@@ -289,16 +285,12 @@ impl ServerRegistry {
             }
             return false;
         }
-        if let CarrierError::RateLimited { retry_after } | CarrierError::Overloaded { retry_after } = err {
-            let ms = retry_after.map(|d| d.as_millis().min(600_000) as u64).unwrap_or(30_000);
-            st.rate_limited_until = st.rate_limited_until.max(mono_now.saturating_add(ms.max(1_000)));
-            if was_probe {
-                st.backoff_until = st.rate_limited_until;
-                return true;
+        if let Some(retry_after) = match err {
+            CarrierError::RateLimited { retry_after } | CarrierError::Overloaded { retry_after } => {
+                Some(retry_after.unwrap_or(std::time::Duration::from_secs(30)))
             }
-            return false;
-        }
-        if let Some(retry_after) = err.retry_after() {
+            _ => err.retry_after(),
+        } {
             let ms = retry_after.as_millis().min(600_000) as u64;
             st.rate_limited_until = st.rate_limited_until.max(mono_now.saturating_add(ms.max(1_000)));
             if was_probe {

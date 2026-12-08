@@ -203,25 +203,16 @@ impl CarrierManager {
         targets: Vec<EvictTarget>,
         deadline_ms: u64,
     ) {
-        struct EvictGuard {
-            inner: Arc<Inner>,
-            gid: Vec<u8>,
-            position: u64,
-            armed: bool,
-        }
-        impl Drop for EvictGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    if let Ok(mut st) = self.inner.state.lock()
-                        && let Some(g) = st.groups.get_mut(&self.gid)
-                    {
-                        g.evict.pull_done(self.position);
-                    }
-                    self.inner.poke.notify_one();
-                }
+        let inner_drop = inner.clone();
+        let gid_drop = gid.clone();
+        let mut guard = crate::Defer::new(move || {
+            if let Ok(mut st) = inner_drop.state.lock()
+                && let Some(g) = st.groups.get_mut(&gid_drop)
+            {
+                g.evict.pull_done(position);
             }
-        }
-        let mut guard = EvictGuard { inner: inner.clone(), gid: gid.clone(), position, armed: true };
+            inner_drop.poke.notify_one();
+        });
 
         let mut outcomes: Vec<EvictOutcome> = Vec::with_capacity(targets.len());
         let mut failed_urls: Vec<String> = Vec::new();
@@ -293,13 +284,13 @@ impl CarrierManager {
         }
 
         if self.is_shutdown() {
-            guard.armed = false;
+            guard.disarm();
             return;
         }
 
         let continue_reading = {
             let mut st = inner.lock();
-            guard.armed = false;
+            guard.disarm();
             let mono_now = st.mono_ms();
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
             let should_advance = if let Some(g) = st.groups.get_mut(&gid) {

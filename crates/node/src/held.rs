@@ -231,6 +231,11 @@ impl Author {
     pub(crate) fn seqs(&self, seqs: &Ranges) -> Option<Seqs> {
         (!seqs.is_empty()).then(|| Seqs { key: self.key.clone(), joined: self.joined, seqs: seqs.clone() })
     }
+
+    /// Whether `seq` is no longer eligible to be taken or opened (ended, at/below exact baseline, already held or lost).
+    pub(crate) fn is_obsolete(&self, seq: u64) -> bool {
+        self.ended || (self.baseline_exact && seq <= self.baseline) || self.held.contains(seq) || self.lost.contains(seq)
+    }
 }
 
 /// A held message as this session keeps it (publish-once: no `plaintext` or `sealing` copy retained).
@@ -293,8 +298,7 @@ pub(crate) fn seq_key(gid: &[u8], key: &[u8], joined: u64, seq: u64) -> Vec<u8> 
     [seq_author_prefix(gid, key, joined).as_slice(), &seq.to_be_bytes()].concat()
 }
 
-/// Compact `node/seq/` index entry so `Control::Lost` resolves non-control IDs via bounded `list_range` without
-/// reading full `node/message/` record blobs (Astra M5 / Opus L-N4).
+/// Compact `node/seq/` index entry so `Control::Lost` resolves non-control IDs without reading full record blobs.
 #[derive(Clone, Serialize, Deserialize)]
 struct SeqEntry {
     id: Bytes,
@@ -632,8 +636,9 @@ impl State {
 
     /// A member by its key: the current one, or a bare one if it is gone.
     pub(crate) fn member_by_key(&self, gid: &[u8], key: &[u8]) -> Member {
-        let found = self.groups.get(gid).and_then(|g| g.mls.members().into_iter().find(|m| m.key == key));
-        found.map_or_else(|| Member { key: Bytes(key.to_vec()), device: None }, |m| Member::from(&m))
+        self.groups
+            .get(gid)
+            .map_or_else(|| Member { key: Bytes(key.to_vec()), device: None }, |g| member_by_key_in(g, key))
     }
 
     /// The deps of a message this session sends now: its frontier, of messages it still holds.
@@ -678,6 +683,16 @@ enum OpenFailure {
     Storage(anyhow::Error),
 }
 
+impl OpenFailure {
+    fn silent() -> Self {
+        OpenFailure::Invalid { warning: None }
+    }
+
+    fn warn(msg: String) -> Self {
+        OpenFailure::Invalid { warning: Some(msg) }
+    }
+}
+
 impl From<anyhow::Error> for OpenFailure {
     fn from(err: anyhow::Error) -> Self {
         OpenFailure::Storage(err)
@@ -685,9 +700,7 @@ impl From<anyhow::Error> for OpenFailure {
 }
 
 impl State {
-    /// Purges any already-opened UNDELIVERED held records (and buffered `SavedUnopened` rows) whose sequence exceeds
-    /// the installed removal `bounds` (`author_key -> max_seq`), preventing a message opened ahead of a gap from
-    /// ever becoming visible after a winning removal excludes its sequence (Astra H2).
+    /// Purges already-opened undelivered held records and buffered unopened rows exceeding removal `bounds`.
     pub(crate) fn purge_held_above_final_seqs(&mut self, gid: &[u8], bounds: &[(Bytes, u64)]) -> Result<bool> {
         if bounds.is_empty() {
             return Ok(false);
@@ -753,18 +766,17 @@ pub(crate) fn purge_held_above_final_seqs_in(
                 }
             }
             author.epoch_opened.retain(|_, r| !r.is_empty());
-            if !author.epoch_dropped.is_empty() {
-                let before = author.epoch_dropped.clone();
-                author.epoch_dropped.retain(|_, (b, m)| {
-                    if *m > cap {
-                        *m = cap;
-                    }
-                    *m > *b
-                });
-                if author.epoch_dropped != before {
+            author.epoch_dropped.retain(|_, (b, m)| {
+                if *m > cap {
+                    *m = cap;
                     changed = true;
                 }
-            }
+                let keep = *m > *b;
+                if !keep {
+                    changed = true;
+                }
+                keep
+            });
             let undelivered_excess = author.held.difference(&author.delivered).intersection(&above);
             if undelivered_excess.is_empty() {
                 continue;
@@ -849,39 +861,23 @@ impl Inner {
         {
             let g = st.group(gid)?;
             let current = g.mls.epoch();
-            if unverified.epoch > current || unverified.epoch + 1 < current {
-                return Ok((TakeResult::Done, None));
-            }
-            if unverified.epoch < g.rec.since {
-                return Ok((TakeResult::Done, None));
-            }
-            let Some(author) = g.author(&unverified.key.0, unverified.joined) else {
-                return Ok((TakeResult::Done, None));
-            };
-            if author.ended {
-                return Ok((TakeResult::Done, None));
-            }
-            // Joiner admission rule: only reject `seq <= author.baseline` when `baseline_exact == true`.
-            if author.baseline_exact && unverified.seq <= author.baseline {
-                return Ok((TakeResult::Done, None));
-            }
-            // Pre-removal drain enforcement (`final_seqs`): reject removed member msgs above `final_seq`.
-            if g.evict.exceeds_final_seq(&unverified.key.0, unverified.seq) {
-                return Ok((TakeResult::Done, None));
-            }
-            // Publish-once: ignore messages we already hold or permanently lost.
-            if author.held.contains(unverified.seq) || author.lost.contains(unverified.seq) {
+            if unverified.epoch > current
+                || unverified.epoch + 1 < current
+                || unverified.epoch < g.rec.since
+                || g.evict.exceeds_final_seq(&unverified.key.0, unverified.seq)
+                || g.author(&unverified.key.0, unverified.joined).is_none_or(|a| a.is_obsolete(unverified.seq))
+            {
                 return Ok((TakeResult::Done, None));
             }
             let already_buffered = g
                 .unopened_meta
                 .contains_key(&(unverified.key.clone(), unverified.joined, unverified.seq));
             let quota = g.epoch_quotas.get(&(unverified.key.clone(), unverified.joined, unverified.epoch));
-            let flood_capped = !already_buffered
+            if !already_buffered
                 && quota.is_some_and(|q| {
                     q.msgs >= total_max_msgs || q.bytes.saturating_add(ciphertext.len()) > total_max_bytes
-                });
-            if flood_capped {
+                })
+            {
                 return Ok((TakeResult::Done, None));
             }
         }
@@ -907,27 +903,11 @@ impl Inner {
             in_window && (waiting || g.buckets.entry(membership).or_default().take(ct_len, 2.0, mono_now))
         };
         if !taken {
-            let mut put_res = st.put_unopened(
-                gid,
-                claim.key.clone(),
-                claim.joined,
-                claim.seq,
-                claim.epoch,
-                claim.epoch_seq,
-                ciphertext.clone(),
-            )?;
+            let mut put_res = st.put_unopened(gid, claim.key.clone(), claim.joined, claim.seq, claim.epoch, claim.epoch_seq, ciphertext.clone())?;
             if put_res == PutUnopened::CapFull {
                 // Drain any newly openable buffered items before declaring the per-author buffer full.
                 self.open_unopened(st, gid)?;
-                put_res = st.put_unopened(
-                    gid,
-                    claim.key.clone(),
-                    claim.joined,
-                    claim.seq,
-                    claim.epoch,
-                    claim.epoch_seq,
-                    ciphertext,
-                )?;
+                put_res = st.put_unopened(gid, claim.key.clone(), claim.joined, claim.seq, claim.epoch, claim.epoch_seq, ciphertext)?;
             }
             match put_res {
                 PutUnopened::Stored | PutUnopened::AlreadyBuffered => {
@@ -938,33 +918,23 @@ impl Inner {
                     if in_window {
                         return Ok((TakeResult::Backpressure, None));
                     }
-                    // Out-of-window item hit the per-author cap: drop it, but advance `author.known` (and
-                    // per-epoch dropped watermark) from the already Ed25519-verified `claim` and persist `Rec`
-                    // so eviction deterministically reports the gap in `Event::Lost` / `Message.missing`.
-                    let dirty = {
-                        let g = st.group_mut(gid)?;
-                        if let Some(author) =
-                            g.rec.authors.iter_mut().find(|a| a.key == claim.key && a.joined == claim.joined)
-                        {
-                            let mut changed = false;
-                            if claim.seq > author.known {
-                                author.known = claim.seq;
-                                changed = true;
-                            }
-                            let base = claim.seq - claim.epoch_seq;
-                            let prev = author.epoch_dropped.get(&claim.epoch).copied();
-                            let next = match prev {
-                                Some((b, m)) => (b.min(base), m.max(claim.seq)),
-                                None => (base, claim.seq),
-                            };
-                            if prev != Some(next) {
-                                author.epoch_dropped.insert(claim.epoch, next);
-                                changed = true;
-                            }
-                            changed
-                        } else {
-                            false
+                    // Out-of-window item hit the per-author cap: drop it, but advance `author.known` and
+                    // per-epoch dropped watermark from the verified `claim` so eviction reports the gap.
+                    let dirty = if let Some(author) = st.group_mut(gid)?.author_mut(&claim.key.0, claim.joined) {
+                        let base = claim.seq - claim.epoch_seq;
+                        let prev = author.epoch_dropped.get(&claim.epoch).copied();
+                        let next = match prev {
+                            Some((b, m)) => (b.min(base), m.max(claim.seq)),
+                            None => (base, claim.seq),
+                        };
+                        let known_changed = claim.seq > author.known;
+                        author.known = author.known.max(claim.seq);
+                        if prev != Some(next) {
+                            author.epoch_dropped.insert(claim.epoch, next);
                         }
+                        known_changed || prev != Some(next)
+                    } else {
+                        false
                     };
                     if dirty {
                         st.save(gid)?;
@@ -974,9 +944,8 @@ impl Inner {
             }
         }
 
-        // If this `(author, joined, seq)` was already buffered in `SavedUnopened` (and charged to `epoch_quotas` on
-        // buffer insertion), consume the buffered row through the `Some(&claim_key)` path so total `msgs`/`bytes`
-        // quotas are never double-charged across restart or `seen` eviction (Astra M4).
+        // Consume any already-buffered `SavedUnopened` row through `Some(&claim_key)` so `epoch_quotas` are never
+        // double-charged across restart or `seen` eviction.
         let claim_key = (claim.key.clone(), claim.joined, claim.seq);
         let (open_ct, buffered_claim) = if st.group(gid)?.unopened_meta.contains_key(&claim_key) {
             let ct = match st.peek_unopened(gid, &claim_key)? {
@@ -1004,12 +973,7 @@ impl Inner {
                     *ep > current
                         || *ep + 1 < current
                         || g.evict.exceeds_final_seq(&key.0, *seq)
-                        || g.author(&key.0, *joined).is_none_or(|a| {
-                            a.ended
-                                || (a.baseline_exact && *seq <= a.baseline)
-                                || a.held.contains(*seq)
-                                || a.lost.contains(*seq)
-                        })
+                        || g.author(&key.0, *joined).is_none_or(|a| a.is_obsolete(*seq))
                 })
                 .map(|(claim, _)| claim.clone())
                 .collect()
@@ -1028,11 +992,7 @@ impl Inner {
                     .filter(|((key, joined, seq), (ep, epoch_seq, _))| {
                         !g.evict.exceeds_final_seq(&key.0, *seq)
                             && g.author(&key.0, *joined).is_some_and(|a| {
-                                !a.ended
-                                    && (!a.baseline_exact || *seq > a.baseline)
-                                    && !a.held.contains(*seq)
-                                    && !a.lost.contains(*seq)
-                                    && *epoch_seq < a.lowest_epoch_seq(*ep).saturating_add(WINDOW)
+                                !a.is_obsolete(*seq) && *epoch_seq < a.lowest_epoch_seq(*ep).saturating_add(WINDOW)
                             })
                     })
                     .map(|(claim, &(_, _, size))| (claim.clone(), size))
@@ -1090,16 +1050,10 @@ impl Inner {
                     (true, false)
                 } else {
                     match g.author(&claim.0.0, claim.1) {
-                        None => (true, false),
-                        Some(a)
-                            if a.ended
-                                || (a.baseline_exact && claim.2 <= a.baseline)
-                                || a.held.contains(claim.2)
-                                || a.lost.contains(claim.2) =>
-                        {
-                            (true, false)
+                        Some(a) if !a.is_obsolete(claim.2) => {
+                            (false, es < a.lowest_epoch_seq(ep).saturating_add(WINDOW))
                         }
-                        Some(a) => (false, es < a.lowest_epoch_seq(ep).saturating_add(WINDOW)),
+                        _ => (true, false),
                     }
                 }
             };
@@ -1133,50 +1087,35 @@ impl Inner {
         only_authors: Option<&BTreeMap<Bytes, Option<u64>>>,
     ) -> Result<()> {
         for _ in 0..=MAX_UNOPENED_PER_AUTHOR_ITEMS {
-            let opened = self.open_all_bounded(st, gid, target_epoch, only_authors)?;
-            let mut progressed = opened > 0;
-            let blocked_authors: Vec<(Bytes, u64, u64)> = {
-                let g = st.group(gid)?;
-                let mut min_es_by_author: BTreeMap<(Bytes, u64), u64> = BTreeMap::new();
-                for ((key, joined, seq), &(ep, es, _)) in &g.unopened_meta {
-                    if ep != target_epoch || g.evict.exceeds_final_seq(&key.0, *seq) {
-                        continue;
-                    }
-                    if let Some(bounds) = only_authors {
-                        let Some(bound) = bounds.get(key) else { continue };
-                        if bound.is_some_and(|max_seq| *seq > max_seq) {
-                            continue;
-                        }
-                    }
-                    let Some(author) = g.author(&key.0, *joined) else { continue };
-                    if author.ended || (author.baseline_exact && *seq <= author.baseline) {
-                        continue;
-                    }
-                    let entry = min_es_by_author.entry((key.clone(), *joined)).or_insert(es);
-                    *entry = (*entry).min(es);
+            let mut progressed = self.open_all_bounded(st, gid, target_epoch, only_authors)? > 0;
+            let g = st.group_mut(gid)?;
+            let mut min_es_by_author: BTreeMap<(Bytes, u64), u64> = BTreeMap::new();
+            for ((key, joined, seq), &(ep, es, _)) in &g.unopened_meta {
+                if ep != target_epoch || g.evict.exceeds_final_seq(&key.0, *seq) {
+                    continue;
                 }
-                min_es_by_author
-                    .into_iter()
-                    .filter_map(|((k, j), min_es)| {
-                        let a = g.author(&k.0, j)?;
-                        let lowest = a.lowest_epoch_seq(target_epoch);
-                        (min_es > lowest).then_some((k, j, min_es))
-                    })
-                    .collect()
-            };
-            if !blocked_authors.is_empty() {
-                let g = st.group_mut(gid)?;
-                for (key, joined, min_es) in blocked_authors {
-                    if let Some(author) = g.author_mut(&key.0, joined) {
-                        let lowest = author.lowest_epoch_seq(target_epoch);
-                        if min_es > lowest {
-                            let opened_in_ep = author.epoch_opened.get(&target_epoch).cloned().unwrap_or_default();
-                            let gap = Ranges::range(lowest, min_es - 1).difference(&opened_in_ep);
-                            if !gap.is_empty() {
-                                let skipped = author.epoch_skipped.entry(target_epoch).or_default();
-                                *skipped = skipped.union(&gap);
-                                progressed = true;
-                            }
+                if let Some(bounds) = only_authors {
+                    let Some(bound) = bounds.get(key) else { continue };
+                    if bound.is_some_and(|max_seq| *seq > max_seq) {
+                        continue;
+                    }
+                }
+                let Some(author) = g.author(&key.0, *joined) else { continue };
+                if author.ended || (author.baseline_exact && *seq <= author.baseline) {
+                    continue;
+                }
+                min_es_by_author.entry((key.clone(), *joined)).and_modify(|m| *m = (*m).min(es)).or_insert(es);
+            }
+            for ((key, joined), min_es) in min_es_by_author {
+                if let Some(author) = g.author_mut(&key.0, joined) {
+                    let lowest = author.lowest_epoch_seq(target_epoch);
+                    if min_es > lowest {
+                        let opened_in_ep = author.epoch_opened.get(&target_epoch).cloned().unwrap_or_default();
+                        let gap = Ranges::range(lowest, min_es - 1).difference(&opened_in_ep);
+                        if !gap.is_empty() {
+                            let skipped = author.epoch_skipped.entry(target_epoch).or_default();
+                            *skipped = skipped.union(&gap);
+                            progressed = true;
                         }
                     }
                 }
@@ -1222,7 +1161,7 @@ impl Inner {
                     Err(error) if core::is_storage_error(&error) => return Err(OpenFailure::Storage(error)),
                     Err(error) => {
                         tracing::debug!("a held message did not open: {error:#}");
-                        return Err(OpenFailure::Invalid { warning: None });
+                        return Err(OpenFailure::silent());
                     }
                 };
                 let h = opened.header;
@@ -1233,62 +1172,48 @@ impl Inner {
 
                 // Validate active author, admission floor, `final_seqs`, exact baseline consistency,
                 // per-epoch chat caps, intra-epoch `(base_seq, prior_epoch)`, and cross-epoch monotonicity.
-                if h.epoch < own {
-                    return Err(OpenFailure::Invalid { warning: None });
-                }
-                if g.evict.exceeds_final_seq(&h.author.0, h.seq) {
-                    return Err(OpenFailure::Invalid { warning: None });
+                if h.epoch < own || g.evict.exceeds_final_seq(&h.author.0, h.seq) {
+                    return Err(OpenFailure::silent());
                 }
                 let Some(author) = g.author(&h.author.0, h.joined) else {
-                    return Err(OpenFailure::Invalid { warning: None });
+                    return Err(OpenFailure::silent());
                 };
                 if author.ended || (author.baseline_exact && h.seq <= author.baseline) {
-                    return Err(OpenFailure::Invalid { warning: None });
+                    return Err(OpenFailure::silent());
                 }
                 if author.baseline_exact {
                     if base_seq < author.baseline {
-                        return Err(OpenFailure::Invalid {
-                            warning: Some(format!(
-                                "{} sent a held message whose base_seq {} precedes baseline {}",
-                                crate::fp(&h.author.0),
-                                base_seq,
-                                author.baseline
-                            )),
-                        });
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent a held message whose base_seq {} precedes baseline {}",
+                            crate::fp(&h.author.0), base_seq, author.baseline
+                        )));
                     }
                     let bad_prior = base_seq > 0 && h.prior_epoch < own && base_seq != author.baseline;
                     let bad_prev = h.prev.as_ref().is_some_and(|(_, pep)| *pep < own && h.seq - 1 != author.baseline);
                     if bad_prior || bad_prev {
-                        return Err(OpenFailure::Invalid {
-                            warning: Some(format!(
-                                "{} sent equivocating pre-join boundary (base_seq={base_seq}, prior_epoch={}) vs exact baseline {}",
-                                crate::fp(&h.author.0),
-                                h.prior_epoch,
-                                author.baseline
-                            )),
-                        });
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent equivocating pre-join boundary (base_seq={base_seq}, prior_epoch={}) vs exact baseline {}",
+                            crate::fp(&h.author.0), h.prior_epoch, author.baseline
+                        )));
                     }
                 }
-                if !is_control {
-                    let quota = g.epoch_quotas.get(&(h.author.clone(), h.joined, h.epoch));
-                    if quota.is_some_and(|q| {
-                        q.chat_msgs >= MAX_AUTHOR_EPOCH_MSGS
-                            || q.chat_bytes.saturating_add(ct_len) > MAX_AUTHOR_EPOCH_BYTES
-                    }) {
-                        return Err(OpenFailure::Invalid { warning: None });
-                    }
+                if !is_control
+                    && g.epoch_quotas
+                        .get(&(h.author.clone(), h.joined, h.epoch))
+                        .is_some_and(|q| {
+                            q.chat_msgs >= MAX_AUTHOR_EPOCH_MSGS
+                                || q.chat_bytes.saturating_add(ct_len) > MAX_AUTHOR_EPOCH_BYTES
+                        })
+                {
+                    return Err(OpenFailure::silent());
                 }
                 if let Some(&(prev_base, prev_prior)) = author.epoch_bases.get(&h.epoch)
                     && (prev_base != base_seq || prev_prior != h.prior_epoch)
                 {
-                    return Err(OpenFailure::Invalid {
-                        warning: Some(format!(
-                            "{} sent inconsistent epoch {} base ({base_seq}, {}) vs ({prev_base}, {prev_prior})",
-                            crate::fp(&h.author.0),
-                            h.epoch,
-                            h.prior_epoch
-                        )),
-                    });
+                    return Err(OpenFailure::warn(format!(
+                        "{} sent inconsistent epoch {} base ({base_seq}, {}) vs ({prev_base}, {prev_prior})",
+                        crate::fp(&h.author.0), h.epoch, h.prior_epoch
+                    )));
                 }
                 for (&e_other, &(other_base, other_prior)) in &author.epoch_bases {
                     if e_other == h.epoch {
@@ -1301,61 +1226,38 @@ impl Inner {
                         .map_or(other_base, |&(_, last_es)| other_base.saturating_add(last_es));
                     if e_other < h.epoch {
                         if base_seq < max_in_other {
-                            return Err(OpenFailure::Invalid {
-                                warning: Some(format!(
-                                    "{} sent non-monotonic epoch {} base_seq {} < epoch {} max {}",
-                                    crate::fp(&h.author.0),
-                                    h.epoch,
-                                    base_seq,
-                                    e_other,
-                                    max_in_other
-                                )),
-                            });
+                            return Err(OpenFailure::warn(format!(
+                                "{} sent non-monotonic epoch {} base_seq {} < epoch {} max {}",
+                                crate::fp(&h.author.0), h.epoch, base_seq, e_other, max_in_other
+                            )));
                         }
                         if max_in_other > other_base
                             && (h.prior_epoch < e_other || (base_seq == max_in_other && h.prior_epoch != e_other))
                         {
-                            return Err(OpenFailure::Invalid {
-                                warning: Some(format!(
-                                    "{} sent epoch {} prior_epoch {} inconsistent with prior active epoch {}",
-                                    crate::fp(&h.author.0),
-                                    h.epoch,
-                                    h.prior_epoch,
-                                    e_other
-                                )),
-                            });
+                            return Err(OpenFailure::warn(format!(
+                                "{} sent epoch {} prior_epoch {} inconsistent with prior active epoch {}",
+                                crate::fp(&h.author.0), h.epoch, h.prior_epoch, e_other
+                            )));
                         }
-                    } else {
-                        // e_other > h.epoch
-                        if h.seq > other_base
-                            || (other_base > 0 && other_prior < h.epoch)
-                            || (h.seq == other_base && other_prior != h.epoch)
-                        {
-                            return Err(OpenFailure::Invalid {
-                                warning: Some(format!(
-                                    "{} sent non-monotonic epoch {} seq {} vs later epoch {} base {}",
-                                    crate::fp(&h.author.0),
-                                    h.epoch,
-                                    h.seq,
-                                    e_other,
-                                    other_base
-                                )),
-                            });
-                        }
+                    } else if h.seq > other_base
+                        || (other_base > 0 && other_prior < h.epoch)
+                        || (h.seq == other_base && other_prior != h.epoch)
+                    {
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent non-monotonic epoch {} seq {} vs later epoch {} base {}",
+                            crate::fp(&h.author.0), h.epoch, h.seq, e_other, other_base
+                        )));
                     }
                 }
 
                 // Duplicate / equivocation check on `seq`.
                 match id_at_in(provider, gid, &h.author.0, h.joined, h.seq)? {
-                    Some(held) if held.0 == id => return Err(OpenFailure::Invalid { warning: None }),
+                    Some(held) if held.0 == id => return Err(OpenFailure::silent()),
                     Some(_) => {
-                        return Err(OpenFailure::Invalid {
-                            warning: Some(format!(
-                                "{} sent two held messages as its seq {}: this session keeps the first",
-                                crate::fp(&h.author.0),
-                                h.seq
-                            )),
-                        });
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent two held messages as its seq {}: this session keeps the first",
+                            crate::fp(&h.author.0), h.seq
+                        )));
                     }
                     None => {}
                 }
@@ -1370,13 +1272,10 @@ impl Inner {
                         .as_ref()
                         .is_none_or(|r| h.prev.as_ref().map(|(_, ep)| *ep) == Some(r.header.epoch));
                     if !id_ok || !ep_ok {
-                        return Err(OpenFailure::Invalid {
-                            warning: Some(format!(
-                                "{} sent a held message whose prev is not its seq {}: this session keeps the first",
-                                crate::fp(&h.author.0),
-                                h.seq - 1
-                            )),
-                        });
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent a held message whose prev is not its seq {}: this session keeps the first",
+                            crate::fp(&h.author.0), h.seq - 1
+                        )));
                     }
                 }
 
@@ -1387,13 +1286,10 @@ impl Inner {
                     let id_ok = next_rec.header.prev.as_ref().map(|(pid, _)| pid.0.as_slice()) == Some(id.as_slice());
                     let ep_ok = next_rec.header.prev.as_ref().map(|(_, ep)| *ep) == Some(h.epoch);
                     if !id_ok || !ep_ok {
-                        return Err(OpenFailure::Invalid {
-                            warning: Some(format!(
-                                "{} sent a held message inconsistent with its seq {} prev pointer",
-                                crate::fp(&h.author.0),
-                                h.seq + 1
-                            )),
-                        });
+                        return Err(OpenFailure::warn(format!(
+                            "{} sent a held message inconsistent with its seq {} prev pointer",
+                            crate::fp(&h.author.0), h.seq + 1
+                        )));
                     }
                 }
 
@@ -1460,15 +1356,9 @@ impl Inner {
                     delivered,
                 };
                 store_in(provider, gid, &record)?;
-                // Process `Control::Leave` and `Control::Invite` on open so Leave bounds aren't deferred;
-                // `Control::Lost` is processed strictly at delivery time (`deliver_in_parts`) after head-check
-                // and `purge_held_above_final_seqs` so an excluded `Control::Lost` never emits `Event::Lost`
-                // (Astra R5 Med #1).
-                let wake_duties = if !already_delivered {
-                    control_on_open_in_parts(g, &record.header)
-                } else {
-                    false
-                };
+                // Process `Control::Leave`/`Control::Invite` on open; `Control::Lost` runs at delivery time after
+                // head-check and removal-bound purging.
+                let wake_duties = !already_delivered && control_on_open_in_parts(g, &record.header);
                 if let Some(claim) = unopened_claim {
                     provider.delete(&unopened_key(gid, &claim.0.0, claim.1, claim.2))?;
                 }
@@ -1532,10 +1422,8 @@ impl Inner {
         }
     }
 
-    /// Delivers every held message whose requirements are resolved, each membership's in seq order.
-    /// Deferred while `!g.initial_head_checked || !g.at_log_head` so an intermediate non-removal commit during
-    /// startup, delayed-Welcome, or suspended/reconnected multi-epoch catch-up can never publish a sequence
-    /// (message or `Control::Lost`) that a subsequent removal commit excludes via `final_seq` (Astra R4-1 / R5 High #1).
+    /// Delivers ready held messages in seq order; deferred until `g.head_ready()` so startup and multi-epoch
+    /// catch-up never publish a sequence excluded by a pending removal's `final_seq`.
     pub(crate) fn deliver_ready(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         let g = st.group(gid)?;
         if !g.head_ready() {
@@ -1591,8 +1479,7 @@ impl Inner {
         if let Some(g) = st.groups.get_mut(gid) {
             g.deliver_retry_needed = res.is_err();
         }
-        // Neon R7 L1: signal `Work::Duties` unconditionally whenever an earlier `deliver_in` committed
-        // `wake_duties = true`, even if a later record or `st.save(gid)` failed transiently.
+        // Signal `Work::Duties` whenever an earlier delivery committed `wake_duties`, even if a later save failed.
         if wake_duties {
             self.work.send(Work::Duties(gid.to_vec())).ok();
         }
@@ -1716,9 +1603,8 @@ impl Inner {
     }
 }
 
-/// Processes internal protocol control effects that must take effect on open (`Control::Leave` bounds and
-/// `Control::Invite` rules). Application-visible `Control::Lost` is processed strictly at delivery time in
-/// [`control_lost_in_parts`] / [`deliver_in_parts`] (Astra R5 Med #1).
+/// Processes control effects that apply on open (`Control::Leave` bounds and `Control::Invite` rules).
+/// `Control::Lost` runs at delivery time in [`control_lost_in_parts`].
 pub(crate) fn control_on_open_in_parts(g: &mut G, h: &Header) -> bool {
     if !Control::TYPES.contains(&type_of(&h.payload)) {
         return false;
@@ -1770,8 +1656,8 @@ pub(crate) fn control_on_open_in_parts(g: &mut G, h: &Header) -> bool {
     false
 }
 
-/// Evaluates an incoming `Control::Lost` payload at delivery time (after head-check and `purge_held_above_final_seqs`),
-/// resolving non-control own-message IDs via bounded `list_range` over `node/seq/` (Astra R5 Med #1).
+/// Evaluates an incoming `Control::Lost` payload at delivery time, resolving own non-control message IDs via
+/// bounded `list_range` over `node/seq/`.
 fn control_lost_in_parts(
     provider: &SqliteProvider,
     me: &[u8],

@@ -8,7 +8,6 @@ use lmk_core::group::{Change, Group};
 use lmk_core::provider::SqliteProvider;
 use lmk_membership::{Expired, Refused};
 use lmk_proto::Bytes;
-use lmk_proto::directory::{self, Directory};
 use lmk_proto::group::{Carrier, Control, Service, Settings};
 
 use crate::carrier::{
@@ -69,9 +68,7 @@ impl State {
     }
 
     /// Resolves `Change.carrier` for a commit on `gid`, accounting for an optional `Settings` change.
-    /// Non-admins always retain `g.mls.carrier()` (`rules()` forbids non-admin carrier moves).
-    /// Carrier-neutral `Settings` edits (`next.carrier == g.mls.settings().carrier`) always retain `g.mls.carrier()`
-    /// rather than consulting `dir_carriers` (Astra M3).
+    /// Non-admins and carrier-neutral `Settings` edits always retain `g.mls.carrier()`.
     pub(crate) fn commit_carrier(&self, gid: &[u8], next_settings: Option<&Settings>) -> Result<String> {
         let g = self.group(gid)?;
         if !g.mls.admin(self.me()) {
@@ -83,27 +80,8 @@ impl State {
         if next.carrier == g.mls.settings().carrier {
             return Ok(g.mls.carrier().to_owned());
         }
-        match &next.carrier {
-            Carrier::Mailbox { url, .. } => Ok(url.clone()),
-            Carrier::Directory => {
-                let Service::Serve { domain, key, .. } = &next.membership else {
-                    bail!("unsupported membership service authority");
-                };
-                let key_arr = <[u8; 32]>::try_from(key.0.as_slice()).ok();
-                if let Some(key_arr) = key_arr
-                    && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
-                {
-                    Ok(dc.url.clone())
-                } else if matches!(g.mls.settings().carrier, Carrier::Directory) {
-                    Ok(g.mls.carrier().to_owned())
-                } else if domain == lmk_proto::links::DOMAIN {
-                    Ok(Directory::builtin().carrier(domain))
-                } else {
-                    Ok(directory::carrier_url(domain))
-                }
-            }
-            Carrier::Newer(_) => bail!("unsupported carrier kind"),
-        }
+        let current_dir = matches!(g.mls.settings().carrier, Carrier::Directory).then(|| g.mls.carrier());
+        self.resolve_initial_carrier(next, current_dir)
     }
 
     /// Computes sorted, unique `(key, final_seq)` bounds for every leaf index in `removing` when this session is an
@@ -309,10 +287,8 @@ fn forget_db_in(
     Ok(())
 }
 
-/// Streams any unshown incoming non-control payloads for `gid` one message at a time directly into
-/// `node/notify_msg/<event_id_be>/<idx_be>` inside an active forget savepoint BEFORE `forget_db_in` deletes
-/// `node/message/<gid>/*` and `node/delivered/<gid>/*`, avoiding accumulating a `Vec<Message>` during the SQLite
-/// commit (Astra R7 H3 / R8 H4 / R8 M7 / Neon R9 M1 / Astra R10 M1).
+/// Streams unshown incoming non-control payloads for `gid` directly into `node/notify_msg/<event_id_be>/<idx_be>`
+/// inside the forget savepoint before `forget_db_in` deletes `node/message/<gid>/*`.
 fn persist_unshown_final_messages_in(
     provider: &SqliteProvider,
     g: &G,
@@ -461,16 +437,14 @@ impl Inner {
         Ok(persisted)
     }
 
-    /// Forgets a removed group and persists `PersistedNotification::Removed` atomically inside the SAME savepoint so
-    /// removal (with `not_kept`, `leave`, and any unshown `final_messages`) survives a crash before session logging
-    /// (Astra H10 / R7 H3).
+    /// Forgets a removed group and persists `PersistedNotification::Removed` atomically inside the same savepoint.
     pub(crate) fn gone_checked(&self, st: &mut State, gid: &[u8], by: Option<Member>) -> Result<()> {
         let inactive = match st.groups.get(gid) {
             Some(g) => !g.mls.active(),
             None => return Ok(()),
         };
         if inactive {
-            // Retry final delivery for a self-removed group before forgetting its held records (Astra R5 Med #7).
+            // Retry final delivery for a self-removed group before forgetting its held records.
             self.deliver_ready_unconditional(st, gid)?;
         }
         let Some(g) = st.groups.get(gid) else { return Ok(()) };

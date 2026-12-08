@@ -42,7 +42,7 @@ pub(crate) use keys::{
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use store_epoch::GenToken;
 pub(crate) use sweep::EvictTarget;
-pub(crate) use uplink::{CarrierOp, OutboxLane, Upload, UploadCompletion, UploadScope};
+pub(crate) use uplink::{CarrierOp, OutboxLane, UploadCompletion, UploadScope};
 
 // ── Constants ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -300,10 +300,6 @@ impl CarrierManager {
 
     pub(crate) fn fence_still_settled(&self, url: &str, token: &GenToken) -> bool {
         self.registry.fence_still_settled(url, token)
-    }
-
-    fn breaker_recovery_gen(&self, url: &str) -> u64 {
-        self.registry.breaker_recovery_gen(url)
     }
 
     pub(crate) fn is_backed_off(&self, url: &str) -> bool {

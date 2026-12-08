@@ -198,11 +198,10 @@ pub enum Event {
         not_kept: Vec<Bytes>,
         leave: Option<Leave>,
         /// Unshown incoming non-control payloads delivered before `forget()` purged group state, persisted atomically
-        /// inside `PersistedNotification::Removed` so a crash before consumer logging never loses final delivery
-        /// (Astra R7 H3 / R8 H4).
+        /// inside `PersistedNotification::Removed` so a crash before consumer logging never loses final delivery.
         final_messages: Vec<Message>,
         /// IDs of entries in `final_messages` whose `reply_to` points to a message in `group` authored by this
-        /// session, captured before `forget()` deletes `node/message/<gid>/*` (Neon R8 M1 / Astra R8 M2).
+        /// session, captured before `forget()` deletes `node/message/<gid>/*`.
         final_reply_to_me: Vec<Bytes>,
     },
     /// A held payload, delivered, in causal order; never one of this session's own.
@@ -295,14 +294,13 @@ struct Rec {
     /// Highest epoch whose keys have been evicted by this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_epoch: Option<u64>,
-    /// Committer who removed this session, persisted inside `apply()`'s savepoint when `applied.gone` so both
-    /// in-process `poll_group` retries and post-restart `Work::Gone` preserve `Event::Removed { by }` (Neon R6 L1 /
-    /// Opus R6 L3).
+    /// Committer who removed this session, persisted inside `apply()`'s savepoint on self-removal so retries
+    /// preserve `Event::Removed { by }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed_by: Option<Member>,
     /// Durable catch-up fence persisted when an `EpochMoved` hint or ahead-of-local `/heads` response marks this
     /// group behind, cleared once post-fence head verification succeeds. Survives restart so offline `send()` fails
-    /// closed while Plane 1 remains unavailable (Neon R10 H1 / Astra R10 H1).
+    /// closed while Plane 1 remains unavailable.
     #[serde(default)]
     catchup_fenced: bool,
 }
@@ -377,8 +375,8 @@ pub(crate) struct G {
     pub(crate) rec: Rec,
     /// Persisted S&F carrier keys retained ONLY for `{e-1, e}`.
     pub(crate) epochs: BTreeMap<u64, EpochCarrier>,
-    /// Per-(member, joined) monotonic timestamp (ms) of the last accepted Intro (10 s cooldown).
-    pub(crate) last_intro_at: HashMap<(Bytes, u64), u64>,
+    /// Per-`(member, joined)` sliding-window rate limiter for accepted `Intro` updates (`6 / 60 s`).
+    pub(crate) intro_limiter: SlidingWindowLimiter<(Bytes, u64)>,
     /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (epoch, epoch_seq, len)`.
     pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, u64, usize)>,
     /// Per-(author, joined, epoch) post-accept flood quotas.
@@ -400,9 +398,7 @@ pub(crate) struct G {
     /// Whether this group has completed its initial `/heads` verification after startup (`true` for newly created
     /// groups; `false` on reload or delayed Welcome until `/heads` or terminal catch-up verifies the current log).
     pub(crate) initial_head_checked: bool,
-    /// Whether this group's current log is verified at head (`false` on reload/Welcome and whenever a running
-    /// session enters multi-epoch catch-up or switches logs; set `true` only when the final log reaches head,
-    /// Astra R5 High #1).
+    /// Whether this group's current log is verified at head (cleared on reload/Welcome and during catch-up).
     pub(crate) at_log_head: bool,
     /// Retry step for startup `/heads` verification when `!initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
     pub(crate) initial_heads_retry_step: u32,
@@ -420,11 +416,9 @@ pub(crate) struct G {
     pub(crate) leave_reject_streak: u32,
     /// Earliest local timestamp (ms) before `duties::pass` may re-send a replacement `Control::Leave` after rejection.
     pub(crate) leave_retry_after: u64,
-    /// Set when `deliver_ready_unconditional` returned an error so `poll_group` retries delivery without causing
-    /// redundant per-second SQLite rewrites during normal gap waits (Opus R6 L1 / Astra R5 Med #7).
+    /// Set when `deliver_ready_unconditional` failed so `poll_group` retries without per-second SQLite rewrites.
     pub(crate) deliver_retry_needed: bool,
-    /// Monotonic timestamp stamped by `mark_log_catchup()`; any `/heads` or `read_log` request started BEFORE this
-    /// fence (`asked < catchup_fence_at`) cannot re-enable `at_log_head = true` (Astra R7 H1).
+    /// Monotonic timestamp stamped by `mark_log_catchup()`; any `/heads` or `read_log` started earlier cannot lift `at_log_head`.
     pub(crate) catchup_fence_at: Option<tokio::time::Instant>,
 }
 
@@ -435,7 +429,10 @@ impl G {
             mls,
             rec,
             epochs: BTreeMap::new(),
-            last_intro_at: HashMap::new(),
+            intro_limiter: SlidingWindowLimiter::new(
+                carrier::peer::INTRO_WINDOW_MS,
+                carrier::peer::MAX_INTROS_PER_WINDOW,
+            ),
             unopened_meta: BTreeMap::new(),
             epoch_quotas: HashMap::new(),
             buckets: BTreeMap::new(),
@@ -476,9 +473,7 @@ impl G {
         *entry = (*entry).max(at);
     }
 
-    /// Marks this group as needing membership-log head verification and resets the `/heads` safety timer so
-    /// `heads_safety_loop` retries immediately on the fast backoff ladder (`5s -> 10s -> 30s -> 60s`) instead of
-    /// waiting up to 18 minutes for a prior healthy timer (Opus R6 M1 / Neon R6 M1 / Astra R6 M7 / Astra R7 H1).
+    /// Marks this group as needing head verification and resets the `/heads` safety timer to the fast backoff ladder.
     pub(crate) fn mark_log_catchup(&mut self) {
         self.at_log_head = false;
         self.next_heads_check_at = 0;
@@ -521,8 +516,7 @@ pub(crate) struct State {
     pub(crate) pre_startup_outbox: HashSet<(Vec<u8>, u64, u64)>,
     /// Whether startup replay of durable `node/notify/*` rows succeeded (retried by `polling()` on scan error).
     pub(crate) notifications_replayed: bool,
-    /// Durable `node/notify/*` `event_id`s already emitted in this process (prevents startup `Work::Gone` +
-    /// first `replay_pending_notifications` from double-emitting to embedded consumers, Astra N-L1).
+    /// Durable `node/notify/*` `event_id`s already emitted in this process (prevents duplicate replay).
     pub(crate) emitted_notify_ids: HashSet<u64>,
     /// The current step is the poll's own: its end wakes no poll.
     pub(crate) quiet: bool,
@@ -731,15 +725,16 @@ impl State {
         self.scrub = mark.scrub;
     }
 
-    /// Atomically creates and registers a new group (MLS state, epoch carrier keys, first log + `Rec`, and
-    /// `node/groups`) inside ONE SQLite savepoint so any write failure rolls back both SQLite and in-memory
-    /// `groups`/`logs` cleanly (Astra H1 / Opus L13b).
-    /// Existing memberships before our join epoch start with `baseline = 0, baseline_exact = false`; memberships
-    /// starting at or after our join epoch have `baseline_exact = true`.
+    /// Atomically creates and registers a group (MLS state, epoch carrier keys, first log + `Rec`, `node/groups`,
+    /// and optional deleted key like `node/joining/*`) inside one SQLite savepoint, rolling back SQLite and in-memory
+    /// state cleanly on error.
     pub(crate) fn add_group_atomic(
         &mut self,
         create_mls: impl FnOnce(&SqliteProvider, &Session) -> Result<Group>,
         mut rec: Rec,
+        head_ready: bool,
+        delete_key: Option<&[u8]>,
+        context: &str,
     ) -> Result<Vec<u8>> {
         let base = rec.position;
         let mono_order = self.mono.order();
@@ -762,22 +757,25 @@ impl State {
                     .map(|m| Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
                     .collect();
                 let mut g = G::new(mls, rec);
-                g.initial_head_checked = true;
-                g.at_log_head = true;
+                g.initial_head_checked = head_ready;
+                g.at_log_head = head_ready;
                 g.last_carrier_change_mono = mono_order;
                 groups.insert(gid.clone(), g);
                 inserted_gid = Some(gid.clone());
                 let _ = carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
-                added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base, false)?);
-                if let Some(g) = groups.get_mut(&gid) {
+                added_log = Some(logs::next_log_in(provider, groups, logs, &gid, base, !head_ready)?);
+                if head_ready && let Some(g) = groups.get_mut(&gid) {
                     g.at_log_head = true;
                     g.catchup_fence_at = None;
                 }
                 let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
                 put(provider, b"node/groups", &gids)?;
+                if let Some(key) = delete_key {
+                    provider.delete(key)?;
+                }
                 Ok(gid)
             })();
-            resolve_savepoint(sp, "creating a group", body_res)
+            resolve_savepoint(sp, context, body_res)
         };
 
         let gid = match sp_res {
@@ -802,7 +800,7 @@ impl State {
         };
 
         if let Err(err) = self.present(&gid) {
-            tracing::warn!("queuing initial intro after create failed: {err:#}");
+            tracing::warn!("queuing initial intro after {context} failed: {err:#}");
         }
         self.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok(gid)
@@ -812,6 +810,27 @@ impl State {
     /// the step's other events.
     pub(crate) fn warn(&mut self, gid: Option<&[u8]>, message: String) {
         self.events.push(Event::Warning { group: gid.map(|gid| Bytes(gid.to_vec())), text: message });
+    }
+}
+
+/// Lightweight RAII scope guard that runs `f` on drop unless [`Self::disarm`] is called.
+pub(crate) struct Defer<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Defer<F> {
+    pub(crate) fn new(f: F) -> Self {
+        Self(Some(f))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
     }
 }
 

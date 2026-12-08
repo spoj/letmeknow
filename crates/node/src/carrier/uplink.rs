@@ -1,6 +1,5 @@
-//! Typed outbox retry lanes (`Backoff`, `OutboxLane`), unified single-URL outbound carrier operations
-//! (`Upload`, `UploadCompletion`, `UploadScope`, `CarrierOp`), SQLite-authoritative `(gid, carrier_url)` outbox
-//! workers, and single-URL `put_signed_once`.
+//! Single-flight retry lane (`OutboxLane`), unified single-URL outbound carrier operations (`Upload`, `CarrierOp`),
+//! SQLite-authoritative `(gid, carrier_url)` outbox workers, and single-URL `put_signed_once`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,8 +35,7 @@ pub(super) enum PutOutcome {
     AdmissionWait,
     /// Transient / non-semantic failure (`404`/`405`/`401`/`403`/`408`/`429`/`5xx`/transport/timeout): keep and retry.
     Retry,
-    /// Carrier returned `507 Insufficient Storage` (scoped by `X-Lmk-Full`; never trips breaker or URL rate limit),
-    /// fenced by the pre-PUT `GenToken` so a delayed pre-wipe `507` never fails rows or rotates after wipe (Opus L1).
+    /// Carrier returned `507 Insufficient Storage` (never trips breaker or URL rate limit), fenced by pre-PUT `GenToken`.
     StorageFull {
         scope: StorageFullScope,
         retry_after: Option<Duration>,
@@ -60,39 +58,13 @@ pub(crate) fn advance_backoff(step: u32, now_ms: u64, ladder: &[u64]) -> (u32, u
     (step.saturating_add(1), now_ms.saturating_add(ladder[idx]))
 }
 
-/// Saturating retry backoff state (`step` + optional `next_at` timestamp).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Backoff {
-    step: u32,
-    next_at: Option<u64>,
-}
-
-impl Backoff {
-    pub(crate) fn reset(&mut self) {
-        self.step = 0;
-        self.next_at = None;
-    }
-
-    pub(crate) fn fail(&mut self, now_ms: u64, ladder: &[u64]) {
-        let (step, at) = advance_backoff(self.step, now_ms, ladder);
-        self.step = step;
-        self.next_at = Some(at);
-    }
-
-    pub(crate) fn due(&self, now_ms: u64) -> bool {
-        self.next_at.is_none_or(|at| now_ms >= at)
-    }
-}
-
-/// Single-flight outbox upload lane with backoff on failure and safe recovery re-arming.
-///
-/// Invariants:
-/// - At most one PUT is in flight per lane.
-/// - [`Self::rearm`] resets backoff and NEVER clears `in_flight`.
+/// Single-flight upload retry lane (`in_flight` + saturating backoff along a ladder).
+/// `rearm()` resets backoff and never clears `in_flight`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutboxLane {
     in_flight: bool,
-    backoff: Backoff,
+    step: u32,
+    next_at: Option<u64>,
 }
 
 impl OutboxLane {
@@ -101,36 +73,39 @@ impl OutboxLane {
     }
 
     pub(crate) fn is_due(&self, now_ms: u64) -> bool {
-        !self.in_flight && self.backoff.due(now_ms)
+        !self.in_flight && self.next_at.is_none_or(|at| now_ms >= at)
     }
 
     /// Marks an upload in flight and clears any pending retry timestamp (preserving `step`).
     pub(crate) fn begin(&mut self) {
         self.in_flight = true;
-        self.backoff.next_at = None;
+        self.next_at = None;
     }
 
     /// Marks a freshly created upload in flight and resets any prior backoff step.
     pub(crate) fn begin_fresh(&mut self) {
         self.in_flight = true;
-        self.backoff.reset();
+        self.step = 0;
+        self.next_at = None;
     }
 
     /// Resets backoff on carrier recovery / wipe without touching `in_flight`.
     pub(crate) fn rearm(&mut self) {
-        self.backoff.reset();
+        self.step = 0;
+        self.next_at = None;
     }
 
-    /// Completes an in-flight upload, advancing the shared `step` counter along `ladder` even on success
-    /// (used by the joining lane so periodic re-uploads back off across successful attempts).
+    /// Completes an in-flight upload, advancing `step` along `ladder` (used by `PendingJoin` periodic retries).
     pub(crate) fn finish_always_advance(&mut self, now_ms: u64, ladder: &[u64]) {
         self.in_flight = false;
-        self.backoff.fail(now_ms, ladder);
+        let (step, at) = advance_backoff(self.step, now_ms, ladder);
+        self.step = step;
+        self.next_at = Some(at);
     }
 
     /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due).
     pub(crate) fn wake_at_or_zero(&self) -> Option<u64> {
-        (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(0))
+        (!self.in_flight).then(|| self.next_at.unwrap_or(0))
     }
 }
 
@@ -200,9 +175,31 @@ pub(crate) enum CarrierOp {
         gid: Vec<u8>,
     },
     SyncSubscriptions,
-    /// Reads a group's current (and any subsequent) membership log after an epoch advance outside `read_group()`.
     ReadGroup(Vec<u8>),
     ForgetGroup(Vec<u8>),
+}
+
+impl CarrierOp {
+    pub(crate) fn upload(
+        tag: [u8; 32],
+        write_sk: SigningKey,
+        wire: Vec<u8>,
+        carrier_url: String,
+        then: UploadCompletion,
+    ) -> Self {
+        CarrierOp::Upload {
+            upload: Box::new(Upload { tag, write_sk, wire, carrier_url }),
+            then,
+        }
+    }
+}
+
+async fn sleep_or_notify(notify: &Notify, dur: Duration) {
+    let notified = notify.notified();
+    tokio::select! {
+        _ = sleep(dur) => {}
+        _ = notified => {}
+    }
 }
 
 /// Live worker entry for one `(gid, carrier_url)` SQLite-authoritative outbox queue.
@@ -214,7 +211,7 @@ pub(super) struct OutboxWorkerState {
 }
 
 impl CarrierManager {
-    /// Spawns one single-URL upload task under `then.scope()`, fencing completion inside `inner.lock()` (Astra H5 + Neon M1).
+    /// Spawns one single-URL upload task under `then.scope()`, fencing completion inside `inner.lock()`.
     fn spawn_upload(self: &Arc<Self>, inner: &Arc<Inner>, upload: Upload, then: UploadCompletion) {
         let scope = then.scope();
         let mgr = self.clone();
@@ -280,18 +277,13 @@ impl CarrierManager {
                 let inner = inner.clone();
                 let gid_task = gid.clone();
                 self.spawn_group_task(gid, async move {
-                    struct PullCurrentGuard {
-                        mgr: Arc<CarrierManager>,
-                        gid: Vec<u8>,
-                    }
-                    impl Drop for PullCurrentGuard {
-                        fn drop(&mut self) {
-                            if let Ok(mut pc) = self.mgr.pull_current.lock() {
-                                pc.in_flight.remove(&self.gid);
-                            }
+                    let mgr_drop = mgr.clone();
+                    let gid_drop = gid_task.clone();
+                    let _guard = crate::Defer::new(move || {
+                        if let Ok(mut pc) = mgr_drop.pull_current.lock() {
+                            pc.in_flight.remove(&gid_drop);
                         }
-                    }
-                    let guard = PullCurrentGuard { mgr: mgr.clone(), gid: gid_task.clone() };
+                    });
                     let swept = mgr.pull_current(&inner, &gid_task, lmk_carrier::PULL_TIMEOUT).await;
                     if !mgr.is_shutdown() {
                         let mut pc = mgr.pull_current.lock().unwrap();
@@ -302,7 +294,6 @@ impl CarrierManager {
                             *entry = advance_backoff(entry.0, mgr.mono_ms(), &PULL_CURRENT_COOLDOWN_MS);
                         }
                     }
-                    drop(guard);
                 });
             }
             CarrierOp::SyncSubscriptions => {
@@ -413,21 +404,15 @@ impl CarrierManager {
         notify: Arc<Notify>,
     ) {
         let key = (gid.clone(), carrier_url.clone());
-        struct WorkerGuard {
-            mgr: Arc<CarrierManager>,
-            key: (Vec<u8>, String),
-            worker_id: u64,
-        }
-        impl Drop for WorkerGuard {
-            fn drop(&mut self) {
-                if let Ok(mut workers) = self.mgr.outbox_workers.lock()
-                    && workers.get(&self.key).is_some_and(|w| w.worker_id == self.worker_id)
-                {
-                    workers.remove(&self.key);
-                }
+        let mgr_drop = self.clone();
+        let key_drop = key.clone();
+        let _guard = crate::Defer::new(move || {
+            if let Ok(mut workers) = mgr_drop.outbox_workers.lock()
+                && workers.get(&key_drop).is_some_and(|w| w.worker_id == worker_id)
+            {
+                workers.remove(&key_drop);
             }
-        }
-        let _guard = WorkerGuard { mgr: self.clone(), key: key.clone(), worker_id };
+        });
         let mut attempt: u32 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
 
@@ -505,11 +490,7 @@ impl CarrierManager {
                     return;
                 }
                 Ok((_, true, None)) => {
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(500)) => {}
-                        _ = notified => {}
-                    }
+                    sleep_or_notify(&notify, Duration::from_millis(500)).await;
                     continue;
                 }
             };
@@ -651,11 +632,7 @@ impl CarrierManager {
                         }
                     }
                     attempt = attempt.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
+                    sleep_or_notify(&notify, Duration::from_millis(wait_ms)).await;
                 }
                 PutOutcome::AdmissionWait | PutOutcome::Retry => {
                     if self.is_shutdown() {
@@ -663,11 +640,7 @@ impl CarrierManager {
                     }
                     let wait_ms = self.outbox_retry_wait_ms(&carrier_url, meta.epoch, meta.seq, attempt);
                     attempt = attempt.saturating_add(1);
-                    let notified = notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_millis(wait_ms)) => {}
-                        _ = notified => {}
-                    }
+                    sleep_or_notify(&notify, Duration::from_millis(wait_ms)).await;
                 }
             }
         }

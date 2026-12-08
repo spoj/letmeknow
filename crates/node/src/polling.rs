@@ -34,7 +34,7 @@ impl State {
     }
 
     /// Selects active groups whose unbatched `/heads` safety timer is due at `self.mono_ms()`, advancing each
-    /// group's `next_heads_check_at` on the monotonic `MonoClock` (`0` is strictly the unset/due-now sentinel).
+    /// group's `next_heads_check_at` on `MonoClock` (`0` is the unset/due-now sentinel).
     pub(crate) fn take_due_head_checks(&mut self) -> Vec<DueHeadCheck> {
         let mono_now = self.mono_ms();
         let mut out = Vec::new();
@@ -44,32 +44,21 @@ impl State {
             if !g.mls.active() {
                 continue;
             }
-            if !g.head_ready() {
-                let due = g.next_heads_check_at == 0 || mono_now >= g.next_heads_check_at;
-                if due {
-                    let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);
-                    g.initial_heads_retry_step = g.initial_heads_retry_step.saturating_add(1);
-                    g.next_heads_check_at = mono_now.saturating_add(jitter_pct(
-                        INITIAL_HEADS_BACKOFF_MS[idx],
-                        20,
-                        mono_now ^ epoch_seed(&gid),
-                    ));
-                    let log_id = g.rec.log.0.clone();
-                    let service = g.mls.settings().membership;
-                    if let Ok(cap) = self.capability(&log_id) {
-                        out.push(DueHeadCheck { gid, service, cap, log_id });
-                    }
+            let (base, emit) = if !g.head_ready() {
+                if g.next_heads_check_at != 0 && mono_now < g.next_heads_check_at {
+                    continue;
                 }
-                continue;
-            }
-            if g.next_heads_check_at == 0 {
+                let idx = (g.initial_heads_retry_step as usize).min(INITIAL_HEADS_BACKOFF_MS.len() - 1);
+                g.initial_heads_retry_step = g.initial_heads_retry_step.saturating_add(1);
+                (INITIAL_HEADS_BACKOFF_MS[idx], true)
+            } else if g.next_heads_check_at == 0 || mono_now >= g.next_heads_check_at {
                 let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
-                g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, mono_now ^ epoch_seed(&gid)));
+                (base, g.next_heads_check_at != 0)
+            } else {
                 continue;
-            }
-            if mono_now >= g.next_heads_check_at {
-                let base = if g.carrier_healthy { HEADS_WATCHING_MS } else { HEADS_OFFLINE_MS };
-                g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, mono_now ^ epoch_seed(&gid)));
+            };
+            g.next_heads_check_at = mono_now.saturating_add(jitter_pct(base, 20, mono_now ^ epoch_seed(&gid)));
+            if emit {
                 let log_id = g.rec.log.0.clone();
                 let service = g.mls.settings().membership;
                 if let Ok(cap) = self.capability(&log_id) {
@@ -121,9 +110,8 @@ impl State {
 }
 
 impl Inner {
-    /// Background polling loop: sweeps expired joins/invite secrets, retries durable admission/intro/epoch_moved
-    /// outbox items, re-checks waiting `EvictPull`s on backoff/deadline (no 1 Hz polling storm), opens buffered
-    /// unopened items, and runs per-epoch pull-gated `give_up()`.
+    /// Background polling loop: sweeps expired joins/invite secrets, drives `PendingJoin` retries, advances waiting
+    /// `EvictPull`s on backoff/deadline, opens buffered ciphertexts, and runs per-epoch pull-gated `give_up()`.
     pub(crate) async fn polling(self: Arc<Self>) {
         loop {
             let poked = self.poke.notified();
@@ -188,8 +176,7 @@ impl Inner {
     pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], mono_now: u64) -> Result<()> {
         let Some(g) = st.groups.get(gid) else { return Ok(()) };
         if !g.mls.active() {
-            // Retry final delivery + `forget()` for a self-removed group whose `deliver_ready_unconditional`
-            // or `forget()` failed transiently (Astra R5 Med #7 / Neon R6 L1).
+            // Retry final delivery + `forget()` for a self-removed group whose earlier attempt failed transiently.
             let by = g.rec.removed_by.clone();
             self.gone_checked(st, gid, by)?;
             return Ok(());
@@ -198,8 +185,7 @@ impl Inner {
         let apply_due = !g.evict.is_waiting() && st.held_to(gid).is_ok_and(|h| g.rec.position < h);
         let has_unopened = !g.unopened_meta.is_empty();
 
-        // 1. Re-check waiting EvictPull when backoff elapsed or deadline expired, and retry any durable unapplied
-        //    log entries after a transient local apply failure.
+        // 1. Advance waiting EvictPull when backoff/deadline elapses, or retry unapplied durable log entries.
         if evict_due || apply_due {
             self.advance_and_follow(st, gid)?;
         }
@@ -207,11 +193,7 @@ impl Inner {
             return Ok(());
         }
 
-        // 3. Open buffered unopened ciphertexts ONLY after `/heads` / catch-up confirms head so startup and
-        //    reconnected multi-epoch catch-up never open or deliver ciphertext above a pending removal's `final_seq`.
-        //    Only retry `deliver_ready()` on poll when a prior delivery attempt failed (`g.deliver_retry_needed`)
-        //    so transient errors recover cleanly without per-second SQLite rewrites during normal gap waits
-        //    (Astra R5 Med #7 / Neon L1 / Opus R6 L1).
+        // 2. Open buffered ciphertexts and retry deferred delivery only once verified at log head.
         let ready_at_head = st.groups.get(gid).is_some_and(crate::G::head_ready);
         if ready_at_head && has_unopened {
             self.open_unopened(st, gid)?;
@@ -220,8 +202,7 @@ impl Inner {
             self.deliver_ready(st, gid)?;
         }
 
-        // 4. Per-epoch pull-gated `give_up()`: gated on `initial_head_checked && at_log_head` so startup and
-        //    multi-epoch catch-up never skip gaps and open buffered ciphertext before verifying the final log head.
+        // 3. Per-epoch pull-gated `give_up()` once verified at log head.
         if st.groups.get(gid).is_some_and(crate::G::head_ready) && st.at_head(gid) {
             let wall_now = now();
             let needs_sweep = {

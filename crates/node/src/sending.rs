@@ -56,9 +56,8 @@ pub(crate) struct PersistedSendFailed {
     pub at: u64,
 }
 
-/// Durable group-independent notification persisted at `node/notify/<event_id_be>` inside the SAME SQLite savepoint
-/// as `forget()` (for `Removed`) or `fail_outbox_row()` (for `SendFailed`). Survives `forget()` and crash/restart
-/// until the consumer durably persists it and calls `Node::ack_notification(event_id)` (Astra H10 / M2).
+/// Durable group-independent notification persisted at `node/notify/<event_id_be>` inside the same savepoint
+/// as `forget()` or `fail_outbox_row()`, surviving restart until `Node::ack_notification(event_id)`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
@@ -121,8 +120,7 @@ impl PersistedNotification {
     }
 }
 
-/// Streams per-row persisted final messages (`node/notify_msg/<event_id_be>/*`) in delivery order without first
-/// collecting all serialized SQLite rows into a separate buffer (Astra R10 M1).
+/// Streams per-row persisted final messages (`node/notify_msg/<event_id_be>/*`) in delivery order.
 pub(crate) fn load_notify_messages(
     provider: &SqliteProvider,
     event_id: u64,
@@ -393,9 +391,8 @@ impl Inner {
         self.send_inner(st, gid, payload, reply_to, pinned, true)
     }
 
-    /// Like [`Self::send`], used by `duties::pass()` when flushing pending controls so hitting `SendError::EpochCap`
-    /// sets `self_rotate = true` WITHOUT queueing a redundant `Work::Duties` pass (which would bypass `RETRY` backoff
-    /// if the ensuing rotation commit fails during a Plane 1 outage, Astra M4 + Opus L8).
+    /// Like [`Self::send`], used by `duties::pass()` so `SendError::EpochCap` sets `self_rotate` without queueing a
+    /// redundant `Work::Duties` pass that would bypass `RETRY` backoff during a Plane 1 outage.
     pub(crate) fn send_from_duties(&self, st: &mut State, gid: &[u8], payload: &Value) -> Result<Bytes> {
         self.send_inner(st, gid, payload, None, None, false)
     }

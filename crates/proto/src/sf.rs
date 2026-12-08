@@ -288,6 +288,29 @@ fn detnonce(nonce_key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> [u8; 24] {
     digest[..24].try_into().expect("sha256 >= 24 bytes")
 }
 
+fn pack_envelope_plaintext(pt_len: usize, kind: u8, inner: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut plaintext = Zeroizing::new(vec![0u8; pt_len]);
+    plaintext[0] = kind;
+    plaintext[1..5].copy_from_slice(&(inner.len() as u32).to_be_bytes());
+    plaintext[5..5 + inner.len()].copy_from_slice(inner);
+    plaintext
+}
+
+fn unpack_envelope_plaintext(
+    plaintext: &[u8],
+    bucket: usize,
+    canonical_fn: fn(usize) -> Option<usize>,
+    version: &str,
+) -> Result<(u8, Vec<u8>)> {
+    ensure!(plaintext.len() >= 5, "truncated S&F {version} plaintext");
+    let kind = plaintext[0];
+    let inner_len = u32::from_be_bytes(plaintext[1..5].try_into()?) as usize;
+    ensure!(inner_len <= plaintext.len() - 5, "invalid S&F {version} inner length");
+    ensure!(canonical_fn(inner_len) == Some(bucket), "noncanonical S&F {version} envelope bucket");
+    ensure!(plaintext[5 + inner_len..].iter().all(|&b| b == 0), "nonzero S&F {version} envelope padding");
+    Ok((kind, plaintext[5..5 + inner_len].to_vec()))
+}
+
 /// Seals `(kind, inner)` into a canonical stepped-bucket v1 envelope using a deterministic SIV-like nonce.
 ///
 /// Re-sealing the same `(tag, outer_aead_key, nonce_key, kind, inner)` produces byte-identical ciphertext,
@@ -300,11 +323,7 @@ pub fn seal_v1(
     inner: &[u8],
 ) -> Result<Vec<u8>> {
     let bucket = canonical_bucket(inner.len()).context("payload exceeds maximum S&F v1 bucket")?;
-    let pt_len = bucket - 41;
-    let mut plaintext = Zeroizing::new(vec![0u8; pt_len]);
-    plaintext[0] = kind;
-    plaintext[1..5].copy_from_slice(&(inner.len() as u32).to_be_bytes());
-    plaintext[5..5 + inner.len()].copy_from_slice(inner);
+    let plaintext = pack_envelope_plaintext(bucket - 41, kind, inner);
 
     let aad = aad_v1(tag, bucket);
     let nonce = detnonce(nonce_key, &aad, &plaintext);
@@ -333,13 +352,7 @@ pub fn open_v1(tag: &[u8; 32], outer_aead_key: &[u8; 32], wire: &[u8]) -> Result
             .decrypt(nonce.into(), Payload { msg: &wire[25..], aad: &aad })
             .map_err(|_| anyhow::anyhow!("invalid S&F v1 envelope authentication"))?,
     );
-    ensure!(plaintext.len() >= 5, "truncated S&F plaintext");
-    let kind = plaintext[0];
-    let inner_len = u32::from_be_bytes(plaintext[1..5].try_into()?) as usize;
-    ensure!(inner_len <= plaintext.len() - 5, "invalid S&F inner length");
-    ensure!(canonical_bucket(inner_len) == Some(bucket), "noncanonical S&F v1 envelope bucket");
-    ensure!(plaintext[5 + inner_len..].iter().all(|&b| b == 0), "nonzero S&F v1 envelope padding");
-    Ok((kind, plaintext[5..5 + inner_len].to_vec()))
+    unpack_envelope_plaintext(&plaintext, bucket, canonical_bucket, "v1")
 }
 
 // ── EnvelopeV2 (ephemeral X25519 invite-channel boxes) ──────────────────────────────────────────────────────
@@ -395,11 +408,7 @@ fn seal_v2_with_key_inner(
     ensure!(shared.was_contributory(), "low-order X25519 recipient key");
 
     let (aead_key, nonce_key) = derive_v2_keys(shared.as_bytes(), tag, &eph_pk, recipient_pk);
-    let pt_len = bucket - 73;
-    let mut plaintext = Zeroizing::new(vec![0u8; pt_len]);
-    plaintext[0] = kind;
-    plaintext[1..5].copy_from_slice(&(inner.len() as u32).to_be_bytes());
-    plaintext[5..5 + inner.len()].copy_from_slice(inner);
+    let plaintext = pack_envelope_plaintext(bucket - 73, kind, inner);
 
     let aad = aad_v2(tag, &eph_pk, bucket);
     let nonce: [u8; 24] = if random_nonce { random() } else { detnonce(&nonce_key, &aad, &plaintext) };
@@ -472,13 +481,8 @@ pub fn open_v2(tag: &[u8; 32], recipient_sk: &[u8; 32], wire: &[u8]) -> Result<(
             .decrypt(nonce.into(), Payload { msg: &wire[57..], aad: &aad })
             .map_err(|_| anyhow::anyhow!("invalid S&F v2 envelope authentication"))?,
     );
-    ensure!(plaintext.len() >= 5, "truncated S&F v2 plaintext");
-    let kind = plaintext[0];
-    let inner_len = u32::from_be_bytes(plaintext[1..5].try_into()?) as usize;
-    ensure!(inner_len <= plaintext.len() - 5, "invalid S&F v2 inner length");
-    ensure!(canonical_bucket_v2(inner_len) == Some(bucket), "noncanonical S&F v2 envelope bucket");
-    ensure!(plaintext[5 + inner_len..].iter().all(|&b| b == 0), "nonzero S&F v2 envelope padding");
-    Ok((kind, plaintext[5..5 + inner_len].to_vec(), eph_pk))
+    let (kind, inner) = unpack_envelope_plaintext(&plaintext, bucket, canonical_bucket_v2, "v2")?;
+    Ok((kind, inner, eph_pk))
 }
 
 // ── Shared `/sf/1/{put,pull,watch}` HTTP wire types & binary pull framing ───────────────────────────────────

@@ -1,10 +1,8 @@
-//! Reading a group's logs of commits strictly in order, each epoch's from the commit that moved the group to it.
-//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a uniform bounded (`30 s`) single-pass
-//! `EvictPull` (and waits for own pending outbox rows of the evicting epoch within the same bound, sharing per-URL
-//! `catchup_since` across consecutive failing commits). Applying a commit runs `drain_evicting_epoch` and deterministic
-//! `Lost` detection on `e_evicted = ending.checked_sub(1)`, updates memberships & consensus-bound single carrier keys,
-//! evicts stale outbox rows with `Event::SendFailed`, and bumps `Rec.committed`.
-//! `Intro.shown`/`Intro.version` at head so silent readers stay fresh in `last_seen`.
+//! Reading a group's logs of commits in order. Before applying a commit that evicts prior-epoch keys,
+//! `cleared_with_bounds()` runs a bounded single-pass `EvictPull` (and waits for own evicting-epoch outbox rows
+//! within the same deadline, sharing per-URL `catchup_since` across consecutive failing commits). Applying a commit
+//! drains the evicting epoch, records deterministic `Lost` gaps, rotates epoch carrier keys, evicts stale outbox rows,
+//! and refreshes `Intro.shown` at head.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -194,54 +192,27 @@ impl Evict {
             return ArmOutcome::TimedOut;
         }
 
-        if prev_in_flight {
-            self.waiting = Some(EvictWait {
-                position,
-                since,
-                limit,
-                in_flight: true,
-                retry_at,
-                retry_step,
-                target_urls: all_urls,
-            });
-            return ArmOutcome::AlreadyInFlight;
-        }
-        if pull_urls.is_empty() {
-            self.waiting = Some(EvictWait {
-                position,
-                since,
-                limit,
-                in_flight: false,
-                retry_at: None,
-                retry_step,
-                target_urls: all_urls,
-            });
-            return ArmOutcome::WaitingBackoff;
-        }
-        if let Some(at) = retry_at
+        let (in_flight, next_retry, outcome) = if prev_in_flight {
+            (true, retry_at, ArmOutcome::AlreadyInFlight)
+        } else if pull_urls.is_empty() {
+            (false, None, ArmOutcome::WaitingBackoff)
+        } else if let Some(at) = retry_at
             && now < at
         {
-            self.waiting = Some(EvictWait {
-                position,
-                since,
-                limit,
-                in_flight: false,
-                retry_at: Some(at),
-                retry_step,
-                target_urls: all_urls,
-            });
-            return ArmOutcome::WaitingBackoff;
-        }
+            (false, Some(at), ArmOutcome::WaitingBackoff)
+        } else {
+            (true, None, ArmOutcome::Emit(deadline))
+        };
         self.waiting = Some(EvictWait {
             position,
             since,
             limit,
-            in_flight: true,
-            retry_at: None,
+            in_flight,
+            retry_at: next_retry,
             retry_step,
             target_urls: all_urls,
         });
-        ArmOutcome::Emit(deadline)
+        outcome
     }
 
     pub(crate) fn pull_done(&mut self, position: u64) {
@@ -336,24 +307,17 @@ impl Evict {
 
     pub(crate) fn next_wakeup(&self) -> Option<u64> {
         let w = self.waiting.as_ref()?;
+        let deadline = self.deadline();
         if w.in_flight {
-            self.deadline()
+            deadline
         } else {
-            match (w.retry_at, self.deadline()) {
-                (Some(r), Some(d)) => Some(r.min(d)),
-                (Some(r), None) => Some(r),
-                (None, d) => d,
-            }
+            w.retry_at.into_iter().chain(deadline).min()
         }
     }
 
     pub(crate) fn should_poll_advance(&self, now_ms: u64) -> bool {
         let Some(w) = &self.waiting else { return false };
-        if w.in_flight {
-            self.timed_out(now_ms)
-        } else {
-            self.timed_out(now_ms) || w.retry_at.is_some_and(|r| now_ms >= r)
-        }
+        self.timed_out(now_ms) || (!w.in_flight && w.retry_at.is_some_and(|r| now_ms >= r))
     }
 
     #[cfg(test)]
@@ -422,9 +386,8 @@ impl Inner {
         Ok(())
     }
 
-    /// Calls [`Self::advance`] and, if an active group moved to a new epoch, queues [`CarrierOp::ReadGroup`] so
-    /// callers outside `read_group()` / `caught_up_with()` immediately verify the new log head instead of waiting
-    /// for `heads_safety_loop` (Opus R6 M1 / Neon R6 M1).
+    /// Calls [`Self::advance`] and queues [`CarrierOp::ReadGroup`] on epoch change so callers outside
+    /// `read_group()` immediately verify the new log head.
     pub(crate) fn advance_and_follow(&self, st: &mut State, gid: &[u8]) -> Result<()> {
         let before_epoch = st.groups.get(gid).map(|g| g.mls.epoch());
         let res = self.advance(st, gid);
@@ -467,13 +430,9 @@ impl Inner {
 
     /// Strictly non-blocking single-URL `EvictPull` + own-outbox gate inside a synchronous `Step`.
     ///
-    /// - Skips immediately (`Ok(true)`) if `e == 0 && !has_removals`, or all candidate epochs are drained AND have no
-    ///   pending own outbox rows (never skips based on local transition age, respecting carriers with up to 30d TTL
-    ///   and late `e - 1` uploads).
-    /// - Enforces uniform `EVICT_WAIT_MS = 30 s` (test-configurable via `Node::set_evict_wait_ms`), sharing
-    ///   per-URL `catchup_since` across consecutive failing commits.
-    /// - Enforces `final_seqs` during pre-removal drain.
-    #[cfg(test)]
+    /// Skips immediately (`Ok(true)`) if `e == 0 && !has_removals`, or all candidate epochs are drained with no
+    /// pending own outbox rows; otherwise enforces `evict_wait_ms()` sharing per-URL `catchup_since` across
+    /// consecutive failing commits, and enforces `final_seqs` during pre-removal drain.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cleared(
         &self,
@@ -485,53 +444,9 @@ impl Inner {
         carrier_changed: bool,
         final_seqs: &[(Bytes, u64)],
     ) -> Result<bool> {
-        let removed_bounds = if has_removals && !final_seqs.is_empty() {
-            let map: BTreeMap<Bytes, Option<u64>> = final_seqs.iter().map(|(k, s)| (k.clone(), Some(*s))).collect();
-            Some(map)
-        } else {
-            None
-        };
-        self.cleared_with_bounds(
-            st,
-            gid,
-            position,
-            has_removals,
-            self_removed,
-            carrier_changed,
-            final_seqs,
-            removed_bounds.as_ref(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cleared_with_bounds(
-        &self,
-        st: &mut State,
-        gid: &[u8],
-        position: u64,
-        has_removals: bool,
-        self_removed: bool,
-        carrier_changed: bool,
-        final_seqs: &[(Bytes, u64)],
-        removed_bounds: Option<&BTreeMap<Bytes, Option<u64>>>,
-    ) -> Result<bool> {
         if has_removals {
-            // Merge `final_seqs` and any tightened `removed_bounds` (`final_seqs` or held `Leave` seq) so both
-            // `evict.exceeds_final_seq` and immediate held-record purging enforce the winning removal bound (Astra H2).
-            let mut merged_bounds: BTreeMap<Bytes, u64> = final_seqs.iter().cloned().collect();
-            if let Some(rb) = removed_bounds {
-                for (k, bound) in rb {
-                    if let Some(max_seq) = bound {
-                        merged_bounds
-                            .entry(k.clone())
-                            .and_modify(|cur| *cur = (*cur).min(*max_seq))
-                            .or_insert(*max_seq);
-                    }
-                }
-            }
-            let effective_final_seqs: Vec<(Bytes, u64)> = merged_bounds.into_iter().collect();
-            st.group_mut(gid)?.evict.set_final_seqs(&effective_final_seqs);
-            st.purge_held_above_final_seqs(gid, &effective_final_seqs)?;
+            st.group_mut(gid)?.evict.set_final_seqs(final_seqs);
+            st.purge_held_above_final_seqs(gid, final_seqs)?;
         } else {
             st.group_mut(gid)?.evict.clear_final_seqs();
         }
@@ -644,38 +559,23 @@ impl Inner {
         removed_keys: Vec<Bytes>,
         final_seqs: Vec<(Bytes, u64)>,
     ) -> Result<bool> {
-        // Compute removed_bounds BEFORE `cleared_with_bounds` so both pre-removal `EvictPull` quiescence and
-        // held-record purging enforce the exact same winning removal bounds (Astra H2 + H3).
-        let removed_bounds: BTreeMap<Bytes, Option<u64>> = if has_removals {
-            let final_map: BTreeMap<&Bytes, u64> = final_seqs.iter().map(|(k, s)| (k, *s)).collect();
+        // Merge `final_seqs` and held `Leave` bounds once so pre-removal drain and held-record purge share exact bounds.
+        let (removed_bounds, hard_removed_bounds) = if has_removals {
+            let mut hard: BTreeMap<Bytes, u64> = final_seqs.into_iter().collect();
             let g = st.group(gid)?;
-            removed_keys
-                .iter()
-                .map(|k| {
-                    let bound = final_map
-                        .get(k)
-                        .copied()
-                        .or_else(|| g.left(&k.0).and_then(|(s, _)| (s > 0).then_some(s)));
-                    (k.clone(), bound)
-                })
-                .collect()
+            let mut bounds = BTreeMap::new();
+            for k in &removed_keys {
+                let bound = hard.get(k).copied().or_else(|| g.left(&k.0).and_then(|(s, _)| (s > 0).then_some(s)));
+                if let Some(max_seq) = bound {
+                    hard.entry(k.clone()).and_modify(|cur| *cur = (*cur).min(max_seq)).or_insert(max_seq);
+                }
+                bounds.insert(k.clone(), bound);
+            }
+            (bounds, hard.into_iter().collect::<Vec<_>>())
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), Vec::new())
         };
-        let hard_removed_bounds: Vec<(Bytes, u64)> = removed_bounds
-            .iter()
-            .filter_map(|(k, b)| b.map(|s| (k.clone(), s)))
-            .collect();
-        if !self.cleared_with_bounds(
-            st,
-            gid,
-            position,
-            has_removals,
-            self_removed,
-            carrier_changed,
-            &final_seqs,
-            has_removals.then_some(&removed_bounds),
-        )? {
+        if !self.cleared(st, gid, position, has_removals, self_removed, carrier_changed, &hard_removed_bounds)? {
             return Ok(false);
         }
         let wall_now = crate::now();
@@ -695,9 +595,8 @@ impl Inner {
         if has_removals || self_removed {
             self.open_all(st, gid, ending)?;
             if self_removed {
-                // Astra R5 High #2: When this session itself is removed (`applied.gone == true`), `apply()` discards
-                // ALL unopened rows of ALL epochs. Quiesce every author in `ending` while `evict.exceeds_final_seq`
-                // still enforces every named removed sender's bound.
+                // Self-removal discards all unopened rows across all epochs, so quiesce every author in `ending`
+                // while `evict.exceeds_final_seq` still enforces every named removed sender's bound.
                 self.drain_evicting_epoch(st, gid, ending, None)?;
             } else if !removed_bounds.is_empty() {
                 self.drain_evicting_epoch(st, gid, ending, Some(&removed_bounds))?;
@@ -717,7 +616,7 @@ impl Inner {
             saved_epoch_quotas,
             saved_last_pull,
             saved_opened_mono,
-            saved_last_intro_at,
+            saved_intro_limiter,
             saved_last_carrier_change_mono,
             saved_self_rotate,
             saved_leave_reject_streak,
@@ -735,7 +634,7 @@ impl Inner {
                 g.epoch_quotas.clone(),
                 g.last_pull_started_mono.clone(),
                 g.opened_mono.clone(),
-                g.last_intro_at.clone(),
+                g.intro_limiter.clone(),
                 g.last_carrier_change_mono,
                 g.self_rotate,
                 g.leave_reject_streak,
@@ -827,7 +726,7 @@ impl Inner {
                     g.rec.commits.push((ending, wall_now));
                 }
 
-                // Ensure no undelivered held records above winning removal bounds survive `apply()` (Astra H2).
+                // Purge any remaining undelivered held records above winning removal bounds.
                 if !hard_removed_bounds.is_empty() {
                     let _ = crate::held::purge_held_above_final_seqs_in(provider, g, gid, &hard_removed_bounds)?;
                 }
@@ -878,7 +777,7 @@ impl Inner {
                         g.epoch_quotas = saved_epoch_quotas;
                         g.last_pull_started_mono = saved_last_pull;
                         g.opened_mono = saved_opened_mono;
-                        g.last_intro_at = saved_last_intro_at;
+                        g.intro_limiter = saved_intro_limiter;
                         g.last_carrier_change_mono = saved_last_carrier_change_mono;
                         g.self_rotate = saved_self_rotate;
                         g.leave_reject_streak = saved_leave_reject_streak;
@@ -895,31 +794,14 @@ impl Inner {
             }
         };
 
-        // Deferred side effects emitted ONLY after the epoch-transition savepoint committed cleanly.
-        // Push already-committed `Lost`, `Joined`, and `Left` events BEFORE fallible post-savepoint steps so a
-        // post-savepoint error never loses already-committed membership events (Opus L-N2).
+        // Emit committed events BEFORE fallible post-savepoint steps so a later error never drops them.
         st.scrub = true;
-        if !committed.evicted_lost.is_empty() {
-            let messages: Vec<LostOf> = committed
-                .evicted_lost
-                .into_iter()
-                .map(|lost| LostOf {
-                    from: st.member_by_key(gid, &lost.key.0),
-                    joined: lost.joined,
-                    seqs: lost.seqs,
-                    ids: Vec::new(),
-                })
-                .collect();
-            let member = st.member_by_key(gid, &me);
-            st.events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages }));
-        }
+        emit_evicted_lost(st, gid, &me, committed.evicted_lost);
 
         let core::Applied { added, removed, gone, own, .. } = committed.applied;
         if gone {
-            // Astra R5 Med #7 / Neon R6 L1: `g.rec.removed_by` is already persisted inside the apply savepoint, and
-            // propagating any transient `deliver_ready_unconditional` failure BEFORE `gone()` / `forget()` runs
-            // ensures ready held messages are never destroyed and both `poll_group` and post-restart `Work::Gone`
-            // preserve `Event::Removed { by }` on retry.
+            // `g.rec.removed_by` is already persisted inside the apply savepoint; propagate any delivery error
+            // before `gone()` so ready held messages are retried without losing `Event::Removed { by }`.
             self.deliver_ready_unconditional(st, gid)?;
             self.gone(st, gid, Some(committed.by));
             return Ok(false);
@@ -978,25 +860,105 @@ impl Inner {
             let g = groups.get_mut(gid).context("this session is not in that group")?;
             sync_memberships_and_evict_lost_in(provider, g, gid, applied, ending, wall_now)?
         };
-        if !evicted_lost.is_empty() {
-            let messages: Vec<LostOf> = evicted_lost
-                .into_iter()
-                .map(|lost| LostOf {
-                    from: st.member_by_key(gid, &lost.key.0),
-                    joined: lost.joined,
-                    seqs: lost.seqs,
-                    ids: Vec::new(),
-                })
-                .collect();
-            let member = st.member_by_key(gid, &me);
-            st.events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages }));
-        }
+        emit_evicted_lost(st, gid, &me, evicted_lost);
         Ok(())
     }
 }
 
-/// Disjoint-borrow implementation of membership sync, ended-author unopened cleanup, and deterministic eviction `Lost`
-/// detection on `e_evicted = ending.checked_sub(1)` (runs inside `apply()`'s savepoint).
+fn emit_evicted_lost(st: &mut State, gid: &[u8], me: &[u8], evicted_lost: Vec<Seqs>) {
+    if evicted_lost.is_empty() {
+        return;
+    }
+    let messages: Vec<LostOf> = evicted_lost
+        .into_iter()
+        .map(|lost| LostOf {
+            from: st.member_by_key(gid, &lost.key.0),
+            joined: lost.joined,
+            seqs: lost.seqs,
+            ids: Vec::new(),
+        })
+        .collect();
+    let member = st.member_by_key(gid, me);
+    st.events.push(Event::Lost(Lost { group: Bytes(gid.to_vec()), member, messages }));
+}
+
+/// Finalizes joiner baseline & computes newly lost ranges for one author across all epochs `<= sweep_through`,
+/// then prunes evicted epoch maps (clearing all maps when `clear_all` is true on self-removal).
+fn evict_author_lost_through(author: &mut Author, own: u64, sweep_through: u64, clear_all: bool) -> Ranges {
+    let mut newly_lost = Ranges::default();
+
+    // 1. Cross-epoch prefix loss & joiner baseline finalization for `prior_ep <= sweep_through`.
+    let prefix_anchors: Vec<(u64, u64)> = author
+        .epoch_bases
+        .values()
+        .copied()
+        .filter(|&(_, prior_ep)| prior_ep <= sweep_through)
+        .collect();
+    for (base_seq, prior_ep) in prefix_anchors {
+        if !author.baseline_exact {
+            let floor = if prior_ep >= own && base_seq > 0 { base_seq - 1 } else { base_seq };
+            author.baseline = author.baseline.max(floor);
+            author.baseline_exact = true;
+        }
+        if author.baseline_exact && base_seq > author.baseline {
+            let missing_prefix = Ranges::range(author.baseline + 1, base_seq)
+                .difference(&author.held)
+                .difference(&author.lost);
+            newly_lost = newly_lost.union(&missing_prefix);
+        }
+    }
+
+    // 2. Intra-epoch sweep for all `ep <= sweep_through` before pruning `epoch_bases[ep]`.
+    for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= sweep_through) {
+        let max_opened_es = author
+            .epoch_opened
+            .get(&ep)
+            .and_then(|r| r.ranges().last())
+            .map_or(0, |&(_, last)| last);
+        let dropped_max = author.epoch_dropped.get(&ep).map_or(0, |&(_, m)| m);
+        let max_seq_in_ep = if max_opened_es > 0 {
+            base_seq.saturating_add(max_opened_es).max(dropped_max)
+        } else {
+            dropped_max
+        };
+        let floor = if author.baseline_exact { base_seq.max(author.baseline) } else { base_seq };
+        if floor < max_seq_in_ep {
+            let holes = Ranges::range(floor + 1, max_seq_in_ep)
+                .difference(&author.held)
+                .difference(&author.lost);
+            newly_lost = newly_lost.union(&holes);
+        }
+    }
+    for (&ep, &(dropped_base, dropped_max)) in author.epoch_dropped.iter().filter(|&(&ep, _)| ep <= sweep_through) {
+        if author.epoch_bases.contains_key(&ep) {
+            continue;
+        }
+        let floor = dropped_base.max(author.gating_floor(own));
+        if floor < dropped_max {
+            let holes = Ranges::range(floor + 1, dropped_max)
+                .difference(&author.held)
+                .difference(&author.lost);
+            newly_lost = newly_lost.union(&holes);
+        }
+    }
+
+    // 3. Prune evicted epoch maps.
+    if clear_all {
+        author.epoch_bases.clear();
+        author.epoch_opened.clear();
+        author.epoch_skipped.clear();
+        author.epoch_dropped.clear();
+    } else {
+        author.epoch_bases.retain(|&ep, _| ep > sweep_through);
+        author.epoch_opened.retain(|&ep, _| ep > sweep_through);
+        author.epoch_skipped.retain(|&ep, _| ep > sweep_through);
+        author.epoch_dropped.retain(|&ep, _| ep > sweep_through);
+    }
+    newly_lost
+}
+
+/// Syncs memberships, cleans ended-author unopened rows, and runs deterministic eviction `Lost` detection inside
+/// `apply()`'s savepoint.
 fn sync_memberships_and_evict_lost_in(
     provider: &lmk_core::provider::SqliteProvider,
     g: &mut crate::G,
@@ -1036,182 +998,26 @@ fn sync_memberships_and_evict_lost_in(
         g.unopened_meta.remove(&claim);
     }
 
-    if applied.gone {
-        // Local session itself was removed: all epochs `<= ending` are permanently evicted for us. Finalize every
-        // author's missing gaps up to their highest opened message in `<= ending` into `author.lost` and advance
-        // `g.rec.evicted_epoch = Some(ending)` so `deliver_ready_unconditional()` delivers every recovered held
-        // message (e.g. an out-of-window suffix after a carrier gap) with accurate `Message.missing` before `forget()`.
-        g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(ending, |prev| prev.max(ending)));
-        for author in &mut g.rec.authors {
-            let mut newly_lost = Ranges::default();
-            let prefix_anchors: Vec<(u64, u64)> = author
-                .epoch_bases
-                .iter()
-                .filter(|&(_, &(_, prior_ep))| prior_ep <= ending)
-                .map(|(_, &(base_seq, prior_ep))| (base_seq, prior_ep))
-                .collect();
-            for (base_seq, prior_ep) in prefix_anchors {
-                if !author.baseline_exact {
-                    if prior_ep >= own && base_seq > 0 {
-                        author.baseline = author.baseline.max(base_seq - 1);
-                        author.baseline_exact = true;
-                    } else {
-                        author.baseline = author.baseline.max(base_seq);
-                        author.baseline_exact = true;
-                    }
-                }
-                if author.baseline_exact && base_seq > author.baseline {
-                    let missing_prefix = Ranges::range(author.baseline + 1, base_seq)
-                        .difference(&author.held)
-                        .difference(&author.lost);
-                    newly_lost = newly_lost.union(&missing_prefix);
-                }
-            }
-            for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= ending) {
-                let max_opened_es = author
-                    .epoch_opened
-                    .get(&ep)
-                    .and_then(|r| r.ranges().last())
-                    .map_or(0, |&(_, last)| last);
-                let dropped_max = author.epoch_dropped.get(&ep).map_or(0, |&(_, m)| m);
-                let max_seq_in_ep = if max_opened_es > 0 {
-                    base_seq.saturating_add(max_opened_es).max(dropped_max)
-                } else {
-                    dropped_max
-                };
-                let floor = if author.baseline_exact {
-                    base_seq.max(author.baseline)
-                } else {
-                    base_seq
-                };
-                if floor < max_seq_in_ep {
-                    let holes = Ranges::range(floor + 1, max_seq_in_ep)
-                        .difference(&author.held)
-                        .difference(&author.lost);
-                    newly_lost = newly_lost.union(&holes);
-                }
-            }
-            for (&ep, &(dropped_base, dropped_max)) in author.epoch_dropped.iter().filter(|&(&ep, _)| ep <= ending) {
-                if author.epoch_bases.contains_key(&ep) {
-                    continue;
-                }
-                let floor = dropped_base.max(author.gating_floor(own));
-                if floor < dropped_max {
-                    let holes = Ranges::range(floor + 1, dropped_max)
-                        .difference(&author.held)
-                        .difference(&author.lost);
-                    newly_lost = newly_lost.union(&holes);
-                }
-            }
-            if !newly_lost.is_empty() {
-                if author.ended {
-                    author.given_up = author.given_up.union(&newly_lost);
-                } else {
-                    author.lost = author.lost.union(&newly_lost);
-                }
-            }
-            author.epoch_bases.clear();
-            author.epoch_opened.clear();
-            author.epoch_skipped.clear();
-            author.epoch_dropped.clear();
-        }
-        return Ok(Vec::new());
-    }
-
-    let e_evicted = ending.checked_sub(1);
-    let mut evicted_lost: Vec<Seqs> = Vec::new();
+    let e_evicted = if applied.gone { Some(ending) } else { ending.checked_sub(1) };
     if let Some(ev) = e_evicted {
         g.rec.evicted_epoch = Some(g.rec.evicted_epoch.map_or(ev, |prev| prev.max(ev)));
     }
-
+    let mut evicted_lost: Vec<Seqs> = Vec::new();
     for author in &mut g.rec.authors {
-        // For ended authors, `ending` itself is permanently closed (no future opens are accepted for `author.ended`),
-        // so finalize holes through `ending` into `author.given_up` right away instead of leaving an ended author's
-        // already-opened `ending`-epoch suffix blocked behind missing gaps.
-        let Some(sweep_through) = (if author.ended { Some(ending) } else { e_evicted }) else {
+        // On self-removal or ended authors, `ending` itself is permanently closed, so finalize holes through `ending`
+        // so already-opened allowed records remain deliverable with accurate `Message.missing`.
+        let Some(sweep_through) = (if applied.gone || author.ended { Some(ending) } else { e_evicted }) else {
             continue;
         };
-        let mut newly_lost = Ranges::default();
-
-        // 1. Cross-epoch prefix loss & joiner baseline finalization for every `epoch_bases` entry with
-        //    `prior_ep <= sweep_through` in ascending `e_prime` order.
-        let prefix_anchors: Vec<(u64, u64)> = author
-            .epoch_bases
-            .iter()
-            .filter(|&(_, &(_, prior_ep))| prior_ep <= sweep_through)
-            .map(|(_, &(base_seq, prior_ep))| (base_seq, prior_ep))
-            .collect();
-        for (base_seq, prior_ep) in prefix_anchors {
-            if !author.baseline_exact {
-                if prior_ep >= own && base_seq > 0 {
-                    author.baseline = author.baseline.max(base_seq - 1);
-                    author.baseline_exact = true;
-                } else {
-                    author.baseline = author.baseline.max(base_seq);
-                    author.baseline_exact = true;
-                }
-            }
-            if author.baseline_exact && base_seq > author.baseline {
-                let missing_prefix = Ranges::range(author.baseline + 1, base_seq)
-                    .difference(&author.held)
-                    .difference(&author.lost);
-                newly_lost = newly_lost.union(&missing_prefix);
-            }
-        }
-
-        // 2. Intra-epoch sweep for all `ep <= sweep_through` before pruning `epoch_bases[ep]`.
-        for (&ep, &(base_seq, _)) in author.epoch_bases.iter().filter(|&(&ep, _)| ep <= sweep_through) {
-            let max_opened_es = author
-                .epoch_opened
-                .get(&ep)
-                .and_then(|r| r.ranges().last())
-                .map_or(0, |&(_, last)| last);
-            let dropped_max = author.epoch_dropped.get(&ep).map_or(0, |&(_, m)| m);
-            let max_seq_in_ep = if max_opened_es > 0 {
-                base_seq.saturating_add(max_opened_es).max(dropped_max)
-            } else {
-                dropped_max
-            };
-            let floor = if author.baseline_exact {
-                base_seq.max(author.baseline)
-            } else {
-                base_seq
-            };
-            if floor < max_seq_in_ep {
-                let holes = Ranges::range(floor + 1, max_seq_in_ep)
-                    .difference(&author.held)
-                    .difference(&author.lost);
-                newly_lost = newly_lost.union(&holes);
-            }
-        }
-        for (&ep, &(dropped_base, dropped_max)) in author.epoch_dropped.iter().filter(|&(&ep, _)| ep <= sweep_through) {
-            if author.epoch_bases.contains_key(&ep) {
-                continue;
-            }
-            let floor = dropped_base.max(author.gating_floor(own));
-            if floor < dropped_max {
-                let holes = Ranges::range(floor + 1, dropped_max)
-                    .difference(&author.held)
-                    .difference(&author.lost);
-                newly_lost = newly_lost.union(&holes);
-            }
-        }
-
-        // 3. Prune evicted epoch maps.
-        author.epoch_bases.retain(|&ep, _| ep > sweep_through);
-        author.epoch_opened.retain(|&ep, _| ep > sweep_through);
-        author.epoch_skipped.retain(|&ep, _| ep > sweep_through);
-        author.epoch_dropped.retain(|&ep, _| ep > sweep_through);
-
+        let newly_lost = evict_author_lost_through(author, own, sweep_through, applied.gone);
         if !newly_lost.is_empty() {
             if author.ended {
-                // Ended memberships never emit `Event::Lost` / `Control::Lost`, but MUST still resolve evicted
-                // missing holes into `author.given_up` BEFORE pruning `epoch_bases` so already-opened allowed
-                // records remain deliverable (including before `forget()` on terminal catch-up, Astra R6 M2).
                 author.given_up = author.given_up.union(&newly_lost);
             } else {
                 author.lost = author.lost.union(&newly_lost);
-                if let Some(s) = author.seqs(&newly_lost) {
+                if !applied.gone
+                    && let Some(s) = author.seqs(&newly_lost)
+                {
                     evicted_lost.push(s);
                 }
             }

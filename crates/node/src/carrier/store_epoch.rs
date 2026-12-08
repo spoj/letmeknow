@@ -97,15 +97,12 @@ impl WatchCursors {
         self.ephemeral.clear();
     }
 
-    /// L1: on breaker recovery, discards in-memory empty-page skips and initial-pull markers for group tags so they
-    /// re-verify from durable cursors while retaining non-group invite cursors.
     pub(super) fn on_breaker_recovery(&mut self, tag_map: &HashMap<[u8; 32], Vec<TagRole>>) {
-        self.ephemeral.retain(|t, _| {
+        let keep_non_group = |t: &[u8; 32]| {
             tag_map.get(t).is_some_and(|rs| rs.iter().any(|r| !matches!(r, TagRole::GroupEpoch { .. })))
-        });
-        self.pulled_once.retain(|t| {
-            tag_map.get(t).is_some_and(|rs| rs.iter().any(|r| !matches!(r, TagRole::GroupEpoch { .. })))
-        });
+        };
+        self.ephemeral.retain(|t, _| keep_non_group(t));
+        self.pulled_once.retain(|t| keep_non_group(t));
     }
 
     pub(super) fn retain_subscribed(&mut self, tag_map: &HashMap<[u8; 32], Vec<TagRole>>) {
@@ -207,28 +204,22 @@ impl State {
             return RearmOutcome::NotAffected;
         }
 
-        if why == Rearm::BreakerRecovered
-            && let Ok(g) = self.group_mut(gid)
-        {
-            g.evict.clear_catchup_for_url(url);
-            g.evict.clear_retry_backoff();
-        }
-
+        let mono_now = self.mono_ms();
+        let Some(g) = self.groups.get_mut(gid) else {
+            return RearmOutcome::NotAffected;
+        };
         match why {
             Rearm::StoreEpochWipe => {
-                let mono_now = self.mono_ms();
-                if let Ok(g) = self.group_mut(gid) {
-                    g.next_heads_check_at = mono_now;
-                    g.evict.invalidate_url(url);
-                    let wipe_epochs: Vec<u64> = g
-                        .epochs
-                        .iter()
-                        .filter(|(_, ec)| ec.carrier_url == url)
-                        .map(|(&ep, _)| ep)
-                        .collect();
-                    for ep in wipe_epochs {
-                        g.last_pull_started_mono.remove(&ep);
-                    }
+                g.next_heads_check_at = mono_now;
+                g.evict.invalidate_url(url);
+                let wipe_epochs: Vec<u64> = g
+                    .epochs
+                    .iter()
+                    .filter(|(_, ec)| ec.carrier_url == url)
+                    .map(|(&ep, _)| ep)
+                    .collect();
+                for ep in wipe_epochs {
+                    g.last_pull_started_mono.remove(&ep);
                 }
                 if allow_expensive_reenqueue {
                     let _ = self.enqueue_own_intro(gid);
@@ -236,7 +227,9 @@ impl State {
                 RearmOutcome::Rearmed
             }
             Rearm::BreakerRecovered => {
-                if self.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
+                g.evict.clear_catchup_for_url(url);
+                g.evict.clear_retry_backoff();
+                if g.evict.is_waiting() {
                     RearmOutcome::AdvanceWaiting
                 } else {
                     RearmOutcome::Rearmed

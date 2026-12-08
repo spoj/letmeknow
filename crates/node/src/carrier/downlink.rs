@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroize;
 
 use super::keys::cursor_key;
-use super::store_epoch::{GenToken, StoreEpochGen, WatchCursors};
+use super::store_epoch::{GenToken, WatchCursors};
 use super::uplink::advance_backoff;
 use super::{
     CarrierManager, MAX_EPOCH_MOVED_JSON, MAX_INTRO_SIGNED_JSON, MAX_JOIN_REQUEST_JSON, MAX_JOIN_RESPONSE_JSON,
@@ -128,16 +128,29 @@ struct CommittedPage {
     verified_wakeups: Vec<(Vec<u8>, u64)>,
 }
 
+fn insert_role(subs: &mut UrlSubscriptions, url: String, tag: [u8; 32], role: TagRole) {
+    subs.entry(url).or_default().entry(tag).or_default().push(role);
+}
+
 impl CarrierManager {
+    /// Sleeps for `dur` (or until `sub_notify` wakes), skipping the sleep when `url` is already backed off.
+    async fn wait_or_sub_notify(&self, url: &str, dur: Duration) {
+        if !self.is_backed_off(url) {
+            let notified = self.sub_notify.notified();
+            tokio::select! {
+                _ = sleep(dur) => {}
+                _ = notified => {}
+            }
+        }
+    }
+
     /// Rebuilds the active subscription map from `State` and starts/notifies per-URL watcher tasks.
-    /// Suppresses ordinary group `tag_e` subscriptions while `!st.at_head(gid)` or `!g.initial_head_checked`
-    /// (Astra H8: prevents a fast carrier from delivering above a pending removal's `final_seq` before the first
-    /// startup `/heads` check completes).
+    /// Suppresses group subscriptions until `st.at_head(gid) && g.initial_head_checked`.
     pub(crate) fn sync_subscriptions(self: &Arc<Self>, inner: &Arc<Inner>) {
         if self.is_shutdown() {
             return;
         }
-        let mut new_subs: HashMap<String, HashMap<[u8; 32], Vec<TagRole>>> = HashMap::new();
+        let mut new_subs: UrlSubscriptions = HashMap::new();
         {
             let st = inner.read_state();
             let now_local = now();
@@ -145,19 +158,13 @@ impl CarrierManager {
                 if !g.mls.active() || !st.at_head(gid) || !g.initial_head_checked {
                     continue;
                 }
-                // Subscribe to every retained epoch in `g.epochs` (`{e - 1, e}`) on its consensus-bound single URL.
                 for (&epoch, ec) in &g.epochs {
-                    let role = TagRole::GroupEpoch {
-                        gid: gid.clone(),
-                        epoch,
-                        outer_aead_key: ec.keys.outer_aead_key,
-                    };
-                    new_subs
-                        .entry(ec.carrier_url.clone())
-                        .or_default()
-                        .entry(ec.keys.tag)
-                        .or_default()
-                        .push(role);
+                    insert_role(
+                        &mut new_subs,
+                        ec.carrier_url.clone(),
+                        ec.keys.tag,
+                        TagRole::GroupEpoch { gid: gid.clone(), epoch, outer_aead_key: ec.keys.outer_aead_key },
+                    );
                 }
             }
             for ((gid, hash), sk) in &st.invite_sks {
@@ -166,33 +173,27 @@ impl CarrierManager {
                 }
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { continue };
                 let req_ch = sf::join_req_keys(&gid_arr, hash);
-                let role = TagRole::InviteReq {
-                    gid: gid.clone(),
-                    invite_hash: *hash,
-                    invite_sk: sk.sk,
-                };
-                new_subs
-                    .entry(sk.carrier_url.clone())
-                    .or_default()
-                    .entry(req_ch.tag)
-                    .or_default()
-                    .push(role);
+                insert_role(
+                    &mut new_subs,
+                    sk.carrier_url.clone(),
+                    req_ch.tag,
+                    TagRole::InviteReq { gid: gid.clone(), invite_hash: *hash, invite_sk: sk.sk },
+                );
             }
             for (secret_hash, pending) in &st.pending_joins {
                 if pending.is_expired(now_local) {
                     continue;
                 }
-                let role = TagRole::InviteResp {
-                    secret_hash: *secret_hash,
-                    joiner_eph_sk: pending.joiner_eph_sk,
-                    invite_pk: pending.invite_pk,
-                };
-                new_subs
-                    .entry(pending.carrier_url.clone())
-                    .or_default()
-                    .entry(pending.join_resp_tag)
-                    .or_default()
-                    .push(role);
+                insert_role(
+                    &mut new_subs,
+                    pending.carrier_url.clone(),
+                    pending.join_resp_tag,
+                    TagRole::InviteResp {
+                        secret_hash: *secret_hash,
+                        joiner_eph_sk: pending.joiner_eph_sk,
+                        invite_pk: pending.invite_pk,
+                    },
+                );
             }
         }
 
@@ -224,6 +225,40 @@ impl CarrierManager {
         self.sub_notify.notify_waiters();
     }
 
+    /// Pulls `tag` to head, records group pull completion when clean, and maps errors into `record_error`.
+    /// Returns `Ok(backpressure)` or `Err(())` on carrier error.
+    #[allow(clippy::too_many_arguments)]
+    async fn pull_and_note_tag(
+        self: &Arc<Self>,
+        inner: &Arc<Inner>,
+        url: &str,
+        carrier: &Arc<dyn EnvelopeCarrier>,
+        tag: [u8; 32],
+        roles: &[TagRole],
+        cursors: &mut WatchCursors,
+        mark_pulled: bool,
+        context: &str,
+    ) -> Result<bool, ()> {
+        match self.pull_tag_to_head(inner, url, carrier, tag, roles, cursors, None).await {
+            Ok(res) => {
+                if !res.backpressure {
+                    if mark_pulled {
+                        cursors.mark_pulled(tag);
+                    }
+                    if let Some(tok) = res.token {
+                        self.note_group_pull_completed(inner, url, roles, res.sweep_started, tok);
+                    }
+                }
+                Ok(res.backpressure)
+            }
+            Err(err) => {
+                tracing::debug!("{context} on {url} failed: {err}");
+                self.record_error(inner, url, &err);
+                Err(())
+            }
+        }
+    }
+
     /// Background watcher task for a single carrier URL: pulls any newly subscribed tags, then runs batched
     /// `/sf/1/watch` (chunks of `<= SF_WATCH_MAX_TAGS = 64`, `timeout = 25 s`), pulling ready tags and detecting
     /// `X-Lmk-Store-Epoch` wipes & cursor rollbacks.
@@ -231,13 +266,13 @@ impl CarrierManager {
         let mut cursors = WatchCursors::default();
         let epoch_gen = self.store_epoch_gen(&url);
         let mut last_gen = epoch_gen.completed();
-        let mut last_recovery_gen = self.breaker_recovery_gen(&url);
+        let mut last_recovery_gen = self.registry.breaker_recovery_gen(&url);
 
         loop {
             if self.is_shutdown() {
                 return;
             }
-            // F32: reset `pulled_once` and `ephemeral_cursors` whenever any task processed a store-epoch wipe.
+            // Reset ephemeral cursors & initial-pull markers whenever a store-epoch wipe completed.
             let cur_gen = epoch_gen.completed();
             if cur_gen != last_gen {
                 last_gen = cur_gen;
@@ -249,8 +284,8 @@ impl CarrierManager {
                 let subs = self.subscriptions.lock().unwrap();
                 subs.get(&url).cloned().unwrap_or_default()
             };
-            // L1: on breaker recovery, discard in-memory empty-page group skips so group tags re-verify from durable cursors.
-            let cur_recovery_gen = self.breaker_recovery_gen(&url);
+            // On breaker recovery, discard in-memory empty-page skips so group tags re-verify from durable cursors.
+            let cur_recovery_gen = self.registry.breaker_recovery_gen(&url);
             if cur_recovery_gen != last_recovery_gen {
                 last_recovery_gen = cur_recovery_gen;
                 cursors.on_breaker_recovery(&tag_map);
@@ -286,13 +321,7 @@ impl CarrierManager {
                     tracing::debug!("carrier handle for {url} failed in watcher: {err:#}");
                     self.record_error(&inner, &url, &CarrierError::Transport(format!("{err:#}")));
                     drop(attempt);
-                    if !self.is_backed_off(&url) {
-                        let notified = self.sub_notify.notified();
-                        tokio::select! {
-                            _ = sleep(Duration::from_secs(1)) => {}
-                            _ = notified => {}
-                        }
-                    }
+                    self.wait_or_sub_notify(&url, Duration::from_secs(1)).await;
                     continue;
                 }
             };
@@ -304,20 +333,9 @@ impl CarrierManager {
                 if cursors.was_pulled(&tag) {
                     continue;
                 }
-                match self.pull_tag_to_head(&inner, &url, &carrier, tag, roles, &mut cursors, None).await {
-                    Ok(res) => {
-                        if res.backpressure {
-                            any_backpressure = true;
-                        } else {
-                            cursors.mark_pulled(tag);
-                            if let Some(tok) = res.token {
-                                self.note_group_pull_completed(&inner, &url, roles, res.sweep_started, tok);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!("initial pull on {url} failed: {err}");
-                        self.record_error(&inner, &url, &err);
+                match self.pull_and_note_tag(&inner, &url, &carrier, tag, roles, &mut cursors, true, "initial pull").await {
+                    Ok(bp) => any_backpressure |= bp,
+                    Err(()) => {
                         pull_failed = true;
                         break;
                     }
@@ -325,13 +343,7 @@ impl CarrierManager {
             }
             if pull_failed {
                 drop(attempt);
-                if !self.is_backed_off(&url) {
-                    let notified = self.sub_notify.notified();
-                    tokio::select! {
-                        _ = sleep(Duration::from_secs(5)) => {}
-                        _ = notified => {}
-                    }
-                }
+                self.wait_or_sub_notify(&url, Duration::from_secs(5)).await;
                 continue;
             }
             if any_backpressure {
@@ -370,8 +382,7 @@ impl CarrierManager {
                 if self.sub_version.load(Ordering::SeqCst) != ver {
                     break;
                 }
-                // Require a valid GenToken for EVERY watch (Astra H4): if a store-epoch reset is currently
-                // in flight, pause briefly and retry instead of running an unfenced watch.
+                // Require a settled GenToken for every watch so a reset in flight never runs an unfenced watch.
                 let Some(watch_token) = epoch_gen.token() else {
                     sleep(Duration::from_millis(25)).await;
                     break;
@@ -404,25 +415,11 @@ impl CarrierManager {
                                 continue;
                             }
                             match self
-                                .pull_tag_to_head(&inner, &url, &carrier, ready_tag, roles, &mut cursors, None)
+                                .pull_and_note_tag(&inner, &url, &carrier, ready_tag, roles, &mut cursors, false, "ready pull")
                                 .await
                             {
-                                Ok(res) => {
-                                    if res.backpressure {
-                                        any_backpressure = true;
-                                    } else if let Some(tok) = res.token {
-                                        self.note_group_pull_completed(
-                                            &inner,
-                                            &url,
-                                            roles,
-                                            res.sweep_started,
-                                            tok,
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::debug!("ready pull on {url} failed: {err}");
-                                    self.record_error(&inner, &url, &err);
+                                Ok(bp) => any_backpressure |= bp,
+                                Err(()) => {
                                     watch_failed = true;
                                     break;
                                 }
@@ -441,12 +438,8 @@ impl CarrierManager {
                 }
             }
             drop(attempt);
-            if watch_failed && !self.is_backed_off(&url) {
-                let notified = self.sub_notify.notified();
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(5)) => {}
-                    _ = notified => {}
-                }
+            if watch_failed {
+                self.wait_or_sub_notify(&url, Duration::from_secs(5)).await;
             } else if any_backpressure {
                 sleep(Duration::from_secs(1)).await;
             }
@@ -523,7 +516,7 @@ impl CarrierManager {
                 continue;
             }
             let next_seq = page.next_cursor.as_u64().unwrap_or(cur_seq);
-            match self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, &epoch_gen, token) {
+            match self.ingest_pull_page(inner, url, tag, roles, &page, next_seq, cursors, token) {
                 IngestOutcome::Wiped => {
                     cursors.reset_tag(tag);
                     pass_token = None;
@@ -626,8 +619,7 @@ impl CarrierManager {
         DecodedPage { group_items, join_reqs, join_resps }
     }
 
-    /// Phase 1.5 (outside `inner.lock()`): Ed25519-verify any `EpochMoved` hints in `group_items`
-    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1).
+    /// Phase 1.5 (outside `inner.lock()`): Ed25519-verify `EpochMoved` hints before Phase 2 opens/delivers messages.
     fn verify_epoch_moved_hints(
         &self,
         inner: &Arc<Inner>,
@@ -690,11 +682,8 @@ impl CarrierManager {
         verified
     }
 
-    /// Phase 2 (inside `Step`): applies verified `EpochMoved` hints (fencing `at_log_head = false` and recording
-    /// verified `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1), ingests all decoded
-    /// group items, and advances `durable_cursor` monotonically.
-    /// Distinguishes storage errors (`Err(err)` -> abort further page ingestion for `(gid, epoch)`, cap cursor before
-    /// the failing item so it remains retryable) from invalid wire items (`Ok(false)` -> skip item).
+    /// Phase 2 (inside `Step`): fences verified `EpochMoved` hints before opening/delivering same-page items,
+    /// ingests group items, and advances `durable_cursor` monotonically (capping on backpressure or storage error).
     #[allow(clippy::too_many_arguments)]
     fn commit_items(
         &self,
@@ -712,10 +701,7 @@ impl CarrierManager {
         let mut verified_wakeups: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut ingested_any = false;
 
-        // Astra R6 H1: fence `at_log_head = false`, clear `log.verified`, and record verified signed `Head` into
-        // `log.seen_heads` BEFORE ingesting ANY `HeldInline` / `Intro` item from this page so neither a same-page
-        // excluded message nor an older in-flight `/heads` response at the pre-hint length can deliver above a
-        // pending removal's `final_seq`.
+        // Fence `at_log_head = false` and record verified `seen_heads` before opening any item from this page.
         for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in hints {
             let Some(log_id) = st
                 .groups
@@ -760,45 +746,23 @@ impl CarrierManager {
             if backpressure_cursors.contains_key(&(decoded.gid.clone(), decoded.epoch)) {
                 continue;
             }
-            match decoded.payload {
-                DecodedGroupPayload::HeldInline(ciphertext) => {
-                    match inner.take_from_carrier(st, &decoded.gid, ciphertext) {
-                        Ok(true) => {
-                            // Backpressure: cap durable_cursor strictly before this item so it retries.
-                            backpressure_cursors
-                                .entry((decoded.gid, decoded.epoch))
-                                .or_insert(decoded.item_cursor.saturating_sub(1));
-                        }
-                        Ok(false) => {
-                            ingested_any = true;
-                        }
-                        Err(err) => {
-                            // Storage error: abort remaining page ingestion for this (gid, epoch) and leave cursor retryable!
-                            tracing::warn!("storage error taking HeldInline for {}: {err:#}", hex(&decoded.gid));
-                            storage_error = true;
-                            backpressure_cursors
-                                .entry((decoded.gid, decoded.epoch))
-                                .or_insert(decoded.item_cursor.saturating_sub(1));
-                        }
-                    }
-                }
+            let cap_at = decoded.item_cursor.saturating_sub(1);
+            let res = match decoded.payload {
+                DecodedGroupPayload::HeldInline(ciphertext) => inner.take_from_carrier(st, &decoded.gid, ciphertext),
                 DecodedGroupPayload::Intro { signed, intro } => {
-                    match st.ingest_intro_parsed(&decoded.gid, signed, intro, true) {
-                        Ok(_) => {
-                            ingested_any = true;
-                        }
-                        Err(err) => {
-                            tracing::warn!("storage error ingesting Intro for {}: {err:#}", hex(&decoded.gid));
-                            storage_error = true;
-                            backpressure_cursors
-                                .entry((decoded.gid, decoded.epoch))
-                                .or_insert(decoded.item_cursor.saturating_sub(1));
-                        }
-                    }
+                    st.ingest_intro_parsed(&decoded.gid, signed, intro, true).map(|_| false)
                 }
-                DecodedGroupPayload::EpochMoved(_) => {
-                    // Already verified and fenced before page ingestion above.
-                    ingested_any = true;
+                DecodedGroupPayload::EpochMoved(_) => Ok(false),
+            };
+            match res {
+                Ok(false) => ingested_any = true,
+                Ok(true) => {
+                    backpressure_cursors.entry((decoded.gid, decoded.epoch)).or_insert(cap_at);
+                }
+                Err(err) => {
+                    tracing::warn!("storage error ingesting carrier item for {}: {err:#}", hex(&decoded.gid));
+                    storage_error = true;
+                    backpressure_cursors.entry((decoded.gid, decoded.epoch)).or_insert(cap_at);
                 }
             }
         }
@@ -937,7 +901,6 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         cursors: &mut WatchCursors,
-        _epoch_gen: &StoreEpochGen,
         token: GenToken,
     ) -> IngestOutcome {
         if self.is_shutdown() {
@@ -1022,37 +985,26 @@ impl CarrierManager {
                 let mut w = mgr.wakeup.lock().unwrap();
                 let had_pending = w.pending.remove(&gid_task);
                 match state_after {
+                    Some((ep, true)) if ep == cur_epoch && had_pending && !reran_noop => {
+                        reran_noop = true;
+                        continue;
+                    }
                     Some((ep, true)) if ep == cur_epoch => {
-                        if had_pending && !reran_noop {
-                            reran_noop = true;
-                            continue;
-                        }
-                        w.in_flight.remove(&gid_task);
-                        let entry = w.cooldowns.entry((gid_task, cur_epoch)).or_insert((0, 0));
+                        let entry = w.cooldowns.entry((gid_task.clone(), cur_epoch)).or_insert((0, 0));
                         *entry = advance_backoff(entry.0, mgr.mono_ms(), &WAKEUP_COOLDOWN_MS);
-                        return;
                     }
-                    Some((ep, false)) if ep == cur_epoch => {
+                    Some((ep, _)) if ep != cur_epoch && had_pending => {
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
-                        w.in_flight.remove(&gid_task);
-                        return;
+                        cur_epoch = ep;
+                        reran_noop = false;
+                        continue;
                     }
-                    Some((ep, _)) => {
+                    _ => {
                         w.cooldowns.retain(|(g, _), _| *g != gid_task);
-                        if had_pending {
-                            cur_epoch = ep;
-                            reran_noop = false;
-                            continue;
-                        }
-                        w.in_flight.remove(&gid_task);
-                        return;
-                    }
-                    None => {
-                        w.in_flight.remove(&gid_task);
-                        w.cooldowns.retain(|(g, _), _| *g != gid_task);
-                        return;
                     }
                 }
+                w.in_flight.remove(&gid_task);
+                return;
             }
         });
     }

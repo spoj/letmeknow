@@ -53,15 +53,14 @@ pub fn is_synced() -> bool {
 }
 
 /// Shifts `local_ms` into the session's own membership service's clock iff this process has taken at least one
-/// reading, acquiring `READING` once atomically (Astra R8 M4).
+/// reading, acquiring `READING` once atomically.
 pub fn correct_if_synced(local_ms: u64) -> Option<u64> {
     let offset = READING.lock().unwrap().map(|(_, offset, _)| offset)?;
     Some(local_ms.saturating_add_signed(offset))
 }
 
 /// Atomically returns `Some(corrected_ms)` iff this process has taken at least one clock reading from its membership
-/// service, or `None` while unsynced (preventing races between separate `corrected()` and `is_synced()` reads,
-/// Astra R8 M4).
+/// service, or `None` while unsynced.
 pub fn corrected_if_synced() -> Option<u64> {
     correct_if_synced(now())
 }

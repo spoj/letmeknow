@@ -20,14 +20,16 @@ use super::keys::{
     cursor_epoch_prefix, epoch_key, epoch_prefix, outbox_meta_prefix, parse_invite_sk_key,
     quota_epoch_prefix,
 };
-use super::uplink::{CarrierOp, Upload, UploadCompletion, UploadScope};
+use super::uplink::{CarrierOp, UploadCompletion, UploadScope};
 #[cfg(test)]
 use super::SIGNED_INTRO;
 use crate::sending::OutboxMeta;
 use crate::{G, Node, State, now, put};
 
-/// Minimum monotonic interval between accepted `Intro` updates from the same `(member, joined)` (`10 s`).
-const INTRO_COOLDOWN_MS: u64 = 10_000;
+/// Per-`(member, joined)` sliding window for accepted `Intro` updates (`6 / 60 s`), permitting
+/// `present()` + immediate `intro` set/clear bursts while bounding flood traffic.
+pub(crate) const INTRO_WINDOW_MS: u64 = 60_000;
+pub(crate) const MAX_INTROS_PER_WINDOW: usize = 6;
 
 /// Per-key sliding-window rate limiter over millisecond timestamps (used for inbound join requests & refusals).
 #[derive(Clone, Debug)]
@@ -57,6 +59,11 @@ impl<K: Eq + Hash> SlidingWindowLimiter<K> {
 
     pub(crate) fn retain(&mut self, f: impl FnMut(&K, &mut VecDeque<u64>) -> bool) {
         self.entries.retain(f);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
     }
 
     #[cfg(test)]
@@ -321,9 +328,6 @@ impl State {
             return Ok(false);
         }
         let membership = (intro.member.clone(), intro.joined);
-        if g.last_intro_at.get(&membership).is_some_and(|&t| mono_now.saturating_sub(t) < INTRO_COOLDOWN_MS) {
-            return Ok(false);
-        }
         let newer = g
             .intros()
             .all(|(held, _)| held.member != intro.member || held.joined != intro.joined || held.version < intro.version);
@@ -333,7 +337,9 @@ impl State {
         if !pre_verified && !lmk_core::group::verify(&intro.member.0, INTRO, &signed.body.0, &signed.sig.0) {
             return Ok(false);
         }
-        g.last_intro_at.insert(membership, mono_now);
+        if !g.intro_limiter.try_take(membership, mono_now) {
+            return Ok(false);
+        }
         g.note_seen(&me, &intro.member.0, wall_now);
         g.keep_intro(&intro, signed);
         self.save(gid)?;
@@ -353,8 +359,7 @@ impl State {
         self.introduce(gid, own.and_then(|intro| intro.text))
     }
 
-    /// Whether this group's current epoch is verified at membership-log head and safe to seal & upload our own
-    /// signed `Intro` without leaking user text under pre-removal epoch keys (Astra R11 M6).
+    /// Whether this group's current epoch is verified at log head and safe to seal & upload our signed `Intro`.
     pub(crate) fn intro_upload_allowed(&self, gid: &[u8]) -> bool {
         let Some(g) = self.groups.get(gid) else { return false };
         g.mls.active()
@@ -398,15 +403,13 @@ impl State {
         let ec = self.ensure_epoch_keys(gid)?;
         let inner = serde_json::to_vec(&signed)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_INTRO, &inner)?;
-        self.carrier_out.push(CarrierOp::Upload {
-            upload: Box::new(Upload {
-                tag: ec.keys.tag,
-                write_sk: ec.keys.write_sk.clone(),
-                wire,
-                carrier_url: ec.carrier_url,
-            }),
-            then: UploadCompletion::OneShot(UploadScope::Group(gid.to_vec())),
-        });
+        self.carrier_out.push(CarrierOp::upload(
+            ec.keys.tag,
+            ec.keys.write_sk.clone(),
+            wire,
+            ec.carrier_url,
+            UploadCompletion::OneShot(UploadScope::Group(gid.to_vec())),
+        ));
         Ok(())
     }
 
@@ -419,20 +422,18 @@ impl State {
         let moved = EpochMoved { epoch: ending_epoch + 1, head };
         let inner = serde_json::to_vec(&moved)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_EPOCH_MOVED, &inner)?;
-        self.carrier_out.push(CarrierOp::Upload {
-            upload: Box::new(Upload {
-                tag: ec.keys.tag,
-                write_sk: ec.keys.write_sk.clone(),
-                wire,
-                carrier_url: ec.carrier_url,
-            }),
-            then: UploadCompletion::OneShot(UploadScope::Node),
-        });
+        self.carrier_out.push(CarrierOp::upload(
+            ec.keys.tag,
+            ec.keys.write_sk.clone(),
+            wire,
+            ec.carrier_url,
+            UploadCompletion::OneShot(UploadScope::Node),
+        ));
         Ok(())
     }
 }
 
-/// Disjoint-borrow helper pruning a removed member's intro, cooldown entry, and passive `last_seen`.
+/// Disjoint-borrow helper pruning a removed member's intro, rate-limiter entry, and passive `last_seen`.
 pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
     let others: Vec<Signed> = g
         .intros()
@@ -441,7 +442,7 @@ pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
         .collect();
     g.rec.intros = others;
     g.rec.last_seen.remove(&Bytes(key.to_vec()));
-    g.last_intro_at.retain(|(k, _), _| k.0 != key);
+    g.intro_limiter.retain(|(k, _), _| k.0 != key);
 }
 
 // ── Node public helpers ─────────────────────────────────────────────────────────────────────────────────────

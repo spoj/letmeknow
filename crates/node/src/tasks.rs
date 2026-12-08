@@ -107,17 +107,12 @@ pub fn has_pending_notifications(provider: &SqliteProvider) -> Result<bool> {
     Ok(false)
 }
 
-/// Local wall-clock GC retention window for `PendingJoin` (`JOIN_PENDING_TTL_MS + 10 min` safety margin),
-/// immune to cross-process `clock::READING` offset differences (Astra R5 Med #6).
+/// Local wall-clock GC retention window for `PendingJoin` (`JOIN_PENDING_TTL_MS + 10 min`), independent of clock skew.
 const JOIN_GC_GRACE_MS: u64 = crate::admission::JOIN_PENDING_TTL_MS + 600_000;
-/// Fallback safety margin above `pending.expires` for legacy `PendingJoin` rows lacking `created_local_ms`:
-/// `clock::MAX_OFFSET` (7 days) + 1 hour compared against machine-local `clock::now()` so no supported owner or
-/// collector clock offset (`±MAX_OFFSET`) can prematurely defeat legacy GC protection (Astra R6 M3).
+/// Fallback safety margin above `pending.expires` for legacy `PendingJoin` rows lacking `created_local_ms`.
 const LEGACY_JOIN_GC_GRACE_MS: u64 = lmk_proto::clock::MAX_OFFSET + 3_600_000;
 
-/// Returns `true` if `provider` still holds any unexpired `node/joining/*` pending join waiting for Welcome
-/// admission or local retry (Astra R4-8 / R5 Med #6 / R6 M3), so teardown and stopped-session GC preserve the
-/// joiner's private KeyPackage while expired abandoned joins still GC cleanly regardless of clock offset.
+/// Returns `true` if `provider` holds any unexpired `node/joining/*` pending join waiting for admission.
 pub fn has_pending_joins(provider: &SqliteProvider) -> Result<bool> {
     let now_local = lmk_proto::clock::now();
     for (_, value) in provider.list_prefix(crate::admission::joining_prefix())? {
@@ -215,9 +210,7 @@ impl State {
         let gids: Vec<Vec<u8>> = state.groups.keys().cloned().collect();
         for gid in gids {
             state.load_epoch_keys(&gid)?;
-            // Astra R6 H3: an inactive (`!mls.active()`) group pending final delivery / `forget()` has already been
-            // evicted from MLS and MUST NOT call `export_secret` (`UseAfterEviction`), or `Node::start()` would fail
-            // before `Work::Gone` / `poll_group` can finish recovery and would block every other group in this DB.
+            // Inactive groups pending final delivery / `forget()` are already evicted from MLS and cannot export keys.
             if state.groups.get(&gid).is_some_and(|g| g.mls.active()) {
                 state.ensure_epoch_keys(&gid)?;
             }
@@ -252,9 +245,8 @@ impl State {
         Ok((state, preloaded_store_epochs))
     }
 
-    /// Replays all durable un-acked group-independent notifications (`node/notify/<event_id_be>`) in ascending
-    /// `event_id` order, deduplicating against `self.events` by `event_id`. Marks `notifications_replayed = true`
-    /// ONLY on a clean scan so transient SQLite errors retry from `polling()` (Astra H10 / M2).
+    /// Replays durable un-acked notifications (`node/notify/*`) in ascending `event_id` order, deduplicating against
+    /// `self.events` and `self.emitted_notify_ids`; marks `notifications_replayed = true` only on a clean scan.
     pub(crate) fn replay_pending_notifications(&mut self) -> Result<()> {
         let rows = self.provider.list_prefix(notify_prefix())?;
         for (_, val) in rows {
@@ -319,10 +311,9 @@ impl Inner {
         }
     }
 
-    /// Catches up as this session starts: applies stored logs, runs one unbatched `/heads` check per active group
-    /// (verifying heads BEFORE startup-resumed outbox rows upload, so a node waking up 2+ epochs behind fails closed
-    /// with `Event::SendFailed` instead of uploading to an evicted tag), resumes pending EpochMoved hints, committed
-    /// admissions, pending joins, and durable terminal outbox rows, and kicks off background directory refresh.
+    /// Catches up on startup: applies stored logs, runs one unbatched `/heads` check per active group before
+    /// startup-resumed outbox rows upload, evicts stale outbox rows, replays un-acked notifications, resumes pending
+    /// joins, and refreshes directories.
     async fn resume(self: Arc<Self>) {
         let gids: Vec<Vec<u8>> = self.read_state().groups.keys().cloned().collect();
         for gid in &gids {
@@ -348,9 +339,7 @@ impl Inner {
                 }
                 self.work.send(Work::Duties(gid.clone())).ok();
             }
-            // Replay durable group-independent notifications (`Event::Removed` and `Event::SendFailed`) from before
-            // crash/restart; guard with `!st.notifications_replayed` so `resume()` never double-emits after
-            // `polling()` already replayed them (Neon L1), while transient SQLite errors retry from `polling()`.
+            // Replay un-acked durable notifications once; transient SQLite errors retry from `polling()`.
             if !st.notifications_replayed
                 && let Err(error) = st.replay_pending_notifications()
             {

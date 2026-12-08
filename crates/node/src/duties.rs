@@ -52,6 +52,17 @@ fn next(g: &G, me: &[u8]) -> u64 {
 }
 
 impl State {
+    /// Returns this session's current `Control::Leave` record ID iff it has not failed and is still within `{e-1, e}`.
+    pub(crate) fn own_leave_live(&self, gid: &[u8], me: &[u8], joined: u64) -> Result<Option<Bytes>> {
+        let g = self.group(gid)?;
+        let cur_ep = g.mls.epoch();
+        let Some((seq, _)) = g.left(me) else { return Ok(None) };
+        Ok(self
+            .record_at(gid, me, joined, seq)?
+            .filter(|r| !r.send_failed && r.header.epoch.saturating_add(1) >= cur_ep)
+            .map(|r| r.id))
+    }
+
     /// Drops what the group kept past H: delivered messages (skipping any own record whose `outbox_meta` row is still
     /// pending!), commit entries, invites, expired `node/invite_sk/*` records, earlier logs, and ended memberships.
     pub(crate) fn expire(&mut self, gid: &[u8]) -> Result<()> {
@@ -190,9 +201,8 @@ fn due(st: &State, g: &G) -> Result<Option<Change>> {
     Ok((update || !change.remove.is_empty()).then_some(Change { leaf: Some(leaf), ..change }))
 }
 
-/// Splits the leading valid `Control::Lost` chunk off `pending`, enforcing both receiver limits
-/// (`MAX_CONTROL_LOST_AUTHORS = 256` entries per control and `MAX_CONTROL_LOST_RANGES = 512` ranges per entry,
-/// Astra M5). Returns `(chunk_to_send, remaining_pending)` so callers retire ONLY queued portions.
+/// Splits the leading valid `Control::Lost` chunk off `pending`, enforcing receiver limits
+/// (`MAX_CONTROL_LOST_AUTHORS` entries and `MAX_CONTROL_LOST_RANGES` ranges per entry).
 pub(crate) fn split_lost_chunk(pending: &[Seqs]) -> (Vec<Seqs>, Vec<Seqs>) {
     let mut chunk: Vec<Seqs> = Vec::new();
     let mut remainder: Vec<Seqs> = Vec::new();
@@ -293,19 +303,13 @@ impl Inner {
                 self.gone(&mut st, gid, None);
                 return Ok(());
             }
-            // Ordinary `Control::Leave` recovery: if `rec.leaving` and our previous Leave failed closed or aged past
-            // `PAST_EPOCHS = 1`, clear the stale `leaves` entry and re-send a fresh `Control::Leave` in `current_epoch`.
+            // Re-send a fresh `Control::Leave` if `rec.leaving` and our prior Leave failed or aged past `{e-1, e}`.
             let me = st.me().to_vec();
             let resend_leave = {
                 let g = st.group(gid)?;
                 if g.rec.leaving && g.mls.members().len() > 1 {
-                    let cur_ep = g.mls.epoch();
-                    match (g.mls.joined(&me), g.left(&me)) {
-                        (Some(joined), Some((seq, _))) => match st.record_at(gid, &me, joined, seq)? {
-                            Some(rec) if !rec.send_failed && rec.header.epoch.saturating_add(1) >= cur_ep => None,
-                            _ => Some(joined),
-                        },
-                        (Some(joined), None) => Some(joined),
+                    match g.mls.joined(&me) {
+                        Some(joined) if st.own_leave_live(gid, &me, joined)?.is_none() => Some(joined),
                         _ => None,
                     }
                 } else {

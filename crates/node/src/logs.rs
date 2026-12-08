@@ -219,7 +219,19 @@ impl crate::G {
     }
 }
 
+/// Maps `Expired` from `caught_up` / `read_log` into `SendError::LetGo`.
+pub(crate) fn map_expired_let_go(err: anyhow::Error) -> anyhow::Error {
+    if err.is::<Expired>() { SendError::LetGo.into() } else { err }
+}
+
 impl State {
+    pub(crate) fn is_log_fenced(&self, id: &[u8], asked: Instant) -> bool {
+        self.logs
+            .get(id)
+            .and_then(|l| self.groups.get(&l.group.0))
+            .is_some_and(|g| g.rec.log.0 == id && g.catchup_fence_at.is_some_and(|f| asked < f))
+    }
+
     /// Marks `gid` as needing membership-log catch-up and durably persists `rec.catchup_fenced = true`.
     pub(crate) fn fence_log_catchup(&mut self, gid: &[u8]) -> Result<()> {
         let g = self.group_mut(gid)?;
@@ -321,50 +333,35 @@ impl State {
     /// `initial_head_checked` or `at_log_head` transitioned `false -> true`, or `Err` if clearing persisted
     /// `catchup_fenced` failed to save.
     pub(crate) fn mark_verified(&mut self, id: &[u8], asked: Instant) -> Result<Option<Vec<u8>>> {
-        let fenced = self
-            .logs
-            .get(id)
-            .and_then(|l| self.groups.get(&l.group.0))
-            .is_some_and(|g| g.rec.log.0 == id && g.catchup_fence_at.is_some_and(|f| asked < f));
-        if fenced {
+        if self.is_log_fenced(id, asked) {
             return Ok(None);
         }
-        let eligible_gid = self.logs.get(id).and_then(|log| {
+        let Some(gid) = self.logs.get(id).and_then(|log| {
             (!log.contradicted && !log.behind_seen() && log.lapsed.is_none()).then(|| log.group.0.clone())
-        });
-        let Some(gid) = eligible_gid else {
+        }) else {
             return Ok(None);
         };
-        if self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id) {
-            let needs_clear = self
-                .groups
-                .get(&gid)
-                .is_some_and(|g| !g.head_ready() || g.rec.catchup_fenced);
-            let newly_checked = if needs_clear {
-                let checked = self.mark_initial_head_checked_at(&gid, Some(asked))?;
-                if self.groups.get(&gid).is_some_and(|g| g.rec.catchup_fenced) {
-                    return Ok(None);
-                }
-                checked
-            } else {
-                false
-            };
-            if let Some(log) = self.logs.get_mut(id) {
-                log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
+        let is_current = self.groups.get(&gid).is_some_and(|g| g.rec.log.0 == id);
+        let newly_checked = if is_current {
+            let needs_clear = self.groups.get(&gid).is_some_and(|g| !g.head_ready() || g.rec.catchup_fenced);
+            let checked = if needs_clear { self.mark_initial_head_checked_at(&gid, Some(asked))? } else { false };
+            if self.groups.get(&gid).is_some_and(|g| g.rec.catchup_fenced) {
+                return Ok(None);
             }
-            if newly_checked {
-                return Ok(Some(gid));
-            }
-            if self.groups.get(&gid).is_some_and(crate::G::head_ready) {
-                self.reset_heads_timer(&gid);
-            }
-            Ok(None)
+            checked
         } else {
-            if let Some(log) = self.logs.get_mut(id) {
-                log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
-            }
-            Ok(None)
+            false
+        };
+        if let Some(log) = self.logs.get_mut(id) {
+            log.verified = Some(log.verified.map_or(asked, |prev| prev.max(asked)));
         }
+        if newly_checked {
+            return Ok(Some(gid));
+        }
+        if is_current && self.groups.get(&gid).is_some_and(crate::G::head_ready) {
+            self.reset_heads_timer(&gid);
+        }
+        Ok(None)
     }
 
     fn save_logs(&self) -> Result<()> {
@@ -526,13 +523,14 @@ impl Inner {
             return Err(error);
         }
         let has_longer = self.check_seen_heads(st, log_id, asked, &head)?;
-        if head.length > held {
-            let observed = Instant::now();
+        if head.length > held || has_longer {
             let mut is_new_longer = false;
-            if let Some(log) = st.logs.get_mut(log_id) {
+            if head.length > held
+                && let Some(log) = st.logs.get_mut(log_id)
+            {
                 log.seen_heads.entry(head.length).or_insert_with(|| {
                     is_new_longer = true;
-                    (head, observed)
+                    (head, Instant::now())
                 });
                 log.verified = None;
             }
@@ -540,15 +538,6 @@ impl Inner {
                 && let Some(g) = st.groups.get(&gid)
                 && g.rec.log.0 == log_id
                 && (g.at_log_head || is_new_longer || !g.rec.catchup_fenced)
-            {
-                st.fence_log_catchup(&gid)?;
-            }
-            Ok(HeadVerdict::CatchUp)
-        } else if has_longer {
-            if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
-                && let Some(g) = st.groups.get(&gid)
-                && g.rec.log.0 == log_id
-                && (g.at_log_head || !g.rec.catchup_fenced)
             {
                 st.fence_log_catchup(&gid)?;
             }
@@ -561,12 +550,7 @@ impl Inner {
                 Ok(HeadVerdict::LapsedOrExpired)
             } else {
                 st.read_as_of(log_id, head.time)?;
-                let fenced = st
-                    .logs
-                    .get(log_id)
-                    .and_then(|l| st.groups.get(&l.group.0))
-                    .is_some_and(|g| g.rec.log.0 == log_id && g.catchup_fence_at.is_some_and(|f| asked < f));
-                if fenced {
+                if st.is_log_fenced(log_id, asked) {
                     return Ok(HeadVerdict::CatchUp);
                 }
                 if let Some(checked_gid) = st.mark_verified(log_id, asked)? {
@@ -607,8 +591,7 @@ impl Inner {
                     log.contradicted && fenced,
                 )
             };
-            // Opus R9 L2: a contradicted log cannot clear `catchup_fence_at`, so fail closed immediately instead of
-            // cycling endlessly between `/heads` and `caught_up_with`.
+            // A contradicted log cannot clear `catchup_fence_at`, so fail closed immediately.
             if contradicted_fenced {
                 return Err(SendError::Unverified("the membership service contradicted the group's log".into()).into());
             }
@@ -616,7 +599,7 @@ impl Inner {
                 if at_head {
                     return Ok(Cleared { log: id, direct: false });
                 }
-                self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
+                self.caught_up_with(gid, true).await.map_err(map_expired_let_go)?;
                 continue;
             }
             let asked = Instant::now();
@@ -664,7 +647,7 @@ impl Inner {
                         };
                     }
                     if behind || fenced {
-                        self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
+                        self.caught_up_with(gid, true).await.map_err(map_expired_let_go)?;
                         continue;
                     }
                     return Ok(Cleared { log: id, direct: false });
@@ -700,7 +683,7 @@ impl Inner {
                 Outcome::Cleared(cleared) => return Ok(cleared),
                 Outcome::Retry => continue,
                 Outcome::CatchUp => {
-                    self.caught_up_with(gid, true).await.map_err(|e| if e.is::<Expired>() { SendError::LetGo.into() } else { e })?;
+                    self.caught_up_with(gid, true).await.map_err(map_expired_let_go)?;
                     let cleared = {
                         let st = self.read_state();
                         let g = st.group(gid)?;
@@ -732,8 +715,8 @@ impl Inner {
         tracing::debug!("asking the membership service: {error:#}");
     }
 
-    /// Opens any deferred buffered ciphertexts, delivers held records deferred while `!initial_head_checked || !at_log_head`
-    /// (Astra R4-1 / R5 High #1), and schedules `Work::Duties` for this group immediately upon reaching verified head.
+    /// Opens deferred buffered ciphertexts, delivers held records deferred until head verification, and schedules
+    /// `Work::Duties`.
     fn on_initial_head_checked(&self, st: &mut State, gid: &[u8]) {
         if let Err(err) = self.open_unopened(st, gid) {
             tracing::warn!("opening buffered messages after initial head check failed: {err:#}");

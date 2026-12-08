@@ -326,24 +326,24 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
     let epoch_gen = bob.inner.carrier.store_epoch_gen(&url);
     let tok = epoch_gen.token().unwrap();
     let bp_page = PullPage { items: vec![PulledItem { cursor: Cursor::from_u64(5), wire }], next_cursor: Cursor::from_u64(5), has_more: false, store_epoch: None };
-    assert_eq!(bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &bp_page, 5, &mut eph, &epoch_gen, tok), IngestOutcome::Backpressure);
+    assert_eq!(bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &bp_page, 5, &mut eph, tok), IngestOutcome::Backpressure);
     assert!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap().unwrap_or(0) < 5);
 
     // 2. Monotonicity + evicted epoch non-resurrection + L1 empty-page ephemeral skip (incl. u64::MAX clamp).
     put(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &10u64).unwrap();
     let empty_low = PullPage { items: vec![], next_cursor: Cursor::from_u64(3), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_low, 3, &mut eph, &epoch_gen, tok);
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_low, 3, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
     let ev_roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep + 99, outer_aead_key: ec.keys.outer_aead_key }];
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &ev_roles, &empty_low, 7, &mut eph, &epoch_gen, tok);
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &ev_roles, &empty_low, 7, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep + 99, &url)).unwrap(), None);
 
     let poison = PullPage { items: vec![], next_cursor: Cursor::from_u64(u64::MAX), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &poison, u64::MAX, &mut eph, &epoch_gen, tok);
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &poison, u64::MAX, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
     assert_eq!(eph.ephemeral_for(&ec.keys.tag), Some(7));
     let jump = PullPage { items: vec![], next_cursor: Cursor::from_u64(500_000), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &jump, 500_000, &mut eph, &epoch_gen, tok);
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &jump, 500_000, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
     assert_eq!(eph.ephemeral_for(&ec.keys.tag), Some(500_000));
 
@@ -461,15 +461,20 @@ async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     };
     {
         let mut st = alice.inner.lock();
-        st.group_mut(&gid.0).unwrap().last_intro_at.clear();
+        st.group_mut(&gid.0).unwrap().intro_limiter.clear();
         for i in 0..10u64 {
             assert!(!st.ingest_intro(&gid.0, make_intro(u64::MAX - i, false)).unwrap());
         }
         let v0 = now() + 1_000_000;
-        assert!(st.ingest_intro(&gid.0, make_intro(v0, true)).unwrap());
-        assert!(!st.ingest_intro(&gid.0, make_intro(v0 + 1, true)).unwrap());
-        st.advance_mono_ms(10_000);
-        assert!(st.ingest_intro(&gid.0, make_intro(v0 + 2, true)).unwrap());
+        // Forged sigs never consume budget; up to `MAX_INTROS_PER_WINDOW` valid updates (e.g. present + intro set/clear)
+        // succeed in a burst, then the next update within 60 s is rate-limited until the window elapses.
+        for i in 0..crate::carrier::peer::MAX_INTROS_PER_WINDOW as u64 {
+            assert!(st.ingest_intro(&gid.0, make_intro(v0 + i, true)).unwrap());
+        }
+        let limit = crate::carrier::peer::MAX_INTROS_PER_WINDOW as u64;
+        assert!(!st.ingest_intro(&gid.0, make_intro(v0 + limit, true)).unwrap());
+        st.advance_mono_ms(crate::carrier::peer::INTRO_WINDOW_MS);
+        assert!(st.ingest_intro(&gid.0, make_intro(v0 + limit + 1, true)).unwrap());
 
         // 3. F49: `ensure_epoch_keys` prunes old `epoch_quotas`; no-op `refresh_directories` stays quiet.
         let g = st.group_mut(&gid.0).unwrap();
@@ -534,19 +539,19 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
     let tok = epoch_gen.token().unwrap();
     let p1 = PullPage { items: (1..=6).map(make_item).collect(), next_cursor: Cursor::from_u64(6), has_more: false, store_epoch: None };
-    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p1, 6, &mut eph, &epoch_gen, tok), IngestOutcome::Backpressure);
+    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p1, 6, &mut eph, tok), IngestOutcome::Backpressure);
     assert_eq!((eph.ephemeral_for(&req_ch.tag), alice.inner.join_req_times.lock().unwrap().count(&(gid.0.clone(), invite_hash))), (Some(2), 2));
     drop(held);
     eventually("permits released", Duration::from_secs(5), || alice.inner.carrier.join_handler_sem.available_permits() == MAX_CONCURRENT_JOIN_HANDLERS).await;
 
     let p2 = PullPage { items: (3..=6).map(make_item).collect(), next_cursor: Cursor::from_u64(6), has_more: false, store_epoch: None };
-    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p2, 6, &mut eph, &epoch_gen, tok), IngestOutcome::Ok);
+    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p2, 6, &mut eph, tok), IngestOutcome::Ok);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(6));
     eventually("permits released 2", Duration::from_secs(5), || alice.inner.carrier.join_handler_sem.available_permits() == MAX_CONCURRENT_JOIN_HANDLERS).await;
 
     alice.inner.join_req_times.lock().unwrap().fill_for_test((gid.0.clone(), invite_hash), now());
     let p3 = PullPage { items: vec![make_item(7)], next_cursor: Cursor::from_u64(7), has_more: false, store_epoch: None };
-    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p3, 7, &mut eph, &epoch_gen, tok), IngestOutcome::Backpressure);
+    assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p3, 7, &mut eph, tok), IngestOutcome::Backpressure);
     assert_eq!(eph.ephemeral_for(&req_ch.tag), Some(6));
     alice.shutdown().await.unwrap();
 

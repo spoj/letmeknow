@@ -113,29 +113,23 @@ impl SqliteProvider {
     where
         F: FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
     {
+        let mut run = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<()> {
+            let mut stmt = self.db.prepare(sql)?;
+            let rows = stmt.query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                let (k, v) = row?;
+                f(k, v)?;
+            }
+            Ok(())
+        };
         if prefix.is_empty() {
-            let mut stmt = self.db.prepare("SELECT key, value FROM lmk ORDER BY key")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for row in rows {
-                let (k, v) = row?;
-                f(k, v)?;
-            }
+            run("SELECT key, value FROM lmk ORDER BY key", &[])
         } else if let Some(upper) = next_prefix(prefix) {
-            let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
-            let rows = stmt.query_map((prefix, upper.as_slice()), |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for row in rows {
-                let (k, v) = row?;
-                f(k, v)?;
-            }
+            let upper_slice = upper.as_slice();
+            run("SELECT key, value FROM lmk WHERE key >= ?1 AND key < ?2 ORDER BY key", &[&prefix, &upper_slice])
         } else {
-            let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 ORDER BY key")?;
-            let rows = stmt.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for row in rows {
-                let (k, v) = row?;
-                f(k, v)?;
-            }
+            run("SELECT key, value FROM lmk WHERE key >= ?1 ORDER BY key", &[&prefix])
         }
-        Ok(())
     }
 
     /// Returns every `(key, value)` row in `lmk` whose key starts with `prefix`, ordered by key.

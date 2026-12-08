@@ -33,7 +33,7 @@ use tokio::time::{Instant, timeout};
 use zeroize::Zeroize;
 
 use crate::carrier::{
-    CarrierOp, JOIN_REUPLOAD_BACKOFF_MS, OUTBOX_RETRY_BACKOFF_MS, SavedInviteSk, Upload, UploadCompletion,
+    CarrierOp, JOIN_REUPLOAD_BACKOFF_MS, OUTBOX_RETRY_BACKOFF_MS, SavedInviteSk, UploadCompletion,
     UploadScope, invite_sk_key,
 };
 use crate::groups::CommitRejected;
@@ -537,15 +537,38 @@ fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<Car
         sf::SF_KIND_JOIN_REQUEST,
         &inner,
     )?;
-    Ok(CarrierOp::Upload {
-        upload: Box::new(Upload {
-            tag: req_ch.tag,
-            write_sk: req_ch.write_sk,
-            wire,
-            carrier_url: pending.carrier_url.clone(),
-        }),
-        then: UploadCompletion::JoinRequest { secret_hash },
-    })
+    Ok(CarrierOp::upload(
+        req_ch.tag,
+        req_ch.write_sk,
+        wire,
+        pending.carrier_url.clone(),
+        UploadCompletion::JoinRequest { secret_hash },
+    ))
+}
+
+fn seal_join_response(
+    gid: Vec<u8>,
+    resp_ch: &sf::InviteChannelKeys,
+    invite_sk: &[u8; 32],
+    joiner_eph_pk: &[u8; 32],
+    carrier_url: String,
+    resp: SfJoinResponse,
+) -> Result<CarrierOp> {
+    let inner = serde_json::to_vec(&resp)?;
+    let wire = sf::seal_v2_with_key_random_nonce(
+        &resp_ch.tag,
+        joiner_eph_pk,
+        invite_sk,
+        sf::SF_KIND_JOIN_RESPONSE,
+        &inner,
+    )?;
+    Ok(CarrierOp::upload(
+        resp_ch.tag,
+        resp_ch.write_sk.clone(),
+        wire,
+        carrier_url,
+        UploadCompletion::OneShot(UploadScope::Group(gid)),
+    ))
 }
 
 impl Inner {
@@ -683,9 +706,8 @@ impl Inner {
         }
     }
 
-    /// Joins the group a `PendingJoin` names from an `Admitted` response inside ONE outer SQLite savepoint
-    /// (enclosing `Group::join()` KeyPackage consumption, epoch keys, first log, `node/groups`, and `node/joining/`
-    /// deletion so any storage failure rolls back the consumed KeyPackage and preserves `PendingJoin`).
+    /// Joins the group a `PendingJoin` names from an `Admitted` response inside one atomic savepoint
+    /// (enclosing `Group::join()`, epoch keys, first log, `node/groups`, and `node/joining/` deletion).
     fn welcome_commit(&self, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<(Vec<u8>, bool)> {
         let mut st = self.lock();
         if st.groups.contains_key(pending.group.as_slice()) {
@@ -696,8 +718,6 @@ impl Inner {
             let uses_directory = matches!(st.effective_carrier(&pending.group), Some(Carrier::Directory));
             return Ok((pending.group.to_vec(), uses_directory));
         }
-        let mono_order = st.mono.order();
-        let st = &mut *st;
         let admission = lmk_core::group::Admission {
             welcome: admitted.welcome.0,
             memberships: admitted.memberships,
@@ -705,15 +725,11 @@ impl Inner {
             carrier: admitted.carrier,
             sig: admitted.sig.0,
         };
-        let mark = st.mark();
-        let mut inserted_gid: Option<Vec<u8>> = None;
-        let mut added_log: Option<(Vec<u8>, Option<crate::logs::Log>)> = None;
-
-        let sp_res = {
-            let State { provider, groups, logs, .. } = st;
-            let sp = provider.begin_savepoint()?;
-            let body_res = (|| -> Result<Vec<u8>> {
-                let mls = Group::join(
+        let join_key = joining_key(&secret_hash);
+        // Newly welcomed groups start unfenced=false (`head_ready = false`) so delayed Welcomes verify log head first.
+        let gid = st.add_group_atomic(
+            |provider, _| {
+                Group::join(
                     provider,
                     &admitted.commit.0,
                     &admission,
@@ -721,67 +737,17 @@ impl Inner {
                     &pending.group,
                     &pending.domain,
                     &pending.service_key,
-                )?;
-                let gid = mls.id().to_vec();
-                let own = mls.epoch();
-                let join_now = now();
-                let mut rec = Rec {
-                    stirred: true,
-                    created: join_now,
-                    since: own,
-                    own_epoch_state: (own, 0, 0, 0),
-                    ..Rec::default()
-                };
-                rec.authors = mls
-                    .memberships()
-                    .iter()
-                    .map(|m| crate::held::Author::new(m.key.clone(), m.joined, 0, m.joined >= own))
-                    .collect();
-                // Astra H2: start newly welcomed groups with `initial_head_checked = false` so delayed Welcomes
-                // MUST verify the current log head via `read_group()` before subscribing or delivering peer messages.
-                let mut g = G::new(mls, rec);
-                g.last_carrier_change_mono = mono_order;
-                groups.insert(gid.clone(), g);
-                inserted_gid = Some(gid.clone());
-                let _ = crate::carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
-                added_log = Some(crate::logs::next_log_in(provider, groups, logs, &gid, 0, true)?);
-                let gids: Vec<Bytes> = groups.keys().map(|id| Bytes(id.clone())).collect();
-                put(provider, b"node/groups", &gids)?;
-                provider.delete(&joining_key(&secret_hash))?;
-                Ok(gid)
-            })();
-            resolve_savepoint(sp, "joining a group from Welcome", body_res)
-        };
-
-        let gid = match sp_res {
-            Ok(gid) => gid,
-            Err(err) => {
-                st.rollback_mark(mark);
-                if let Some(gid) = inserted_gid {
-                    st.groups.remove(&gid);
-                }
-                if let Some((log_id, prev_log)) = added_log {
-                    match prev_log {
-                        Some(prev) => {
-                            st.logs.insert(log_id, prev);
-                        }
-                        None => {
-                            st.logs.remove(&log_id);
-                        }
-                    }
-                }
-                return Err(err);
-            }
-        };
-
+                )
+            },
+            Rec { stirred: true, created: now(), ..Rec::default() },
+            false,
+            Some(&join_key),
+            "joining a group from Welcome",
+        )?;
         let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory));
         st.pending_joins.remove(&secret_hash);
         st.joining_retry.remove(&secret_hash);
         st.scrub = true;
-        if let Err(err) = st.present(&gid) {
-            tracing::warn!("queuing initial intro after join failed: {err:#}");
-        }
-        st.carrier_out.push(CarrierOp::SyncSubscriptions);
         Ok((gid, uses_directory))
     }
 
@@ -829,18 +795,12 @@ impl Inner {
         if !self.admitting_inflight.lock().unwrap().insert(inflight_key.clone()) {
             return;
         }
-        struct InflightGuard {
-            inner: Arc<Inner>,
-            key: crate::AdmittingInflightKey,
-        }
-        impl Drop for InflightGuard {
-            fn drop(&mut self) {
-                if let Ok(mut set) = self.inner.admitting_inflight.lock() {
-                    set.remove(&self.key);
-                }
+        let inner_drop = self.clone();
+        let _inflight = crate::Defer::new(move || {
+            if let Ok(mut set) = inner_drop.admitting_inflight.lock() {
+                set.remove(&inflight_key);
             }
-        }
-        let _inflight = InflightGuard { inner: self.clone(), key: inflight_key };
+        });
 
         let mut attempt = 0usize;
         let result = loop {
@@ -891,17 +851,6 @@ impl Inner {
         }
         let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
         let resp_ch = sf::join_resp_keys(&gid_arr, &invite_hash, &joiner_eph_pk);
-        let resp: SfJoinResponse = Answer::Refused { refused };
-        let Ok(inner) = serde_json::to_vec(&resp) else { return };
-        let Ok(wire) = sf::seal_v2_with_key_random_nonce(
-            &resp_ch.tag,
-            &joiner_eph_pk,
-            &invite_sk,
-            sf::SF_KIND_JOIN_RESPONSE,
-            &inner,
-        ) else {
-            return;
-        };
         let mut st = self.lock();
         if st.groups.get(&gid).is_some_and(|g| g.mls.posted().is_some()) {
             tracing::debug!("suppressing Refused while a commit is staged for {}", crate::hex(&gid));
@@ -915,15 +864,16 @@ impl Inner {
         else {
             return;
         };
-        st.carrier_out.push(CarrierOp::Upload {
-            upload: Box::new(Upload {
-                tag: resp_ch.tag,
-                write_sk: resp_ch.write_sk,
-                wire,
-                carrier_url,
-            }),
-            then: UploadCompletion::OneShot(UploadScope::Group(gid)),
-        });
+        if let Ok(op) = seal_join_response(
+            gid,
+            &resp_ch,
+            &invite_sk,
+            &joiner_eph_pk,
+            carrier_url,
+            Answer::Refused { refused },
+        ) {
+            st.carrier_out.push(op);
+        }
     }
 
     async fn admit_sf_join(
@@ -974,18 +924,12 @@ impl Inner {
 
         // Idempotent re-reply if this KeyPackage was already added by us (checked before and after caught_up,
         // and BEFORE `rule.expires` so joiner `PendingJoin` retries recover across crashes/blips for 24 h).
-        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
-        if let Some(epoch) = existing {
-            return self
-                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
-                .map_err(AdmitError::Transient);
+        if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+            return Ok(());
         }
         self.caught_up(&gid).await.map_err(AdmitError::Transient)?;
-        let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
-        if let Some(epoch) = existing {
-            return self
-                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
-                .map_err(AdmitError::Transient);
+        if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+            return Ok(());
         }
 
         if let Some(sig) = &leave {
@@ -1023,15 +967,30 @@ impl Inner {
                 .map_err(AdmitError::Transient),
             Ok(None) => Err(AdmitError::Transient(anyhow::anyhow!("an Add has effect"))),
             Err(error) => {
-                let existing = self.read_state().logged_commit(&gid, &key_package.0).map_err(AdmitError::Transient)?;
-                if let Some(epoch) = existing {
-                    self.re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
-                        .map_err(AdmitError::Transient)
+                if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+                    Ok(())
                 } else {
                     Err(classify_admit_commit_error(error))
                 }
             }
         }
+    }
+
+    fn try_re_reply_existing(
+        &self,
+        gid: &[u8],
+        key_package: &[u8],
+        resp_ch: &sf::InviteChannelKeys,
+        invite_sk: [u8; 32],
+        joiner_eph_pk: [u8; 32],
+        carrier_url: &str,
+    ) -> std::result::Result<bool, AdmitError> {
+        let Some(epoch) = self.read_state().logged_commit(gid, key_package).map_err(AdmitError::Transient)? else {
+            return Ok(false);
+        };
+        self.re_reply_admitted(gid, epoch, resp_ch, invite_sk, joiner_eph_pk, carrier_url.to_owned())
+            .map_err(AdmitError::Transient)?;
+        Ok(true)
     }
 
     fn re_reply_admitted(
@@ -1045,24 +1004,15 @@ impl Inner {
     ) -> Result<()> {
         let mut st = self.lock();
         let admitted = get::<Admitted>(&st.provider, &commit_key(gid, epoch))?.context("an Add's answer is kept")?;
-        let resp: SfJoinResponse = Answer::Ok(admitted);
-        let inner = serde_json::to_vec(&resp)?;
-        let wire = sf::seal_v2_with_key_random_nonce(
-            &resp_ch.tag,
-            &joiner_eph_pk,
+        let op = seal_join_response(
+            gid.to_vec(),
+            resp_ch,
             &invite_sk,
-            sf::SF_KIND_JOIN_RESPONSE,
-            &inner,
+            &joiner_eph_pk,
+            carrier_url,
+            Answer::Ok(admitted),
         )?;
-        st.carrier_out.push(CarrierOp::Upload {
-            upload: Box::new(Upload {
-                tag: resp_ch.tag,
-                write_sk: resp_ch.write_sk.clone(),
-                wire,
-                carrier_url,
-            }),
-            then: UploadCompletion::OneShot(UploadScope::Group(gid.to_vec())),
-        });
+        st.carrier_out.push(op);
         Ok(())
     }
 }
