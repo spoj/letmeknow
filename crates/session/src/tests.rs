@@ -999,6 +999,7 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
             assert_eq!(held_count(&db), 0);
             s.shutdown().await;
         }
+        drop(db);
 
         // 5. 0-group detached session with unprinted `held` lines survives stop & GC until reader prints them.
         bob.cmd(&["send", "--group", &g1, "--urgent", "final-cm1"]).await.unwrap();

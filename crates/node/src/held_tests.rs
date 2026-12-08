@@ -564,13 +564,16 @@ async fn capfull_out_of_window_drop_and_purge_final_seqs_clamp() {
         bob.caught_up(&gid.0).await.unwrap();
         carol.caught_up(&gid.0).await.unwrap();
     }
-    let mut saw_lost = false;
-    while let Ok(ev) = carol_rx.try_recv() {
-        if let Event::Lost(l) = ev && l.messages.iter().any(|m| m.from.key == ak && m.seqs.contains(dropped_seq)) {
-            saw_lost = true;
-        }
-    }
-    assert!(saw_lost && carol.inner.read_state().group(&gid.0).unwrap().author(&ak.0, aj).unwrap().lost.contains(dropped_seq));
+    eventually("ep evicted and dropped_seq marked lost", Duration::from_secs(10), || {
+        let st = carol.inner.read_state();
+        let g = st.group(&gid.0).unwrap();
+        g.rec.evicted_epoch >= Some(ep) && g.author(&ak.0, aj).is_some_and(|a| a.lost.contains(dropped_seq))
+    })
+    .await;
+    crate::test_support::wait_event(&mut carol_rx, Duration::from_secs(10), |ev| {
+        matches!(ev, Event::Lost(l) if l.messages.iter().any(|m| m.from.key == ak && m.seqs.contains(dropped_seq))).then_some(())
+    })
+    .await;
     alice.caught_up(&gid.0).await.unwrap();
     stop_node_tasks(&carol).await;
     let (_, ct_after) = seal_with(&alice, &gid, aj, dropped_seq + 1, 1, ep, Some((Bytes(vec![0x66; 32]), ep)), "after");

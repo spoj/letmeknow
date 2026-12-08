@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           env-vars: AWS_LC_SYS_USE_SYSTEM
+          cache-on-failure: "true"
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - uses: taiki-e/install-action@6e06ae492485e6fb46d19b2658b80975e90a0b9e # nextest
       - run: cargo nextest run --locked --workspace --no-fail-fast
@@ -74,6 +75,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           env-vars: AWS_LC_SYS_USE_SYSTEM
+          cache-on-failure: "true"
       - run: |
           ndk=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android24-clang \

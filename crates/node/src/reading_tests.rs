@@ -542,19 +542,32 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
     let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
     carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     let e_wel = carol.epoch(&gid.0).unwrap();
-    let tag_wel = carol.inner.read_state().group(&gid.0).unwrap().epochs[&e_wel].keys.tag;
+    let (tag_wel, aead_wel) = {
+        let st = carol.inner.read_state();
+        let k = &st.group(&gid.0).unwrap().epochs[&e_wel].keys;
+        (k.tag, k.outer_aead_key)
+    };
     assert!(carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
 
-    // Alice removes Bob while Carol's P1 is down; clear `tag_wel` to prove zero old-epoch leaks after Carol restarts!
-    let b0 = net.carrier.tag_item_count(&tag_wel);
+    // Alice removes Bob while Carol's P1 is down; shut down Bob & Carol and wait for Alice's EpochMoved before
+    // clearing `tag_wel` to prove zero old-epoch leaks after Carol restarts!
+    alice.caught_up(&gid.0).await.unwrap();
     assert!(alice.remove(&gid.0, std::slice::from_ref(&bob.key())).await.unwrap());
     let e_after = alice.epoch(&gid.0).unwrap();
-    eventually("EpochMoved landed", Duration::from_secs(10), || net.carrier.tag_item_count(&tag_wel) > b0).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = net.carrier.pull(&tag_wel, &Cursor::from_u64(0), 100).await.unwrap();
+            if page.items.iter().any(|it| sf::open_v1(&tag_wel, &aead_wel, &it.wire).is_ok_and(|(k, _)| k == sf::SF_KIND_EPOCH_MOVED)) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("EpochMoved landed on tag_wel");
     bob.shutdown().await.unwrap();
+    carol.shutdown().await.unwrap();
     net.carrier.evict_tag(&tag_wel);
 
     // Restart Carol while P1 stays down -> `send()` fails closed AND `set_intro()` leaks 0 bytes onto `tag_wel`!
-    carol.shutdown().await.unwrap();
     let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
     assert!(carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
     assert!(carol.send(&gid.0, &msg("blocked"), None).await.is_err());
@@ -599,6 +612,7 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
     assert!(net.carrier.pull(&tag_wel, &Cursor::from_u64(0), 100).await.unwrap().items.is_empty());
 
     // Clean restart with P1 down again -> offline send within STALE succeeds!
+    carol.caught_up(&gid.0).await.unwrap();
     carol.shutdown().await.unwrap();
     p1_block.store(true, Ordering::SeqCst);
     let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
