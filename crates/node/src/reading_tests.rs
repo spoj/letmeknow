@@ -612,10 +612,15 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
     assert!(net.carrier.pull(&tag_wel, &Cursor::from_u64(0), 100).await.unwrap().items.is_empty());
 
     // Clean restart with P1 down again -> offline send within STALE succeeds!
+    let committing = carol.inner.committing.lock().unwrap().entry(gid.0.clone()).or_default().clone();
+    let _committing = committing.lock_owned().await;
     carol.caught_up(&gid.0).await.unwrap();
     carol.shutdown().await.unwrap();
+    drop(_committing);
+    alice.caught_up(&gid.0).await.unwrap();
     p1_block.store(true, Ordering::SeqCst);
     let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
+    assert_eq!(alice.epoch(&gid.0).unwrap(), carol.epoch(&gid.0).unwrap());
     let ok_id = carol.send(&gid.0, &msg("clean-offline"), None).await.unwrap();
     eventually("Alice got clean offline send", Duration::from_secs(10), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == ok_id)).await;
     shutdown_all([alice, carol]).await;
