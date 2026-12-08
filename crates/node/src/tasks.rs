@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
 use crate::carrier::{
     CarrierManager, CarrierOp, SlidingWindowLimiter, notify_prefix, outbox_meta_all_prefix,
-    parse_outbox_meta_key, terminal_outbox_prefix,
+    parse_outbox_meta_key, parse_store_epoch_key, store_epoch_prefix, terminal_outbox_prefix,
 };
 use crate::sending::{OutboxMeta, PersistedNotification, TerminalOutboxMeta};
 use crate::{Config, Event, G, Inner, Leave, MonoClock, Node, Rec, State, Work, get, hex, logs, now, rec_key};
@@ -29,11 +29,11 @@ impl Node {
         let started_at = now();
         let mono = MonoClock::new();
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let state = State::open(provider, &config.device, mono.clone())?;
+        let (state, preloaded_store_epochs) = State::open(provider, &config.device, mono.clone())?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
-        let carrier = Arc::new(CarrierManager::new(config.carriers, mono.clone()));
+        let carrier = Arc::new(CarrierManager::new(config.carriers, mono.clone(), preloaded_store_epochs));
         let inner = Arc::new(Inner {
             started_at,
             mono,
@@ -45,7 +45,7 @@ impl Node {
             work,
             outbox,
             committing: Mutex::default(),
-            fast_commits: Mutex::default(),
+            evict_wait_ms: std::sync::atomic::AtomicU64::new(crate::reading::EVICT_WAIT_MS),
             advanced: tokio::sync::Notify::new(),
             join_notify: tokio::sync::Notify::new(),
             join_refusals: Mutex::default(),
@@ -190,7 +190,11 @@ impl State {
     /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
     /// persisted `dir_carrier` URLs, epoch carrier keys, unopened queue metadata, durable outbox workers, invite
     /// secrets, and pending joins.
-    fn open(provider: SqliteProvider, device: &ed25519_dalek::SigningKey, mono: MonoClock) -> Result<Self> {
+    fn open(
+        provider: SqliteProvider,
+        device: &ed25519_dalek::SigningKey,
+        mono: MonoClock,
+    ) -> Result<(Self, HashMap<[u8; 32], String>)> {
         if provider.get(b"session")?.is_none() {
             create(&provider)?;
         }
@@ -258,7 +262,16 @@ impl State {
             }
         }
         state.has_startup_terminal_outbox = !state.provider.list_prefix(terminal_outbox_prefix())?.is_empty();
-        Ok(state)
+        // Eagerly preload persisted `node/carrier/store_epoch/<sha256(url)>` rows so carrier URLs skip lazy hydration.
+        let mut preloaded_store_epochs = HashMap::new();
+        for (raw_key, value) in state.provider.list_prefix(store_epoch_prefix())? {
+            if let Some(hash) = parse_store_epoch_key(&raw_key)
+                && let Ok(ep) = serde_json::from_slice::<String>(&value)
+            {
+                preloaded_store_epochs.insert(hash, ep);
+            }
+        }
+        Ok((state, preloaded_store_epochs))
     }
 
     /// Replays all durable un-acked group-independent notifications (`node/notify/<event_id_be>`) in ascending

@@ -36,8 +36,9 @@ pub(crate) use keys::{
     invite_sk_prefix, notify_key, notify_msg_key, notify_msg_prefix, notify_prefix, notify_seq_key,
     outbox_meta_all_prefix, outbox_meta_epoch_prefix, outbox_meta_key, outbox_meta_prefix,
     outbox_wire_key, outbox_wire_prefix, parse_dir_carrier_key, parse_outbox_meta_key,
-    parse_quota_key, quota_key, quota_prefix, send_failed_key, send_failed_prefix, sig64,
-    terminal_outbox_id, terminal_outbox_key, terminal_outbox_prefix, terminal_outbox_wire_key,
+    parse_quota_key, parse_store_epoch_key, quota_key, quota_prefix, send_failed_key,
+    send_failed_prefix, sig64, store_epoch_prefix, terminal_outbox_id, terminal_outbox_key,
+    terminal_outbox_prefix, terminal_outbox_wire_key,
 };
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use store_epoch::GenToken;
@@ -142,10 +143,7 @@ pub(crate) fn url_seed(url: &str) -> u64 {
 ///    terminal_outbox, wakeup, pull_current, epoch_moved_verify_times, group_tasks, tasks}`.
 ///
 /// Rules:
-/// - `Inner::state` may acquire a leaf lock (e.g., `servers`, `outbox_workers`, `pull_current`, `fast_commits`).
-/// - Strict lock order when serializing fast-commit cap checks with breaker updates:
-///   `Inner::state -> Inner::fast_commits -> ServerRegistry::servers` (`fast_commits` never acquires `state`,
-///   and `servers` never acquires `state` or `fast_commits`).
+/// - `Inner::state` may acquire a leaf lock (e.g., `servers`, `outbox_workers`, `pull_current`).
 /// - Other leaf locks never nest with each other.
 /// - NEVER acquire `Inner::state` while holding any leaf lock.
 ///   (`breaker::ServerRegistry` enforces `servers` structurally: `breaker.rs` cannot access `Inner` or `State`.)
@@ -182,26 +180,18 @@ pub(crate) struct CarrierManager {
     /// Counts SQLite I/O error backoff entries in `terminal_outbox_loop` for deterministic backoff tests.
     #[cfg(test)]
     pub(crate) terminal_io_errors: std::sync::atomic::AtomicUsize,
-    /// Optional barrier hook invoked inside `record_evict_error_fenced` AFTER validating the active gate
-    /// and BEFORE mutating `ServerRegistry`, while still holding `Inner::state` and `Inner::fast_commits`.
-    #[cfg(test)]
-    pub(crate) evict_error_fence_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Optional barrier hook invoked inside `complete_carrier_success_with_evict` AFTER publishing settled
-    /// registry success and BEFORE crediting `record_healthy_url`, while still holding `Inner::state`.
-    #[cfg(test)]
-    pub(crate) evict_success_fence_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Test-only spawn fence: prevents any new carrier background tasks/watchers/outbox workers from spawning.
     #[cfg(test)]
     pub(crate) block_spawns: AtomicBool,
-    /// Optional test hook invoked in `pull_tag_from_inner` AFTER cursor resolution and BEFORE final
-    /// `state -> fast_commits` gate validation & attempt stamp (Astra R5 Med #1).
-    #[cfg(test)]
-    pub(crate) evict_pre_dispatch_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CarrierManager {
-    pub(crate) fn new(factory: CarrierFactory, mono: crate::MonoClock) -> Self {
-        let registry = Arc::new(ServerRegistry::new(mono.clone()));
+    pub(crate) fn new(
+        factory: CarrierFactory,
+        mono: crate::MonoClock,
+        preloaded_store_epochs: HashMap<[u8; 32], String>,
+    ) -> Self {
+        let registry = Arc::new(ServerRegistry::new(mono.clone(), preloaded_store_epochs));
         CarrierManager {
             factory,
             mono,
@@ -223,13 +213,7 @@ impl CarrierManager {
             #[cfg(test)]
             terminal_io_errors: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            evict_error_fence_hook: Mutex::default(),
-            #[cfg(test)]
-            evict_success_fence_hook: Mutex::default(),
-            #[cfg(test)]
             block_spawns: AtomicBool::new(false),
-            #[cfg(test)]
-            evict_pre_dispatch_hook: Mutex::default(),
         }
     }
 
@@ -382,61 +366,5 @@ impl CarrierManager {
         if transitioned_open {
             self.update_group_health_from_breakers(inner);
         }
-    }
-
-    /// Atomically validates an active eviction gate (including the live fast-commit cap) and records a breaker
-    /// error in one critical section (`Inner::state -> Inner::fast_commits -> ServerRegistry::servers`),
-    /// preventing a stale eviction failure from mutating the breaker after the gate expires, tightens via
-    /// `begin_fast_commit`, or advances. Releases locks before updating group health.
-    ///
-    /// Returns `true` iff the gate was still active (and the error was recorded); `false` iff the gate had
-    /// already expired or advanced (leaving both `attempted_urls` and the breaker untouched).
-    pub(super) fn record_evict_error_fenced(
-        &self,
-        inner: &Arc<Inner>,
-        evict_gid: &[u8],
-        evict_pos: u64,
-        url: &str,
-        err: &CarrierError,
-        stamp_attempt: bool,
-    ) -> bool {
-        if self.is_shutdown() {
-            return false;
-        }
-        #[cfg(test)]
-        let fence_hook = self.evict_error_fence_hook.lock().unwrap().clone();
-        let transitioned_open = {
-            let mut st = inner.lock_state();
-            let fast_commits = inner.fast_commits.lock().unwrap();
-            let mono_now = st.mono_ms();
-            let fast_cap = fast_commits
-                .get(evict_gid)
-                .is_some_and(|&n| n > 0)
-                .then_some(crate::reading::EVICT_WAIT_FAST_MS);
-            let Some((g, deadline)) = st.groups.get_mut(evict_gid).and_then(|g| {
-                (g.mls.active() && g.evict.is_waiting_at(evict_pos))
-                    .then(|| g.evict.deadline_capped(fast_cap))
-                    .flatten()
-                    .filter(|&d| mono_now < d)
-                    .map(|d| (g, d))
-            }) else {
-                return false;
-            };
-            #[cfg(test)]
-            if let Some(hook) = fence_hook {
-                hook();
-            }
-            let Some(transitioned_open) = self.registry.record_error_before_deadline(url, err, Some(deadline)) else {
-                return false;
-            };
-            if stamp_attempt {
-                g.evict.record_attempted_url(evict_pos, url, self.mono_ms());
-            }
-            transitioned_open
-        };
-        if transitioned_open {
-            self.update_group_health_from_breakers(inner);
-        }
-        true
     }
 }

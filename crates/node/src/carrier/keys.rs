@@ -99,9 +99,18 @@ pub(crate) fn parse_quota_key(gid: &[u8], key: &[u8]) -> Option<(Vec<u8>, u64, u
     Some((author, joined, epoch))
 }
 
+pub(crate) fn store_epoch_prefix() -> &'static [u8] {
+    b"node/carrier/store_epoch/"
+}
+
 pub(crate) fn store_epoch_key(url: &str) -> Vec<u8> {
     let url_hash = Sha256::digest(url.as_bytes());
-    [b"node/carrier/store_epoch/".as_slice(), url_hash.as_slice()].concat()
+    [store_epoch_prefix(), url_hash.as_slice()].concat()
+}
+
+pub(crate) fn parse_store_epoch_key(key: &[u8]) -> Option<[u8; 32]> {
+    let rest = key.strip_prefix(store_epoch_prefix())?;
+    rest.try_into().ok()
 }
 
 pub(crate) fn invite_sk_prefix(gid: &[u8]) -> Vec<u8> {

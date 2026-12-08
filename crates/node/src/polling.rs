@@ -201,11 +201,8 @@ impl Inner {
     }
 
     pub(crate) fn next_poll_delay(&self, st: &State) -> Option<Duration> {
-        st.next_poll_delay(|gid, evict| {
-            self.with_fast_cap_read(st, gid, |_, mono_now, fast_cap| {
-                evict.next_wakeup_capped(fast_cap).map(|at| at.saturating_sub(mono_now))
-            })
-        })
+        let mono_now = st.mono_ms();
+        st.next_poll_delay(|_, evict| evict.next_wakeup().map(|at| at.saturating_sub(mono_now)))
     }
 
     pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], mono_now: u64) -> Result<()> {
@@ -217,10 +214,7 @@ impl Inner {
             self.gone_checked(st, gid, by)?;
             return Ok(());
         }
-        let evict_due = self.with_fast_cap_read(st, gid, |st, now_ms, fast_cap| {
-            st.groups.get(gid).is_some_and(|g| g.evict.should_poll_advance_capped(now_ms, fast_cap))
-        });
-        let g = st.groups.get(gid).unwrap();
+        let evict_due = g.evict.should_poll_advance(mono_now);
         let (apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
             !g.evict.is_waiting()
                 && st.held_to(gid).is_ok_and(|h| g.rec.position < h)

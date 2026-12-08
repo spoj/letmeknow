@@ -1839,11 +1839,11 @@ async fn b_m1_backward_wall_clock_step_does_not_freeze_buckets_evict_or_outbox_l
                 pos,
                 vec![crate::reading::EvictOutcome {
                     epoch: g.mls.epoch().saturating_sub(1),
-                    carrier_url: cur_url,
+                    carrier_url: cur_url.clone(),
                     ok: false,
-                    transport_failed: true,
                     token: None,
                 }],
+                std::slice::from_ref(&cur_url),
                 fail_mono,
             );
             g.evict.arm_retry_backoff(fail_mono, None);
@@ -1855,7 +1855,7 @@ async fn b_m1_backward_wall_clock_step_does_not_freeze_buckets_evict_or_outbox_l
             st.group(&gid.0).unwrap().evict.should_poll_advance(st.mono_ms()),
             "Evict retry_at must become due monotonically across backward wall-clock step"
         );
-        st.advance_mono_ms(crate::reading::EVICT_WAIT_FAST_MS);
+        st.advance_mono_ms(crate::reading::EVICT_WAIT_MS);
         assert!(
             carol.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(),
             "Evict deadline must time out monotonically across backward wall-clock step"

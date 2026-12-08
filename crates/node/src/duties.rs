@@ -481,7 +481,6 @@ impl Inner {
             )
             .await;
         }
-        let _fast = fast.then(|| self.begin_fast_commit(gid));
         self.commit(gid, due).await?;
         {
             let mut st = self.lock();

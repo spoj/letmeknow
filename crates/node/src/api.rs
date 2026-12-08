@@ -157,14 +157,6 @@ impl Node {
     /// whether it committed: not once they are as `edit` leaves them.
     pub async fn change_settings(&self, gid: &[u8], edit: impl Fn(&mut Settings)) -> Result<bool> {
         self.ensure_admin(gid)?;
-        let carrier_will_change = {
-            let st = self.inner.read_state();
-            let current = st.group(gid)?.mls.settings();
-            let mut next = current.clone();
-            edit(&mut next);
-            next.carrier != current.carrier
-        };
-        let _fast = carrier_will_change.then(|| self.inner.begin_fast_commit(gid));
         let change = |st: &State, g: &G| {
             ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let mut settings = g.mls.settings();
@@ -200,7 +192,6 @@ impl Node {
             }
             Carrier::Newer(_) => bail!("unsupported carrier kind"),
         };
-        let _fast = self.inner.begin_fast_commit(gid);
         let change = move |st: &State, g: &G| {
             ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let mut next_settings = g.mls.settings();
@@ -231,7 +222,6 @@ impl Node {
         self.ensure_admin(gid)?;
         let members = self.inner.read_state().group(gid)?.mls.members();
         ensure!(keys.iter().all(|key| members.iter().any(|m| m.key == key.0)), "not a member");
-        let _fast = self.inner.begin_fast_commit(gid);
         let remove = |st: &State, g: &G| {
             ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let remove: Vec<u32> = g.mls.members().into_iter().filter(|m| keys.iter().any(|key| key.0 == m.key)).map(|m| m.index).collect();
@@ -243,7 +233,6 @@ impl Node {
     /// Removes every other member, in one commit, as an admin: the group is then this session's alone.
     pub async fn remove_others(&self, gid: &[u8]) -> Result<()> {
         self.ensure_admin(gid)?;
-        let _fast = self.inner.begin_fast_commit(gid);
         let others = |st: &State, g: &G| {
             ensure!(g.mls.admin(st.me()), NOT_ADMIN);
             let remove: Vec<u32> = g.mls.members().into_iter().map(|m| m.index).filter(|index| *index != g.mls.own_index()).collect();

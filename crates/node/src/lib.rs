@@ -662,8 +662,8 @@ pub(crate) struct Inner {
     pub(crate) outbox: mpsc::UnboundedSender<(Vec<CarrierOp>, Vec<Event>)>,
     /// Each group's commit lock, held while one of its commits is built, posted and read back.
     pub(crate) committing: Mutex<HashMap<Vec<u8>, Arc<tokio::sync::Mutex<()>>>>,
-    /// Reference count of explicit admin removal / carrier-failover commits waiting on `gid` (triggers fast EvictPull).
-    pub(crate) fast_commits: Mutex<HashMap<Vec<u8>, usize>>,
+    /// Uniform bounded pre-eviction pull deadline (ms; defaults to `EVICT_WAIT_MS = 30_000`, configurable in tests).
+    pub(crate) evict_wait_ms: std::sync::atomic::AtomicU64,
     /// Woken whenever a group's log is read further, for commits waiting to reach its head.
     pub(crate) advanced: tokio::sync::Notify,
     /// Woken whenever a pending join completes or receives an authenticated refusal.
@@ -698,30 +698,18 @@ pub(crate) struct Inner {
     pub(crate) warned: Mutex<HashSet<String>>,
 }
 
-/// RAII guard marking an explicit admin removal or carrier-failover commit in progress on `gid`.
-pub(crate) struct FastCommitGuard {
-    inner: Arc<Inner>,
-    gid: Vec<u8>,
-}
-
-impl Drop for FastCommitGuard {
-    fn drop(&mut self) {
-        if let Ok(mut map) = self.inner.fast_commits.lock()
-            && let Some(count) = map.get_mut(&self.gid)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.gid);
-            }
-        }
-        self.inner.advanced.notify_waiters();
-        self.inner.poke.notify_one();
-    }
-}
-
 /// One member's session. Clones share it.
 pub struct Node {
     inner: Arc<Inner>,
+}
+
+impl Node {
+    /// Overrides the bounded pre-eviction pull wait duration (ms) for fast integration tests.
+    #[doc(hidden)]
+    pub fn set_evict_wait_ms(&self, ms: u64) {
+        self.inner.evict_wait_ms.store(ms, Ordering::SeqCst);
+        self.inner.poke.notify_one();
+    }
 }
 
 impl Clone for Node {
@@ -911,50 +899,8 @@ impl Inner {
         self.events.send(Event::Warning { group: group.map(|gid| Bytes(gid.to_vec())), text }).ok();
     }
 
-    pub(crate) fn begin_fast_commit(self: &Arc<Self>, gid: &[u8]) -> FastCommitGuard {
-        *self.fast_commits.lock().unwrap().entry(gid.to_vec()).or_insert(0) += 1;
-        self.advanced.notify_waiters();
-        self.poke.notify_one();
-        FastCommitGuard { inner: self.clone(), gid: gid.to_vec() }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_fast_commit_pending(&self, gid: &[u8]) -> bool {
-        self.fast_commits.lock().unwrap().get(gid).is_some_and(|&n| n > 0)
-    }
-
-    /// Evaluates `f(st, mono_now, fast_cap)` while holding `self.fast_commits` continuously across the
-    /// monotonic clock sample and deadline decision (`Inner::state -> Inner::fast_commits`), preventing a stale
-    /// fast-commit cap from being paired with a later clock sample after the last guard drops (Astra R6 Med #1).
-    pub(crate) fn with_fast_cap<R>(
-        &self,
-        st: &mut State,
-        gid: &[u8],
-        f: impl FnOnce(&mut State, u64, Option<u64>) -> R,
-    ) -> R {
-        let fast_commits = self.fast_commits.lock().unwrap();
-        let mono_now = st.mono_ms();
-        let fast_cap = fast_commits
-            .get(gid)
-            .is_some_and(|&n| n > 0)
-            .then_some(crate::reading::EVICT_WAIT_FAST_MS);
-        f(st, mono_now, fast_cap)
-    }
-
-    /// Read-only counterpart to [`Self::with_fast_cap`].
-    pub(crate) fn with_fast_cap_read<R>(
-        &self,
-        st: &State,
-        gid: &[u8],
-        f: impl FnOnce(&State, u64, Option<u64>) -> R,
-    ) -> R {
-        let fast_commits = self.fast_commits.lock().unwrap();
-        let mono_now = st.mono_ms();
-        let fast_cap = fast_commits
-            .get(gid)
-            .is_some_and(|&n| n > 0)
-            .then_some(crate::reading::EVICT_WAIT_FAST_MS);
-        f(st, mono_now, fast_cap)
+    pub(crate) fn evict_wait_ms(&self) -> u64 {
+        self.evict_wait_ms.load(Ordering::Relaxed)
     }
 
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {

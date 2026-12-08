@@ -208,17 +208,17 @@ async fn evict_pull_bounds_offline_wait_and_skips_only_prior_stale_epochs() {
     let mut st = alice.inner.lock();
     st.advance_mono_ms(60_000);
     let pos = st.group(&gid.0).unwrap().rec.position + 1;
-    // Normal commit: waits up to 5 min (`EVICT_WAIT_NORMAL_MS`), surviving >60 s outages!
+    // Uniform 30 s bound (`EVICT_WAIT_MS`): waits before 30 s and clears at >= 30 s.
     assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-    st.advance_mono_ms(65_000);
+    st.advance_mono_ms(EVICT_WAIT_MS - 1_000);
     assert!(
         !alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-        "normal commit must survive >60 s outage (5m normal bound)"
+        "commit must still wait before uniform 30 s bound"
     );
-    // Carrier failover or removal commit: bounded to 30 s (`EVICT_WAIT_FAST_MS`)!
+    st.advance_mono_ms(1_000);
     assert!(
-        alice.inner.cleared(&mut st, &gid.0, pos, false, false, true, &[]).unwrap(),
-        "carrier_changed clears at >=30 s"
+        alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
+        "commit clears at >= 30 s"
     );
     // Astra H9: Never skip prior-epoch `EvictPull` based on local transition age (>8 days), respecting carriers
     // configured up to 30d TTL and late `e - 1` uploads!
@@ -265,19 +265,22 @@ async fn f36_multi_epoch_offline_catchup_shares_single_wait_bound_regardless_of_
     st.advance_mono_ms(60_000);
     let pos = st.group(&gid.0).unwrap().rec.position + 1;
     assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-    // Carrier tasks are shut down in this unit test; record the dispatched worker's pull attempt explicitly.
+    // Carrier tasks are shut down in this unit test; record a failed pull outcome on `url`.
     let url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
-    let attempt_ts = st.mono_ms();
-    st.group_mut(&gid.0).unwrap().evict.record_attempted_url(pos, &url, attempt_ts);
-    st.advance_mono_ms(EVICT_WAIT_NORMAL_MS);
+    let now_ms = st.mono_ms();
+    st.group_mut(&gid.0)
+        .unwrap()
+        .evict
+        .merge_outcomes(pos, vec![], std::slice::from_ref(&url), now_ms);
+    st.advance_mono_ms(EVICT_WAIT_MS);
     assert!(
         alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-        "first commit clears at 5 min"
+        "first commit clears at 30 s"
     );
-    // Subsequent commit shares the same `catchup_since` and clears immediately without stalling another 5 min!
+    // Subsequent commit shares the same `catchup_since` and clears immediately without stalling another 30 s!
     assert!(
         alice.inner.cleared(&mut st, &gid.0, pos + 1, false, false, false, &[]).unwrap(),
-        "subsequent commit in same failing catch-up pass must not stall another 5 min"
+        "subsequent commit in same failing catch-up pass must not stall another 30 s"
     );
     drop(st);
     for node in [alice, bob] {
@@ -294,17 +297,17 @@ fn evict_state_machine_preserves_since_catchup_backoff_and_clears_drained_per_co
     assert_eq!(evict.deadline(), None);
     assert_eq!(evict.next_wakeup(), None);
 
-    // First arm sets `since` + per-URL `catchup_since[A]` and emits.
-    assert_eq!(evict.arm(1_000, EVICT_WAIT_NORMAL_MS, 5, &url_a, &[]), ArmOutcome::Emit);
+    // First arm sets `since` and emits with deadline `1_000 + EVICT_WAIT_MS`.
+    assert_eq!(evict.arm(1_000, EVICT_WAIT_MS, 5, &url_a, &[]), ArmOutcome::Emit(1_000 + EVICT_WAIT_MS));
     assert!(evict.is_waiting());
-    assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_NORMAL_MS));
-    assert_eq!(evict.next_wakeup(), Some(1_000 + EVICT_WAIT_NORMAL_MS));
+    assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_MS));
+    assert_eq!(evict.next_wakeup(), Some(1_000 + EVICT_WAIT_MS));
 
-    // Re-arming for the same position preserves `since` and does not re-emit, while updating limit.
-    assert_eq!(evict.arm(10_000, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::AlreadyInFlight);
-    assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_FAST_MS));
+    // Re-arming for the same position preserves `since` and does not re-emit.
+    assert_eq!(evict.arm(10_000, EVICT_WAIT_MS, 5, &url_a, &[]), ArmOutcome::AlreadyInFlight);
+    assert_eq!(evict.deadline(), Some(1_000 + EVICT_WAIT_MS));
 
-    // Completing failed pull marks `url_a` as having failed and arms retry backoff.
+    // Completing failed pull records `catchup_since[A]` and arms retry backoff.
     evict.pull_done(5);
     assert!(!evict.merge_outcomes(
         5,
@@ -312,18 +315,18 @@ fn evict_state_machine_preserves_since_catchup_backoff_and_clears_drained_per_co
             epoch: 1,
             carrier_url: url_a[0].clone(),
             ok: false,
-            transport_failed: true,
             token: None,
         }],
+        &url_a,
         15_000
     ));
     evict.arm_retry_backoff(15_000, Some(5_000));
     let wake = evict.next_wakeup().unwrap();
-    assert!((20_000..=1_000 + EVICT_WAIT_FAST_MS).contains(&wake));
-    assert_eq!(evict.arm(16_000, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::WaitingBackoff);
+    assert!((20_000..=1_000 + EVICT_WAIT_MS).contains(&wake));
+    assert_eq!(evict.arm(16_000, EVICT_WAIT_MS, 5, &url_a, &[]), ArmOutcome::WaitingBackoff);
     assert!(!evict.should_poll_advance(16_000));
     assert!(evict.should_poll_advance(wake));
-    assert_eq!(evict.arm(wake, EVICT_WAIT_FAST_MS, 5, &url_a, &[]), ArmOutcome::Emit);
+    assert_eq!(evict.arm(wake, EVICT_WAIT_MS, 5, &url_a, &[]), ArmOutcome::Emit(1_000 + EVICT_WAIT_MS));
 
     // Outcome for active position 5 marks epoch 2 drained on url_b (leaving url_a's failure budget intact).
     assert!(evict.merge_outcomes(
@@ -332,9 +335,9 @@ fn evict_state_machine_preserves_since_catchup_backoff_and_clears_drained_per_co
             epoch: 2,
             carrier_url: url_b[0].clone(),
             ok: true,
-            transport_failed: false,
             token: Some(GenToken::test_dummy()),
         }],
+        &[],
         wake
     ));
     assert!(evict.is_drained(5, 2));
@@ -345,134 +348,25 @@ fn evict_state_machine_preserves_since_catchup_backoff_and_clears_drained_per_co
             epoch: 3,
             carrier_url: url_b[0].clone(),
             ok: true,
-            transport_failed: false,
             token: Some(GenToken::test_dummy()),
         }],
+        &[],
         wake
     ));
     assert!(!evict.is_drained(5, 3));
 
-    // `on_epoch_applied()` clears drained markers (Astra H2 / Opus M1) while preserving failed `catchup_since[A]`.
+    // `on_epoch_applied()` clears drained markers while preserving failed `catchup_since[A]`.
     evict.on_epoch_applied();
     assert!(!evict.is_waiting());
     assert!(!evict.is_drained(5, 2));
     assert!(!evict.is_drained(6, 2));
     // Next commit targeting already-exhausted url_a times out immediately...
-    assert_eq!(evict.arm(1_000 + EVICT_WAIT_NORMAL_MS, EVICT_WAIT_NORMAL_MS, 6, &url_a, &[]), ArmOutcome::TimedOut);
-    // ...while a fast commit targeting healthy url_b still emits a fresh pull attempt (Opus M2)!
-    assert_eq!(evict.arm(1_000 + EVICT_WAIT_NORMAL_MS, EVICT_WAIT_FAST_MS, 7, &url_b, &[]), ArmOutcome::Emit);
-}
-
-/// 0.28 Mandatory #8 (all 5 fast-bound triggers + own outbox wait):
-/// `has_removals`, `self_removed`, `carrier_changed`, `evicting_url != current_url`, and `FastCommitGuard`
-/// all bound `cleared()` to `EVICT_WAIT_FAST_MS` (`30 s`), whereas normal commits wait `EVICT_WAIT_NORMAL_MS` (`5 m`).
-/// Also verifies `cleared()` waits for own pending outbox rows of the evicting epoch even after pull drained.
-#[tokio::test(flavor = "multi_thread")]
-async fn v028_evict_fast_bound_all_five_triggers_and_own_outbox_wait() {
-    let net = TestNet::new();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(9)).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
-    for node in [&alice, &bob] {
-        node.inner.carrier.shutdown();
-        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
-    }
-
-    {
-        let mut st = alice.inner.lock();
-        let cur = st.group(&gid.0).unwrap().mls.epoch();
-        let prior = cur - 1;
-        st.advance_mono_ms(60_000);
-        let pos = st.group(&gid.0).unwrap().rec.position + 1;
-
-        // Triggers 1-3: `has_removals`, `self_removed`, `carrier_changed` each clear at 30 s while normal waits past 30 s.
-        for (label, has_removals, self_removed, carrier_changed) in [
-            ("has_removals fast 30s", true, false, false),
-            ("self_removed fast 30s", false, true, false),
-            ("carrier_changed fast 30s", false, false, true),
-        ] {
-            st.group_mut(&gid.0).unwrap().evict.clear_gate();
-            st.group_mut(&gid.0).unwrap().evict.clear_catchup();
-            assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-            st.advance_mono_ms(EVICT_WAIT_FAST_MS);
-            assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-            assert!(
-                alice
-                    .inner
-                    .cleared(&mut st, &gid.0, pos, has_removals, self_removed, carrier_changed, &[])
-                    .unwrap(),
-                "{label}"
-            );
-        }
-
-        // Trigger 4: `fast_commit_pending` via `FastCommitGuard` clears at 30 s!
-        st.group_mut(&gid.0).unwrap().evict.clear_gate();
-        st.group_mut(&gid.0).unwrap().evict.clear_catchup();
-        assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        st.advance_mono_ms(EVICT_WAIT_FAST_MS);
-        assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        let _guard = alice.inner.begin_fast_commit(&gid.0);
-        assert!(
-            alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-            "fast_commit_pending must apply fast 30s bound"
-        );
-        drop(_guard);
-
-        // Trigger 5: `evicting_url != current_url` clears at 30 s!
-        st.group_mut(&gid.0).unwrap().epochs.get_mut(&prior).unwrap().carrier_url = "https://old-evict.example".into();
-        // Arm and advance 30 s against the distinct evicting URL (per-URL catchup budget starts on first attempt).
-        st.group_mut(&gid.0).unwrap().evict.clear_gate();
-        assert!(!alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-        st.advance_mono_ms(EVICT_WAIT_FAST_MS);
-        assert!(
-            alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-            "evicting_url != current_url must apply fast 30s bound"
-        );
-
-        // Own pending outbox row for `prior` holds eviction even when `prior` pull is marked drained!
-        let carrier_url = st.group(&gid.0).unwrap().mls.carrier().to_owned();
-        let tok = alice.inner.carrier.store_epoch_gen(&carrier_url).token().unwrap();
-        st.group_mut(&gid.0).unwrap().epochs.get_mut(&prior).unwrap().carrier_url = carrier_url.clone();
-        st.group_mut(&gid.0).unwrap().evict.clear_gate();
-        st.group_mut(&gid.0).unwrap().evict.clear_catchup();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos, prior, &carrier_url, tok);
-        st.group_mut(&gid.0).unwrap().initial_head_checked = true;
-        let meta = crate::sending::OutboxMeta {
-            id: Bytes(vec![0xAA; 32]),
-            seq: 99,
-            epoch: prior,
-            tag: [0; 32],
-            write_pk: [0; 32],
-            put_sig: [0; 64],
-            carrier_url: st.group(&gid.0).unwrap().mls.carrier().to_owned(),
-            what: "message".into(),
-            created_at: crate::now(),
-            is_control: false,
-            wire_len: 4096,
-        };
-        put(&st.provider, &crate::carrier::outbox_meta_key(&gid.0, prior, 99), &meta).unwrap();
-        assert!(
-            !alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-            "cleared() must wait for own pending outbox row of evicting epoch"
-        );
-        st.provider.delete(&crate::carrier::outbox_meta_key(&gid.0, prior, 99)).unwrap();
-        assert!(
-            alice.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap(),
-            "cleared() proceeds once own evicting-epoch outbox row retires"
-        );
-    }
-
-    for node in [alice, bob] {
-        node.shutdown().await.unwrap();
-    }
+    assert_eq!(evict.arm(1_000 + EVICT_WAIT_MS, EVICT_WAIT_MS, 6, &url_a, &[]), ArmOutcome::TimedOut);
+    // ...while a commit targeting healthy url_b still emits a fresh pull attempt!
+    assert_eq!(
+        evict.arm(1_000 + EVICT_WAIT_MS, EVICT_WAIT_MS, 7, &url_b, &[]),
+        ArmOutcome::Emit(1_000 + 2 * EVICT_WAIT_MS)
+    );
 }
 
 /// 0.28 Mandatory #9: Deterministic `Lost` on epoch eviction:
@@ -773,13 +667,14 @@ async fn r1_astra_h2_opus_m1_removal_drain_cleared_before_next_commit_eviction()
 
     // Commit at position 1 (removal at e=1 -> e=2) drains both e-1=0 and e=1.
     let tok = Some(GenToken::test_dummy());
-    assert_eq!(evict.arm(t0, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(matches!(evict.arm(t0, EVICT_WAIT_MS, 1, std::slice::from_ref(&url), &[]), ArmOutcome::Emit(_)));
     assert!(evict.merge_outcomes(
         1,
         vec![
-            EvictOutcome { epoch: 0, carrier_url: url.clone(), ok: true, transport_failed: false, token: tok },
-            EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true, transport_failed: false, token: tok },
+            EvictOutcome { epoch: 0, carrier_url: url.clone(), ok: true, token: tok },
+            EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true, token: tok },
         ],
+        &[],
         t0 + 50,
     ));
     assert!(evict.is_drained(1, 0) && evict.is_drained(1, 1));
@@ -790,11 +685,12 @@ async fn r1_astra_h2_opus_m1_removal_drain_cleared_before_next_commit_eviction()
     assert!(!evict.is_drained(2, 1), "next commit at e=2 -> e=3 must NOT skip draining e=1");
 
     // Arm next commit at position 2 (evicting e=1): late completion for position 1 MUST be ignored!
-    assert_eq!(evict.arm(t0 + 100, EVICT_WAIT_NORMAL_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(matches!(evict.arm(t0 + 100, EVICT_WAIT_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit(_)));
     assert!(
         !evict.merge_outcomes(
             1,
-            vec![EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true, transport_failed: false, token: tok }],
+            vec![EvictOutcome { epoch: 1, carrier_url: url.clone(), ok: true, token: tok }],
+            &[],
             t0 + 110
         ),
         "stale EvictPull completion for older position 1 must be discarded"
@@ -802,15 +698,15 @@ async fn r1_astra_h2_opus_m1_removal_drain_cleared_before_next_commit_eviction()
     assert!(!evict.is_drained(2, 1), "position 2 must still require its own fresh drain of e=1");
     assert!(evict.merge_outcomes(
         2,
-        vec![EvictOutcome { epoch: 1, carrier_url: url, ok: true, transport_failed: false, token: tok }],
+        vec![EvictOutcome { epoch: 1, carrier_url: url, ok: true, token: tok }],
+        &[],
         t0 + 120
     ));
     assert!(evict.is_drained(2, 1));
 }
 
 /// Round 1 Astra M1 + Opus M2: Per-URL `catchup_since` shares ONE budget across consecutive failing log switches
-/// under `429` (not cleared when switching to an empty local log while backed off), while a subsequent fast commit
-/// targeting healthy Carrier B STILL attempts Carrier B even after dead Carrier A timed out!
+/// under `429`, while a subsequent commit targeting healthy Carrier B STILL attempts Carrier B even after dead Carrier A timed out!
 #[tokio::test(flavor = "multi_thread")]
 async fn r1_astra_m1_opus_m2_per_url_catchup_budget_429_and_healthy_carrier_b() {
     let mut evict = Evict::default();
@@ -818,39 +714,41 @@ async fn r1_astra_m1_opus_m2_per_url_catchup_budget_429_and_healthy_carrier_b() 
     let url_b = "https://carrier-b.example".to_owned();
     let t0 = 100_000u64;
 
-    // Commit 1 on Carrier A fails (e.g. 429) and waits until fast budget (30s) elapses.
-    assert_eq!(evict.arm(t0, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url_a), &[]), ArmOutcome::Emit);
+    // Commit 1 on Carrier A fails (e.g. 429) and waits until budget (30s) elapses.
+    assert!(matches!(evict.arm(t0, EVICT_WAIT_MS, 1, std::slice::from_ref(&url_a), &[]), ArmOutcome::Emit(_)));
     assert!(!evict.merge_outcomes(
         1,
         vec![EvictOutcome {
             epoch: 1,
             carrier_url: url_a.clone(),
             ok: false,
-            transport_failed: true,
             token: None,
         }],
+        std::slice::from_ref(&url_a),
         t0 + 500
     ));
     assert_eq!(
-        evict.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, std::slice::from_ref(&url_a), &[]),
+        evict.arm(t0 + EVICT_WAIT_MS, EVICT_WAIT_MS, 1, std::slice::from_ref(&url_a), &[]),
         ArmOutcome::TimedOut
     );
     // Log switches (`on_epoch_applied`): `catchup_since[url_a]` MUST survive across commits!
     evict.on_epoch_applied();
     assert!(
-        evict.url_budget_exceeded(&url_a, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+        evict.url_budget_exceeded(&url_a, t0 + EVICT_WAIT_MS + 10, EVICT_WAIT_MS),
         "consecutive commit on failing Carrier A must share the single budget without resetting"
     );
 
-    // Next fast commit targets healthy Carrier B: Carrier B has NO prior failure, so it MUST NOT time out immediately!
+    // Next commit targets healthy Carrier B: Carrier B has NO prior failure, so it MUST NOT time out immediately!
     assert!(
-        !evict.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
+        !evict.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_MS + 10, EVICT_WAIT_MS),
         "healthy Carrier B must NOT inherit dead Carrier A's expired budget"
     );
-    assert_eq!(
-        evict.arm(t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS, 2, std::slice::from_ref(&url_b), &[]),
-        ArmOutcome::Emit,
-        "fast commit on healthy Carrier B after Carrier A timeout must still emit EvictPull for B"
+    assert!(
+        matches!(
+            evict.arm(t0 + EVICT_WAIT_MS + 10, EVICT_WAIT_MS, 2, std::slice::from_ref(&url_b), &[]),
+            ArmOutcome::Emit(_)
+        ),
+        "commit on healthy Carrier B after Carrier A timeout must still emit EvictPull for B"
     );
     assert!(evict.merge_outcomes(
         2,
@@ -858,10 +756,10 @@ async fn r1_astra_m1_opus_m2_per_url_catchup_budget_429_and_healthy_carrier_b() 
             epoch: 2,
             carrier_url: url_b.clone(),
             ok: true,
-            transport_failed: false,
             token: Some(GenToken::test_dummy()),
         }],
-        t0 + EVICT_WAIT_FAST_MS + 50
+        &[],
+        t0 + EVICT_WAIT_MS + 50
     ));
     assert!(evict.is_drained(2, 2));
 }
@@ -1432,27 +1330,24 @@ fn r2_astra_m2_opus_ln1_neon_h2_evict_strict_position_catchup_and_no_overflow_sp
     let url = "https://carrier.example".to_owned();
     let t0 = 100_000u64;
 
-    // 1. Opus L-N1: outbox-only wait (`had_failure == false`) sets `catchup_since`, then `on_epoch_applied()` drops it!
-    assert_eq!(evict.arm(t0, EVICT_WAIT_NORMAL_MS, 1, &[], std::slice::from_ref(&url)), ArmOutcome::WaitingBackoff);
-    assert!(evict.catchup_since.contains_key(&url));
+    // 1. Outbox-only wait without timeout does not pollute `catchup_since`.
+    assert_eq!(evict.arm(t0, EVICT_WAIT_MS, 1, &[], std::slice::from_ref(&url)), ArmOutcome::WaitingBackoff);
+    assert!(!evict.catchup_since.contains_key(&url));
     evict.on_epoch_applied();
-    assert!(
-        !evict.catchup_since.contains_key(&url),
-        "Opus L-N1: non-failed catchup_since entry must be cleared on epoch advance"
-    );
+    assert!(!evict.catchup_since.contains_key(&url));
 
     // 2. Astra M2: arm position 2 with a failure backoff, then deliver stale position-1 `ok: true` completion ->
     //    MUST NOT clear position 2's backoff OR mutate `catchup_since`!
-    assert_eq!(evict.arm(t0 + 1_000, EVICT_WAIT_NORMAL_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit);
+    assert!(matches!(evict.arm(t0 + 1_000, EVICT_WAIT_MS, 2, std::slice::from_ref(&url), &[]), ArmOutcome::Emit(_)));
     assert!(!evict.merge_outcomes(
         2,
         vec![EvictOutcome {
             epoch: 1,
             carrier_url: url.clone(),
             ok: false,
-            transport_failed: true,
             token: None,
         }],
+        std::slice::from_ref(&url),
         t0 + 1_100
     ));
     let next_before = evict.next_wakeup();
@@ -1462,9 +1357,9 @@ fn r2_astra_m2_opus_ln1_neon_h2_evict_strict_position_catchup_and_no_overflow_sp
             epoch: 1,
             carrier_url: url.clone(),
             ok: true,
-            transport_failed: false,
             token: Some(GenToken::test_dummy()),
         }],
+        &[],
         t0 + 1_200
     ));
     assert_eq!(evict.next_wakeup(), next_before, "Astra M2: stale position must not alter active backoff");
@@ -4257,7 +4152,7 @@ async fn r10_h2_m3_consecutive_removals_mixed_pass_prior_tag_failure_still_pulls
     // MUST still pull healthy `tag_1`, deliver Dave's allowed message, and advance Carol to `ep_2`!
     {
         let st = carol.inner.lock();
-        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
+        st.advance_mono_ms(EVICT_WAIT_MS + 1_000);
     }
     carol.inner.poke.notify_one();
 
@@ -4429,504 +4324,6 @@ async fn r11_neon_m1_astra_m6_delayed_welcome_restart_fences_send_and_intro() {
 
     alice.shutdown().await.unwrap();
     carol.shutdown().await.unwrap();
-}
-
-/// Round 11 Astra H1: During a multi-target `EvictPull` on the same carrier URL, if Target 1 succeeds (HTTP 200) and
-/// Target 2 is still in flight (e.g. slow pagination) when Commit 1's eviction deadline expires, `pull_tag_from_inner`
-/// MUST already have recorded `url` in `g.evict.healthy_urls`, so Commit 1's deadline expiry does NOT poison
-/// `catchup_since[url]` and Commit 2 still pulls Dave's healthy `tag_{e+1}`!
-#[tokio::test(flavor = "multi_thread")]
-async fn r11_astra_h1_in_flight_evict_records_url_health_before_deadline() {
-    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
-    use lmk_proto::group::{Carrier, Settings};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-    use tokio::sync::Notify;
-    use tokio::time::{sleep, timeout};
-
-    struct StallSecondTagCarrier {
-        inner: Arc<MemoryCarrier>,
-        stall_tag: Arc<Mutex<Option<[u8; 32]>>>,
-        stall_active: Arc<AtomicBool>,
-        stalled_entered: Arc<Notify>,
-        release_stall: Arc<Notify>,
-    }
-
-    impl EnvelopeCarrier for StallSecondTagCarrier {
-        fn put_signed<'a>(
-            &'a self,
-            tag: &'a [u8; 32],
-            write_pk: &'a [u8; 32],
-            sig: &'a [u8; 64],
-            body: Vec<u8>,
-        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
-            let inner = self.inner.clone();
-            Box::pin(async move { inner.put_signed(tag, write_pk, sig, body).await })
-        }
-        fn pull<'a>(
-            &'a self,
-            tag: &'a [u8; 32],
-            cursor: &'a Cursor,
-            limit: usize,
-        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
-            let inner = self.inner.clone();
-            let should_stall = self.stall_active.load(Ordering::SeqCst)
-                && self.stall_tag.lock().unwrap().is_some_and(|t| t == *tag);
-            let entered = self.stalled_entered.clone();
-            let release = self.release_stall.clone();
-            Box::pin(async move {
-                if should_stall {
-                    entered.notify_one();
-                    release.notified().await;
-                }
-                inner.pull(tag, cursor, limit).await
-            })
-        }
-        fn watch<'a>(
-            &'a self,
-            tags: &'a [([u8; 32], Cursor)],
-            timeout: Duration,
-        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
-            let inner = self.inner.clone();
-            Box::pin(async move { inner.watch(tags, timeout).await })
-        }
-    }
-
-    let tmp = tempfile::tempdir().unwrap();
-    let carol_db = tmp.path().join("carol.db");
-
-    let net = TestNet::new();
-    let url_same = "https://same-carrier.r11-h1.example".to_owned();
-    let mem = Arc::new(MemoryCarrier::new());
-    let stall_tag = Arc::new(Mutex::new(None));
-    let stall_active = Arc::new(AtomicBool::new(false));
-    let stalled_entered = Arc::new(Notify::new());
-    let release_stall = Arc::new(Notify::new());
-    let carrier: Arc<dyn EnvelopeCarrier> = Arc::new(StallSecondTagCarrier {
-        inner: mem.clone(),
-        stall_tag: stall_tag.clone(),
-        stall_active: stall_active.clone(),
-        stalled_entered: stalled_entered.clone(),
-        release_stall: release_stall.clone(),
-    });
-
-    let make_mem_cfg = |seed: u8| {
-        let mut cfg = net.config(seed);
-        let us = url_same.clone();
-        let c: Arc<dyn EnvelopeCarrier> = mem.clone();
-        let base = cfg.carriers.clone();
-        cfg.carriers = Arc::new(move |u: &str| {
-            if u == us { Ok(c.clone()) } else { (base)(u) }
-        });
-        cfg
-    };
-    let make_carol_cfg = || {
-        let mut cfg = net.config(3);
-        let us = url_same.clone();
-        let c = carrier.clone();
-        let base = cfg.carriers.clone();
-        cfg.carriers = Arc::new(move |u: &str| {
-            if u == us { Ok(c.clone()) } else { (base)(u) }
-        });
-        cfg
-    };
-
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_mem_cfg(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_mem_cfg(2)).await.unwrap().0;
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
-    let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_mem_cfg(4)).await.unwrap().0;
-
-    let settings = Settings {
-        carrier: Some(Carrier::Mailbox { url: url_same.clone(), rest: Default::default() }),
-        ..net.settings()
-    };
-    let gid = alice.create(settings).unwrap();
-    for peer in [&bob, &carol, &dave] {
-        peer.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    }
-    for n in [&alice, &bob, &carol, &dave] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
-
-    // Rotate once on `url_same` so Carol retains `{ep_prev, ep_cur}` on the same URL.
-    let ep_prev = carol.epoch(&gid.0).unwrap();
-    let dummy_dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
-    assert!(alice.change_settings(&gid.0, |s| s.admitted.push(dummy_dev.clone())).await.unwrap());
-    for n in [&alice, &bob, &carol, &dave] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
-    let ep_cur = carol.epoch(&gid.0).unwrap();
-    assert_eq!(ep_cur, ep_prev + 1);
-    // Stall the SECOND target (`tag_cur`, since `targets` are ordered ascending by epoch: `ep_prev` then `ep_cur`).
-    let tag_cur = carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_cur].keys.tag;
-    *stall_tag.lock().unwrap() = Some(tag_cur);
-
-    let bob_key = bob.key();
-    let dave_key = dave.key();
-    carol.shutdown().await.unwrap();
-
-    // Commit 1 removes Bob (`ep_cur -> ep_1`), Dave sends allowed message on `tag_1`, Commit 2 removes Dave (`ep_1 -> ep_2`).
-    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
-    dave.caught_up(&gid.0).await.unwrap();
-    let id_dave_allowed = dave
-        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r11-h1-dave-allowed" }), None)
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(10), async {
-        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("Alice must deliver Dave's ep_1 message before removing Dave");
-    assert!(alice.remove(&gid.0, std::slice::from_ref(&dave_key)).await.unwrap());
-    let ep_2 = alice.epoch(&gid.0).unwrap();
-
-    // Restart Carol with `tag_cur` stalled mid-EvictPull (after `tag_prev` already answered HTTP 200!).
-    stall_active.store(true, Ordering::SeqCst);
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
-    timeout(Duration::from_secs(10), stalled_entered.notified())
-        .await
-        .expect("EvictPull must drain tag_prev and enter stalled tag_cur");
-
-    // WHILE `evict_task` is STILL blocked inside Target 2 (`merge_outcomes` has NOT run yet!), `healthy_urls`
-    // MUST already contain `url_same` from Target 1's HTTP 200 page!
-    assert!(
-        carol.inner.read_state().group(&gid.0).unwrap().evict.healthy_urls.contains(&url_same),
-        "Astra R11 H1: Target 1 HTTP 200 MUST immediately record url_same in healthy_urls before worker completes"
-    );
-
-    // Expire Commit 1's eviction deadline WHILE Target 2 is still in flight!
-    {
-        let st = carol.inner.lock();
-        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
-    }
-    stall_active.store(false, Ordering::SeqCst);
-    carol.inner.poke.notify_one();
-
-    // Wait for Commit 1 to expire & apply and Commit 2 to pull Dave's healthy `tag_1` and deliver Dave's message!
-    timeout(Duration::from_secs(15), async {
-        while carol.epoch(&gid.0).unwrap() < ep_2
-            || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed)
-        {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("Astra R11 H1: Commit 2 MUST still pull Dave's healthy tag_1 and deliver Dave's message!");
-
-    release_stall.notify_waiters();
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-    carol.shutdown().await.unwrap();
-    dave.shutdown().await.unwrap();
-}
-
-/// Round 12 Opus M1 / Astra H1: After a carrier switch `A -> B`, if Commit 1 (`Remove(Bob)`) stalls inside slow
-/// Carrier A until the 30 s eviction deadline expires BEFORE Carrier B has been attempted (or while B only just
-/// started), Commit 1's timeout MUST NOT charge healthy Carrier B's `catchup_since[B]`, so Commit 2 (`Remove(Dave)`
-/// on B) still pulls Dave's healthy tag on B and delivers Dave's allowed message with zero loss!
-#[tokio::test(flavor = "multi_thread")]
-async fn r12_opus_m1_astra_h1_slow_carrier_a_never_poisons_unattempted_carrier_b() {
-    use lmk_carrier::{BoxFuture, CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier, PullPage, WatchResult};
-    use lmk_proto::group::{Carrier, Settings};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-    use tokio::sync::Notify;
-    use tokio::time::{sleep, timeout};
-
-    // 1. Unit state-machine check: slow/dead A attempted at `t0`, unattempted B (and late-started C) MUST NOT be
-    //    charged at Commit 1 deadline, while dead A IS charged.
-    {
-        let mut evict = Evict::default();
-        let url_a = "https://carrier-a.r12.example".to_owned();
-        let url_b = "https://carrier-b.r12.example".to_owned();
-        let url_c = "https://carrier-c.r12.example".to_owned();
-        let t0 = 100_000u64;
-        assert_eq!(
-            evict.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone(), url_c.clone()], &[]),
-            ArmOutcome::Emit
-        );
-        evict.record_attempted_url(1, &url_a, t0 + 10);
-        // `url_b` never started; `url_c` started 27s into the 30s window.
-        evict.record_attempted_url(1, &url_c, t0 + 27_000);
-        assert_eq!(
-            evict.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone(), url_c.clone()], &[]),
-            ArmOutcome::TimedOut
-        );
-        evict.on_epoch_applied();
-        assert!(
-            evict.url_budget_exceeded(&url_a, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
-            "dead attempted Carrier A must still share its expired budget"
-        );
-        assert!(
-            !evict.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
-            "Opus R12 M1 / Astra R12 H1: unattempted Carrier B must NOT be charged"
-        );
-        assert!(
-            !evict.url_budget_exceeded(&url_c, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
-            "late-started Carrier C with only 3s elapsed must NOT be charged"
-        );
-
-        // Neon R12b M1 / Opus R12b L1: retired own-outbox URL on healthy Carrier B must NOT remain charged after
-        // outbox upload retires while slow Carrier A stalls to deadline!
-        let mut evict2 = Evict::default();
-        assert_eq!(
-            evict2.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], std::slice::from_ref(&url_b)),
-            ArmOutcome::Emit
-        );
-        evict2.record_healthy_url(1, &url_a);
-        // Outbox on B retires at t0 + 50 (`outbox_urls` becomes empty).
-        assert_eq!(
-            evict2.arm(t0 + 50, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
-            ArmOutcome::AlreadyInFlight
-        );
-        assert_eq!(
-            evict2.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
-            ArmOutcome::TimedOut
-        );
-        evict2.on_epoch_applied();
-        assert!(
-            !evict2.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
-            "Neon R12b M1 / Opus R12b L1: retired outbox on Carrier B must NOT poison Commit 2"
-        );
-
-        // Opus R12b L2 / Neon R12b L2: late-started Carrier B hitting 1 transient transport error at t0 + 29.3s
-        // rebases its `catchup_since[B]` start to `attempted_at` (t0 + 29.2s) rather than inheriting A's `t0`!
-        let mut evict3 = Evict::default();
-        assert_eq!(
-            evict3.arm(t0, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
-            ArmOutcome::Emit
-        );
-        evict3.record_healthy_url(1, &url_a);
-        evict3.record_attempted_url(1, &url_b, t0 + 29_200);
-        evict3.merge_outcomes(
-            1,
-            vec![EvictOutcome {
-                epoch: 1,
-                carrier_url: url_b.clone(),
-                ok: false,
-                transport_failed: true,
-                token: None,
-            }],
-            t0 + 29_300,
-        );
-        assert_eq!(
-            evict3.arm(t0 + EVICT_WAIT_FAST_MS, EVICT_WAIT_FAST_MS, 1, &[url_a.clone(), url_b.clone()], &[]),
-            ArmOutcome::TimedOut
-        );
-        evict3.on_epoch_applied();
-        assert!(
-            !evict3.url_budget_exceeded(&url_b, t0 + EVICT_WAIT_FAST_MS + 10, EVICT_WAIT_FAST_MS),
-            "Opus/Neon R12b L2: late-started Carrier B's first transient error must rebase catchup_since to attempted_at"
-        );
-    }
-
-    // 2. Full 4-member two-carrier E2E test: group starts on Carrier A (`ep_prev`), switches to Carrier B (`ep_cur`),
-    //    Carol shuts down at `ep_cur`, Alice removes Bob (`ep_cur -> ep_1`), Dave sends allowed message on B in `ep_1`,
-    //    Alice removes Dave (`ep_1 -> ep_2`). On Carol's restart, Carrier A stalls mid-pull until Commit 1 expires
-    //    before Carrier B is ever pulled -> Commit 2 MUST still pull Dave's healthy `tag_1` on B and deliver it!
-    struct StallCarrierA {
-        inner: Arc<MemoryCarrier>,
-        stall_tag: Arc<Mutex<Option<[u8; 32]>>>,
-        stall_active: Arc<AtomicBool>,
-        stalled_entered: Arc<Notify>,
-        release_stall: Arc<Notify>,
-    }
-
-    impl EnvelopeCarrier for StallCarrierA {
-        fn put_signed<'a>(
-            &'a self,
-            tag: &'a [u8; 32],
-            write_pk: &'a [u8; 32],
-            sig: &'a [u8; 64],
-            body: Vec<u8>,
-        ) -> BoxFuture<'a, std::result::Result<Option<String>, CarrierError>> {
-            let inner = self.inner.clone();
-            Box::pin(async move { inner.put_signed(tag, write_pk, sig, body).await })
-        }
-        fn pull<'a>(
-            &'a self,
-            tag: &'a [u8; 32],
-            cursor: &'a Cursor,
-            limit: usize,
-        ) -> BoxFuture<'a, std::result::Result<PullPage, CarrierError>> {
-            let inner = self.inner.clone();
-            let should_stall = self.stall_active.load(Ordering::SeqCst)
-                && self.stall_tag.lock().unwrap().is_some_and(|t| t == *tag);
-            let entered = self.stalled_entered.clone();
-            let release = self.release_stall.clone();
-            Box::pin(async move {
-                if should_stall {
-                    entered.notify_one();
-                    release.notified().await;
-                }
-                inner.pull(tag, cursor, limit).await
-            })
-        }
-        fn watch<'a>(
-            &'a self,
-            tags: &'a [([u8; 32], Cursor)],
-            timeout: Duration,
-        ) -> BoxFuture<'a, std::result::Result<WatchResult, CarrierError>> {
-            let inner = self.inner.clone();
-            Box::pin(async move { inner.watch(tags, timeout).await })
-        }
-    }
-
-    let tmp = tempfile::tempdir().unwrap();
-    let carol_db = tmp.path().join("carol.db");
-
-    let net = TestNet::new();
-    let url_a = "https://carrier-a.r12-two-carrier.example".to_owned();
-    let url_b = "https://carrier-b.r12-two-carrier.example".to_owned();
-    let mem_a = Arc::new(MemoryCarrier::new());
-    let mem_b = Arc::new(MemoryCarrier::new());
-    let stall_tag = Arc::new(Mutex::new(None));
-    let stall_active = Arc::new(AtomicBool::new(false));
-    let stalled_entered = Arc::new(Notify::new());
-    let release_stall = Arc::new(Notify::new());
-    let carol_carrier_a: Arc<dyn EnvelopeCarrier> = Arc::new(StallCarrierA {
-        inner: mem_a.clone(),
-        stall_tag: stall_tag.clone(),
-        stall_active: stall_active.clone(),
-        stalled_entered: stalled_entered.clone(),
-        release_stall: release_stall.clone(),
-    });
-
-    let make_peer_cfg = |seed: u8| {
-        let mut cfg = net.config(seed);
-        let ua = url_a.clone();
-        let ub = url_b.clone();
-        let ca: Arc<dyn EnvelopeCarrier> = mem_a.clone();
-        let cb: Arc<dyn EnvelopeCarrier> = mem_b.clone();
-        let base = cfg.carriers.clone();
-        cfg.carriers = Arc::new(move |u: &str| {
-            if u == ua {
-                Ok(ca.clone())
-            } else if u == ub {
-                Ok(cb.clone())
-            } else {
-                (base)(u)
-            }
-        });
-        cfg
-    };
-    let make_carol_cfg = || {
-        let mut cfg = net.config(3);
-        let ua = url_a.clone();
-        let ub = url_b.clone();
-        let ca = carol_carrier_a.clone();
-        let cb: Arc<dyn EnvelopeCarrier> = mem_b.clone();
-        let base = cfg.carriers.clone();
-        cfg.carriers = Arc::new(move |u: &str| {
-            if u == ua {
-                Ok(ca.clone())
-            } else if u == ub {
-                Ok(cb.clone())
-            } else {
-                (base)(u)
-            }
-        });
-        cfg
-    };
-
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(2)).await.unwrap().0;
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
-    let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_peer_cfg(4)).await.unwrap().0;
-
-    let settings = Settings {
-        carrier: Some(Carrier::Mailbox { url: url_a.clone(), rest: Default::default() }),
-        ..net.settings()
-    };
-    let gid = alice.create(settings).unwrap();
-    for peer in [&bob, &carol, &dave] {
-        peer.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    }
-    for n in [&alice, &bob, &carol, &dave] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
-
-    // Switch group from Carrier A (`ep_prev`) to Carrier B (`ep_cur`) so Carol retains `ep_prev` on A and `ep_cur` on B.
-    let ep_prev = carol.epoch(&gid.0).unwrap();
-    let tag_prev_a = carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag;
-    *stall_tag.lock().unwrap() = Some(tag_prev_a);
-    assert!(
-        alice
-            .set_carrier(&gid.0, Carrier::Mailbox { url: url_b.clone(), rest: Default::default() })
-            .await
-            .unwrap()
-    );
-    for n in [&alice, &bob, &carol, &dave] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
-    let ep_cur = carol.epoch(&gid.0).unwrap();
-    assert_eq!(ep_cur, ep_prev + 1);
-    assert_eq!(carol.carrier(&gid.0).unwrap(), url_b);
-
-    let bob_key = bob.key();
-    let dave_key = dave.key();
-    carol.shutdown().await.unwrap();
-
-    // Commit 1 removes Bob (`ep_cur -> ep_1`, still on B); Dave sends confirmed message on B in `ep_1`;
-    // Commit 2 removes Dave (`ep_1 -> ep_2`).
-    assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
-    dave.caught_up(&gid.0).await.unwrap();
-    let id_dave_allowed = dave
-        .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r12-m1-dave-on-carrier-b" }), None)
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(30), async {
-        while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed) {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("Alice must deliver Dave's ep_1 message on Carrier B before removing Dave");
-    assert!(alice.remove(&gid.0, std::slice::from_ref(&dave_key)).await.unwrap());
-    let ep_2 = alice.epoch(&gid.0).unwrap();
-
-    // Restart Carol while Carrier A's `tag_prev_a` stalls mid-pull BEFORE Carrier B is ever attempted!
-    stall_active.store(true, Ordering::SeqCst);
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), make_carol_cfg()).await.unwrap().0;
-    timeout(Duration::from_secs(30), stalled_entered.notified())
-        .await
-        .expect("EvictPull must enter stalled Carrier A target first");
-
-    {
-        let st = carol.inner.read_state();
-        let evict = &st.group(&gid.0).unwrap().evict;
-        assert!(evict.attempted_urls.contains_key(&url_a), "Carrier A must be marked attempted");
-        assert!(!evict.attempted_urls.contains_key(&url_b), "Carrier B must NOT yet be marked attempted");
-    }
-
-    // Expire Commit 1's 30 s deadline while Carrier A is still stalled and Carrier B was never attempted!
-    {
-        let st = carol.inner.lock();
-        st.advance_mono_ms(EVICT_WAIT_FAST_MS + 1_000);
-    }
-    stall_active.store(false, Ordering::SeqCst);
-    carol.inner.poke.notify_one();
-
-    // Commit 1 expires & applies WITHOUT poisoning Carrier B; Commit 2 MUST pull Dave's healthy tag on B and deliver!
-    timeout(Duration::from_secs(45), async {
-        while carol.epoch(&gid.0).unwrap() < ep_2
-            || !carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id_dave_allowed)
-        {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("Opus R12 M1 / Astra R12 H1: Commit 2 MUST still pull Dave's healthy Carrier B tag and deliver his message!");
-
-    release_stall.notify_waiters();
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-    carol.shutdown().await.unwrap();
-    dave.shutdown().await.unwrap();
 }
 
 /// Opus 5.5 fail-open catch: a SQLite failure while persisting `catchup_fenced = true` in `fence_log_catchup`

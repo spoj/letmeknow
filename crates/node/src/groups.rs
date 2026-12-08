@@ -451,7 +451,6 @@ impl Inner {
             st.joining_retry.remove(hash);
         }
         self.committing.lock().unwrap().remove(gid);
-        self.fast_commits.lock().unwrap().remove(gid);
         self.timers.lock().unwrap().remove(gid);
         self.join_req_times.lock().unwrap().retain(|(g, _), _| g != gid);
         self.join_refusal_times.lock().unwrap().retain(|(g, _), _| g != gid);

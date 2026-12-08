@@ -1,8 +1,1 @@
-[test-groups.heavy-disk]
-max-threads = 1
-
-[[profile.default.overrides]]
-filter = '''
-test(=carrier::tests::r3_astra_h5_opus_l1_per_row_tag_full_preserves_smaller_rows_and_fences_pre_wipe)
-'''
-test-group = "heavy-disk"
+# Nextest configuration (heavy-disk serial overrides retired with overflow/per-row-tag-full cuts).

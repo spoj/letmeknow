@@ -1,14 +1,12 @@
 //! Reading a group's logs of commits strictly in order, each epoch's from the commit that moved the group to it.
-//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a strictly non-blocking single-URL
-//! `EvictPull` (and waits for own pending outbox rows of the evicting epoch within the same bound: `<= 30 s` on
-//! `has_removals || self_removed || carrier_changed || evicting_url != current_url || fast_commit_pending`, `<= 5 m`
-//! on normal commits with shared `catchup_since` across consecutive failing commits and backoff wakeups via
-//! `next_open_wait(url)`). Applying a commit runs deterministic `Lost` detection on `e_evicted = ending.checked_sub(1)`,
-//! updates memberships & consensus-bound single carrier keys, evicts stale outbox rows with `Event::SendFailed`, wakes
-//! child subgroups on removals or `carrier_changed`, and bumps `Intro.shown`/`Intro.version` at head so silent readers
-//! stay fresh in `last_seen`.
+//! Before applying a commit that deletes prior-epoch keys, `cleared()` runs a uniform bounded (`30 s`) single-pass
+//! `EvictPull` (and waits for own pending outbox rows of the evicting epoch within the same bound, sharing per-URL
+//! `catchup_since` across consecutive failing commits). Applying a commit runs `drain_evicting_epoch` and deterministic
+//! `Lost` detection on `e_evicted = ending.checked_sub(1)`, updates memberships & consensus-bound single carrier keys,
+//! evicts stale outbox rows with `Event::SendFailed`, wakes child subgroups on removals or `carrier_changed`, and bumps
+//! `Intro.shown`/`Intro.version` at head so silent readers stay fresh in `last_seen`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result};
 use lmk_core::group::{self as core, Verdict};
@@ -23,12 +21,9 @@ use crate::held::{Author, unopened_key};
 use crate::logs::next_log_in;
 use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, rec_key, reload_or_abort, resolve_savepoint};
 
-/// Bounded offline wait when a commit removes members, changes carrier, evicts a different URL, or an explicit admin
-/// removal/failover commit is pending (`30 s`).
-pub(crate) const EVICT_WAIT_FAST_MS: u64 = 30_000;
-/// Bounded offline wait on normal commits (`5 m`).
-pub(crate) const EVICT_WAIT_NORMAL_MS: u64 = 5 * 60 * 1000;
-/// Fallback retry ladder when `EvictPull` fails while breaker is not yet `Open` (`1s -> 2s -> 5s -> 15s -> 30s`).
+/// Uniform bounded pre-eviction pull & own-outbox wait (`30 s`, overridable in tests via `Node::set_evict_wait_ms`).
+pub(crate) const EVICT_WAIT_MS: u64 = 30_000;
+/// Fallback retry ladder when `EvictPull` fails fast before `EVICT_WAIT_MS` (`1s -> 2s -> 5s -> 15s -> 30s`).
 const EVICT_RETRY_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 5_000, 15_000, 30_000];
 /// Bounded local retry ladder when a durable stored log entry fails `apply()` (`1s -> 2s -> 5s -> 15s`).
 const APPLY_RETRY_BACKOFF_MS: [u64; 4] = [1_000, 2_000, 5_000, 15_000];
@@ -38,100 +33,61 @@ pub(crate) struct EvictOutcome {
     pub(crate) epoch: u64,
     pub(crate) carrier_url: String,
     pub(crate) ok: bool,
-    /// True iff the carrier network pull itself failed (distinct from local `CapFull` / `EvictOverflowStep::Unresolved`
-    /// or concurrent overflow retries on a healthy carrier, Neon R10 M3 / Astra R10 H2).
-    pub(crate) transport_failed: bool,
     pub(crate) token: Option<GenToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ArmOutcome {
     TimedOut,
-    Emit,
+    Emit(u64),
     AlreadyInFlight,
     WaitingBackoff,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum EvictGate {
-    #[default]
-    Idle,
-    Waiting {
-        position: u64,
-        since: u64,
-        limit: u64,
-        in_flight: Option<u64>,
-        retry_at: Option<u64>,
-        retry_step: u32,
-        target_urls: Vec<String>,
-    },
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EvictWait {
+    position: u64,
+    since: u64,
+    limit: u64,
+    in_flight: bool,
+    retry_at: Option<u64>,
+    retry_step: u32,
+    target_urls: Vec<String>,
 }
 
-/// Group-scoped single-URL `EvictPull` state machine: tracks whether commit application is waiting on an async
+/// Group-scoped bounded pre-eviction pull state: tracks whether commit application is waiting on an async
 /// dropbox drain or own evicting-epoch outbox rows, active `final_seqs` for pre-removal drain, per-commit drained
-/// epochs (cleared on every `on_epoch_applied()`), and per-URL shared offline catch-up budgets.
+/// epochs, and per-URL `catchup_since` shared offline budgets across consecutive failing commits.
 #[derive(Clone, Default)]
 pub(crate) struct Evict {
-    gate: EvictGate,
-    /// Per-URL shared offline wait start across consecutive failing commits: `url -> (since_ms, had_failure)`.
-    /// Preserved across `on_epoch_applied()`, cleared only on a real successful pull on `url`, breaker recovery,
-    /// or verified remote head with non-backed-off carrier.
-    catchup_since: HashMap<String, (u64, bool)>,
+    waiting: Option<EvictWait>,
+    /// Per-URL shared offline wait start across consecutive failing/timed-out commits (`url -> since_ms`).
+    /// Preserved across `on_epoch_applied()`, cleared on any successful pull on `url` or breaker recovery.
+    catchup_since: HashMap<String, u64>,
     /// Epochs drained for the active waiting `position`: `epoch -> (carrier_url, GenToken)`.
-    /// Cleared on every `on_epoch_applied()`, invalidated per-URL on `StoreEpochWipe`, and verified against
-    /// `CarrierManager::fence_still_settled(url, &token)` before skipping an epoch so an earlier drain marker is
-    /// never reused while a replacement store on `url` is hydrating (Astra R9 H3).
     drained: HashMap<u64, (String, GenToken)>,
-    /// Carrier URLs that completed at least one healthy network pull during the active commit `drained_position`
-    /// (including clean drains and local-only `CapFull`/`Unresolved` pulls). Prevents local overflow timeouts or
-    /// mixed-pass prior-tag-only failures from poisoning `catchup_since[url]` across `on_epoch_applied()` into the
-    /// next commit (Neon R10 M3 / Astra R10 H2).
-    healthy_urls: HashSet<String>,
-    /// Carrier URLs that actually began an eviction pull (or own-outbox wait) during the active commit
-    /// `drained_position`, mapped to their first attempt timestamp. Prevents a slow carrier A from causing Commit 1's
-    /// deadline to poison an unattempted or late-started healthy carrier B (Opus R12 M1 / Astra R12 H1).
-    attempted_urls: HashMap<String, u64>,
-    /// Active commit `position` that `drained` and `failed_epochs` belong to (late completions for older positions
-    /// are discarded).
     drained_position: Option<u64>,
     /// Per-removed-member `final_seq` bounds enforced during pre-removal drain for the currently waiting commit.
     active_final_seqs: BTreeMap<Bytes, u64>,
-    /// Bounded local apply/read-error retry timestamp (distinct from carrier retry backoff), honored even after
-    /// the eviction deadline has elapsed so repeated local errors back off instead of spinning at 10 ms.
     local_retry_at: Option<u64>,
     local_retry_step: u8,
 }
 
 impl Evict {
     pub(crate) fn is_waiting(&self) -> bool {
-        matches!(self.gate, EvictGate::Waiting { .. })
+        self.waiting.is_some()
     }
 
     pub(crate) fn is_waiting_at(&self, position: u64) -> bool {
-        matches!(&self.gate, EvictGate::Waiting { position: p, .. } if *p == position)
+        self.waiting.as_ref().is_some_and(|w| w.position == position)
     }
 
     pub(crate) fn is_in_flight(&self) -> bool {
-        matches!(&self.gate, EvictGate::Waiting { in_flight: Some(_), .. })
+        self.waiting.as_ref().is_some_and(|w| w.in_flight)
     }
 
-    #[cfg(test)]
-    pub(crate) fn since(&self) -> Option<u64> {
-        match &self.gate {
-            EvictGate::Waiting { since, .. } => Some(*since),
-            EvictGate::Idle => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_attempted_url(&self, url: &str) -> bool {
-        self.attempted_urls.contains_key(url)
-    }
-
-    /// Resets the active wait gate to `Idle` while keeping `active_final_seqs` intact until the commit applies
-    /// (`on_epoch_applied()`) so winning removal bounds stay enforced through pre-removal quiescence and rollback retry.
     pub(crate) fn clear_gate(&mut self) {
-        self.gate = EvictGate::Idle;
+        self.waiting = None;
         self.clear_local_retry_backoff();
     }
 
@@ -148,7 +104,6 @@ impl Evict {
         self.local_retry_step = 0;
     }
 
-    /// Returns `true` iff a local apply/read-error backoff timestamp is still in the future at `now_ms`.
     pub(crate) fn has_future_local_retry(&self, now_ms: u64) -> bool {
         self.local_retry_at.is_some_and(|lr| now_ms < lr)
     }
@@ -168,14 +123,12 @@ impl Evict {
 
     pub(crate) fn invalidate_url(&mut self, url: &str) {
         self.drained.retain(|_, (u, _)| u != url);
-        self.healthy_urls.remove(url);
-        self.attempted_urls.remove(url);
     }
 
     pub(crate) fn clear_retry_backoff(&mut self) {
-        if let EvictGate::Waiting { retry_at, retry_step, .. } = &mut self.gate {
-            *retry_at = None;
-            *retry_step = 0;
+        if let Some(w) = &mut self.waiting {
+            w.retry_at = None;
+            w.retry_step = 0;
         }
     }
 
@@ -206,21 +159,16 @@ impl Evict {
 
     #[cfg(test)]
     pub(crate) fn has_failed_url(&self, url: &str) -> bool {
-        self.catchup_since.get(url).is_some_and(|&(_, had_failure)| had_failure)
+        self.catchup_since.contains_key(url)
     }
 
-    /// Returns `true` iff `url` already suffered an earlier failed/timed-out attempt whose shared catch-up budget
+    /// Returns `true` iff `url` already suffered an earlier failed/timed-out eviction whose shared catch-up budget
     /// (`limit`) has elapsed at `now`.
     pub(crate) fn url_budget_exceeded(&self, url: &str, now: u64, limit: u64) -> bool {
-        self.catchup_since
-            .get(url)
-            .is_some_and(|&(since, had_failure)| had_failure && now.saturating_sub(since) >= limit)
+        self.catchup_since.get(url).is_some_and(|&since| now.saturating_sub(since) >= limit)
     }
 
-    /// Arms or refreshes the `EvictPull` wait gate for `position`. Shares per-URL `catchup_since` across consecutive
-    /// failing commits, requires at least one pull attempt for `position` unless every target URL's shared budget is
-    /// already exceeded from an earlier failed attempt, and honors backoff `retry_at`.
-    #[cfg(test)]
+    /// Arms or refreshes the bounded pre-eviction wait gate for `position`.
     pub(crate) fn arm(
         &mut self,
         now: u64,
@@ -229,22 +177,6 @@ impl Evict {
         pull_urls: &[String],
         outbox_urls: &[String],
     ) -> ArmOutcome {
-        self.arm_capped(now, limit, None, position, pull_urls, outbox_urls)
-    }
-
-    /// Arms or refreshes the `EvictPull` wait gate for `position`, storing the commit's `intrinsic_limit`
-    /// separately from any temporary `cap` (such as a live `FastCommitGuard` 30 s cap) so dropping the guard
-    /// restores the commit's intrinsic deadline on the active gate.
-    pub(crate) fn arm_capped(
-        &mut self,
-        now: u64,
-        intrinsic_limit: u64,
-        cap: Option<u64>,
-        position: u64,
-        pull_urls: &[String],
-        outbox_urls: &[String],
-    ) -> ArmOutcome {
-        let effective_limit = cap.map_or(intrinsic_limit, |c| intrinsic_limit.min(c));
         let mut all_urls: Vec<String> = Vec::with_capacity(pull_urls.len() + outbox_urls.len());
         for u in pull_urls.iter().chain(outbox_urls.iter()) {
             if !all_urls.contains(u) {
@@ -253,306 +185,207 @@ impl Evict {
         }
         if self.drained_position != Some(position) {
             self.drained.clear();
-            self.healthy_urls.clear();
-            self.attempted_urls.clear();
             self.clear_local_retry_backoff();
             self.drained_position = Some(position);
         }
 
-        let same_position = matches!(&self.gate, EvictGate::Waiting { position: p, .. } if *p == position);
+        let same_position = self.waiting.as_ref().is_some_and(|w| w.position == position);
         if !same_position
             && !all_urls.is_empty()
-            && all_urls.iter().all(|u| self.url_budget_exceeded(u, now, effective_limit))
+            && all_urls.iter().all(|u| self.url_budget_exceeded(u, now, limit))
         {
-            self.gate = EvictGate::Idle;
-            self.clear_local_retry_backoff();
+            self.clear_gate();
             return ArmOutcome::TimedOut;
         }
 
-        let (since, prev_in_flight, retry_at, retry_step) = match &self.gate {
-            EvictGate::Waiting { position: p, since, in_flight, retry_at, retry_step, .. } if *p == position => {
-                (*since, *in_flight, *retry_at, *retry_step)
-            }
-            _ => (now, None, None, 0),
+        let (since, prev_in_flight, retry_at, retry_step) = match &self.waiting {
+            Some(w) if w.position == position => (w.since, w.in_flight, w.retry_at, w.retry_step),
+            _ => (now, false, None, 0),
         };
+        let start = all_urls
+            .iter()
+            .filter_map(|u| self.catchup_since.get(u).copied())
+            .min()
+            .map_or(since, |c| c.min(since));
+        let deadline = start.saturating_add(limit);
 
-        for u in &all_urls {
-            self.catchup_since.entry(u.clone()).or_insert((now, false));
-        }
-
-        if same_position {
-            let start = all_urls
-                .iter()
-                .filter_map(|u| self.catchup_since.get(u).map(|&(c, _)| c))
-                .min()
-                .map_or(since, |c| c.min(since));
-            if now.saturating_sub(start) >= effective_limit {
-                for u in &all_urls {
-                    if !self.healthy_urls.contains(u)
-                        && let Some(attempted_at) = self
-                            .attempted_urls
-                            .get(u)
-                            .copied()
-                            .or_else(|| outbox_urls.contains(u).then_some(since))
-                        && let Some(entry) = self.catchup_since.get_mut(u)
-                    {
-                        let effective_wait = if attempted_at <= since.saturating_add(1_000) {
-                            now.saturating_sub(entry.0.min(since))
-                        } else {
-                            now.saturating_sub(attempted_at)
-                        };
-                        if effective_wait >= effective_limit {
-                            entry.1 = true;
-                        }
-                    }
-                }
-                self.gate = EvictGate::Idle;
-                self.clear_local_retry_backoff();
-                return ArmOutcome::TimedOut;
+        if same_position && now >= deadline {
+            for u in outbox_urls {
+                self.catchup_since.entry(u.clone()).or_insert(since);
             }
+            self.clear_gate();
+            return ArmOutcome::TimedOut;
         }
 
-        if prev_in_flight == Some(position) {
-            self.gate = EvictGate::Waiting {
+        if prev_in_flight {
+            self.waiting = Some(EvictWait {
                 position,
                 since,
-                limit: intrinsic_limit,
-                in_flight: prev_in_flight,
+                limit,
+                in_flight: true,
                 retry_at,
                 retry_step,
                 target_urls: all_urls,
-            };
+            });
             return ArmOutcome::AlreadyInFlight;
         }
         if pull_urls.is_empty() {
-            // Waiting solely for own pending outbox rows of the evicting epoch: wake on outbox retire or deadline.
-            self.gate = EvictGate::Waiting {
+            self.waiting = Some(EvictWait {
                 position,
                 since,
-                limit: intrinsic_limit,
-                in_flight: None,
+                limit,
+                in_flight: false,
                 retry_at: None,
                 retry_step,
                 target_urls: all_urls,
-            };
+            });
             return ArmOutcome::WaitingBackoff;
         }
         if let Some(at) = retry_at
             && now < at
         {
-            self.gate = EvictGate::Waiting {
+            self.waiting = Some(EvictWait {
                 position,
                 since,
-                limit: intrinsic_limit,
-                in_flight: None,
+                limit,
+                in_flight: false,
                 retry_at: Some(at),
                 retry_step,
                 target_urls: all_urls,
-            };
+            });
             return ArmOutcome::WaitingBackoff;
         }
-        self.gate = EvictGate::Waiting {
+        self.waiting = Some(EvictWait {
             position,
             since,
-            limit: intrinsic_limit,
-            in_flight: Some(position),
+            limit,
+            in_flight: true,
             retry_at: None,
             retry_step,
             target_urls: all_urls,
-        };
-        ArmOutcome::Emit
+        });
+        ArmOutcome::Emit(deadline)
     }
 
-    /// Clears `in_flight` if it matches `position`, leaving the gate waiting for retry or completion.
     pub(crate) fn pull_done(&mut self, position: u64) {
-        if let EvictGate::Waiting { in_flight, .. } = &mut self.gate
-            && *in_flight == Some(position)
+        if let Some(w) = &mut self.waiting
+            && w.position == position
         {
-            *in_flight = None;
+            w.in_flight = false;
         }
     }
 
-    /// Arms the next retry timestamp using `next_open_wait(url)` when backed off or exponential backoff otherwise.
     pub(crate) fn arm_retry_backoff(&mut self, now_ms: u64, breaker_wait_ms: Option<u64>) {
-        if let EvictGate::Waiting { retry_at, retry_step, .. } = &mut self.gate {
-            let wait_ms = if let Some(w) = breaker_wait_ms {
-                let extra = (now_ms % (w / 10).max(50)).max(25);
-                w.saturating_add(extra).clamp(250, 60_000)
+        if let Some(w) = &mut self.waiting {
+            let wait_ms = if let Some(bw) = breaker_wait_ms {
+                let extra = (now_ms % (bw / 10).max(50)).max(25);
+                bw.saturating_add(extra).clamp(250, 60_000)
             } else {
-                let idx = (*retry_step as usize).min(EVICT_RETRY_BACKOFF_MS.len() - 1);
-                jitter_ms(EVICT_RETRY_BACKOFF_MS[idx], now_ms ^ u64::from(*retry_step))
+                let idx = (w.retry_step as usize).min(EVICT_RETRY_BACKOFF_MS.len() - 1);
+                jitter_ms(EVICT_RETRY_BACKOFF_MS[idx], now_ms ^ u64::from(w.retry_step))
             };
-            *retry_step = retry_step.saturating_add(1);
-            *retry_at = Some(now_ms.saturating_add(wait_ms));
+            w.retry_step = w.retry_step.saturating_add(1);
+            w.retry_at = Some(now_ms.saturating_add(wait_ms));
         }
     }
 
-    /// Records that `url` actually began an eviction pull for the active eviction at `position`, so deadline expiry
-    /// only charges carriers that were genuinely attempted (Opus R12 M1 / Astra R12 H1).
-    pub(crate) fn record_attempted_url(&mut self, position: u64, url: &str, now_ms: u64) {
-        if self.is_waiting_at(position) && self.drained_position == Some(position) {
-            self.attempted_urls.entry(url.to_owned()).or_insert(now_ms);
-        }
-    }
-
-    /// Records that `url` answered a settled carrier pull for the active eviction at `position`, so a later
-    /// deadline expiry while another target or page is still in flight does not poison `catchup_since[url]`
-    /// for the next removal commit (Astra R11 H1).
-    pub(crate) fn record_healthy_url(&mut self, position: u64, url: &str) {
-        if self.is_waiting_at(position) && self.drained_position == Some(position) {
-            self.healthy_urls.insert(url.to_owned());
-        }
-    }
-
-    /// Records that `url` answered a settled carrier PUT while an eviction gate is waiting (Neon R12b M1).
-    pub(crate) fn record_healthy_url_if_waiting(&mut self, url: &str) {
-        if self.is_waiting() {
-            self.healthy_urls.insert(url.to_owned());
-        }
-    }
-
-    /// Merges per-epoch outcomes from a completed `EvictPull` for `position`:
-    /// - Discards late completions immediately when `position` no longer matches the active gate (preventing stale
-    ///   completions from mutating retry backoff, `catchup_since`, or `drained` of another commit).
-    /// - Clears `catchup_since[url]` for URLs that succeeded; marks `had_failure = true` for URLs that failed.
-    /// - Records drained epochs and clears retry backoff only when all outcomes succeeded.
-    ///
-    /// Returns `true` iff at least one epoch for `position` became drained.
-    pub(crate) fn merge_outcomes(&mut self, position: u64, outcomes: Vec<EvictOutcome>, now_ms: u64) -> bool {
-        if !self.is_waiting_at(position) || self.drained_position != Some(position) {
+    /// Merges per-epoch outcomes from a completed or timed-out `EvictPull` for `position`:
+    /// discards stale positions, clears `catchup_since[url]` for cleanly pulled URLs, records `catchup_since[url]`
+    /// for failed/hung URLs (using the wait start timestamp), and marks drained epochs.
+    pub(crate) fn merge_outcomes(
+        &mut self,
+        position: u64,
+        outcomes: Vec<EvictOutcome>,
+        failed_urls: &[String],
+        now_ms: u64,
+    ) -> bool {
+        let Some(wait_since) = self.waiting.as_ref().filter(|w| w.position == position).map(|w| w.since) else {
+            return false;
+        };
+        if self.drained_position != Some(position) {
             return false;
         }
-        let all_ok = !outcomes.is_empty() && outcomes.iter().all(|o| o.ok && o.token.is_some());
+        let all_ok = !outcomes.is_empty() && failed_urls.is_empty() && outcomes.iter().all(|o| o.ok && o.token.is_some());
         if all_ok {
             self.clear_retry_backoff();
         }
-        let transport_failed_urls: HashSet<String> = outcomes
-            .iter()
-            .filter(|o| o.transport_failed)
-            .map(|o| o.carrier_url.clone())
-            .collect();
-        for outcome in &outcomes {
-            if !outcome.transport_failed {
-                self.healthy_urls.insert(outcome.carrier_url.clone());
-            }
-        }
-        let mut any_epoch_drained = false;
+        let mut any_drained = false;
+        let mut ok_urls: Vec<String> = Vec::new();
         for outcome in outcomes {
             if outcome.ok
                 && let Some(tok) = outcome.token
             {
-                if !transport_failed_urls.contains(&outcome.carrier_url) {
+                if !failed_urls.contains(&outcome.carrier_url) {
                     self.catchup_since.remove(&outcome.carrier_url);
                 }
-                self.drained.insert(outcome.epoch, (outcome.carrier_url, tok));
-                any_epoch_drained = true;
-            } else if outcome.transport_failed && !self.healthy_urls.contains(&outcome.carrier_url) {
-                let entry = self.catchup_since.entry(outcome.carrier_url.clone()).or_insert((now_ms, true));
-                if !entry.1
-                    && let Some(&attempted_at) = self.attempted_urls.get(&outcome.carrier_url)
-                    && attempted_at > entry.0
-                {
-                    entry.0 = attempted_at;
+                if !ok_urls.contains(&outcome.carrier_url) {
+                    ok_urls.push(outcome.carrier_url.clone());
                 }
-                entry.1 = true;
+                self.drained.insert(outcome.epoch, (outcome.carrier_url, tok));
+                any_drained = true;
             }
         }
-        any_epoch_drained
+        for url in failed_urls {
+            if !ok_urls.contains(url) {
+                self.catchup_since.entry(url.clone()).or_insert(wait_since.min(now_ms));
+            }
+        }
+        any_drained
     }
 
-    /// Resets the per-commit gate and clears all drained epoch markers on commit application.
-    /// Drops non-failed `catchup_since` entries (and any URL that completed a healthy network pull in the applied
-    /// commit) while preserving genuinely dead-URL budgets across consecutive failing commits.
+    /// Resets the per-commit gate and clears drained epoch markers on commit application while preserving
+    /// `catchup_since` entries for genuinely failed/timed-out carrier URLs across consecutive commits.
     pub(crate) fn on_epoch_applied(&mut self) {
-        self.gate = EvictGate::Idle;
+        self.waiting = None;
         self.active_final_seqs.clear();
         self.drained.clear();
-        self.attempted_urls.clear();
         self.clear_local_retry_backoff();
         self.drained_position = None;
-        let healthy = std::mem::take(&mut self.healthy_urls);
-        self.catchup_since
-            .retain(|url, &mut (_, had_failure)| had_failure && !healthy.contains(url));
     }
 
-    /// Absolute wait deadline factoring in per-URL shared `catchup_since` and an optional tighter cap
-    /// (e.g. `EVICT_WAIT_FAST_MS` when an explicit removal or carrier-failover commit arrives mid-eviction).
-    pub(crate) fn deadline_capped(&self, cap: Option<u64>) -> Option<u64> {
-        match &self.gate {
-            EvictGate::Waiting { since, limit, target_urls, .. } if *limit > 0 => {
-                let effective_limit = cap.map_or(*limit, |c| (*limit).min(c));
-                let start = target_urls
-                    .iter()
-                    .filter_map(|u| self.catchup_since.get(u).map(|&(c, _)| c))
-                    .min()
-                    .map_or(*since, |c| c.min(*since));
-                Some(start.saturating_add(effective_limit))
-            }
-            _ => None,
-        }
-    }
-
-    /// Absolute wait deadline factoring in per-URL shared `catchup_since`.
-    #[cfg(test)]
     pub(crate) fn deadline(&self) -> Option<u64> {
-        self.deadline_capped(None)
+        let w = self.waiting.as_ref().filter(|w| w.limit > 0)?;
+        let start = w
+            .target_urls
+            .iter()
+            .filter_map(|u| self.catchup_since.get(u).copied())
+            .min()
+            .map_or(w.since, |c| c.min(w.since));
+        Some(start.saturating_add(w.limit))
     }
 
-    /// Returns `true` iff the shared catch-up / commit wait deadline (optionally capped) has elapsed at `now_ms`.
-    pub(crate) fn timed_out_capped(&self, now_ms: u64, cap: Option<u64>) -> bool {
-        self.deadline_capped(cap).is_some_and(|d| now_ms >= d)
+    pub(crate) fn timed_out(&self, now_ms: u64) -> bool {
+        self.deadline().is_some_and(|d| now_ms >= d)
     }
 
-    /// Next poll wakeup (backoff/deadline driven), honoring an optional tighter deadline cap and any
-    /// local apply/read-error retry backoff even after the gate deadline has passed.
-    pub(crate) fn next_wakeup_capped(&self, cap: Option<u64>) -> Option<u64> {
-        match self.gate {
-            EvictGate::Idle => None,
-            EvictGate::Waiting { in_flight: Some(_), .. } => match (self.deadline_capped(cap), self.local_retry_at) {
+    pub(crate) fn next_wakeup(&self) -> Option<u64> {
+        let w = self.waiting.as_ref()?;
+        if w.in_flight {
+            match (self.deadline(), self.local_retry_at) {
                 (Some(d), Some(lr)) => Some(d.max(lr)),
                 (Some(d), None) => Some(d),
                 (None, lr) => lr,
-            },
-            EvictGate::Waiting { in_flight: None, retry_at, .. } => {
-                if let Some(lr) = self.local_retry_at {
-                    return Some(lr);
-                }
-                match (retry_at, self.deadline_capped(cap)) {
-                    (Some(r), Some(d)) => Some(r.min(d)),
-                    (Some(r), None) => Some(r),
-                    (None, d) => d,
-                }
+            }
+        } else if let Some(lr) = self.local_retry_at {
+            Some(lr)
+        } else {
+            match (w.retry_at, self.deadline()) {
+                (Some(r), Some(d)) => Some(r.min(d)),
+                (Some(r), None) => Some(r),
+                (None, d) => d,
             }
         }
     }
 
-    /// Next poll wakeup (backoff/deadline driven).
-    #[cfg(test)]
-    pub(crate) fn next_wakeup(&self) -> Option<u64> {
-        self.next_wakeup_capped(None)
-    }
-
-    /// Whether `poll_group` should invoke `advance()` right now for this waiting gate, honoring an optional
-    /// tighter deadline cap and any local apply/read-error retry backoff even after expiry.
-    pub(crate) fn should_poll_advance_capped(&self, now_ms: u64, cap: Option<u64>) -> bool {
-        match self.gate {
-            EvictGate::Idle => false,
-            EvictGate::Waiting { in_flight: Some(_), .. } => {
-                self.local_retry_at.is_none_or(|lr| now_ms >= lr) && self.timed_out_capped(now_ms, cap)
-            }
-            EvictGate::Waiting { in_flight: None, retry_at, .. } => {
-                if let Some(lr) = self.local_retry_at {
-                    return now_ms >= lr;
-                }
-                self.timed_out_capped(now_ms, cap) || retry_at.is_some_and(|r| now_ms >= r)
-            }
-        }
-    }
-
-    /// Whether `poll_group` should invoke `advance()` right now for this waiting gate.
-    #[cfg(test)]
     pub(crate) fn should_poll_advance(&self, now_ms: u64) -> bool {
-        self.should_poll_advance_capped(now_ms, None)
+        let Some(w) = &self.waiting else { return false };
+        if w.in_flight {
+            self.local_retry_at.is_none_or(|lr| now_ms >= lr) && self.timed_out(now_ms)
+        } else if let Some(lr) = self.local_retry_at {
+            now_ms >= lr
+        } else {
+            self.timed_out(now_ms) || w.retry_at.is_some_and(|r| now_ms >= r)
+        }
     }
 
     #[cfg(test)]
@@ -787,13 +620,9 @@ impl Inner {
             vec![epoch - 1]
         };
 
-        let current_url = st.group(gid)?.mls.carrier().to_owned();
-
         let mut targets = Vec::new();
         let mut own_outbox_urls: Vec<String> = Vec::new();
         for &ep in &candidate_epochs {
-            // Astra R9 H3: re-verify `fence_still_settled(url, &tok)` before trusting any earlier `drained` marker
-            // so a commit/removal can never skip an epoch whose replacement store entered `Hydrating` since that pass.
             let drained_settled = st
                 .group(gid)?
                 .evict
@@ -809,8 +638,6 @@ impl Inner {
                     carrier_url: ec.carrier_url.clone(),
                 });
             }
-            // Wait within the same bound for this node's own pending outbox rows of `ep` before evicting `ep`,
-            // unless we are being removed or still catching up on startup before verifying `/heads`.
             if !self_removed && st.group(gid)?.initial_head_checked {
                 for u in st.outbox_urls_for_epoch(gid, ep)? {
                     if !own_outbox_urls.contains(&u) {
@@ -825,57 +652,45 @@ impl Inner {
             return Ok(true);
         }
 
-        let evicting_url_differs = targets.iter().any(|t| t.carrier_url != current_url)
-            || own_outbox_urls.iter().any(|u| u != &current_url);
-        let intrinsic_limit = if has_removals || self_removed || carrier_changed || evicting_url_differs {
-            EVICT_WAIT_FAST_MS
-        } else {
-            EVICT_WAIT_NORMAL_MS
-        };
-        self.with_fast_cap(st, gid, |st, mono_now, fast_cap| -> Result<bool> {
-            let fast_commit = fast_cap.is_some();
-            let effective_limit = fast_cap.map_or(intrinsic_limit, |c| intrinsic_limit.min(c));
+        let mono_now = st.mono_ms();
+        let limit = self.evict_wait_ms();
+        {
+            let g = st.group(gid)?;
+            targets.retain(|t| !g.evict.url_budget_exceeded(&t.carrier_url, mono_now, limit));
+            own_outbox_urls.retain(|u| !g.evict.url_budget_exceeded(u, mono_now, limit));
+        }
+        if targets.is_empty() && own_outbox_urls.is_empty() {
+            st.group_mut(gid)?.evict.clear_gate();
+            return Ok(true);
+        }
 
-            // Drop any target or own-outbox URL whose per-URL shared catch-up budget was already exceeded by an earlier
-            // failed commit, while still pulling any healthy or unattempted URLs on the same commit.
-            {
-                let g = st.group(gid)?;
-                targets.retain(|t| !g.evict.url_budget_exceeded(&t.carrier_url, mono_now, effective_limit));
-                own_outbox_urls.retain(|u| !g.evict.url_budget_exceeded(u, mono_now, effective_limit));
-            }
-            if targets.is_empty() && own_outbox_urls.is_empty() {
-                st.group_mut(gid)?.evict.clear_gate();
-                return Ok(true);
-            }
+        for u in &own_outbox_urls {
+            st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+                gid: gid.to_vec(),
+                carrier_url: u.clone(),
+            });
+        }
 
-            // Ensure outbox workers are active for any pending own outbox rows blocking eviction.
-            for u in &own_outbox_urls {
-                st.carrier_out.push(CarrierOp::EnsureOutboxWorker {
+        let pull_urls: Vec<String> = targets.iter().map(|t| t.carrier_url.clone()).collect();
+        let g = st.group_mut(gid)?;
+        match g.evict.arm(mono_now, limit, position, &pull_urls, &own_outbox_urls) {
+            ArmOutcome::TimedOut => {
+                tracing::debug!(
+                    "EvictPull wait bound ({limit} ms) elapsed at position {position} (has_removals={has_removals}, carrier_changed={carrier_changed}); proceeding"
+                );
+                Ok(true)
+            }
+            ArmOutcome::Emit(deadline_ms) => {
+                st.carrier_out.push(CarrierOp::EvictPull {
                     gid: gid.to_vec(),
-                    carrier_url: u.clone(),
+                    position,
+                    targets,
+                    deadline_ms,
                 });
+                Ok(false)
             }
-
-            let pull_urls: Vec<String> = targets.iter().map(|t| t.carrier_url.clone()).collect();
-            let g = st.group_mut(gid)?;
-            match g.evict.arm_capped(mono_now, intrinsic_limit, fast_cap, position, &pull_urls, &own_outbox_urls) {
-                ArmOutcome::TimedOut => {
-                    tracing::debug!(
-                        "EvictPull wait bound ({effective_limit} ms) elapsed at position {position} (has_removals={has_removals}, carrier_changed={carrier_changed}, url_differs={evicting_url_differs}, fast_commit={fast_commit}); proceeding"
-                    );
-                    Ok(true)
-                }
-                ArmOutcome::Emit => {
-                    st.carrier_out.push(CarrierOp::EvictPull {
-                        gid: gid.to_vec(),
-                        position,
-                        targets,
-                    });
-                    Ok(false)
-                }
-                ArmOutcome::AlreadyInFlight | ArmOutcome::WaitingBackoff => Ok(false),
-            }
-        })
+            ArmOutcome::AlreadyInFlight | ArmOutcome::WaitingBackoff => Ok(false),
+        }
     }
 
     /// Applies the commit at `position`, unless it waits on async `EvictPull` or own evicting-epoch outbox; false if
