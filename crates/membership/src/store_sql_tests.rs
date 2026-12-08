@@ -7,7 +7,7 @@ fn locked_sqlite_uses_bounded_index_ranges_not_limit_scans() {
     for population in [100, 50_000] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let db = store.db.lock().unwrap();
         db.execute_batch(&format!("BEGIN;
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{population})

@@ -74,7 +74,12 @@ fn used(db: &Connection, wal: &Path) -> Result<u64> {
         "SELECT (SELECT page_count FROM pragma_page_count), (SELECT freelist_count FROM pragma_freelist_count), (SELECT page_size FROM pragma_page_size)",
         [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok((pages - free) * size + fs::metadata(wal)?.len())
+    let wal_len = match fs::metadata(wal) {
+        Ok(meta) => meta.len(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => return Err(err.into()),
+    };
+    Ok((pages - free) * size + wal_len)
 }
 
 #[cfg(unix)]
@@ -88,15 +93,43 @@ fn sync_dir(_: &Path) -> Result<()> {
     Ok(())
 }
 
+fn configure_pragmas(db: &Connection, durable: bool) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_millis(250))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    if durable {
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "fullfsync", true)?;
+        db.pragma_update(None, "secure_delete", true)?;
+    } else {
+        db.pragma_update(None, "synchronous", "OFF")?;
+        db.pragma_update(None, "fullfsync", false)?;
+        db.pragma_update(None, "secure_delete", false)?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Requires a new directory; interrupted initialization must be abandoned, not resumed with its key.
     pub fn initialize(state: &Path) -> Result<Self> {
+        Self::initialize_inner(state, true)
+    }
+
+    /// Fast test-only initialization (`synchronous = OFF`, `fullfsync = OFF`, no fsyncs).
+    /// Absent in release builds so production binaries always enforce full durability.
+    #[cfg(any(test, debug_assertions))]
+    pub fn initialize_fast_for_test(state: &Path) -> Result<Self> {
+        Self::initialize_inner(state, false)
+    }
+
+    fn initialize_inner(state: &Path, durable: bool) -> Result<Self> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut dir = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
         dir.create(state)?;
-        sync_dir(state.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        if durable {
+            sync_dir(state.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        }
         let key = SigningKey::from_bytes(&lmk_proto::random::random::<32>());
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -104,14 +137,12 @@ impl Store {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(state.join("membership.key"))?;
         file.write_all(&key.to_bytes())?;
-        file.sync_all()?;
-        sync_dir(state)?;
+        if durable {
+            file.sync_all()?;
+            sync_dir(state)?;
+        }
         let db = Connection::open(state.join("membership.db"))?;
-        db.busy_timeout(std::time::Duration::from_millis(250))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "fullfsync", true)?;
-        db.pragma_update(None, "secure_delete", true)?;
+        configure_pragmas(&db, durable)?;
         db.execute_batch(
             "BEGIN IMMEDIATE;
              CREATE TABLE metadata (id INTEGER PRIMARY KEY CHECK(id=1), format INTEGER NOT NULL,
@@ -128,16 +159,33 @@ impl Store {
              CREATE VIEW entries AS SELECT reference,position FROM records;",
         )?;
         db.execute("INSERT INTO metadata VALUES(1,?,?)", params![FORMAT, key.verifying_key().as_bytes()])?;
-        db.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")?;
-        sync_dir(state)?;
+        if durable {
+            db.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            sync_dir(state)?;
+        } else {
+            db.execute_batch("COMMIT;")?;
+        }
         let mut ready = options.open(state.join("membership.ready"))?;
         ready.write_all(key.verifying_key().as_bytes())?;
-        ready.sync_all()?;
-        sync_dir(state)?;
+        if durable {
+            ready.sync_all()?;
+            sync_dir(state)?;
+        }
         Ok(Self { db: Mutex::new(db), key, wal: state.join("membership.db-wal"), disk: DISK_BYTES })
     }
 
     pub fn open(state: &Path) -> Result<Self> {
+        Self::open_inner(state, true)
+    }
+
+    /// Fast test-only reopen (`synchronous = OFF`, `fullfsync = OFF`).
+    /// Absent in release builds so production binaries always enforce full durability.
+    #[cfg(any(test, debug_assertions))]
+    pub fn open_fast_for_test(state: &Path) -> Result<Self> {
+        Self::open_inner(state, false)
+    }
+
+    fn open_inner(state: &Path, durable: bool) -> Result<Self> {
         let bytes: [u8; 32] = fs::read(state.join("membership.key"))?.try_into().map_err(|_| anyhow::anyhow!("invalid membership key file"))?;
         let key = SigningKey::from_bytes(&bytes);
         ensure!(fs::read(state.join("membership.ready"))? == key.verifying_key().as_bytes(), "incomplete membership initialization");
@@ -149,11 +197,7 @@ impl Store {
         ensure!(guards == 2, "incompatible membership schema");
         drop(check);
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(std::time::Duration::from_millis(250))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "fullfsync", true)?;
-        db.pragma_update(None, "secure_delete", true)?;
+        configure_pragmas(&db, durable)?;
         Ok(Self { db: Mutex::new(db), key, wal: state.join("membership.db-wal"), disk: DISK_BYTES })
     }
 
@@ -352,7 +396,7 @@ mod tests {
     #[test]
     fn a_group_log_goes_by_its_first_entry() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let group = store.log(&[1; 32]);
         on(100);
         store.append(&group, &[Bytes(vec![1])]).unwrap();
@@ -365,7 +409,7 @@ mod tests {
     #[test]
     fn an_expired_log_answers_expired() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let log = store.log(&[7; 32]);
         on(10);
         store.append(&log, &[Bytes(vec![1])]).unwrap();
@@ -386,7 +430,7 @@ mod tests {
     #[test]
     fn an_expired_log_is_forgotten_after_expired_days() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let log = store.log(&[7; 32]);
         on(10);
         store.append(&log, &[Bytes(vec![1])]).unwrap();
@@ -410,7 +454,7 @@ mod tests {
     #[test]
     fn a_first_entry_records_a_log_and_its_time() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let group = store.log(&[1; 32]);
         on(10);
         assert!(store.append(&group, &[]).unwrap_err().is::<Refused>(), "an append of nothing");
@@ -459,7 +503,7 @@ mod tests {
     #[test]
     fn expiry_passes_are_bounded_and_finish() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         on(10);
         for log in 0..3u8 {
             for _ in 0..16 {
@@ -523,7 +567,7 @@ mod tests {
     #[test]
     fn append_size_limits_are_transactional() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let d = store.log(&[7; 32]);
         assert!(store.append(&d, &vec![Bytes(vec![1]); membership::APPEND_ROWS+1]).is_err());
         assert!(store.append(&d, &[Bytes(vec![1; membership::MAX_ENTRY+1])]).is_err());
@@ -536,7 +580,7 @@ mod tests {
     #[test]
     fn disk_budget_counts_pages_in_use_and_wal_before_insert() {
         let (_dir, path) = state();
-        let mut store = Store::initialize(&path).unwrap();
+        let mut store = Store::initialize_fast_for_test(&path).unwrap();
         let d = store.log(&[7; 32]);
         store.append(&d, &[Bytes(vec![1])]).unwrap();
         let before = used(&store.db.lock().unwrap(), &store.wal).unwrap();
@@ -552,7 +596,7 @@ mod tests {
     #[test]
     fn heads_name_only_the_logs_whose_length_differs() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let (a, b) = (store.log(&[1; 32]), store.log(&[2; 32]));
         store.append(&a, &[Bytes(vec![1])]).unwrap();
         assert_eq!((store.read(&a, 0).unwrap().head.length, store.read(&b, 0).unwrap().head.length), (1, 0));
@@ -566,7 +610,7 @@ mod tests {
     #[test]
     fn pages_are_bounded() {
         let (_dir, path) = state();
-        let store = Store::initialize(&path).unwrap();
+        let store = Store::initialize_fast_for_test(&path).unwrap();
         let d = store.log(&[7; 32]);
         for _ in 0..17 { store.append(&d, &vec![Bytes(vec![1]); membership::APPEND_ROWS]).unwrap(); }
         assert_eq!(store.read(&d, 0).unwrap().entries.len(), membership::PAGE_ROWS);

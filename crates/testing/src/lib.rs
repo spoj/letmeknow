@@ -5,20 +5,22 @@
 //! membership-only split-host topologies.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::Future,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use lmk_carrier::{EgressPolicy, HttpMailboxCarrier, build_http_client, build_tls_config};
+use lmk_carrier::{
+    EgressPolicy, HttpMailboxCarrier, build_http_client, build_tls_config, https_post_bounded,
+};
 use lmk_membership::{
     client::{Post, Resolve, ResolvedDirectory, answered},
     service::Policy,
@@ -35,11 +37,18 @@ use tokio::task::JoinHandle;
 /// Maximum time [`TestBackendBuilder::start`] waits for `lmk_serve` to bind and listen.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Monotonic counter so each self-signed test certificate has a distinct issuer CommonName.
-///
-/// Rustls matches a server certificate against trust anchors sharing its issuer name and caps
-/// verification attempts; distinct CommonNames avoid collisions when tests combine many CAs.
+/// Monotonic counter so non-shared self-signed test certificates have distinct issuer CommonNames.
 static CERT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide shared self-signed TLS cert+key for `"localhost"`, avoiding repeated `rcgen` keygen.
+static LOCALHOST_CERT: OnceLock<(String, String)> = OnceLock::new();
+
+/// Returns a process-wide cached `(cert_pem, key_pem)` pair for `"localhost"`.
+pub fn shared_localhost_cert() -> &'static (String, String) {
+    LOCALHOST_CERT.get_or_init(|| {
+        generate_self_signed("localhost").expect("generating shared localhost test certificate")
+    })
+}
 
 /// The file whose lock reserves a port among test processes. The files stay: unlinking one would let another process
 /// lock a different file for the same port.
@@ -117,10 +126,12 @@ pub fn unlimited_membership_policy() -> Policy {
     }
 }
 
-/// Carrier policy that imposes no test-disrupting rate, concurrency, or free-space limits.
+/// Carrier policy that imposes no test-disrupting rate, concurrency, or free-space limits,
+/// running in SQLite `:memory:` (`ram_only: true`) for fast zero-fsync test execution.
 pub fn unlimited_carrier_policy() -> CarrierPolicy {
     let big = 1 << 40;
     CarrierPolicy {
+        ram_only: true,
         min_free: Some(0),
         bytes_at_once: big,
         bytes_at_once_in_all: big,
@@ -139,13 +150,16 @@ pub fn unlimited_carrier_policy() -> CarrierPolicy {
     }
 }
 
-/// Concatenates the PEM-encoded CA certificates of all given `backends`.
+/// Concatenates the unique PEM-encoded CA certificates of all given `backends`.
 pub fn combined_ca_pem(backends: &[&TestBackend]) -> String {
+    let mut seen = HashSet::new();
     let mut out = String::new();
     for backend in backends {
-        out.push_str(backend.ca_pem());
-        if !out.ends_with('\n') {
-            out.push('\n');
+        if seen.insert(backend.ca_pem()) {
+            out.push_str(backend.ca_pem());
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
         }
     }
     out
@@ -169,28 +183,15 @@ fn https(http: reqwest::Client) -> Post {
     Arc::new(move |domain: String, route: &'static str, body: Vec<u8>| -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> {
         let http = http.clone();
         Box::pin(async move {
-            let mut response = http
-                .post(format!("https://{domain}{route}"))
-                .body(body)
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                return answered(&domain, status, Vec::new());
-            }
-            if let Some(cl) = response.content_length()
-                && cl > lmk_proto::membership::MAX_BODY as u64
-            {
-                bail!("the membership service at {domain} sent more than a reply may be");
-            }
-            let mut reply = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                if reply.len().saturating_add(chunk.len()) > lmk_proto::membership::MAX_BODY {
-                    bail!("the membership service at {domain} sent more than a reply may be");
-                }
-                reply.extend_from_slice(&chunk);
-            }
+            let (status, reply) = https_post_bounded(
+                &http,
+                &format!("https://{domain}{route}"),
+                body,
+                Duration::from_secs(30),
+                lmk_proto::membership::MAX_BODY,
+                || format!("the membership service at {domain} sent more than a reply may be"),
+            )
+            .await?;
             answered(&domain, status, reply)
         })
     })
@@ -307,6 +308,7 @@ impl TestBackendBuilder {
 
         let (ca_pem, key_pem) = match self.cert_key_pem {
             Some(pair) => pair,
+            None if self.host == "localhost" => shared_localhost_cert().clone(),
             None => generate_self_signed(&self.host)?,
         };
         let ca_path = root.path().join("cert.pem");
@@ -328,6 +330,10 @@ impl TestBackendBuilder {
         config.membership = self.membership;
         config.carrier = self.carrier;
         config.advertise_carrier = self.advertise_carrier;
+        #[cfg(any(test, debug_assertions))]
+        {
+            config.fast_sqlite_for_test = true;
+        }
 
         let domain = config.domain();
         let base_url = config.base_url();
@@ -576,6 +582,10 @@ impl TestBackend {
         let Some(retention_days) = self.retention_days else {
             bail!("membership role is disabled on this TestBackend");
         };
+        #[cfg(any(test, debug_assertions))]
+        let store = Store::open_fast_for_test(&self.state_dir)
+            .context("opening membership store for expiry")?;
+        #[cfg(not(any(test, debug_assertions)))]
         let store = Store::open(&self.state_dir).context("opening membership store for expiry")?;
         let before = now().saturating_sub(retention_days * DAY_MS);
         store.expire(before)

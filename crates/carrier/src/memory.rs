@@ -368,6 +368,7 @@ impl MemoryCarrier {
 
         let capped_timeout = timeout.min(Duration::from_millis(sf::SF_WATCH_MAX_TIMEOUT_MS));
         let deadline = Instant::now() + capped_timeout;
+        let initial_epoch = self.inner.state.lock().unwrap().epoch_counter;
 
         loop {
             // Register notification BEFORE locking state to eliminate lost wakeups.
@@ -387,7 +388,11 @@ impl MemoryCarrier {
                         (head > after).then_some((tag, Cursor::from_u64(head)))
                     })
                     .collect();
-                if !ready.is_empty() || capped_timeout.is_zero() || Instant::now() >= deadline {
+                if !ready.is_empty()
+                    || st.epoch_counter != initial_epoch
+                    || capped_timeout.is_zero()
+                    || Instant::now() >= deadline
+                {
                     return Ok(WatchResult {
                         ready,
                         store_epoch: Some(st.store_epoch()),
@@ -558,8 +563,24 @@ mod tests {
         assert_eq!(p.items.len(), 1);
         assert_eq!(p.items[0].cursor, Cursor::from_u64(3));
 
+        // Wipe wakes an active watcher immediately even when `ready` is empty (store_epoch rotated).
+        let mem_wipe = mem.clone();
+        let tag_wipe = k.tag;
+        let wipe_watch = tokio::spawn(async move {
+            mem_wipe
+                .watch(&[(tag_wipe, Cursor::from_u64(3))], Duration::from_secs(25))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
         // Wipe clears everything, resets seq to 1, rotates store_epoch.
         let epoch2 = mem.wipe();
+        let woke_on_wipe = tokio::time::timeout(Duration::from_secs(2), wipe_watch)
+            .await
+            .expect("watch must wake immediately on store_epoch rotation")
+            .unwrap()
+            .unwrap();
+        assert!(woke_on_wipe.ready.is_empty());
+        assert_eq!(woke_on_wipe.store_epoch.as_deref(), Some(epoch2.as_str()));
         assert_ne!(epoch1, epoch2);
         assert_eq!(mem.item_count(), 0);
         assert_eq!(mem.put(&k.tag, &k.write_sk, w1).await.unwrap(), Some(epoch2));

@@ -521,6 +521,47 @@ pub fn build_http_client(
     Ok(HttpTransport::new(tls, egress, proxy_cfg.as_ref())?.client)
 }
 
+/// Reads an HTTP response body bounded by `limit`, rejecting oversized `Content-Length` upfront
+/// and checking `reply.len() + chunk.len() <= limit` before extending.
+pub async fn read_bounded_reply(
+    response: &mut reqwest::Response,
+    limit: usize,
+    oversize_msg: impl FnOnce() -> String,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = response.content_length()
+        && cl > limit as u64
+    {
+        bail!("{}", oversize_msg());
+    }
+    let mut reply = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if reply.len().saturating_add(chunk.len()) > limit {
+            bail!("{}", oversize_msg());
+        }
+        reply.extend_from_slice(&chunk);
+    }
+    Ok(reply)
+}
+
+/// Sends an HTTPS POST with an explicit per-request `timeout` and reads a bounded `200 OK` body
+/// (returning `(status, Vec::new())` for non-200 responses).
+pub async fn https_post_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+    timeout: Duration,
+    limit: usize,
+    oversize_msg: impl FnOnce() -> String,
+) -> Result<(u16, Vec<u8>)> {
+    let mut response = client.post(url).body(body).timeout(timeout).send().await?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Ok((status, Vec::new()));
+    }
+    let reply = read_bounded_reply(&mut response, limit, oversize_msg).await?;
+    Ok((status, reply))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

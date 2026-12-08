@@ -105,11 +105,19 @@ pub(crate) fn bounded_body(
     bytes: impl Into<Bytes>,
     deadline_tx: watch::Sender<Option<Instant>>,
 ) -> BoxBody {
+    bounded_body_with(bytes, SMALL_DRAIN, deadline_tx)
+}
+
+fn bounded_body_with(
+    bytes: impl Into<Bytes>,
+    drain_timeout: Duration,
+    deadline_tx: watch::Sender<Option<Instant>>,
+) -> BoxBody {
     let data = bytes.into();
     if data.is_empty() {
         full_body(data)
     } else {
-        StreamBody::boxed(data, SMALL_DRAIN, SMALL_DRAIN, None, None, deadline_tx)
+        StreamBody::boxed(data, drain_timeout, drain_timeout, None, None, deadline_tx)
     }
 }
 
@@ -371,6 +379,15 @@ pub enum Certificate {
     Files { chain: PathBuf, key: PathBuf },
 }
 
+#[derive(Clone, Copy)]
+struct ServeTimeouts {
+    handshake: Duration,
+    headers: Duration,
+    body: Duration,
+    drain: Duration,
+    small_drain: Duration,
+}
+
 /// Server configuration for dual-plane `letmeknow serve`.
 pub struct ServeConfig {
     pub domain: String,
@@ -394,6 +411,20 @@ pub struct ServeConfig {
     pub max_connections_per_ip: usize,
     /// Maximum idle duration for an HTTP/2 connection with 0 active streams (default `90 s`).
     pub h2_idle_timeout: Duration,
+    /// TLS handshake and port-80 header/drain timeout (default `10 s`).
+    pub handshake_timeout: Duration,
+    /// HTTP/1.1 request header read and idle-between-requests timeout (default `20 s`).
+    pub headers_timeout: Duration,
+    /// Maximum time to read a Plane 1 membership request body (default `15 s`).
+    pub body_timeout: Duration,
+    /// Maximum time a Plane 1 membership response may take to drain per stream (default `30 s`).
+    pub drain_timeout: Duration,
+    /// Maximum time a small response or H2 fallback stream may take to drain (default `15 s`).
+    pub small_drain_timeout: Duration,
+    /// Test-only fast SQLite mode (`PRAGMA synchronous = OFF; fullfsync = OFF;` on membership DB).
+    /// Absent in release builds so production binaries always enforce full durability.
+    #[cfg(any(test, debug_assertions))]
+    pub fast_sqlite_for_test: bool,
 }
 
 impl ServeConfig {
@@ -410,7 +441,40 @@ impl ServeConfig {
             max_connections: MAX_CONNECTIONS_DEFAULT,
             max_connections_per_ip: MAX_CONNECTIONS_PER_IP_DEFAULT,
             h2_idle_timeout: H2_IDLE_TIMEOUT,
+            handshake_timeout: HANDSHAKE,
+            headers_timeout: HEADERS,
+            body_timeout: BODY,
+            drain_timeout: DRAIN,
+            small_drain_timeout: SMALL_DRAIN,
+            #[cfg(any(test, debug_assertions))]
+            fast_sqlite_for_test: false,
         }
+    }
+
+    fn timeouts(&self) -> ServeTimeouts {
+        ServeTimeouts {
+            handshake: self.handshake_timeout,
+            headers: self.headers_timeout,
+            body: self.body_timeout,
+            drain: self.drain_timeout,
+            small_drain: self.small_drain_timeout,
+        }
+    }
+
+    fn open_membership_store(&self) -> Result<Store> {
+        #[cfg(any(test, debug_assertions))]
+        if self.fast_sqlite_for_test {
+            return Store::open_fast_for_test(&self.state);
+        }
+        Store::open(&self.state)
+    }
+
+    fn init_membership_store(&self) -> Result<Store> {
+        #[cfg(any(test, debug_assertions))]
+        if self.fast_sqlite_for_test {
+            return Store::initialize_fast_for_test(&self.state);
+        }
+        Store::initialize(&self.state)
     }
 
     /// Where the service is published: `host`, or `host:port` off port 443.
@@ -446,7 +510,7 @@ impl ServeConfig {
             self.membership.is_some(),
             "membership role is disabled on this server"
         );
-        let store = Store::open(&self.state).with_context(|| {
+        let store = self.open_membership_store().with_context(|| {
             format!(
                 "opening the service's state in {}; make a new one with `serve --initialize`",
                 self.state.display()
@@ -468,7 +532,7 @@ impl ServeConfig {
             "--initialize requires --membership=true"
         );
         directory::check_domain(&self.domain())?;
-        drop(Store::initialize(&self.state)?);
+        drop(self.init_membership_store()?);
         self.service()
     }
 }
@@ -657,11 +721,12 @@ pub async fn serve_with_shutdown(
     let max_connections = config.max_connections.max(1);
     let max_connections_per_ip = config.max_connections_per_ip.max(1);
     let h2_idle_timeout = config.h2_idle_timeout;
+    let timeouts = config.timeouts();
 
     // Critical side-effect ordering: when membership is enabled, open `membership.db` BEFORE
     // opening `carrier.db`, creating ACME dirs, or binding listeners.
     let membership_store = match config.membership.as_ref() {
-        Some(_) => Some(Store::open(&config.state)?),
+        Some(_) => Some(config.open_membership_store()?),
         None => None,
     };
 
@@ -707,6 +772,7 @@ pub async fn serve_with_shutdown(
             base_url,
             http_max,
             max_connections_per_ip,
+            timeouts.handshake,
             shutdown_rx.clone(),
         )));
     }
@@ -777,7 +843,7 @@ pub async fn serve_with_shutdown(
             let _conn_permit = conn_permit;
             let _ip_guard = ip_guard;
 
-            let handshake = timeout(HANDSHAKE, async move {
+            let handshake = timeout(timeouts.handshake, async move {
                 match &*tls {
                     Tls::Files(acceptor) => acceptor.accept(tcp).await.ok(),
                     Tls::Acme(acceptor, server_config) => match acceptor.accept(tcp).await {
@@ -810,6 +876,7 @@ pub async fn serve_with_shutdown(
                 membership,
                 carrier,
                 peer: peer.ip(),
+                timeouts,
                 h2_streams: h2_streams.clone(),
                 h1_deadline,
             };
@@ -819,11 +886,12 @@ pub async fn serve_with_shutdown(
                 active_streams: active_h2_streams,
                 idle_tx: h2_idle_tx,
                 idle_timeout: h2_idle_timeout,
+                small_drain: timeouts.small_drain,
             });
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HEADERS);
+                .header_read_timeout(timeouts.headers);
             builder
                 .http2()
                 .timer(TokioTimer::new())
@@ -950,6 +1018,7 @@ struct StreamExecutor {
     active_streams: Arc<Mutex<usize>>,
     idle_tx: watch::Sender<Option<Instant>>,
     idle_timeout: Duration,
+    small_drain: Duration,
 }
 
 impl<F> hyper::rt::Executor<F> for StreamExecutor
@@ -970,6 +1039,7 @@ where
             idle_tx: self.idle_tx.clone(),
             idle_timeout: self.idle_timeout,
         };
+        let small_drain = self.small_drain;
         let rx = self.h2_streams.lock().unwrap().pop_front();
         match rx {
             Some(mut rx) => {
@@ -990,7 +1060,7 @@ where
                             _ = expired => return,
                             changed = rx.changed() => {
                                 if changed.is_err() {
-                                    let _ = timeout(SMALL_DRAIN, &mut fut).await;
+                                    let _ = timeout(small_drain, &mut fut).await;
                                     return;
                                 }
                             }
@@ -1001,7 +1071,7 @@ where
             None => {
                 tokio::spawn(async move {
                     let _guard = guard;
-                    let _ = timeout(SMALL_DRAIN, fut).await;
+                    let _ = timeout(small_drain, fut).await;
                 });
             }
         }
@@ -1026,12 +1096,13 @@ fn respond(status: StatusCode) -> http::response::Builder {
 
 fn json(
     bytes: impl Into<Bytes>,
+    small_drain: Duration,
     deadline_tx: watch::Sender<Option<Instant>>,
 ) -> http::Result<Response<BoxBody>> {
     respond(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(bounded_body(bytes, deadline_tx))
+        .body(bounded_body_with(bytes, small_drain, deadline_tx))
 }
 
 /// Port 80: redirects all requests to HTTPS with `301 Moved Permanently`, one request per connection.
@@ -1040,6 +1111,7 @@ async fn redirect(
     base: String,
     max_connections: usize,
     max_connections_per_ip: usize,
+    handshake_timeout: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_sem = Arc::new(Semaphore::new(max_connections.max(1)));
@@ -1079,10 +1151,10 @@ async fn redirect(
                 std::future::ready(res)
             });
             let _ = timeout(
-                HANDSHAKE,
+                handshake_timeout,
                 hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
-                    .header_read_timeout(HANDSHAKE)
+                    .header_read_timeout(handshake_timeout)
                     .keep_alive(false)
                     .serve_connection(TokioIo::new(tcp), service),
             )
@@ -1099,6 +1171,7 @@ struct Site {
     membership: Option<Service>,
     carrier: Option<CarrierService>,
     peer: IpAddr,
+    timeouts: ServeTimeouts,
     h2_streams: Arc<Mutex<VecDeque<watch::Receiver<Option<Instant>>>>>,
     h1_deadline: watch::Sender<Option<Instant>>,
 }
@@ -1108,6 +1181,7 @@ async fn answer_membership(
     route: Option<Route>,
     service: Service,
     peer: IpAddr,
+    timeouts: ServeTimeouts,
     deadline_tx: watch::Sender<Option<Instant>>,
     req: Request<Incoming>,
 ) -> http::Result<Response<BoxBody>> {
@@ -1115,7 +1189,11 @@ async fn answer_membership(
         return respond(StatusCode::FORBIDDEN).body(full_body(""));
     }
     match (req.method(), route) {
-        (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body("not found", deadline_tx)),
+        (_, None) => respond(StatusCode::NOT_FOUND).body(bounded_body_with(
+            "not found",
+            timeouts.small_drain,
+            deadline_tx,
+        )),
         (&Method::POST, Some(route)) => {
             if !service.fits(peer, route) {
                 return respond(StatusCode::TOO_MANY_REQUESTS).body(full_body(""));
@@ -1141,9 +1219,9 @@ async fn answer_membership(
             let body = match read_limited_body(
                 req.into_body(),
                 MAX_BODY,
-                BODY,
-                BODY_CHUNK_STALL,
-                BODY_RATE_GRACE,
+                timeouts.body,
+                BODY_CHUNK_STALL.min(timeouts.body),
+                BODY_RATE_GRACE.min(timeouts.body),
                 BODY_MIN_BYTES_PER_SEC,
                 if matches!(route, Route::Append) {
                     Some((&mut admission, MEMBERSHIP_INITIAL_ADMIT))
@@ -1177,10 +1255,10 @@ async fn answer_membership(
                 .header(header::CACHE_CONTROL, "no-store")
                 .body(StreamBody::boxed(
                     Bytes::from(answer),
-                    DRAIN,
-                    DRAIN,
+                    timeouts.drain,
+                    timeouts.drain,
                     Some(DrainRate {
-                        grace: DRAIN_RATE_GRACE,
+                        grace: DRAIN_RATE_GRACE.min(timeouts.drain),
                         min_bytes_per_sec: DRAIN_MIN_BYTES_PER_SEC,
                     }),
                     Some(admission),
@@ -1220,18 +1298,23 @@ impl HyperService<Request<Incoming>> for Site {
         }
 
         let path = req.uri().path();
+        let timeouts = self.timeouts;
         if path.starts_with("/membership/") {
             let Some(service) = self.membership.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body("not found", deadline_tx))
+                        .body(bounded_body_with(
+                            "not found",
+                            timeouts.small_drain,
+                            deadline_tx,
+                        ))
                         .map_err(Into::into),
                 ));
             };
             let route = Route::parse(path);
             let peer = self.peer;
             return Box::pin(async move {
-                answer_membership(route, service, peer, deadline_tx, req)
+                answer_membership(route, service, peer, timeouts, deadline_tx, req)
                     .await
                     .map_err(Into::into)
             });
@@ -1240,7 +1323,11 @@ impl HyperService<Request<Incoming>> for Site {
             let Some(carrier) = self.carrier.clone() else {
                 return Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body("not found", deadline_tx))
+                        .body(bounded_body_with(
+                            "not found",
+                            timeouts.small_drain,
+                            deadline_tx,
+                        ))
                         .map_err(Into::into),
                 ));
             };
@@ -1270,22 +1357,47 @@ impl HyperService<Request<Incoming>> for Site {
             )),
             "/.well-known/letmeknow.json" => match self.directory.clone() {
                 Some(dir) => Box::pin(std::future::ready(
-                    json(dir, deadline_tx).map_err(Into::into),
+                    json(dir, timeouts.small_drain, deadline_tx).map_err(Into::into),
                 )),
                 None => Box::pin(std::future::ready(
                     respond(StatusCode::NOT_FOUND)
-                        .body(bounded_body("not found", deadline_tx))
+                        .body(bounded_body_with(
+                            "not found",
+                            timeouts.small_drain,
+                            deadline_tx,
+                        ))
                         .map_err(Into::into),
                 )),
             },
             "/health" => Box::pin(std::future::ready(
-                json(self.health.clone(), deadline_tx).map_err(Into::into),
+                json(self.health.clone(), timeouts.small_drain, deadline_tx).map_err(Into::into),
             )),
             _ => Box::pin(std::future::ready(
                 respond(StatusCode::NOT_FOUND)
-                    .body(bounded_body("not found", deadline_tx))
+                    .body(bounded_body_with(
+                        "not found",
+                        timeouts.small_drain,
+                        deadline_tx,
+                    ))
                     .map_err(Into::into),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_config_defaults_match_production_timeouts() {
+        let cfg = ServeConfig::new("relay.example", "/tmp/state");
+        assert_eq!(cfg.handshake_timeout, HANDSHAKE);
+        assert_eq!(cfg.headers_timeout, HEADERS);
+        assert_eq!(cfg.body_timeout, BODY);
+        assert_eq!(cfg.drain_timeout, DRAIN);
+        assert_eq!(cfg.small_drain_timeout, SMALL_DRAIN);
+        assert_eq!(cfg.h2_idle_timeout, H2_IDLE_TIMEOUT);
+        assert!(!cfg.fast_sqlite_for_test);
     }
 }

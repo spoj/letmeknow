@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::{
     http::{
         EgressPolicy, HttpTransport, ProxyConfig, SafeDnsResolver, build_http_client,
-        build_tls_config, build_tls_config_from_roots, check_carrier_url_egress, is_allowed_ip,
-        parse_proxy_url, resolve_proxy_from_env, resolve_proxy_with, root_store_from_pem,
+        build_tls_config, build_tls_config_from_roots, check_carrier_url_egress,
+        https_post_bounded, is_allowed_ip, parse_proxy_url, read_bounded_reply,
+        resolve_proxy_from_env, resolve_proxy_with, root_store_from_pem,
         root_store_from_pem_path,
     },
     mailbox::{HttpMailboxCarrier, PULL_IDLE_TIMEOUT, PULL_TIMEOUT, PUT_TIMEOUT, WATCH_EXTRA},
