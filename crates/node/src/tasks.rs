@@ -221,9 +221,7 @@ impl State {
             dir_carriers: HashMap::new(),
             invite_sks: BTreeMap::new(),
             pending_joins: BTreeMap::new(),
-            admitting_retry: HashMap::new(),
             joining_retry: HashMap::new(),
-            pending_welcomes: HashMap::new(),
             startup_outbox_workers: Vec::new(),
             pre_startup_outbox: HashSet::new(),
             has_startup_terminal_outbox: false,
@@ -372,9 +370,6 @@ impl Inner {
                 if let Err(error) = st.evict_stale_outbox(gid) {
                     tracing::debug!("evicting stale outbox for {}: {error:#}", hex(gid));
                 }
-                if let Err(error) = st.enqueue_pending_epoch_moved(gid) {
-                    tracing::debug!("resuming pending EpochMoved for {}: {error:#}", hex(gid));
-                }
                 self.work.send(Work::Duties(gid.clone())).ok();
             }
             // Replay durable group-independent notifications (`Event::Removed` and `Event::SendFailed`) from before
@@ -384,9 +379,6 @@ impl Inner {
                 && let Err(error) = st.replay_pending_notifications()
             {
                 tracing::warn!("replaying pending notifications: {error:#}");
-            }
-            if let Err(error) = st.resume_committed_admissions() {
-                tracing::debug!("resuming committed admissions: {error:#}");
             }
             if let Err(error) = st.resume_pending_joins() {
                 tracing::debug!("resuming pending joins: {error:#}");

@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use lmk_proto::clock::correct_if_synced;
 use lmk_proto::group::Service;
 use tokio::time::{sleep, timeout};
 
@@ -84,7 +83,6 @@ impl State {
     /// Computes how long `polling` should wait before waking next if no step pokes it sooner.
     pub(crate) fn next_poll_delay(&self, evict_wait: impl Fn(&[u8], &crate::reading::Evict) -> Option<u64>) -> Option<Duration> {
         let wall_now = now();
-        let now_corrected = correct_if_synced(wall_now);
         let mono_now = self.mono_ms();
         let mut next_wait: Option<u64> = None;
         let mut bump_wait = |wait_ms: u64| {
@@ -94,12 +92,6 @@ impl State {
             bump_wait(1_000);
         }
         for (gid, g) in self.groups.iter().filter(|(_, g)| g.mls.active()) {
-            if self.intro_upload_allowed(gid) && let Some(at) = g.intro.wake_at(mono_now) {
-                bump_wait(at.saturating_sub(mono_now));
-            }
-            if g.rec.pending_epoch_moved.is_some() && let Some(at) = g.epoch_moved.wake_at(mono_now) {
-                bump_wait(at.saturating_sub(mono_now));
-            }
             let pending = g.rec.authors.iter().any(|a| !a.held.difference(&a.delivered).is_empty());
             if pending || g.deliver_retry_needed || !g.unopened_meta.is_empty() {
                 bump_wait(1_000);
@@ -107,12 +99,7 @@ impl State {
             if let Some(wait_ms) = evict_wait(gid, &g.evict) {
                 bump_wait(wait_ms);
             } else if self.held_to(gid).is_ok_and(|h| g.rec.position < h) {
-                bump_wait(g.apply_retry_at.unwrap_or(mono_now).saturating_sub(mono_now));
-            }
-        }
-        for r in self.admitting_retry.values() {
-            if let Some(at) = r.wake_at_or_zero() {
-                bump_wait(at.saturating_sub(mono_now));
+                bump_wait(1_000);
             }
         }
         for r in self.joining_retry.values() {
@@ -120,16 +107,11 @@ impl State {
                 bump_wait(at.saturating_sub(mono_now));
             }
         }
-        for pw in self.pending_welcomes.values() {
-            if let Some(at) = pw.retry.wake_at_or_zero() {
-                bump_wait(at.saturating_sub(mono_now));
-            }
-        }
         for pending in self.pending_joins.values() {
-            bump_wait(pending.next_expiry_local(wall_now, now_corrected).saturating_sub(wall_now));
+            bump_wait(pending.expiry_local_ms().saturating_sub(wall_now));
         }
         for sk in self.invite_sks.values() {
-            bump_wait(sk.next_expiry_local(wall_now, now_corrected).saturating_sub(wall_now));
+            bump_wait(sk.expiry_local_ms().saturating_sub(wall_now));
         }
         if !self.notifications_replayed {
             bump_wait(1_000);
@@ -181,15 +163,8 @@ impl Inner {
         if let Err(error) = st.sweep_expired_invite_sks() {
             tracing::warn!("sweeping expired invite secrets: {error:#}");
         }
-        if let Err(error) = st.poll_admission_outbox(mono_now) {
-            tracing::warn!("polling admission outbox: {error:#}");
-        }
-        let due_welcomes = st.take_due_pending_welcomes(mono_now);
-        for secret_hash in due_welcomes {
-            let inner = self.clone();
-            self.spawn(async move {
-                inner.retry_pending_welcome(secret_hash).await;
-            });
+        if let Err(error) = st.poll_pending_joins(mono_now) {
+            tracing::warn!("polling pending joins: {error:#}");
         }
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in &gids {
@@ -202,7 +177,12 @@ impl Inner {
 
     pub(crate) fn next_poll_delay(&self, st: &State) -> Option<Duration> {
         let mono_now = st.mono_ms();
-        st.next_poll_delay(|_, evict| evict.next_wakeup().map(|at| at.saturating_sub(mono_now)))
+        st.next_poll_delay(|_, evict| {
+            evict.next_wakeup().map(|at| {
+                let rem = at.saturating_sub(mono_now);
+                if rem == 0 { 1_000 } else { rem }
+            })
+        })
     }
 
     pub(crate) fn poll_group(&self, st: &mut State, gid: &[u8], mono_now: u64) -> Result<()> {
@@ -215,35 +195,13 @@ impl Inner {
             return Ok(());
         }
         let evict_due = g.evict.should_poll_advance(mono_now);
-        let (apply_due, has_unopened, retry_intro, retry_epoch_moved) = (
-            !g.evict.is_waiting()
-                && st.held_to(gid).is_ok_and(|h| g.rec.position < h)
-                && g.apply_retry_at.is_none_or(|at| mono_now >= at),
-            !g.unopened_meta.is_empty(),
-            g.intro.is_due(mono_now),
-            g.rec.pending_epoch_moved.is_some() && g.epoch_moved.is_due(mono_now),
-        );
+        let apply_due = !g.evict.is_waiting() && st.held_to(gid).is_ok_and(|h| g.rec.position < h);
+        let has_unopened = !g.unopened_meta.is_empty();
 
-        // 1. Failed own Intro & pending EpochMoved in-process retries.
-        if retry_intro && st.intro_upload_allowed(gid) {
-            st.enqueue_own_intro(gid)?;
-        }
-        if retry_epoch_moved {
-            st.enqueue_pending_epoch_moved(gid)?;
-        }
-
-        // 2. Re-check waiting EvictPull ONLY when backoff elapsed or deadline expired (no 1 Hz polling storm),
-        //    and retry durable unapplied log entries after a clean `apply()` rollback (Astra H2).
-        if (evict_due || apply_due)
-            && let Err(err) = self.advance_and_follow(st, gid)
-        {
-            if let Some(g) = st.groups.get_mut(gid)
-                && g.mls.active()
-                && g.evict.is_waiting()
-            {
-                g.evict.arm_local_retry_backoff(mono_now);
-            }
-            return Err(err);
+        // 1. Re-check waiting EvictPull when backoff elapsed or deadline expired, and retry any durable unapplied
+        //    log entries after a transient local apply failure.
+        if evict_due || apply_due {
+            self.advance_and_follow(st, gid)?;
         }
         if !st.groups.contains_key(gid) {
             return Ok(());

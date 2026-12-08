@@ -380,14 +380,13 @@ fn derive_v2_keys(
     (aead_key, nonce_key)
 }
 
-/// Seals `(kind, inner)` into a canonical stepped-bucket v2 envelope using a caller-supplied X25519 ephemeral secret
-/// key `eph_sk` (enabling deterministic crash-recovery re-uploads and joiner reply-key retention).
-pub fn seal_v2_with_key(
+fn seal_v2_with_key_inner(
     tag: &[u8; 32],
     recipient_pk: &[u8; 32],
     eph_sk: &[u8; 32],
     kind: u8,
     inner: &[u8],
+    random_nonce: bool,
 ) -> Result<Vec<u8>> {
     let bucket = canonical_bucket_v2(inner.len()).context("payload exceeds maximum S&F v2 bucket")?;
     let secret = StaticSecret::from(*eph_sk);
@@ -403,7 +402,7 @@ pub fn seal_v2_with_key(
     plaintext[5..5 + inner.len()].copy_from_slice(inner);
 
     let aad = aad_v2(tag, &eph_pk, bucket);
-    let nonce = detnonce(&nonce_key, &aad, &plaintext);
+    let nonce: [u8; 24] = if random_nonce { random() } else { detnonce(&nonce_key, &aad, &plaintext) };
     let ct = XChaCha20Poly1305::new((&*aead_key).into())
         .encrypt((&nonce).into(), Payload { msg: plaintext.as_slice(), aad: &aad })
         .map_err(|_| anyhow::anyhow!("S&F v2 envelope encryption failed"))?;
@@ -415,6 +414,30 @@ pub fn seal_v2_with_key(
     wire.extend_from_slice(&ct);
     debug_assert_eq!(wire.len(), bucket);
     Ok(wire)
+}
+
+/// Seals `(kind, inner)` into a canonical stepped-bucket v2 envelope using a caller-supplied X25519 ephemeral secret
+/// key `eph_sk` and deterministic nonce.
+pub fn seal_v2_with_key(
+    tag: &[u8; 32],
+    recipient_pk: &[u8; 32],
+    eph_sk: &[u8; 32],
+    kind: u8,
+    inner: &[u8],
+) -> Result<Vec<u8>> {
+    seal_v2_with_key_inner(tag, recipient_pk, eph_sk, kind, inner, false)
+}
+
+/// Seals `(kind, inner)` into a canonical stepped-bucket v2 envelope using `eph_sk` and a fresh random 24-byte
+/// XChaCha20-Poly1305 nonce so retry uploads obtain a fresh `sha256` / `seq` past carrier `(tag, sha256)` dedup.
+pub fn seal_v2_with_key_random_nonce(
+    tag: &[u8; 32],
+    recipient_pk: &[u8; 32],
+    eph_sk: &[u8; 32],
+    kind: u8,
+    inner: &[u8],
+) -> Result<Vec<u8>> {
+    seal_v2_with_key_inner(tag, recipient_pk, eph_sk, kind, inner, true)
 }
 
 /// Seals `(kind, inner)` into a canonical stepped-bucket v2 envelope with a freshly generated ephemeral X25519 key.

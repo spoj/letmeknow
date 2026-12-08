@@ -14,9 +14,8 @@ use lmk_proto::Bytes;
 use lmk_proto::peer::{Admitted, Seqs};
 use lmk_proto::ranges::Ranges;
 
-use crate::admission::PendingAdmission;
 use crate::carrier::peer::{ensure_epoch_keys_in, unhear_in};
-use crate::carrier::{CarrierOp, EvictTarget, GenToken, OUTBOX_RETRY_BACKOFF_MS, jitter_ms};
+use crate::carrier::{CarrierOp, EvictTarget, GenToken, jitter_ms};
 use crate::held::{Author, unopened_key};
 use crate::logs::next_log_in;
 use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, rec_key, reload_or_abort, resolve_savepoint};
@@ -25,8 +24,6 @@ use crate::{Event, Inner, Lost, LostOf, Member, State, Work, put, rec_key, reloa
 pub(crate) const EVICT_WAIT_MS: u64 = 30_000;
 /// Fallback retry ladder when `EvictPull` fails fast before `EVICT_WAIT_MS` (`1s -> 2s -> 5s -> 15s -> 30s`).
 const EVICT_RETRY_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 5_000, 15_000, 30_000];
-/// Bounded local retry ladder when a durable stored log entry fails `apply()` (`1s -> 2s -> 5s -> 15s`).
-const APPLY_RETRY_BACKOFF_MS: [u64; 4] = [1_000, 2_000, 5_000, 15_000];
 
 /// Per-epoch outcome from one async single-URL `EvictPull`.
 pub(crate) struct EvictOutcome {
@@ -69,8 +66,6 @@ pub(crate) struct Evict {
     drained_position: Option<u64>,
     /// Per-removed-member `final_seq` bounds enforced during pre-removal drain for the currently waiting commit.
     active_final_seqs: BTreeMap<Bytes, u64>,
-    local_retry_at: Option<u64>,
-    local_retry_step: u8,
 }
 
 impl Evict {
@@ -82,30 +77,13 @@ impl Evict {
         self.waiting.as_ref().is_some_and(|w| w.position == position)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_in_flight(&self) -> bool {
         self.waiting.as_ref().is_some_and(|w| w.in_flight)
     }
 
     pub(crate) fn clear_gate(&mut self) {
         self.waiting = None;
-        self.clear_local_retry_backoff();
-    }
-
-    pub(crate) fn arm_local_retry_backoff(&mut self, now_ms: u64) {
-        if self.is_waiting() {
-            let idx = (self.local_retry_step as usize).min(APPLY_RETRY_BACKOFF_MS.len() - 1);
-            self.local_retry_step = self.local_retry_step.saturating_add(1);
-            self.local_retry_at = Some(now_ms.saturating_add(APPLY_RETRY_BACKOFF_MS[idx]));
-        }
-    }
-
-    pub(crate) fn clear_local_retry_backoff(&mut self) {
-        self.local_retry_at = None;
-        self.local_retry_step = 0;
-    }
-
-    pub(crate) fn has_future_local_retry(&self, now_ms: u64) -> bool {
-        self.local_retry_at.is_some_and(|lr| now_ms < lr)
     }
 
     pub(crate) fn clear_final_seqs(&mut self) {
@@ -185,7 +163,6 @@ impl Evict {
         }
         if self.drained_position != Some(position) {
             self.drained.clear();
-            self.clear_local_retry_backoff();
             self.drained_position = Some(position);
         }
 
@@ -339,7 +316,6 @@ impl Evict {
         self.waiting = None;
         self.active_final_seqs.clear();
         self.drained.clear();
-        self.clear_local_retry_backoff();
         self.drained_position = None;
     }
 
@@ -361,13 +337,7 @@ impl Evict {
     pub(crate) fn next_wakeup(&self) -> Option<u64> {
         let w = self.waiting.as_ref()?;
         if w.in_flight {
-            match (self.deadline(), self.local_retry_at) {
-                (Some(d), Some(lr)) => Some(d.max(lr)),
-                (Some(d), None) => Some(d),
-                (None, lr) => lr,
-            }
-        } else if let Some(lr) = self.local_retry_at {
-            Some(lr)
+            self.deadline()
         } else {
             match (w.retry_at, self.deadline()) {
                 (Some(r), Some(d)) => Some(r.min(d)),
@@ -380,9 +350,7 @@ impl Evict {
     pub(crate) fn should_poll_advance(&self, now_ms: u64) -> bool {
         let Some(w) = &self.waiting else { return false };
         if w.in_flight {
-            self.local_retry_at.is_none_or(|lr| now_ms >= lr) && self.timed_out(now_ms)
-        } else if let Some(lr) = self.local_retry_at {
-            now_ms >= lr
+            self.timed_out(now_ms)
         } else {
             self.timed_out(now_ms) || w.retry_at.is_some_and(|r| now_ms >= r)
         }
@@ -429,48 +397,15 @@ impl Inner {
         {
             let position = g.rec.position + 1;
             let entry = st.group_entry(gid, position)?.context("a stored entry is missing")?;
-            match self.judge(st, gid, position, &entry) {
-                Ok(true) => {
-                    did_advance = true;
-                    if let Some(g) = st.groups.get_mut(gid) {
-                        g.apply_retry_at = None;
-                        g.apply_retry_step = 0;
-                        g.evict.clear_local_retry_backoff();
-                    }
-                }
-                Ok(false) => {
-                    if let Some(g) = st.groups.get_mut(gid) {
-                        g.apply_retry_at = None;
-                        g.apply_retry_step = 0;
-                        g.evict.clear_local_retry_backoff();
-                    }
-                    break;
-                }
-                Err(err) => {
-                    // Schedule a bounded local apply retry so a clean savepoint rollback never strands a stored
-                    // winning entry until restart (Astra H2).
-                    let mono_now = st.mono_ms();
-                    if let Ok(held_to) = st.held_to(gid)
-                        && let Some(g) = st.groups.get_mut(gid)
-                        && g.mls.active()
-                        && g.rec.position < held_to
-                        && !g.evict.is_waiting()
-                    {
-                        let idx = (g.apply_retry_step as usize).min(APPLY_RETRY_BACKOFF_MS.len() - 1);
-                        g.apply_retry_step = g.apply_retry_step.saturating_add(1);
-                        g.apply_retry_at = Some(mono_now.saturating_add(APPLY_RETRY_BACKOFF_MS[idx]));
-                    }
-                    return Err(err);
-                }
+            if self.judge(st, gid, position, &entry)? {
+                did_advance = true;
+            } else {
+                break;
             }
         }
         if st.groups.contains_key(gid) {
             st.save(gid)?;
             if st.at_head(gid) {
-                if let Some(g) = st.groups.get_mut(gid) {
-                    g.apply_retry_at = None;
-                    g.apply_retry_step = 0;
-                }
                 if did_advance && st.group(gid)?.mls.active() {
                     // Silent-reader presence: bump `Intro.shown` + `Intro.version` on epoch advance so active silent
                     // readers stay fresh in peers' `last_seen` / `members` / `groups.recent` without `Control::Present`.
@@ -535,9 +470,8 @@ impl Inner {
     /// - Skips immediately (`Ok(true)`) if `e == 0 && !has_removals`, or all candidate epochs are drained AND have no
     ///   pending own outbox rows (never skips based on local transition age, respecting carriers with up to 30d TTL
     ///   and late `e - 1` uploads).
-    /// - Enforces `EVICT_WAIT_FAST_MS = 30 s` when `has_removals || self_removed || carrier_changed || evicting_url !=
-    ///   current_url || fast_commit_pending`, and `EVICT_WAIT_NORMAL_MS = 5 m` otherwise, sharing `catchup_since`
-    ///   across consecutive failing commits.
+    /// - Enforces uniform `EVICT_WAIT_MS = 30 s` (test-configurable via `Node::set_evict_wait_ms`), sharing
+    ///   per-URL `catchup_since` across consecutive failing commits.
     /// - Enforces `final_seqs` during pre-removal drain.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -745,7 +679,6 @@ impl Inner {
             return Ok(false);
         }
         let wall_now = crate::now();
-        let mono_now = st.mono_ms();
         let ending = st.group(gid)?.mls.epoch();
         let prev_carrier = st.group(gid)?.mls.carrier().to_owned();
         let ending_log_id = st.group(gid)?.rec.log.0.clone();
@@ -776,6 +709,7 @@ impl Inner {
 
         // Snapshot all in-memory state mutated inside the epoch-transition savepoint so rollback restores it cleanly.
         let me = st.me().to_vec();
+        let carrier_change_order = st.mono.order();
         let (
             saved_rec,
             saved_evict,
@@ -783,7 +717,8 @@ impl Inner {
             saved_epoch_quotas,
             saved_last_pull,
             saved_opened_mono,
-            saved_intro_verify,
+            saved_last_intro_at,
+            saved_last_carrier_change_mono,
             saved_self_rotate,
             saved_leave_reject_streak,
             saved_leave_retry_after,
@@ -800,7 +735,8 @@ impl Inner {
                 g.epoch_quotas.clone(),
                 g.last_pull_started_mono.clone(),
                 g.opened_mono.clone(),
-                g.intro_verify_times.clone(),
+                g.last_intro_at.clone(),
+                g.last_carrier_change_mono,
                 g.self_rotate,
                 g.leave_reject_streak,
                 g.leave_retry_after,
@@ -816,7 +752,6 @@ impl Inner {
             applied: core::Applied,
             by: Member,
             evicted_lost: Vec<Seqs>,
-            to_enqueue_admission: Option<(PendingAdmission, Admitted)>,
         }
 
         let savepoint_res = {
@@ -852,29 +787,8 @@ impl Inner {
                 g.self_rotate = false;
                 g.leave_reject_streak = 0;
                 g.leave_retry_after = 0;
-                let new_carrier = g.mls.carrier().to_owned();
-                if new_carrier != prev_carrier {
-                    // Record carrier transitions strictly in the machine-local wall-clock domain (`crate::now()`),
-                    // matching `ResolvedDirectory` timestamps (`Live` and raw disk cache `mtime`) regardless of
-                    // `clock::READING` initialization, and only when the carrier actually changed so ordinary
-                    // commits on `A` never disqualify a sibling's `< FRESH` cache of `B` (Neon M2 / Astra Med #4-5).
-                    let ended_at = crate::now();
-                    g.rec.prev_epoch_ended_at = ended_at;
-                    g.rec.retired_carriers.remove(&new_carrier);
-                    g.rec.retired_carriers.insert(prev_carrier, ended_at);
-                    while g.rec.retired_carriers.len() > 32 {
-                        if let Some(oldest) = g
-                            .rec
-                            .retired_carriers
-                            .iter()
-                            .min_by_key(|(_, ts)| **ts)
-                            .map(|(url, _)| url.clone())
-                        {
-                            g.rec.retired_carriers.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
+                if g.mls.carrier() != prev_carrier {
+                    g.last_carrier_change_mono = carrier_change_order;
                 }
 
                 let by = Member::from(
@@ -896,8 +810,9 @@ impl Inner {
                     }
                 }
 
-                // Durable crash-safe `#17.` admission: persist Welcome & mark PendingAdmission committed atomically.
-                let to_enqueue_admission = if applied.own
+                // Persist our Add's `Admitted` payload atomically so `logged_commit() -> re_reply_admitted()` serves
+                // both the immediate happy-path upload and any joiner `PendingJoin` retries across crashes/blips.
+                if applied.own
                     && let Some(core::Admission { welcome, memberships, added, carrier, sig }) = applied.admission.take()
                 {
                     let admitted = Admitted {
@@ -910,15 +825,6 @@ impl Inner {
                     };
                     put(provider, &commit_key(gid, ending), &admitted)?;
                     g.rec.commits.push((ending, wall_now));
-                    State::commit_admission_db(provider, g, gid, ending, Some(&admitted))?
-                } else {
-                    State::commit_admission_db(provider, g, gid, ending, None)?
-                };
-
-                if applied.own
-                    && let Some(head) = ending_head
-                {
-                    g.rec.pending_epoch_moved = Some((ending, head));
                 }
 
                 // Ensure no undelivered held records above winning removal bounds survive `apply()` (Astra H2).
@@ -942,7 +848,7 @@ impl Inner {
                     put(provider, &rec_key(gid), &g.rec)?;
                 }
 
-                Ok(ApplyCommitted { applied, by, evicted_lost, to_enqueue_admission })
+                Ok(ApplyCommitted { applied, by, evicted_lost })
             })();
             resolve_savepoint(sp, "applying a commit", body_res)
         };
@@ -972,7 +878,8 @@ impl Inner {
                         g.epoch_quotas = saved_epoch_quotas;
                         g.last_pull_started_mono = saved_last_pull;
                         g.opened_mono = saved_opened_mono;
-                        g.intro_verify_times = saved_intro_verify;
+                        g.last_intro_at = saved_last_intro_at;
+                        g.last_carrier_change_mono = saved_last_carrier_change_mono;
                         g.self_rotate = saved_self_rotate;
                         g.leave_reject_streak = saved_leave_reject_streak;
                         g.leave_retry_after = saved_leave_retry_after;
@@ -1042,23 +949,11 @@ impl Inner {
         }
         st.carrier_out.push(CarrierOp::NotifyOutboxWorkers(gid.to_vec()));
 
-        let has_pending_admission = committed.to_enqueue_admission.is_some();
-        if let Err(err) = st.finish_admission_after_apply(gid, ending, committed.to_enqueue_admission) {
-            tracing::warn!("enqueueing committed admission after apply failed: {err:#}");
-            if has_pending_admission {
-                st.admitting_retry
-                    .entry((gid.to_vec(), ending))
-                    .or_default()
-                    .finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
-            }
-        }
-        if own && st.groups.get(gid).is_some_and(|g| g.rec.pending_epoch_moved.is_some())
-            && let Err(err) = st.enqueue_pending_epoch_moved(gid)
+        if own
+            && let Some(head) = ending_head
+            && let Err(err) = st.emit_epoch_moved_once(gid, ending, head)
         {
-            tracing::warn!("enqueueing pending EpochMoved after apply failed: {err:#}");
-            if let Some(g) = st.groups.get_mut(gid) {
-                g.epoch_moved.finish(false, mono_now, &OUTBOX_RETRY_BACKOFF_MS);
-            }
+            tracing::debug!("emitting one-shot EpochMoved after apply failed: {err:#}");
         }
         if let Err(err) = self.deliver_ready(st, gid) {
             tracing::warn!("delivering ready messages after apply failed: {err:#}");

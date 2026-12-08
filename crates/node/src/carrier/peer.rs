@@ -1,7 +1,6 @@
 //! Per-epoch consensus-bound carrier keys, verified peer `Intro` handling, `SlidingWindowLimiter<K>`, and `Node`
 //! helpers (`only_here`, `mark_shown`, `shown`).
 
-use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::Hash;
 
@@ -10,6 +9,7 @@ use ed25519_dalek::SigningKey;
 use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::Carrier;
+use lmk_proto::head::Head;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Shown, Signed};
 use lmk_proto::sf::{self, CarrierKeys, EpochMoved};
 use serde::{Deserialize, Serialize};
@@ -20,18 +20,16 @@ use super::keys::{
     cursor_epoch_prefix, epoch_key, epoch_prefix, outbox_meta_prefix, parse_invite_sk_key,
     quota_epoch_prefix,
 };
-use super::uplink::{CarrierOp, Upload, UploadCompletion};
-use super::OUTBOX_RETRY_BACKOFF_MS;
+use super::uplink::{CarrierOp, Upload, UploadCompletion, UploadScope};
 #[cfg(test)]
 use super::SIGNED_INTRO;
 use crate::sending::OutboxMeta;
 use crate::{G, Node, State, now, put};
 
-/// Per-key sliding-window rate limiter over millisecond timestamps.
-///
-/// Use [`Self::has_capacity`] + [`Self::record`] on post-verify paths (F08/F30) so forged payloads
-/// never consume an honest sender's bucket or allocate empty entries; use [`Self::try_take`] on
-/// atomic pre-dispatch paths.
+/// Minimum monotonic interval between accepted `Intro` updates from the same `(member, joined)` (`10 s`).
+const INTRO_COOLDOWN_MS: u64 = 10_000;
+
+/// Per-key sliding-window rate limiter over millisecond timestamps (used for inbound join requests & refusals).
 #[derive(Clone, Debug)]
 pub(crate) struct SlidingWindowLimiter<K> {
     window_ms: u64,
@@ -42,27 +40,6 @@ pub(crate) struct SlidingWindowLimiter<K> {
 impl<K: Eq + Hash> SlidingWindowLimiter<K> {
     pub(crate) fn new(window_ms: u64, limit: usize) -> Self {
         Self { window_ms, limit, entries: HashMap::new() }
-    }
-
-    /// Prunes expired timestamps for `key` (using `get_mut`, never inserting an entry for unknown keys)
-    /// and returns `true` iff `key` is strictly below `self.limit`.
-    pub(crate) fn has_capacity<Q>(&mut self, key: &Q, now_ms: u64) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let Some(times) = self.entries.get_mut(key) else {
-            return self.limit > 0;
-        };
-        while times.front().is_some_and(|&t| now_ms.saturating_sub(t) >= self.window_ms) {
-            times.pop_front();
-        }
-        times.len() < self.limit
-    }
-
-    /// Records a timestamp for `key` (called after signature verification succeeds on F08/F30 paths).
-    pub(crate) fn record(&mut self, key: K, now_ms: u64) {
-        self.entries.entry(key).or_default().push_back(now_ms);
     }
 
     /// Atomically prunes expired timestamps for `key`, checks capacity, and records `now_ms` if allowed.
@@ -78,29 +55,12 @@ impl<K: Eq + Hash> SlidingWindowLimiter<K> {
         true
     }
 
-    pub(crate) fn remove<Q>(&mut self, key: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.entries.remove(key);
-    }
-
     pub(crate) fn retain(&mut self, f: impl FnMut(&K, &mut VecDeque<u64>) -> bool) {
         self.entries.retain(f);
     }
 
     #[cfg(test)]
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn count<Q>(&self, key: &Q) -> usize
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub(crate) fn count(&self, key: &K) -> usize {
         self.entries.get(key).map_or(0, VecDeque::len)
     }
 
@@ -176,41 +136,24 @@ pub(crate) struct SavedInviteSk {
     pub sk: [u8; 32],
     pub pk: [u8; 32],
     pub carrier_url: String,
+    #[serde(default)]
     pub expires: u64,
-    /// Machine-local expiry deadline (`clock::now() + valid + INVITE_SK_REFUSAL_GRACE_MS`), immune to cold-start
-    /// `clock::READING` offset absence before the first membership response syncs the clock (Astra R8 M5).
+    /// Machine-local wall-clock expiry deadline (`clock::now() + valid + JOIN_PENDING_TTL_MS`).
     #[serde(default)]
     pub expires_local_ms: u64,
-    /// Set when the invite was issued before any home-service clock reading existed (`correct_if_synced == None`),
-    /// so `expires` was stamped in local time rather than home-service time and must stay in the local clock domain
-    /// even after a later home-service reading arrives (Astra R11 M4).
-    #[serde(default)]
-    pub issued_local_only: bool,
 }
 
 impl SavedInviteSk {
-    pub(crate) fn is_expired(&self, now_local: u64, now_corrected: Option<u64>) -> bool {
-        if self.issued_local_only && self.expires_local_ms > 0 {
-            now_local >= self.expires_local_ms
-        } else if let Some(corrected) = now_corrected {
-            corrected >= self.expires
-        } else if self.expires_local_ms > 0 {
-            now_local >= self.expires_local_ms
-        } else {
-            now_local >= self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
-        }
-    }
-
-    pub(crate) fn next_expiry_local(&self, now_local: u64, now_corrected: Option<u64>) -> u64 {
-        if self.issued_local_only && self.expires_local_ms > 0 {
-            self.expires_local_ms
-        } else if let Some(corrected) = now_corrected {
-            now_local.saturating_add(self.expires.saturating_sub(corrected))
-        } else if self.expires_local_ms > 0 {
+    pub(crate) fn expiry_local_ms(&self) -> u64 {
+        if self.expires_local_ms > 0 {
             self.expires_local_ms
         } else {
             self.expires.saturating_add(lmk_proto::clock::MAX_OFFSET)
         }
+    }
+
+    pub(crate) fn is_expired(&self, now_local: u64) -> bool {
+        now_local >= self.expiry_local_ms()
     }
 }
 
@@ -385,7 +328,7 @@ impl State {
             return Ok(false);
         }
         let membership = (intro.member.clone(), intro.joined);
-        if !g.intro_verify_times.has_capacity(&membership, mono_now) {
+        if g.last_intro_at.get(&membership).is_some_and(|&t| mono_now.saturating_sub(t) < INTRO_COOLDOWN_MS) {
             return Ok(false);
         }
         let newer = g
@@ -397,7 +340,7 @@ impl State {
         if !pre_verified && !lmk_core::group::verify(&intro.member.0, INTRO, &signed.body.0, &signed.sig.0) {
             return Ok(false);
         }
-        g.intro_verify_times.record(membership, mono_now);
+        g.last_intro_at.insert(membership, mono_now);
         g.note_seen(&me, &intro.member.0, wall_now);
         g.keep_intro(&intro, signed);
         self.save(gid)?;
@@ -428,12 +371,11 @@ impl State {
             && self.logs.get(&g.rec.log.0).is_some_and(|l| !l.stale() && !l.behind_seen() && l.lapsed.is_none())
     }
 
-    /// Signs what this session says of itself to the group and queues an `Upload` to the current epoch's tag once
-    /// the group is verified at log head (deferring upload while fenced so removed members cannot read new text).
+    /// Signs what this session says of itself to the group and emits a one-shot `Upload` to the current epoch's tag
+    /// when verified at log head (skipping upload while fenced so removed members cannot read new text).
     pub(crate) fn introduce(&mut self, gid: &[u8], text: Option<String>) -> Result<()> {
         ensure!(text.as_ref().is_none_or(|text| text.len() <= MAX_INTRO), "an intro is at most {MAX_INTRO} bytes");
         let (me, wall_now) = (self.me().to_vec(), now());
-        let allowed = self.intro_upload_allowed(gid);
         let g = self.group(gid)?;
         let last = g.intros().find(|(intro, _)| intro.member.0 == me).map_or(0, |(intro, _)| intro.version);
         let joined = g.mls.joined(&me).context("a member of its group")?;
@@ -442,37 +384,27 @@ impl State {
         let body = serde_json::to_vec(&intro)?;
         let sig = self.session.sign(&[INTRO, &body].concat());
         let signed = Signed { body: Bytes(body), sig: Bytes(sig) };
-        let g = self.group_mut(gid)?;
-        g.keep_intro(&intro, signed);
-        if !allowed {
-            g.rec.intro_pending = true;
-        }
+        self.group_mut(gid)?.keep_intro(&intro, signed);
         self.save(gid)?;
         self.enqueue_own_intro(gid)
     }
 
-    /// Re-uploads this session's own active signed `Intro` to the current epoch's tag (called on `introduce`,
-    /// entering a new epoch, `X-Lmk-Store-Epoch` wipe, and `on_url_recovered`), deferring whenever the group is
-    /// fenced or unverified at membership-log head.
+    /// Emits a one-shot `Upload` of this session's own signed `Intro` to the current epoch's tag when
+    /// `intro_upload_allowed(gid)` holds (called on `introduce`, entering a new epoch, head verification, and wipe).
     pub(crate) fn enqueue_own_intro(&mut self, gid: &[u8]) -> Result<()> {
+        if !self.intro_upload_allowed(gid) {
+            return Ok(());
+        }
         let me = self.me().to_vec();
-        let allowed = self.intro_upload_allowed(gid);
-        let own_signed = {
-            let g = self.group_mut(gid)?;
-            if !g.mls.active() {
-                return Ok(());
-            }
-            if !allowed || g.intro.is_in_flight() {
-                g.intro.mark_dirty();
-                return Ok(());
-            }
-            g.intros().find(|(intro, _)| intro.member.0 == me).map(|(_, s)| s.clone())
-        };
+        let own_signed = self
+            .group(gid)?
+            .intros()
+            .find(|(intro, _)| intro.member.0 == me)
+            .map(|(_, s)| s.clone());
         let Some(signed) = own_signed else { return Ok(()) };
         let ec = self.ensure_epoch_keys(gid)?;
         let inner = serde_json::to_vec(&signed)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_INTRO, &inner)?;
-        self.group_mut(gid)?.intro.begin();
         self.carrier_out.push(CarrierOp::Upload {
             upload: Box::new(Upload {
                 tag: ec.keys.tag,
@@ -480,54 +412,20 @@ impl State {
                 wire,
                 carrier_url: ec.carrier_url,
             }),
-            then: UploadCompletion::Intro { gid: gid.to_vec() },
+            then: UploadCompletion::OneShot(UploadScope::Group(gid.to_vec())),
         });
         Ok(())
     }
 
-    pub(super) fn finish_intro_upload(&mut self, gid: &[u8], ok: bool, now_ms: u64) {
-        let clear_pending = if let Some(g) = self.groups.get_mut(gid) {
-            g.intro.finish(ok, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
-            if ok && !g.intro.is_dirty() && g.rec.intro_pending {
-                g.rec.intro_pending = false;
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if clear_pending && let Err(err) = self.save(gid) {
-            tracing::warn!("clearing intro_pending for {}: {err:#}", crate::hex(gid));
-            if let Some(g) = self.groups.get_mut(gid) {
-                g.rec.intro_pending = true;
-            }
-        }
-    }
-
-    /// Re-seals and enqueues a persisted `g.rec.pending_epoch_moved` onto the ending epoch's carrier URL.
-    pub(crate) fn enqueue_pending_epoch_moved(&mut self, gid: &[u8]) -> Result<()> {
-        {
-            let g = self.group(gid)?;
-            if g.epoch_moved.is_in_flight() {
-                return Ok(());
-            }
-        }
-        let Some((ending_epoch, head)) = self.group(gid)?.rec.pending_epoch_moved.clone() else {
-            return Ok(());
-        };
+    /// Emits a one-shot `EpochMoved` wakeup hint onto `ending_epoch`'s carrier URL (node-scoped so `leave --end`
+    /// does not abort the hint before delivery; Plane 1 `/heads` timer catches all moves if dropped).
+    pub(crate) fn emit_epoch_moved_once(&mut self, gid: &[u8], ending_epoch: u64, head: Head) -> Result<()> {
         let Some(ec) = self.group(gid)?.epochs.get(&ending_epoch).cloned() else {
-            // Ending epoch keys were already evicted by a later epoch; clear pending hint.
-            let g = self.group_mut(gid)?;
-            g.rec.pending_epoch_moved = None;
-            g.epoch_moved.rearm();
-            self.save(gid)?;
             return Ok(());
         };
         let moved = EpochMoved { epoch: ending_epoch + 1, head };
         let inner = serde_json::to_vec(&moved)?;
         let wire = sf::seal_v1(&ec.keys.tag, &ec.keys.outer_aead_key, &ec.keys.nonce_key, sf::SF_KIND_EPOCH_MOVED, &inner)?;
-        self.group_mut(gid)?.epoch_moved.begin();
         self.carrier_out.push(CarrierOp::Upload {
             upload: Box::new(Upload {
                 tag: ec.keys.tag,
@@ -535,32 +433,13 @@ impl State {
                 wire,
                 carrier_url: ec.carrier_url,
             }),
-            then: UploadCompletion::EpochMoved { gid: gid.to_vec(), ending_epoch },
+            then: UploadCompletion::OneShot(UploadScope::Node),
         });
         Ok(())
     }
-
-    pub(super) fn finish_epoch_moved_upload(&mut self, gid: &[u8], ending_epoch: u64, ok: bool, now_ms: u64) {
-        if let Some(g) = self.groups.get_mut(gid) {
-            if ok {
-                if g.rec.pending_epoch_moved.as_ref().is_some_and(|(ep, _)| *ep == ending_epoch) {
-                    g.rec.pending_epoch_moved = None;
-                    g.epoch_moved.finish(true, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
-                    let _ = self.save(gid);
-                } else {
-                    g.epoch_moved.clear_in_flight();
-                }
-            } else if g.rec.pending_epoch_moved.is_some() {
-                g.epoch_moved.finish(false, now_ms, &OUTBOX_RETRY_BACKOFF_MS);
-            } else {
-                g.epoch_moved.clear_in_flight();
-            }
-        }
-    }
-
 }
 
-/// Disjoint-borrow helper pruning a removed member's intro, rate-limit bucket, and passive `last_seen`.
+/// Disjoint-borrow helper pruning a removed member's intro, cooldown entry, and passive `last_seen`.
 pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
     let others: Vec<Signed> = g
         .intros()
@@ -569,7 +448,7 @@ pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
         .collect();
     g.rec.intros = others;
     g.rec.last_seen.remove(&Bytes(key.to_vec()));
-    g.intro_verify_times.retain(|(k, _), _| k.0 != key);
+    g.last_intro_at.retain(|(k, _), _| k.0 != key);
 }
 
 // ── Node public helpers ─────────────────────────────────────────────────────────────────────────────────────

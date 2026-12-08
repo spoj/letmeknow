@@ -1860,23 +1860,6 @@ async fn b_m1_backward_wall_clock_step_does_not_freeze_buckets_evict_or_outbox_l
             carol.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap(),
             "Evict deadline must time out monotonically across backward wall-clock step"
         );
-
-        // 3. OutboxLane (Intro & EpochMoved) retry `is_due` advances despite another backward wall-clock step.
-        let lane_mono = st.mono_ms();
-        {
-            let g = st.group_mut(&gid.0).unwrap();
-            g.intro.mark_dirty();
-            g.intro.finish(false, lane_mono, &crate::carrier::OUTBOX_RETRY_BACKOFF_MS);
-            g.epoch_moved.finish(false, lane_mono, &crate::carrier::OUTBOX_RETRY_BACKOFF_MS);
-            assert!(!g.intro.is_due(lane_mono));
-            assert!(!g.epoch_moved.is_due(lane_mono));
-        }
-        TEST_WALL_CLOCK_MS.set(t0 - 9_000_000);
-        st.advance_mono_ms(crate::carrier::OUTBOX_RETRY_BACKOFF_MS[0] + 500);
-        let due_mono = st.mono_ms();
-        let g = st.group(&gid.0).unwrap();
-        assert!(g.intro.is_due(due_mono), "IntroLane must become due across backward wall-clock step");
-        assert!(g.epoch_moved.is_due(due_mono), "OutboxLane must become due across backward wall-clock step");
     }
 
     for node in [bob, alice, carol] {
@@ -2010,4 +1993,57 @@ async fn b_m1_forward_wall_clock_excursion_does_not_latch_timestamps_or_wedge_gi
     for node in [bob, alice, carol2] {
         node.shutdown().await.unwrap();
     }
+}
+
+
+/// Board #28/#29 guard: `purge_held_above_final_seqs_in` must clamp `author.known` and trim `author.epoch_opened`
+/// (in addition to `author.epoch_dropped`) to `cap = max_seq.max(delivered_hi)` so a prior `!in_window` `CapFull`
+/// drop advancing `author.known` before `Remove(M, final_seq)` cannot cause a surviving peer's `dep` above
+/// `final_seq` to report `Message.missing` / `give_up()` for excluded sequences.
+#[tokio::test(flavor = "multi_thread")]
+async fn purge_held_above_final_seqs_clamps_known_and_epoch_opened() {
+    let net = TestNet::new();
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let gid = alice.create(net.settings()).unwrap();
+    bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    alice.caught_up(&gid.0).await.unwrap();
+    bob.caught_up(&gid.0).await.unwrap();
+    stop_tasks(&alice).await;
+    stop_tasks(&bob).await;
+
+    let bob_key = bob.key();
+    let bob_joined = alice.inner.read_state().group(&gid.0).unwrap().mls.joined(&bob_key.0).unwrap();
+    let ep = alice.epoch(&gid.0).unwrap();
+    {
+        let mut st = alice.inner.lock();
+        let g = st.group_mut(&gid.0).unwrap();
+        let a = g.author_mut(&bob_key.0, bob_joined).unwrap();
+        a.delivered.insert(1);
+        a.held.insert(1);
+        a.known = 600;
+        a.epoch_bases.insert(ep, (0, ep));
+        a.epoch_opened.insert(ep, Ranges::range(1, 1).union(&Ranges::range(7, 7)));
+        a.epoch_dropped.insert(ep, (0, 600));
+        st.save(&gid.0).unwrap();
+
+        assert!(st.purge_held_above_final_seqs(&gid.0, &[(bob_key.clone(), 3)]).unwrap());
+
+        let g = st.group(&gid.0).unwrap();
+        let a = g.author(&bob_key.0, bob_joined).unwrap();
+        assert_eq!(a.known, 3, "author.known must be clamped to final_seq cap");
+        assert_eq!(
+            a.epoch_opened.get(&ep).cloned(),
+            Some(Ranges::range(1, 1)),
+            "author.epoch_opened must be trimmed above final_seq cap"
+        );
+        assert_eq!(
+            a.epoch_dropped.get(&ep).copied(),
+            Some((0, 3)),
+            "author.epoch_dropped must be clamped to final_seq cap"
+        );
+    }
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
 }

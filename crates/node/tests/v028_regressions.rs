@@ -370,6 +370,9 @@ async fn v028_02_cross_epoch_429_retry_preserves_epoch_seq_ordering() {
     let extra = Bytes(SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes().to_vec());
     alice.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
     let m_new = alice.send(&gid.0, &json!({ "type": "message", "content": "epoch-e+1-after" }), None).await.unwrap();
+    // One-shot `EpochMoved` may consume one of the injected 429s; catch Bob up to `e+1` directly rather than waiting
+    // 60 s for the Plane 1 `/heads` safety timer, while still asserting strict outbox PUT ordering (`tag_e` before `tag_{e+1}`).
+    bob.caught_up(&gid.0).await.unwrap();
 
     let mut received = Vec::new();
     tokio::time::timeout(WAIT, async {

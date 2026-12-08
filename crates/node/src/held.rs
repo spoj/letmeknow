@@ -737,11 +737,27 @@ pub(crate) fn purge_held_above_final_seqs_in(
         // after `apply()` clears `evict.active_final_seqs`.
         let above = Ranges::range(max_seq.saturating_add(1), u64::MAX);
         for author in g.rec.authors.iter_mut().filter(|a| !a.ended && a.key == *author_key) {
+            let cap = max_seq.max(author.delivered.ranges().last().map_or(0, |&(_, hi)| hi));
+            if author.known > cap {
+                author.known = cap;
+                changed = true;
+            }
+            for (&ep, &(base_seq, _)) in &author.epoch_bases {
+                if let Some(opened) = author.epoch_opened.get_mut(&ep) {
+                    let max_es = cap.saturating_sub(base_seq);
+                    let trimmed = if max_es == 0 { Ranges::default() } else { opened.through(max_es) };
+                    if trimmed != *opened {
+                        *opened = trimmed;
+                        changed = true;
+                    }
+                }
+            }
+            author.epoch_opened.retain(|_, r| !r.is_empty());
             if !author.epoch_dropped.is_empty() {
                 let before = author.epoch_dropped.clone();
                 author.epoch_dropped.retain(|_, (b, m)| {
-                    if *m > max_seq {
-                        *m = max_seq;
+                    if *m > cap {
+                        *m = cap;
                     }
                     *m > *b
                 });

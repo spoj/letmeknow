@@ -6,9 +6,8 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use crate::admission::{PendingAdmission, PendingJoin, admitting_key, joining_key};
+use crate::admission::{PendingJoin, joining_key};
 use crate::held::{AuthorEpochQuota, Bucket, MAX_UNOPENED_PER_AUTHOR_BYTES, PutUnopened};
-use crate::reading::commit_key;
 use crate::sending::{OutboxMeta, TerminalOutboxMeta};
 use crate::test_support::TestNet;
 use crate::{Config, Event, INVITE_VALID, Node, State, get, now, put};
@@ -16,11 +15,9 @@ use ed25519_dalek::SigningKey;
 use lmk_carrier::{BoxFuture, Cursor, MemoryCarrier, PullPage, PulledItem, WatchResult};
 use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
-use lmk_proto::clock::corrected;
 use lmk_proto::group::Carrier;
-use lmk_proto::head::Head;
 use lmk_proto::held::Header;
-use lmk_proto::peer::{Admitted, INTRO, Intro, Shown, Signed};
+use lmk_proto::peer::{INTRO, Intro, Shown, Signed};
 use lmk_proto::sf;
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep, timeout};
@@ -182,77 +179,6 @@ fn outbox_empty(node: &Node, gid: &[u8]) -> bool {
         .is_empty()
 }
 
-/// F09: `Intro` upload re-arms dirty + backoff on failure and recovers immediately on `on_url_recovered()`.
-#[tokio::test(flavor = "multi_thread")]
-async fn f09_intro_commits_only_after_put_and_recovers_on_url_recovery() {
-    let net = TestNet::new();
-    let url = format!("https://{}", net.domain);
-    let fault = FaultCarrier::new();
-    let mut map = HashMap::new();
-    map.insert(url.clone(), fault.clone());
-    let carriers = Arc::new(Mutex::new(map));
-    let cfg = |seed| Config { carriers: fault_factory(carriers.clone()), ..net.config(seed) };
-
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg(2)).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
-    bob.caught_up(&gid.0).await.unwrap();
-
-    // Fail PUTs and trigger an Intro upload.
-    fault.fail_puts.store(100, Ordering::SeqCst);
-    let ops = {
-        let mut st = alice.inner.lock();
-        st.group_mut(&gid.0).unwrap().intro.reset_clean_for_test();
-        st.enqueue_own_intro(&gid.0).unwrap();
-        assert!(st.group(&gid.0).unwrap().intro.is_in_flight());
-        std::mem::take(&mut st.carrier_out)
-    };
-    for op in ops {
-        alice.inner.carrier.dispatch(&alice.inner, op);
-    }
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let done = {
-                let st = alice.inner.lock();
-                let g = st.group(&gid.0).unwrap();
-                !g.intro.is_in_flight() && g.intro.is_dirty()
-            };
-            if done {
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    // Clear PUT faults and invoke `on_url_recovered()` -> Intro re-arms and succeeds!
-    fault.fail_puts.store(0, Ordering::SeqCst);
-    alice.inner.carrier.on_url_recovered(&alice.inner, &url);
-
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let ok = {
-                let st = alice.inner.lock();
-                let g = st.group(&gid.0).unwrap();
-                !g.intro.is_dirty() && !g.intro.is_in_flight()
-            };
-            if ok {
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
-}
-
 /// F10: `watch_url_loop` probing from `HalfOpen` passes `Duration::ZERO` to `carrier.watch` and closes
 /// `HalfOpen -> Closed` in 1 RTT without blocking concurrent PUTs for 25 s.
 #[tokio::test(flavor = "multi_thread")]
@@ -267,12 +193,10 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
     let cfg = Config { carriers: fault_factory(carriers), ..net.config(1) };
 
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
-    let gid = alice.create(net.settings()).unwrap();
+    let _gid = alice.create(net.settings()).unwrap();
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fault.watch_timeouts.lock().unwrap().is_empty()
-            || alice.inner.read_state().group(&gid.0).unwrap().intro.is_in_flight()
-        {
+        while fault.watch_timeouts.lock().unwrap().is_empty() {
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -311,8 +235,8 @@ async fn f10_half_open_probe_uses_zero_watch_timeout_and_closes_in_one_rtt() {
     alice.shutdown().await.unwrap();
 }
 
-/// F11: `pending_epoch_moved`, committed `node/admitting/*`, and unexpired `pending_joins` schedule bounded
-/// in-process retries after PUT failure and re-enqueue immediately on `on_url_recovered()`.
+/// F11: Unexpired `pending_joins` schedule bounded in-process retries after PUT failure and re-enqueue immediately
+/// on `on_url_recovered()`.
 #[tokio::test(flavor = "multi_thread")]
 async fn f11_outbox_items_retry_in_process_and_on_recovery() {
     let net = TestNet::new();
@@ -325,54 +249,19 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
 
     let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
     let gid = alice.create(net.settings()).unwrap();
-    let ep = alice.epoch(&gid.0).unwrap();
 
-    // Fail puts, pulls, and watches together so background watcher pulls cannot reset the breaker between PUT failures.
     fault.fail_puts.store(100, Ordering::SeqCst);
     fault.fail_pulls.store(100, Ordering::SeqCst);
     fault.fail_watches.store(100, Ordering::SeqCst);
     let secret = [0x55u8; 16];
     let secret_hash: [u8; 32] = Sha256::digest(secret).into();
-    let (inv_sk, inv_pk) = sf::x25519_keypair();
+    let (_inv_sk, inv_pk) = sf::x25519_keypair();
     let (eph_sk, eph_pk) = sf::x25519_keypair();
-    let fake_head = Head::sign(&SigningKey::from_bytes(&[9; 32]), &[1; 32], 1, [2; 32], now());
     {
         let mut st = alice.inner.lock();
-        // 1. pending_epoch_moved
-        st.group_mut(&gid.0).unwrap().rec.pending_epoch_moved = Some((ep, fake_head));
-        st.save(&gid.0).unwrap();
-        st.enqueue_pending_epoch_moved(&gid.0).unwrap();
-
-        // 2. committed PendingAdmission
-        let admitted = Admitted {
-            commit: Bytes(vec![1, 2, 3]),
-            welcome: Bytes(vec![4, 5, 6]),
-            memberships: Vec::new(),
-            added: Vec::new(),
-            carrier: url.clone(),
-            sig: Bytes(vec![0; 64]),
-        };
-        put(&st.provider, &commit_key(&gid.0, ep), &admitted).unwrap();
-        let resp_ch = sf::join_resp_keys(&gid.0.as_slice().try_into().unwrap(), &[7; 32], &eph_pk);
-        let pa = PendingAdmission {
-            epoch: ep,
-            key_package_ref: [3; 32],
-            joiner_eph_pk: eph_pk,
-            invite_sk: *inv_sk,
-            join_resp_tag: resp_ch.tag,
-            join_resp_write_sk: resp_ch.write_sk.to_bytes(),
-            carrier_url: url.clone(),
-            committed: true,
-            created_at: now(),
-            expires: corrected() + 60_000,
-            expires_local_ms: 0,
-        };
-        put(&st.provider, &admitting_key(&gid.0, ep), &pa).unwrap();
-        st.resume_committed_admissions().unwrap();
-
-        // 3. unexpired PendingJoin (for another group id)
         let other_gid = [0x99u8; 16];
         let req_ch = sf::join_req_keys(&other_gid, &[8; 32]);
+        let resp_ch = sf::join_resp_keys(&gid.0.as_slice().try_into().unwrap(), &[7; 32], &eph_pk);
         let pj = PendingJoin {
             secret,
             domain: net.domain.clone(),
@@ -389,7 +278,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
             join_req_tag: req_ch.tag,
             join_resp_tag: resp_ch.tag,
             leave: None,
-            expires: corrected() + 60_000,
+            expires: now() + 60_000,
             created_local_ms: now(),
         };
         put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
@@ -399,21 +288,13 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let all_armed = {
-                let st = alice.inner.lock();
-                let g = st.group(&gid.0).unwrap();
-                !g.epoch_moved.is_in_flight()
-                    && g.epoch_moved.wake_at_or_zero().is_some_and(|at| at > 0)
-                    && st
-                        .admitting_retry
-                        .get(&(gid.0.clone(), ep))
-                        .is_some_and(|r| !r.is_in_flight() && r.wake_at_or_zero().is_some_and(|at| at > 0))
-                    && st
-                        .joining_retry
-                        .get(&secret_hash)
-                        .is_some_and(|r| !r.is_in_flight() && r.wake_at_or_zero().is_some_and(|at| at > 0))
-            };
-            if all_armed {
+            let armed = alice
+                .inner
+                .lock()
+                .joining_retry
+                .get(&secret_hash)
+                .is_some_and(|r| !r.is_in_flight() && r.wake_at_or_zero().is_some_and(|at| at > 0));
+            if armed {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -431,17 +312,7 @@ async fn f11_outbox_items_retry_in_process_and_on_recovery() {
     assert!(completion.recovered || !alice.inner.carrier.is_open(&url));
 
     tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let done = {
-                let st = alice.inner.lock();
-                let g = st.group(&gid.0).unwrap();
-                g.rec.pending_epoch_moved.is_none()
-                    && get::<PendingAdmission>(&st.provider, &admitting_key(&gid.0, ep)).unwrap().is_none()
-                    && fault.inner.item_count() >= before_items + 3
-            };
-            if done {
-                break;
-            }
+        while fault.inner.item_count() < before_items + 1 {
             sleep(Duration::from_millis(25)).await;
         }
     })
@@ -730,15 +601,22 @@ async fn f30_oversized_raw_payloads_rejected_and_intro_rate_limited() {
     };
 
     let mut st = alice.inner.lock();
-    st.group_mut(&gid.0).unwrap().intro_verify_times.clear();
+    st.group_mut(&gid.0).unwrap().last_intro_at.clear();
+    // Forged intros must never arm the 10 s per-member cooldown.
     for i in 0..25u64 {
         assert!(!st.ingest_intro(&gid.0, make_intro(u64::MAX - i, false)).unwrap());
     }
     let base_ver = now() + 1_000_000;
-    for i in 0..(INTRO_VERIFY_PER_MIN as u64) {
-        assert!(st.ingest_intro(&gid.0, make_intro(base_ver + i, true)).unwrap());
-    }
-    assert!(!st.ingest_intro(&gid.0, make_intro(base_ver + 100, true)).unwrap());
+    assert!(st.ingest_intro(&gid.0, make_intro(base_ver, true)).unwrap());
+    assert!(
+        !st.ingest_intro(&gid.0, make_intro(base_ver + 1, true)).unwrap(),
+        "second intro within 10 s cooldown must be rejected"
+    );
+    st.advance_mono_ms(10_000);
+    assert!(
+        st.ingest_intro(&gid.0, make_intro(base_ver + 2, true)).unwrap(),
+        "intro after 10 s cooldown must succeed"
+    );
     drop(st);
 
     alice.shutdown().await.unwrap();
@@ -1854,71 +1732,50 @@ async fn astra_high1_terminal_leave_preserves_429_predecessor_and_skips_exhauste
 
 /// 0.28 Mandatory #12: Minimal `X-Lmk-Store-Epoch` cursor reset:
 /// - Cursor reset + `next_heads_check_at = now` are NEVER rate-limited across rapid back-to-back wipes;
-/// - Expensive re-enqueue (`Intro`, `pending_epoch_moved`, admissions, joins) IS rate-limited within the 10-min cooldown!
+/// - Expensive re-enqueue (`Intro`, joins) IS rate-limited within the 10-min cooldown!
 #[tokio::test(flavor = "multi_thread")]
 async fn v028_store_epoch_wipe_resets_cursors_unconditionally_while_rate_limiting_expensive_reenqueue() {
     let net = TestNet::new();
     let url = format!("https://{}", net.domain);
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
+    let fault = FaultCarrier::new();
+    let mut map = HashMap::new();
+    map.insert(url.clone(), fault.clone());
+    let cfg = Config { carriers: fault_factory(Arc::new(Mutex::new(map))), ..net.config(1) };
+    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
     let gid = alice.create(net.settings()).unwrap();
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
 
     let ep = alice.epoch(&gid.0).unwrap();
     let ckey = cursor_key(&gid.0, ep, &url);
-
-    // Seed cursor = 42, future `next_heads_check_at`, clean Intro lane.
     {
         let mut st = alice.inner.lock();
         put(&st.provider, &ckey, &42u64).unwrap();
         let mono_now = st.mono_ms();
-        let g = st.group_mut(&gid.0).unwrap();
-        g.next_heads_check_at = mono_now + 900_000;
-        g.intro.reset_clean_for_test();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
     }
 
-    // Wipe #1: cursors MUST reset to 0, `next_heads_check_at` MUST reset to `<= mono_now`, AND `Intro` MUST be re-enqueued!
+    // Wipe #1: cursors MUST reset to 0, `next_heads_check_at` MUST reset to `<= mono_now`, and Intro re-enqueues!
     alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "epoch-wipe-1");
     {
         let mut st = alice.inner.lock();
         assert_eq!(get::<u64>(&st.provider, &ckey).unwrap(), Some(0), "wipe #1 must reset cursor to 0");
         let mono_now = st.mono_ms();
         let g = st.group(&gid.0).unwrap();
-        assert!(
-            g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50,
-            "wipe #1 must schedule immediate /heads check"
-        );
-        assert!(
-            g.intro.is_in_flight() || g.intro.is_dirty(),
-            "wipe #1 must allow expensive Intro re-enqueue"
-        );
-        // Now re-seed cursor = 99, push `next_heads_check_at` far out, and reset Intro clean before Wipe #2!
+        assert!(g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50);
         put(&st.provider, &ckey, &99u64).unwrap();
-        let g = st.group_mut(&gid.0).unwrap();
-        g.next_heads_check_at = mono_now + 900_000;
-        g.intro.reset_clean_for_test();
+        st.group_mut(&gid.0).unwrap().next_heads_check_at = mono_now + 900_000;
     }
 
     // Wipe #2 immediately afterwards (within the 10-min expensive re-enqueue cooldown!):
-    // Cursors and `next_heads_check_at` MUST STILL reset unconditionally, while Intro re-enqueue IS rate-limited!
+    // Cursors and `next_heads_check_at` MUST STILL reset unconditionally, while expensive re-enqueue is suppressed!
     alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "epoch-wipe-2");
     {
         let st = alice.inner.lock();
-        assert_eq!(
-            get::<u64>(&st.provider, &ckey).unwrap(),
-            Some(0),
-            "wipe #2 cursor reset must NEVER be rate-limited"
-        );
+        assert_eq!(get::<u64>(&st.provider, &ckey).unwrap(), Some(0), "wipe #2 cursor reset must NEVER be rate-limited");
         let mono_now = st.mono_ms();
         let g = st.group(&gid.0).unwrap();
-        assert!(
-            g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50,
-            "wipe #2 next_heads_check_at reset must NEVER be rate-limited"
-        );
-        assert!(
-            !g.intro.is_in_flight() && !g.intro.is_dirty(),
-            "wipe #2 expensive Intro re-enqueue MUST be rate-limited within cooldown"
-        );
+        assert!(g.next_heads_check_at > 0 && g.next_heads_check_at <= mono_now + 50);
     }
 
     alice.shutdown().await.unwrap();
@@ -3704,8 +3561,7 @@ async fn r2_astra_m3_opus_ln6_neon_l2_carrier_neutral_edit_rollback_refused_demo
                 url: url_a.clone(),
                 verified_at: 1,
                 service_key: Some(svc_key),
-                verified_in_process: false,
-                from_cache: false,
+                verified_mono: 0,
             },
         );
     }

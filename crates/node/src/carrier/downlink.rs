@@ -10,7 +10,6 @@ use std::time::Duration;
 use ed25519_dalek::VerifyingKey;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, PullPage};
 use lmk_membership::Contradiction;
-use lmk_proto::clock::correct_if_synced;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Signed};
 use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
 use tokio::time::{Instant, sleep, timeout};
@@ -23,7 +22,7 @@ use super::{
     CarrierManager, MAX_EPOCH_MOVED_JSON, MAX_INTRO_SIGNED_JSON, MAX_JOIN_REQUEST_JSON, MAX_JOIN_RESPONSE_JSON,
     PULL_PAGE_LIMIT, SIGNED_INTRO, WAKEUP_COOLDOWN_MS,
 };
-use crate::admission::InboundJoinRequest;
+use crate::admission::{InboundJoinRequest, JoinRespAction};
 use crate::logs::authority;
 use crate::{Inner, Step, get, hex, now, put};
 
@@ -111,15 +110,6 @@ struct VerifiedEpochMoved {
     head: lmk_proto::head::Head,
 }
 
-#[derive(Default)]
-struct HintCheckResult {
-    verified: Vec<VerifiedEpochMoved>,
-    /// `(gid, cur_epoch)` for which a signature-verified `EpochMoved` hint was skipped by the per-group
-    /// rate limiter; page delivery MUST still be fenced (`mark_log_catchup`) before opening messages on this page
-    /// (Astra R7 H1).
-    rate_limited: Vec<(Vec<u8>, u64)>,
-}
-
 struct DecodedPage {
     group_items: Vec<DecodedGroupItem>,
     join_reqs: Vec<DecodedJoinReq>,
@@ -151,7 +141,6 @@ impl CarrierManager {
         {
             let st = inner.read_state();
             let now_local = now();
-            let now_corrected = correct_if_synced(now_local);
             for (gid, g) in &st.groups {
                 if !g.mls.active() || !st.at_head(gid) || !g.initial_head_checked {
                     continue;
@@ -172,7 +161,7 @@ impl CarrierManager {
                 }
             }
             for ((gid, hash), sk) in &st.invite_sks {
-                if sk.is_expired(now_local, now_corrected) {
+                if sk.is_expired(now_local) {
                     continue;
                 }
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { continue };
@@ -190,7 +179,7 @@ impl CarrierManager {
                     .push(role);
             }
             for (secret_hash, pending) in &st.pending_joins {
-                if pending.is_expired(now_local, now_corrected) {
+                if pending.is_expired(now_local) {
                     continue;
                 }
                 let role = TagRole::InviteResp {
@@ -347,11 +336,7 @@ impl CarrierManager {
             }
             if any_backpressure {
                 drop(attempt);
-                let notified = self.sub_notify.notified();
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(1)) => {}
-                    _ = notified => {}
-                }
+                sleep(Duration::from_secs(1)).await;
                 continue;
             }
 
@@ -463,11 +448,7 @@ impl CarrierManager {
                     _ = notified => {}
                 }
             } else if any_backpressure {
-                let notified = self.sub_notify.notified();
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(1)) => {}
-                    _ = notified => {}
-                }
+                sleep(Duration::from_secs(1)).await;
             }
         }
     }
@@ -645,15 +626,15 @@ impl CarrierManager {
         DecodedPage { group_items, join_reqs, join_resps }
     }
 
-    /// Phase 1.5 (outside `inner.lock()`): rate-limit and Ed25519-verify any `EpochMoved` hints in `group_items`
-    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1 / R7 H1).
+    /// Phase 1.5 (outside `inner.lock()`): Ed25519-verify any `EpochMoved` hints in `group_items`
+    /// BEFORE Phase 2 (`commit_items`) opens/delivers messages from the same page (Astra R6 H1).
     fn verify_epoch_moved_hints(
         &self,
         inner: &Arc<Inner>,
         group_items: &[DecodedGroupItem],
-    ) -> HintCheckResult {
+    ) -> Vec<VerifiedEpochMoved> {
         if !group_items.iter().any(|it| matches!(it.payload, DecodedGroupPayload::EpochMoved(_))) {
-            return HintCheckResult::default();
+            return Vec::new();
         }
         let candidates: Vec<WakeupCandidate> = {
             let st = inner.read_state();
@@ -684,7 +665,6 @@ impl CarrierManager {
         let mut seen_candidates: HashSet<SeenHintCandidate> = HashSet::new();
         let mut verified_groups: HashSet<(Vec<u8>, u64)> = HashSet::new();
         let mut verified = Vec::new();
-        let mut rate_limited: Vec<(Vec<u8>, u64)> = Vec::new();
         for WakeupCandidate { gid, cur_epoch, moved_epoch, auth, head } in candidates {
             let key = (gid.clone(), cur_epoch);
             if verified_groups.contains(&key) {
@@ -704,22 +684,15 @@ impl CarrierManager {
             if !head.verify(&vk) {
                 continue;
             }
-            if !self.epoch_moved_verify_times.lock().unwrap().try_take(gid.clone(), self.mono_ms()) {
-                if !rate_limited.contains(&key) {
-                    rate_limited.push(key);
-                }
-                continue;
-            }
-            verified_groups.insert(key.clone());
-            rate_limited.retain(|k| k != &key);
+            verified_groups.insert(key);
             verified.push(VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head });
         }
-        HintCheckResult { verified, rate_limited }
+        verified
     }
 
-    /// Phase 2 (inside `Step`): applies verified AND rate-limited `EpochMoved` hints (fencing `at_log_head = false`
-    /// and recording verified `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1 / R7 H1),
-    /// ingests all decoded group items, and advances `durable_cursor` monotonically.
+    /// Phase 2 (inside `Step`): applies verified `EpochMoved` hints (fencing `at_log_head = false` and recording
+    /// verified `seen_heads` BEFORE any message in the page is opened/delivered, Astra R6 H1), ingests all decoded
+    /// group items, and advances `durable_cursor` monotonically.
     /// Distinguishes storage errors (`Err(err)` -> abort further page ingestion for `(gid, epoch)`, cap cursor before
     /// the failing item so it remains retryable) from invalid wire items (`Ok(false)` -> skip item).
     #[allow(clippy::too_many_arguments)]
@@ -732,7 +705,7 @@ impl CarrierManager {
         page: &PullPage,
         next_seq: u64,
         group_items: Vec<DecodedGroupItem>,
-        hints: HintCheckResult,
+        hints: Vec<VerifiedEpochMoved>,
     ) -> CommittedPage {
         let mut backpressure_cursors: HashMap<(Vec<u8>, u64), u64> = HashMap::new();
         let mut storage_error = false;
@@ -743,7 +716,7 @@ impl CarrierManager {
         // `log.seen_heads` BEFORE ingesting ANY `HeldInline` / `Intro` item from this page so neither a same-page
         // excluded message nor an older in-flight `/heads` response at the pre-hint length can deliver above a
         // pending removal's `final_seq`.
-        for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in hints.verified {
+        for VerifiedEpochMoved { gid, cur_epoch, moved_epoch, head } in hints {
             let Some(log_id) = st
                 .groups
                 .get(&gid)
@@ -777,34 +750,6 @@ impl CarrierManager {
                 backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
             }
             verified_wakeups.push((gid, cur_epoch));
-            ingested_any = true;
-        }
-
-        // Astra R7 H1: if a signature-verified `EpochMoved` hint on this page hit the per-group rate limiter,
-        // do NOT treat the page as verified-at-head: clear `at_log_head`, `log.verified`, reset
-        // `next_heads_check_at = 0` (`mark_log_catchup()`), persist `catchup_fenced`, and wake bounded catch-up
-        // BEFORE opening/delivering ANY message from this page. Forged hints never enter `rate_limited`.
-        for (gid, cur_epoch) in hints.rate_limited {
-            let Some(log_id) = st
-                .groups
-                .get(&gid)
-                .filter(|g| g.mls.epoch() == cur_epoch)
-                .map(|g| g.rec.log.0.clone())
-            else {
-                continue;
-            };
-            if let Some(log) = st.logs.get_mut(&log_id) {
-                log.verified = None;
-            }
-            if let Err(err) = st.fence_log_catchup(&gid) {
-                tracing::warn!("persisting catchup_fenced for {}: {err:#}", hex(&gid));
-                storage_error = true;
-                backpressure_cursors.entry((gid.clone(), cur_epoch)).or_insert(0);
-            }
-            let key = (gid, cur_epoch);
-            if !verified_wakeups.contains(&key) {
-                verified_wakeups.push(key);
-            }
             ingested_any = true;
         }
 
@@ -935,9 +880,29 @@ impl CarrierManager {
             });
         }
 
+        let mut join_resp_storage_err = false;
+        for (secret_hash, sender_eph_pk, resp) in join_resps {
+            match inner.handle_join_response_sync(secret_hash, sender_eph_pk, resp) {
+                JoinRespAction::Done => {}
+                JoinRespAction::Joined { gid, uses_directory } => {
+                    let inner = inner.clone();
+                    self.spawn_task(async move {
+                        inner.finish_welcome(gid, uses_directory).await;
+                    });
+                }
+                JoinRespAction::StorageError => {
+                    join_resp_storage_err = true;
+                }
+            }
+        }
+
         let has_invite_role =
             roles.iter().any(|r| matches!(r, TagRole::InviteReq { .. } | TagRole::InviteResp { .. }));
-        if page.items.is_empty() {
+        if join_resp_storage_err {
+            // Mandatory guard: on `welcomed()` DB error, reset `WatchCursors` for `join_resp_tag` to `Cursor::empty()`
+            // AND signal backpressure so `watch_url_loop` sleeps 1 s before re-pulling (preventing 0 ms spin on ENOSPC).
+            cursors.reset_join_resp_tag(tag);
+        } else if page.items.is_empty() {
             // L1: keep empty-page skips strictly in-memory so expired/evicted tags don't spin `/sf/1/watch`.
             cursors.advance_ephemeral(tag, next_seq);
         } else if has_invite_role {
@@ -949,13 +914,11 @@ impl CarrierManager {
         } else if !committed.storage_error && committed.backpressure_cursors.is_empty() {
             cursors.clear_tag(&tag);
         }
-        for (secret_hash, sender_eph_pk, resp) in join_resps {
-            let inner = inner.clone();
-            self.spawn_task(async move {
-                inner.handle_join_response(secret_hash, sender_eph_pk, resp).await;
-            });
-        }
-        if !committed.storage_error && committed.backpressure_cursors.is_empty() && join_backpressure_cursor.is_none() {
+        if !committed.storage_error
+            && committed.backpressure_cursors.is_empty()
+            && join_backpressure_cursor.is_none()
+            && !join_resp_storage_err
+        {
             IngestOutcome::Ok
         } else {
             IngestOutcome::Backpressure

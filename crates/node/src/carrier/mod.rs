@@ -43,7 +43,7 @@ pub(crate) use keys::{
 pub(crate) use peer::{EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 pub(crate) use store_epoch::GenToken;
 pub(crate) use sweep::EvictTarget;
-pub(crate) use uplink::{CarrierOp, IntroLane, OutboxLane, Upload, UploadCompletion};
+pub(crate) use uplink::{CarrierOp, OutboxLane, Upload, UploadCompletion, UploadScope};
 
 // ── Constants ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -51,12 +51,8 @@ pub(crate) use uplink::{CarrierOp, IntroLane, OutboxLane, Upload, UploadCompleti
 pub(super) const SIGNED_INTRO: usize = 4096;
 /// Maximum raw `Signed` JSON envelope for `SF_KIND_INTRO`.
 pub(super) const MAX_INTRO_SIGNED_JSON: usize = (SIGNED_INTRO * 4 / 3) + 1024;
-/// Maximum verified Intros accepted per minute per `(member, joined)`.
-pub(crate) const INTRO_VERIFY_PER_MIN: usize = 20;
 /// Maximum raw JSON envelope for `SF_KIND_EPOCH_MOVED`.
 pub(super) const MAX_EPOCH_MOVED_JSON: usize = 4096;
-/// Maximum `EpochMoved` signature verifications per minute per group.
-const EPOCH_MOVED_VERIFY_PER_MIN: usize = 30;
 /// Maximum raw JSON envelope for `SF_KIND_JOIN_REQUEST`.
 pub(super) const MAX_JOIN_REQUEST_JSON: usize = 64 << 10;
 /// Maximum raw JSON envelope for `SF_KIND_JOIN_RESPONSE`.
@@ -64,10 +60,10 @@ pub(super) const MAX_JOIN_RESPONSE_JSON: usize = 8 << 20;
 /// Maximum concurrent `handle_join_request` tasks across the node.
 pub(super) const MAX_CONCURRENT_JOIN_HANDLERS: usize = 8;
 
-/// Bounded in-process retry backoff ladder for non-held carrier outbox PUTs (Intro, EpochMoved, Admission, Join).
+/// Bounded in-process retry backoff ladder for failed `PendingJoin` PUTs.
 pub(crate) const OUTBOX_RETRY_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
-/// Slower periodic re-upload backoff for unexpired `PendingJoin` after an initial PUT succeeded.
-pub(crate) const JOIN_REUPLOAD_BACKOFF_MS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+/// Periodic re-upload backoff for unexpired `PendingJoin` (`30s -> 1m -> 2m -> 5m`).
+pub(crate) const JOIN_REUPLOAD_BACKOFF_MS: [u64; 4] = [30_000, 60_000, 120_000, 300_000];
 /// Per-`gid` retry cooldown ladder for non-advancing `PullCurrent` requests.
 pub(super) const PULL_CURRENT_COOLDOWN_MS: [u64; 4] = [2_000, 5_000, 15_000, 30_000];
 
@@ -171,8 +167,6 @@ pub(crate) struct CarrierManager {
     pull_current: Mutex<PullCurrentState>,
     /// Concurrency bound on inbound `handle_join_request` tasks.
     join_handler_sem: Arc<Semaphore>,
-    /// Per-group sliding-window timestamps for `EpochMoved` signature verification rate limiting.
-    pub(crate) epoch_moved_verify_times: Mutex<SlidingWindowLimiter<Vec<u8>>>,
     /// Per-group non-terminal tasks (aborted on `ForgetGroup` and on `shutdown`).
     group_tasks: Mutex<HashMap<Vec<u8>, Vec<JoinHandle<()>>>>,
     /// Group-independent background tasks spawned by `CarrierManager` (aborted on shutdown).
@@ -207,7 +201,6 @@ impl CarrierManager {
             wakeup: Mutex::default(),
             pull_current: Mutex::default(),
             join_handler_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_JOIN_HANDLERS)),
-            epoch_moved_verify_times: Mutex::new(SlidingWindowLimiter::new(60_000, EPOCH_MOVED_VERIFY_PER_MIN)),
             group_tasks: Mutex::default(),
             tasks: Mutex::default(),
             #[cfg(test)]

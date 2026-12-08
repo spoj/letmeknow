@@ -220,42 +220,18 @@ impl crate::G {
 }
 
 impl State {
-    /// Marks `gid` fenced in memory immediately (without touching SQLite yet) and flags `catchup_fence_dirty`
-    /// unless `rec.catchup_fenced = true` is already durably persisted.
-    pub(crate) fn mark_catchup_in_memory(&mut self, gid: &[u8]) -> Result<bool> {
-        let g = self.group_mut(gid)?;
-        let already_persisted = g.rec.catchup_fenced && !g.catchup_fence_dirty;
-        g.mark_log_catchup();
-        g.rec.catchup_fenced = true;
-        if !already_persisted {
-            g.catchup_fence_dirty = true;
-        }
-        Ok(already_persisted)
-    }
-
-    /// Marks `gid` as needing membership-log catch-up and durably persists `catchup_fenced = true` (skipping a
-    /// redundant SQLite write when the fence is already persisted). Mutates in-memory state first so a failed
-    /// SQLite write leaves `catchup_fenced = true` sticky in memory and sets `catchup_fence_dirty = true`.
+    /// Marks `gid` as needing membership-log catch-up and durably persists `rec.catchup_fenced = true`.
     pub(crate) fn fence_log_catchup(&mut self, gid: &[u8]) -> Result<()> {
-        if self.mark_catchup_in_memory(gid)? {
-            return Ok(());
-        }
-        self.save(gid)?;
-        if let Some(g) = self.groups.get_mut(gid) {
-            g.catchup_fence_dirty = false;
-        }
-        Ok(())
-    }
-
-    /// Retries persisting an unpersisted `rec.catchup_fenced = true` without advancing `catchup_fence_at`
-    /// when a repeated `/heads` answer names a previously observed ahead-of-local head.
-    pub(crate) fn persist_dirty_catchup_fence(&mut self, gid: &[u8]) -> Result<()> {
-        if !self.groups.get(gid).is_some_and(|g| g.catchup_fence_dirty && g.rec.catchup_fenced) {
-            return Ok(());
-        }
-        self.save(gid)?;
-        if let Some(g) = self.groups.get_mut(gid) {
-            g.catchup_fence_dirty = false;
+        let g = self.group_mut(gid)?;
+        g.mark_log_catchup();
+        if !g.rec.catchup_fenced {
+            g.rec.catchup_fenced = true;
+            if let Err(err) = self.save(gid) {
+                if let Some(g) = self.groups.get_mut(gid) {
+                    g.rec.catchup_fenced = false;
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -329,7 +305,6 @@ impl State {
         g.at_log_head = true;
         g.initial_heads_retry_step = 0;
         g.catchup_fence_at = None;
-        g.catchup_fence_dirty = false;
         if !was_ready {
             if !was_initial {
                 self.pre_startup_outbox.retain(|(g_id, _, _)| g_id.as_slice() != gid);
@@ -337,7 +312,7 @@ impl State {
             }
             self.reset_heads_timer(gid);
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
-            if self.intro_upload_allowed(gid) && self.groups.get(gid).is_some_and(|g| g.intro.is_dirty()) {
+            if self.intro_upload_allowed(gid) {
                 let _ = self.enqueue_own_intro(gid);
             }
             return Ok(true);
@@ -569,24 +544,18 @@ impl Inner {
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
                 && let Some(g) = st.groups.get(&gid)
                 && g.rec.log.0 == log_id
+                && (g.at_log_head || is_new_longer || !g.rec.catchup_fenced)
             {
-                if g.at_log_head || is_new_longer {
-                    st.fence_log_catchup(&gid)?;
-                } else if g.catchup_fence_dirty {
-                    st.persist_dirty_catchup_fence(&gid)?;
-                }
+                st.fence_log_catchup(&gid)?;
             }
             Ok(HeadVerdict::CatchUp)
         } else if has_longer {
             if let Some(gid) = st.logs.get(log_id).map(|l| l.group.0.clone())
                 && let Some(g) = st.groups.get(&gid)
                 && g.rec.log.0 == log_id
+                && (g.at_log_head || !g.rec.catchup_fenced)
             {
-                if g.at_log_head {
-                    st.fence_log_catchup(&gid)?;
-                } else if g.catchup_fence_dirty {
-                    st.persist_dirty_catchup_fence(&gid)?;
-                }
+                st.fence_log_catchup(&gid)?;
             }
             Ok(HeadVerdict::CatchUp)
         } else if head.length == held {
@@ -880,23 +849,8 @@ impl Inner {
         };
         let is_current = st.groups.get(&group).is_some_and(|g| g.rec.log.0 == id);
         let fresh = head.length > length;
-        // Astra R5 High #1 + Neon R11 M1 + Astra R2/R3: `head` was already authenticated by the membership client;
-        // fence the current group in memory AND attempt durable `rec.catchup_fenced = true` BEFORE any fallible
-        // `hash_at` read or entry/log write (so entry-only, frontier-only, or read failures still leave the fence
-        // persisted on disk across restart). Do NOT let a rec-only save error prevent storing the validated entries
-        // and log frontier (so a rec-only failure still leaves `held_to > rec.position` on disk across restart),
-        // then propagate `fence_err` before `advance()`.
-        let fence_err = if is_current && fresh {
-            let _ = st.mark_catchup_in_memory(&group);
-            st.persist_dirty_catchup_fence(&group).err()
-        } else {
-            None
-        };
         if after > length {
-            return match fence_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            return Ok(());
         }
         let mut hashes = vec![st.hash_at(id, after)?.context("a held entry is missing")?];
         for entry in &entries {
@@ -904,19 +858,13 @@ impl Inner {
         }
         if after + entries.len() as u64 != head.length || *hashes.last().unwrap() != head.hash {
             tracing::debug!("entries that do not end at their head");
-            return match fence_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            return Ok(());
         }
         let overlap = head.length.min(length);
         if st.hash_at(id, overlap)? != Some(hashes[(overlap - after) as usize]) {
             let ours = st.log(id)?.head.clone().context("a held entry without its head")?;
             self.contradicted(st, id, &Contradiction { ours, theirs: head }, "this session");
-            return match fence_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            return Ok(());
         }
         let checkpoints: Vec<(u64, Head)> = st
             .log(id)?
@@ -949,16 +897,11 @@ impl Inner {
             log.head = Some(head);
         }
         st.save_log(id)?;
-        if let Some(err) = fence_err {
-            return Err(err);
-        }
         let unapplied_idle = is_current
             && st.groups.get(&group).is_some_and(|g| !g.evict.is_waiting())
             && st.held_to(&group).is_ok_and(|h| st.groups[&group].rec.position < h);
         if is_current && (fresh || unapplied_idle) {
-            if !fresh {
-                st.fence_log_catchup(&group)?;
-            }
+            st.fence_log_catchup(&group)?;
             self.advance(st, &group)?;
         }
         Ok(())

@@ -11,7 +11,6 @@ use lmk_proto::Bytes;
 use lmk_proto::directory::{self, Directory};
 use lmk_proto::group::{Carrier, Control, Service, Settings};
 
-use crate::admission::admitting_prefix;
 use crate::carrier::{
     CarrierOp, cursor_prefix, epoch_prefix, invite_sk_prefix, notify_key, notify_msg_key,
     outbox_meta_prefix, outbox_wire_prefix, quota_prefix, send_failed_prefix,
@@ -24,11 +23,6 @@ use crate::sending::{
 use crate::{G, Inner, Leave, Member, SendError, State, Work, rec_key, reload_or_abort, resolve_savepoint};
 
 const COMMIT_TRIES: u32 = 5;
-
-/// Safety margin applied to `retired_carriers` timestamps when evaluating a sibling `< FRESH` disk cache
-/// entry (`dc.from_cache == true`), guarding against 1-second filesystem mtime granularity and inter-process
-/// clock jitter so a cache written before `A -> B` was applied can never revert `B -> A`.
-const FRESH_CACHE_RETIRED_MARGIN_MS: u64 = 10_000;
 
 /// Wraps an MLS `Group::commit()` validation rejection so callers (e.g. `admission.rs`) can distinguish definitive
 /// MLS commit validation failures from transient network / membership-service errors.
@@ -63,8 +57,8 @@ impl State {
     /// - Non-admins never move the carrier (returns `g.mls.carrier()`).
     /// - Subgroup: requires active parent at head with initial head verified (prevents lagging-parent reversion).
     /// - `Carrier::Mailbox { url }`: `url`.
-    /// - `Carrier::Directory`: requires a `dir_carriers[domain]` entry freshly verified in this process after
-    ///   `g.rec.prev_epoch_ended_at` and not in `g.rec.retired_carriers` (prevents stale-cache flapping).
+    /// - `Carrier::Directory`: requires a live-verified `dir_carriers[(domain, service_key)]` entry newer than
+    ///   `g.last_carrier_change_mono` on `MonoClock`.
     pub(crate) fn desired_carrier_for_adoption(&self, gid: &[u8]) -> Result<String> {
         let g = self.group(gid)?;
         if !g.mls.admin(self.me()) {
@@ -83,15 +77,8 @@ impl State {
                 if let Service::Serve { domain, key, .. } = &settings.membership
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key.0.as_slice())
                     && let Some(dc) = self.dir_carriers.get(&(domain.clone(), key_arr))
-                    && dc.verified_in_process
-                    && dc.verified_at > g.rec.prev_epoch_ended_at
-                    && {
-                        let margin = if dc.from_cache { FRESH_CACHE_RETIRED_MARGIN_MS } else { 0 };
-                        g.rec
-                            .retired_carriers
-                            .get(&dc.url)
-                            .is_none_or(|&retired_at| dc.verified_at > retired_at.saturating_add(margin))
-                    }
+                    && dc.verified_mono > 0
+                    && dc.verified_mono > g.last_carrier_change_mono
                 {
                     return Ok(dc.url.clone());
                 }
@@ -173,18 +160,6 @@ impl Inner {
     /// if another commit won, builds it again. Returns the epoch it ended; none once the change has no effect (`None`),
     /// and it commits nothing.
     pub(crate) async fn commit(&self, gid: &[u8], change: impl Fn(&State, &G) -> Result<Option<Change>>) -> Result<Option<u64>> {
-        self.commit_with(gid, change, None::<fn(&mut State, u64) -> Result<()>>).await
-    }
-
-    /// Like [`Self::commit`], additionally executing an optional pre-`append` hook `on_staged(st, epoch)` inside the
-    /// SAME SQLite `Step` transaction that stages `g.mls.commit()` (used to persist `PendingAdmission` atomically
-    /// before `append()`).
-    pub(crate) async fn commit_with(
-        &self,
-        gid: &[u8],
-        change: impl Fn(&State, &G) -> Result<Option<Change>>,
-        on_staged: Option<impl Fn(&mut State, u64) -> Result<()>>,
-    ) -> Result<Option<u64>> {
         let lock = self.committing.lock().unwrap().entry(gid.to_vec()).or_default().clone();
         let _committing = lock.lock().await;
         let mut built = None;
@@ -216,17 +191,6 @@ impl Inner {
                         if moving_carrier {
                             g.last_carrier_proposal_epoch = Some(epoch);
                         }
-                        if let Some(hook) = &on_staged
-                            && let Err(err) = hook(st, epoch)
-                        {
-                            // Never leave a staged MLS Add persisted without its pre-append PendingAdmission.
-                            let g = st.groups.get_mut(gid).unwrap();
-                            let _ = g.mls.cancel(&st.provider);
-                            if g.last_carrier_proposal_epoch == Some(epoch) {
-                                g.last_carrier_proposal_epoch = None;
-                            }
-                            return Err(err);
-                        }
                         built = Some(commit.entry.clone());
                         (commit.entry, false, service, capability, epoch)
                     }
@@ -244,11 +208,6 @@ impl Inner {
                     if g.last_carrier_proposal_epoch == Some(epoch) {
                         g.last_carrier_proposal_epoch = None;
                     }
-                    // Retain any pre-append `node/admitting/<gid>/<epoch>` until the epoch advances:
-                    // `mls.cancel()` keeps the staged commit in `state.cancelled` (F23), so if an untrusted
-                    // membership service appends the refused Add anyway, `reading.rs::apply()` merges it and
-                    // `on_admission_applied()` still publishes `SfJoinResponse::Admitted` (otherwise
-                    // `reading.rs::apply()` / `duties::expire()` scrubs it once the epoch advances).
                     return Err(error);
                 }
                 Err(error) => tracing::debug!("appending a commit, which the log may show: {error:#}"),
@@ -362,7 +321,7 @@ fn forget_db_in(
     provider.delete_prefix(&cursor_prefix(gid))?;
     provider.delete_prefix(&quota_prefix(gid))?;
     provider.delete_prefix(&unopened_prefix(gid))?;
-    provider.delete_prefix(&admitting_prefix(gid))?;
+    provider.delete_prefix(&[b"node/admitting/".as_slice(), gid, b"/"].concat())?;
     provider.delete_prefix(&invite_sk_prefix(gid))?;
     for (hash, kp) in &plan.matching_joins {
         lmk_core::group::delete_key_package(provider, kp)?;
@@ -443,11 +402,9 @@ impl Inner {
             st.logs.remove(log_id);
         }
         st.invite_sks.retain(|(g, _), _| g != gid);
-        st.admitting_retry.retain(|(g, _), _| g != gid);
         st.pre_startup_outbox.retain(|(g, _, _)| g != gid);
         for (hash, _) in &plan.matching_joins {
             st.pending_joins.remove(hash);
-            st.pending_welcomes.remove(hash);
             st.joining_retry.remove(hash);
         }
         self.committing.lock().unwrap().remove(gid);
@@ -735,7 +692,6 @@ mod tests {
             {
                 let g = st.group_mut(&gid.0).unwrap();
                 g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
-                g.intro.mark_dirty();
                 g.last_pull_started_mono.insert(0, 77_777);
                 g.next_heads_check_at = 99_999;
                 while g.sending.take(0, 1.0, 1_000) {}
@@ -747,7 +703,6 @@ mod tests {
             );
             let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
             assert!(g.evict.is_drained(1, 0), "evict state must survive forget() rollback");
-            assert!(g.intro.is_dirty(), "intro retry lane must survive forget() rollback");
             assert_eq!(g.last_pull_started_mono.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
             assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");
             assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket state must survive forget() rollback");
@@ -997,7 +952,6 @@ mod tests {
             {
                 let g = st.group_mut(&sub_gid.0).unwrap();
                 g.evict.mark_drained(2, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
-                g.intro.mark_dirty();
                 g.last_pull_started_mono.insert(0, 55_555);
                 g.next_heads_check_at = 88_888;
                 while g.sending.take(0, 1.0, 1_000) {}
@@ -1016,7 +970,6 @@ mod tests {
             assert!(g.mls.active(), "reloaded mls must remain active");
             assert_eq!(g.mls.members().len(), 2);
             assert!(g.evict.is_drained(2, 0), "evict state must survive terminal_exit rollback");
-            assert!(g.intro.is_dirty(), "intro state must survive terminal_exit rollback");
             assert_eq!(g.last_pull_started_mono.get(&0), Some(&55_555));
             assert_eq!(g.next_heads_check_at, 88_888);
             assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket must survive terminal_exit rollback");

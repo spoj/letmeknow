@@ -129,21 +129,6 @@ impl OutboxLane {
         self.backoff.reset();
     }
 
-    /// Clears `in_flight` without modifying backoff state (e.g. when a superseded upload returns).
-    pub(crate) fn clear_in_flight(&mut self) {
-        self.in_flight = false;
-    }
-
-    /// Completes an in-flight upload: resets backoff on success or advances along `ladder` on failure.
-    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
-        self.in_flight = false;
-        if ok {
-            self.backoff.reset();
-        } else {
-            self.backoff.fail(now_ms, ladder);
-        }
-    }
-
     /// Completes an in-flight upload, advancing the shared `step` counter along `ladder` even on success
     /// (used by the joining lane so periodic re-uploads back off across successful attempts).
     pub(crate) fn finish_always_advance(&mut self, now_ms: u64, ladder: &[u64]) {
@@ -151,65 +136,9 @@ impl OutboxLane {
         self.backoff.fail(now_ms, ladder);
     }
 
-    /// Next poll wakeup when not in flight (`retry_at`, or `now_ms` if immediately due).
-    pub(crate) fn wake_at(&self, now_ms: u64) -> Option<u64> {
-        (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(now_ms))
-    }
-
     /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due).
     pub(crate) fn wake_at_or_zero(&self) -> Option<u64> {
         (!self.in_flight).then(|| self.backoff.next_at.unwrap_or(0))
-    }
-}
-
-/// Coalesced `Intro` outbox lane (preserves dirty-while-in-flight coalescing).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IntroLane {
-    lane: OutboxLane,
-    dirty: bool,
-}
-
-impl IntroLane {
-    pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    pub(crate) fn is_in_flight(&self) -> bool {
-        self.lane.is_in_flight()
-    }
-
-    pub(crate) fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
-    pub(crate) fn is_due(&self, now_ms: u64) -> bool {
-        self.dirty && self.lane.is_due(now_ms)
-    }
-
-    pub(crate) fn wake_at(&self, now_ms: u64) -> Option<u64> {
-        self.dirty.then(|| self.lane.wake_at(now_ms)).flatten()
-    }
-
-    pub(crate) fn begin(&mut self) {
-        self.dirty = false;
-        self.lane.begin();
-    }
-
-    pub(crate) fn rearm(&mut self) {
-        self.lane.rearm();
-    }
-
-    pub(crate) fn finish(&mut self, ok: bool, now_ms: u64, ladder: &[u64]) {
-        self.lane.finish(ok, now_ms, ladder);
-        if !ok {
-            self.dirty = true;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_clean_for_test(&mut self) {
-        self.lane.clear_in_flight();
-        self.dirty = false;
     }
 }
 
@@ -232,63 +161,26 @@ pub(crate) enum UploadScope {
 
 /// Post-PUT completion action and explicit task scope for [`CarrierOp::Upload`].
 pub(crate) enum UploadCompletion {
-    Intro {
-        gid: Vec<u8>,
-    },
-    EpochMoved {
-        gid: Vec<u8>,
-        ending_epoch: u64,
-    },
-    JoinRequest {
-        secret_hash: [u8; 32],
-    },
-    JoinResponse {
-        gid: Vec<u8>,
-        admitting_epoch: Option<u64>,
-    },
+    /// Fire-and-forget one-shot upload (`Intro`, `EpochMoved`, `JoinResponse`).
+    OneShot(UploadScope),
+    /// Joiner `PendingJoin` periodic-retry request upload.
+    JoinRequest { secret_hash: [u8; 32] },
 }
 
 impl UploadCompletion {
     fn scope(&self) -> UploadScope {
         match self {
-            // `EpochMoved` stays node-scoped so `leave --end` (`remove_others()` immediately followed by
-            // `leave()` -> `ForgetGroup(gid)`) does not abort the already-committed wakeup hint before it
-            // reaches the carrier; `finish_epoch_moved_upload` is a no-op once `gid` is forgotten, and
-            // `Node::shutdown` still aborts all node-scoped tasks.
-            UploadCompletion::JoinRequest { .. } | UploadCompletion::EpochMoved { .. } => UploadScope::Node,
-            UploadCompletion::Intro { gid } | UploadCompletion::JoinResponse { gid, .. } => {
-                UploadScope::Group(gid.clone())
-            }
+            UploadCompletion::OneShot(UploadScope::Group(gid)) => UploadScope::Group(gid.clone()),
+            UploadCompletion::OneShot(UploadScope::Node) | UploadCompletion::JoinRequest { .. } => UploadScope::Node,
         }
     }
 
     pub(super) fn apply(self, inner: &Arc<Inner>, mgr: &CarrierManager, carrier_url: &str, token: Option<GenToken>) {
-        match self {
-            UploadCompletion::JoinResponse { admitting_epoch: None, .. } => {}
-            UploadCompletion::Intro { gid } => {
-                let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let mono_now = st.mono_ms();
-                st.finish_intro_upload(&gid, ok, mono_now);
-            }
-            UploadCompletion::EpochMoved { gid, ending_epoch } => {
-                let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let mono_now = st.mono_ms();
-                st.finish_epoch_moved_upload(&gid, ending_epoch, ok, mono_now);
-            }
-            UploadCompletion::JoinRequest { secret_hash } => {
-                let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let mono_now = st.mono_ms();
-                st.finish_join_request_upload(secret_hash, ok, mono_now);
-            }
-            UploadCompletion::JoinResponse { gid, admitting_epoch: Some(epoch) } => {
-                let mut st = inner.lock();
-                let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-                let mono_now = st.mono_ms();
-                st.finish_join_response_upload(&gid, epoch, ok, mono_now);
-            }
+        if let UploadCompletion::JoinRequest { secret_hash } = self {
+            let mut st = inner.lock();
+            let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
+            let mono_now = st.mono_ms();
+            st.finish_join_request_upload(secret_hash, ok, mono_now);
         }
     }
 }
@@ -479,7 +371,6 @@ impl CarrierManager {
                     pc.in_flight.remove(&gid);
                     pc.cooldowns.remove(&gid);
                 }
-                self.epoch_moved_verify_times.lock().unwrap().remove(&gid);
                 self.sync_subscriptions(inner);
             }
         }

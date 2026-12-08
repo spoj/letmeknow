@@ -302,7 +302,7 @@ impl CarrierManager {
             guard.armed = false;
             let mono_now = st.mono_ms();
             let before_epoch = st.groups.get(&gid).map(|g| g.mls.epoch());
-            let (should_advance, deferred_local_retry) = if let Some(g) = st.groups.get_mut(&gid) {
+            let should_advance = if let Some(g) = st.groups.get_mut(&gid) {
                 let is_active = g.evict.is_waiting_at(position);
                 g.evict.pull_done(position);
                 for outcome in &mut outcomes {
@@ -329,22 +329,14 @@ impl CarrierManager {
                     let breaker_wait = failed_urls.iter().filter_map(|u| self.next_open_wait(u)).min();
                     g.evict.arm_retry_backoff(mono_now, breaker_wait);
                 }
-                let deferred = is_active && g.evict.has_future_local_retry(mono_now);
-                (is_active && (any_drained || timed_out), deferred)
+                is_active && (any_drained || timed_out)
             } else {
                 st.quiet = true;
                 return;
             };
-            if should_advance && !deferred_local_retry {
+            if should_advance {
                 if let Err(err) = inner.advance(&mut st, &gid) {
                     tracing::debug!("advance after EvictPull for {}: {err:#}", hex(&gid));
-                    if let Some(g) = st.groups.get_mut(&gid)
-                        && g.mls.active()
-                        && g.evict.is_waiting_at(position)
-                        && !g.evict.is_in_flight()
-                    {
-                        g.evict.arm_local_retry_backoff(mono_now);
-                    }
                 }
                 let after_epoch = st.groups.get(&gid).filter(|g| g.mls.active()).map(|g| g.mls.epoch());
                 after_epoch.is_some() && after_epoch != before_epoch

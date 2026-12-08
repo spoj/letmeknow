@@ -140,8 +140,9 @@ async fn f14_split_host_directory_full_node_lifecycle() {
 }
 
 /// F17: Inviter crash AFTER `append()` of an Add commit (before `apply()`), restarting AFTER `rule.expires`.
-/// `node/admitting/<gid>/<epoch>` MUST survive `duties::expire()` and `resume_committed_admissions()`, so on
-/// restart the inviter applies its Add commit, publishes `SfJoinResponse::Admitted`, and the joiner joins cleanly!
+/// `SavedInviteSk` survives past `rule.expires` (aligned to `JOIN_PENDING_TTL_MS`), so on restart the inviter
+/// applies its Add commit (persisting `commit_key`), re-pulls Bob's `SfJoinRequest`, hits `logged_commit() ->
+/// re_reply_admitted()`, and Bob joins cleanly without inviter-side `node/admitting/` state!
 #[tokio::test(flavor = "multi_thread")]
 async fn f17_inviter_crash_recovery_across_rule_expires() {
     let dir = tempfile::tempdir().unwrap();
@@ -267,11 +268,11 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
     // Crash Alice BEFORE she can read back and apply her Add commit!
     alice.shutdown().await.unwrap();
 
-    // Verify `node/admitting/` exists on disk with `committed: false`.
+    // Verify inviter-side `node/admitting/` is no longer used (joiner retry + `logged_commit()` handles recovery).
     {
         let db = SqliteProvider::open(&alice_db).unwrap();
         let rows = db.list_prefix(b"node/admitting/").unwrap();
-        assert_eq!(rows.len(), 1, "uncommitted PendingAdmission must be persisted pre-append");
+        assert!(rows.is_empty(), "inviter-side PendingAdmission is replaced by logged_commit() + PendingJoin retry");
     }
 
     // Wait PAST `rule.expires` (4 s -> sleep 4.5 s)!
@@ -286,7 +287,7 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
     .await
     .unwrap();
 
-    // Alice MUST keep `node/admitting/` across `rule.expires`, apply her Add commit, and publish `Admitted` so Bob joins!
+    // Alice MUST keep `SavedInviteSk` across `rule.expires`, apply her Add commit, and re-reply `Admitted` so Bob joins!
     let joined_gid = tokio::time::timeout(WAIT, bob_join).await.unwrap().unwrap().unwrap();
     assert_eq!(joined_gid, gid);
 

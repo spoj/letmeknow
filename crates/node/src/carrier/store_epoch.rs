@@ -125,6 +125,13 @@ impl WatchCursors {
         self.ephemeral.insert(tag, 0);
     }
 
+    /// Resets `join_resp_tag` to `Cursor::empty()` (`0`) and clears `pulled_once` so a failed `welcomed()`
+    /// retries cleanly from `0` after the watcher's backpressure sleep.
+    pub(super) fn reset_join_resp_tag(&mut self, tag: [u8; 32]) {
+        self.ephemeral.insert(tag, 0);
+        self.pulled_once.remove(&tag);
+    }
+
     pub(super) fn take_empty_page_skip(&mut self, tag: &[u8; 32]) -> bool {
         self.ephemeral.remove(tag).is_some()
     }
@@ -196,7 +203,6 @@ impl State {
         let Some(g) = self.groups.get(gid).filter(|g| g.mls.active()) else {
             return RearmOutcome::NotAffected;
         };
-        let current = g.mls.epoch();
         if !g.epochs.values().any(|ec| ec.carrier_url == url) {
             return RearmOutcome::NotAffected;
         }
@@ -206,15 +212,6 @@ impl State {
         {
             g.evict.clear_catchup_for_url(url);
             g.evict.clear_retry_backoff();
-        }
-
-        if allow_expensive_reenqueue
-            && let Ok(g) = self.group_mut(gid)
-            && g.rec.pending_epoch_moved.is_some()
-            && !g.epoch_moved.is_in_flight()
-        {
-            g.epoch_moved.rearm();
-            let _ = self.enqueue_pending_epoch_moved(gid);
         }
 
         match why {
@@ -233,33 +230,17 @@ impl State {
                         g.last_pull_started_mono.remove(&ep);
                     }
                 }
-                if allow_expensive_reenqueue && self.at_head(gid) {
-                    if let Ok(g) = self.group_mut(gid) {
-                        g.intro.rearm();
-                    }
+                if allow_expensive_reenqueue {
                     let _ = self.enqueue_own_intro(gid);
                 }
                 RearmOutcome::Rearmed
             }
             Rearm::BreakerRecovered => {
-                let uses_current_url = self
-                    .groups
-                    .get(gid)
-                    .and_then(|g| g.epochs.get(&current))
-                    .is_some_and(|ec| ec.carrier_url == url);
                 if self.groups.get(gid).is_some_and(|g| g.evict.is_waiting()) {
-                    return RearmOutcome::AdvanceWaiting;
+                    RearmOutcome::AdvanceWaiting
+                } else {
+                    RearmOutcome::Rearmed
                 }
-                if !uses_current_url || !self.at_head(gid) {
-                    return RearmOutcome::Rearmed;
-                }
-                if self.groups.get(gid).is_some_and(|g| g.intro.is_dirty() && !g.intro.is_in_flight()) {
-                    if let Ok(g) = self.group_mut(gid) {
-                        g.intro.rearm();
-                    }
-                    let _ = self.enqueue_own_intro(gid);
-                }
-                RearmOutcome::Rearmed
             }
         }
     }
@@ -426,7 +407,7 @@ impl CarrierManager {
                         inner.work.send(Work::Duties(gid)).ok();
                     }
                     if allow_expensive_reenqueue {
-                        let _ = st.reenqueue_admission_outbox_for_url(url);
+                        let _ = st.reenqueue_pending_joins_for_url(url);
                     }
                     reset_guard.finish(&mut st);
                     st.carrier_out.push(CarrierOp::SyncSubscriptions);
@@ -474,7 +455,7 @@ impl CarrierManager {
                     }
                 }
             }
-            let _ = st.reenqueue_admission_outbox_for_url(url);
+            let _ = st.reenqueue_pending_joins_for_url(url);
         }
         self.notify_outbox_workers_for_url(url);
         self.notify_terminal_outbox();

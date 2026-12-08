@@ -19,9 +19,6 @@ use lmk_proto::ranges::Ranges;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
-use crate::admission::{
-    AdmissionDisposition, AdmittingKey, PendingAdmission, admitting_prefix, parse_admitting_key,
-};
 use crate::carrier::{CarrierOp, invite_sk_key, outbox_meta_key, send_failed_prefix};
 use crate::held::{MAX_CONTROL_LOST_AUTHORS, MAX_CONTROL_LOST_RANGES, delivered_key};
 use crate::logs::LAPSE_WAIT;
@@ -57,12 +54,10 @@ fn next(g: &G, me: &[u8]) -> u64 {
 
 impl State {
     /// Drops what the group kept past H: delivered messages (skipping any own record whose `outbox_meta` row is still
-    /// pending!), commit entries, invites, expired `node/invite_sk/*` and `node/admitting/*` records, earlier logs,
-    /// and ended memberships.
+    /// pending!), commit entries, invites, expired `node/invite_sk/*` records, earlier logs, and ended memberships.
     pub(crate) fn expire(&mut self, gid: &[u8]) -> Result<()> {
         let now_local = now();
         let now_corrected = corrected();
-        let now_corrected_opt = lmk_proto::clock::correct_if_synced(now_local);
         let carry_ms = days(self.group(gid)?.mls.settings().carry);
         let before = now_local.saturating_sub(carry_ms);
         let before_corrected = now_corrected.saturating_sub(carry_ms);
@@ -74,7 +69,7 @@ impl State {
         let expired_sks: Vec<[u8; 32]> = self
             .invite_sks
             .iter()
-            .filter(|((g, _), sk)| g == gid && sk.is_expired(now_local, now_corrected_opt))
+            .filter(|((g, _), sk)| g == gid && sk.is_expired(now_local))
             .map(|((_, h), _)| *h)
             .collect();
         if !expired_sks.is_empty() {
@@ -84,23 +79,6 @@ impl State {
             }
             self.scrub = true;
             self.carrier_out.push(CarrierOp::SyncSubscriptions);
-        }
-
-        // Scrub `node/admitting/<gid>/*` entries via `admission_disposition`, never while a commit is
-        // posted, the group has not yet advanced past `pending.epoch`, or an upload is in flight.
-        let adm_prefix = admitting_prefix(gid);
-        for (raw_key, val) in self.provider.list_prefix(&adm_prefix)? {
-            if let Ok(pending) = serde_json::from_slice::<PendingAdmission>(&val)
-                && let Some((row_gid, row_epoch)) = parse_admitting_key(&raw_key)
-            {
-                let key = AdmittingKey { gid: row_gid, epoch: row_epoch };
-                if matches!(
-                    self.admission_disposition(&key, &pending, now_local, now_corrected_opt)?,
-                    AdmissionDisposition::Drop
-                ) {
-                    self.drop_admission(&key)?;
-                }
-            }
         }
 
         let g = self.group(gid)?;
@@ -442,12 +420,11 @@ impl Inner {
                 sole_expire = at;
             }
             let now_local = now();
-            let now_corr = lmk_proto::clock::correct_if_synced(now_local);
             let invite_sk_expire = st
                 .invite_sks
                 .iter()
-                .filter(|((g_id, _), sk)| g_id.as_slice() == gid && !sk.is_expired(now_local, now_corr))
-                .map(|(_, sk)| sk.next_expiry_local(now_local, now_corr))
+                .filter(|((g_id, _), sk)| g_id.as_slice() == gid && !sk.is_expired(now_local))
+                .map(|(_, sk)| sk.expiry_local_ms())
                 .min()
                 .unwrap_or(u64::MAX);
             let g = st.group(gid)?;

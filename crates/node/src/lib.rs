@@ -34,7 +34,6 @@ use lmk_core::provider::{ReleaseError, Savepoint, SqliteProvider};
 use lmk_membership::client::{Post, Resolve};
 use lmk_proto::Bytes;
 use lmk_proto::group::Device;
-use lmk_proto::head::Head;
 use lmk_proto::peer::{Seqs, Signed};
 use lmk_proto::ranges::Ranges;
 use serde::de::DeserializeOwned;
@@ -44,9 +43,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use carrier::{
-    CarrierManager, CarrierOp, EpochCarrier, INTRO_VERIFY_PER_MIN, SavedInviteSk, SlidingWindowLimiter,
-};
+use carrier::{CarrierManager, CarrierOp, EpochCarrier, SavedInviteSk, SlidingWindowLimiter};
 use held::{Author, AuthorEpochQuota};
 
 pub use carrier::{CarrierFactory, http_carriers};
@@ -289,13 +286,6 @@ struct Rec {
     /// When this session created or joined the group, in milliseconds.
     #[serde(default)]
     created: u64,
-    /// Machine-local wall-clock timestamp (ms) of the last carrier transition (`prev_carrier != new_carrier`),
-    /// compared against machine-local `DirCarrier::verified_at` in `desired_carrier_for_adoption`.
-    #[serde(default)]
-    prev_epoch_ended_at: u64,
-    /// Pending `EpochMoved` hint persisted in `reading.rs::apply()` when `applied.own`, cleared once uploaded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_epoch_moved: Option<(u64, Head)>,
     /// Last message sent by this session's current membership `(seq, id, epoch)`, persisted so `send()` never depends
     /// on `record_at(seq - 1)` after `expire()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,24 +296,16 @@ struct Rec {
     /// Highest epoch whose keys have been evicted by this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evicted_epoch: Option<u64>,
-    /// Carrier URLs this group has already moved away from (`url -> retired_at_ms`), preventing stale directory
-    /// caches from flapping back while allowing explicit/freshly-verified rollbacks (`verified_at > retired_at`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    retired_carriers: BTreeMap<String, u64>,
     /// Committer who removed this session, persisted inside `apply()`'s savepoint when `applied.gone` so both
     /// in-process `poll_group` retries and post-restart `Work::Gone` preserve `Event::Removed { by }` (Neon R6 L1 /
     /// Opus R6 L3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removed_by: Option<Member>,
-    /// Durable catch-up fence persisted when an `EpochMoved` hint (verified or rate-limited) or ahead-of-local
-    /// `/heads` response marks this group behind, cleared once post-fence head verification succeeds. Survives
-    /// restart so offline `send()` fails closed while Plane 1 remains unavailable (Neon R10 H1 / Astra R10 H1).
+    /// Durable catch-up fence persisted when an `EpochMoved` hint or ahead-of-local `/heads` response marks this
+    /// group behind, cleared once post-fence head verification succeeds. Survives restart so offline `send()` fails
+    /// closed while Plane 1 remains unavailable (Neon R10 H1 / Astra R10 H1).
     #[serde(default)]
     catchup_fenced: bool,
-    /// Set when `introduce()` deferred uploading a new intro while fenced or unverified at head; cleared once a
-    /// post-fence upload completes so restarts still publish the deferred intro once head is verified (Astra R11 M6).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    intro_pending: bool,
 }
 
 /// An invite, as its inviter shared it with the group, or kept for one member.
@@ -352,6 +334,7 @@ fn days(days: u32) -> u64 {
 #[derive(Clone, Debug)]
 pub(crate) struct MonoClock {
     origin: std::time::Instant,
+    order: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     offset_ms: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -360,9 +343,16 @@ impl MonoClock {
     pub(crate) fn new() -> Self {
         Self {
             origin: std::time::Instant::now(),
+            order: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             #[cfg(test)]
             offset_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Strictly increasing per-process monotonic sequence (`>= 1`) for causal ordering of live directory
+    /// observations against carrier transitions without wall-clock skew or same-millisecond ties.
+    pub(crate) fn order(&self) -> u64 {
+        self.order.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn ms(&self) -> u64 {
@@ -388,8 +378,8 @@ pub(crate) struct G {
     pub(crate) rec: Rec,
     /// Persisted S&F carrier keys retained ONLY for `{e-1, e}`.
     pub(crate) epochs: BTreeMap<u64, EpochCarrier>,
-    /// Per-(member, joined) recent Intro verification timestamps (60 s sliding window, capped at 20/min).
-    pub(crate) intro_verify_times: SlidingWindowLimiter<(Bytes, u64)>,
+    /// Per-(member, joined) monotonic timestamp (ms) of the last accepted Intro (10 s cooldown).
+    pub(crate) last_intro_at: HashMap<(Bytes, u64), u64>,
     /// Metadata for SQLite-persisted unopened ciphertexts: `(author, joined, seq) -> (epoch, epoch_seq, len)`.
     pub(crate) unopened_meta: BTreeMap<(Bytes, u64, u64), (u64, u64, usize)>,
     /// Per-(author, joined, epoch) post-accept flood quotas.
@@ -417,20 +407,15 @@ pub(crate) struct G {
     pub(crate) at_log_head: bool,
     /// Retry step for startup `/heads` verification when `!initial_head_checked` (`5s -> 10s -> 30s -> 60s`).
     pub(crate) initial_heads_retry_step: u32,
-    /// Coalesced own `Intro` outbox lane.
-    pub(crate) intro: carrier::IntroLane,
-    /// Pending `EpochMoved` hint outbox lane.
-    pub(crate) epoch_moved: carrier::OutboxLane,
     /// Next scheduled unbatched `/heads` safety check timestamp (monotonic ms, `MonoClock`; `0` means unset / due now).
     pub(crate) next_heads_check_at: u64,
     /// Last epoch in which this node proposed an automatic carrier-adoption commit (at most once per epoch).
     pub(crate) last_carrier_proposal_epoch: Option<u64>,
+    /// Monotonic order (`MonoClock::order`) of this group's creation, Welcome join, or most recent carrier transition
+    /// (`0` for groups loaded from SQLite at startup before any in-process change).
+    pub(crate) last_carrier_change_mono: u64,
     /// Set when repeated `507 StorageFull` responses hit the current epoch's tag, requesting an epoch rotation commit.
     pub(crate) self_rotate: bool,
-    /// Bounded local retry schedule when durable stored log entries exceed `rec.position` after a transient
-    /// `apply()` failure (`1s -> 2s -> 5s -> 15s`).
-    pub(crate) apply_retry_at: Option<u64>,
-    pub(crate) apply_retry_step: u32,
     /// Consecutive carrier semantic-rejection streak for own `Control::Leave` (cleared on Leave upload success or
     /// epoch advance; persists across ephemeral outbox worker exits).
     pub(crate) leave_reject_streak: u32,
@@ -442,24 +427,16 @@ pub(crate) struct G {
     /// Monotonic timestamp stamped by `mark_log_catchup()`; any `/heads` or `read_log` request started BEFORE this
     /// fence (`asked < catchup_fence_at`) cannot re-enable `at_log_head = true` (Astra R7 H1).
     pub(crate) catchup_fence_at: Option<tokio::time::Instant>,
-    /// Set when `fence_log_catchup()` failed to persist `rec.catchup_fenced = true`; cleared once `save(gid)`
-    /// persists the fence (or once head verification clears it) so repeated `/heads` retry persistence without
-    /// advancing `catchup_fence_at` (Astra Wave 1 High #2).
-    pub(crate) catchup_fence_dirty: bool,
 }
 
 impl G {
     fn new(mls: Group, rec: Rec) -> Self {
         let catchup_fence_at = rec.catchup_fenced.then(tokio::time::Instant::now);
-        let mut intro = carrier::IntroLane::default();
-        if rec.intro_pending {
-            intro.mark_dirty();
-        }
         G {
             mls,
             rec,
             epochs: BTreeMap::new(),
-            intro_verify_times: SlidingWindowLimiter::new(60_000, INTRO_VERIFY_PER_MIN),
+            last_intro_at: HashMap::new(),
             unopened_meta: BTreeMap::new(),
             epoch_quotas: HashMap::new(),
             buckets: BTreeMap::new(),
@@ -472,18 +449,14 @@ impl G {
             initial_head_checked: false,
             at_log_head: false,
             initial_heads_retry_step: 0,
-            intro,
-            epoch_moved: carrier::OutboxLane::default(),
             next_heads_check_at: 0,
             last_carrier_proposal_epoch: None,
+            last_carrier_change_mono: 0,
             self_rotate: false,
-            apply_retry_at: None,
-            apply_retry_step: 0,
             leave_reject_streak: 0,
             leave_retry_after: 0,
             deliver_retry_needed: false,
             catchup_fence_at,
-            catchup_fence_dirty: false,
         }
     }
 
@@ -541,13 +514,8 @@ pub(crate) struct State {
     pub(crate) invite_sks: BTreeMap<(Vec<u8>, [u8; 32]), SavedInviteSk>,
     /// Active durable join attempts persisted at `node/joining/<sha256(secret)>`.
     pub(crate) pending_joins: BTreeMap<[u8; 32], admission::PendingJoin>,
-    /// In-process retry tracking for committed `node/admitting/<gid>/<epoch>` responses.
-    pub(crate) admitting_retry: HashMap<(Vec<u8>, u64), carrier::OutboxLane>,
-    /// In-process retry tracking for unexpired `node/joining/<secret_hash>` requests.
+    /// In-process periodic retry tracking for unexpired `node/joining/<secret_hash>` requests.
     pub(crate) joining_retry: HashMap<[u8; 32], carrier::OutboxLane>,
-    /// Received `Admitted` Welcome responses whose local `welcomed()` hit a storage fault, retained in memory for
-    /// continued capped-backoff local retry until `welcomed()` succeeds or `PendingJoin` expires/cancels (Astra M1).
-    pub(crate) pending_welcomes: HashMap<[u8; 32], admission::PendingWelcome>,
     /// `(gid, carrier_url)` pairs with persisted outbox rows discovered synchronously in `State::open()`.
     pub(crate) startup_outbox_workers: Vec<(Vec<u8>, String)>,
     /// Pre-startup `(gid, epoch, seq)` outbox rows discovered in `State::open()` (held until `initial_head_checked`).
@@ -777,6 +745,7 @@ impl State {
         mut rec: Rec,
     ) -> Result<Vec<u8>> {
         let base = rec.position;
+        let mono_order = self.mono.order();
         let mark = self.mark();
         let mut inserted_gid: Option<Vec<u8>> = None;
         let mut added_log: Option<(Vec<u8>, Option<logs::Log>)> = None;
@@ -798,6 +767,7 @@ impl State {
                 let mut g = G::new(mls, rec);
                 g.initial_head_checked = true;
                 g.at_log_head = true;
+                g.last_carrier_change_mono = mono_order;
                 groups.insert(gid.clone(), g);
                 inserted_gid = Some(gid.clone());
                 let _ = carrier::peer::ensure_epoch_keys_in(provider, groups, &gid)?;
