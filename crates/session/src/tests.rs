@@ -1788,9 +1788,9 @@ fn removal_transient_faults_and_keep_leave_guard() {
         alice.cmd(&["send", "--group", &group, "--urgent", "fin-2"]).await.unwrap();
         alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
 
-        let lmk_node::Event::Removed { group: removed_gid, .. } = drive_until_removed(&world, world.config("bob", "bob")).await else { panic!() };
+        let lmk_node::Event::Removed { group: _removed_gid, .. } = drive_until_removed(&world, world.config("bob", "bob")).await else { panic!() };
         let (bob_dir, db_path) = (bob.dir(), bob.db_path());
-        let (att_dir, groups_json) = (bob_dir.join("attachments").join(hex::encode(&removed_gid.0)), bob_dir.join("groups.json"));
+        let groups_json = bob_dir.join("groups.json");
         let drive_one = async |after_open: &dyn Fn()| {
             let (mut s, mut evs) = world.open_session(world.detached_config("bob", "bob")).await;
             after_open();
@@ -1803,6 +1803,7 @@ fn removal_transient_faults_and_keep_leave_guard() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let att_dir = bob_dir.join("attachments").join(hex::encode(&_removed_gid.0));
             std::fs::set_permissions(&att_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
             if std::fs::remove_dir_all(&att_dir).is_err() {
                 drive_one(&|| {}).await;

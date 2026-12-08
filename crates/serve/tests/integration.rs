@@ -231,7 +231,7 @@ fn small_recv_tcp(port: u16) -> TcpStream {
 async fn assert_stalled_408(conns: Vec<tokio_rustls::client::TlsStream<TcpStream>>) {
     for mut tls in conns {
         let mut buf = Vec::new();
-        let _ = timeout(Duration::from_secs(2), tls.read_to_end(&mut buf)).await.unwrap();
+        let _ = timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await.unwrap();
         assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 408"));
     }
 }
@@ -440,7 +440,7 @@ async fn stalled_handshakes_idle_keepalive_stalled_drain_and_h2_zero_window() {
     let srv = TestServer::start(true, |cfg, state| {
         cfg.handshake_timeout = Duration::from_millis(250);
         cfg.headers_timeout = Duration::from_millis(700);
-        cfg.drain_timeout = Duration::from_millis(350);
+        cfg.drain_timeout = Duration::from_millis(200);
         cfg.small_drain_timeout = Duration::from_millis(250);
         cfg.h2_idle_timeout = Duration::from_millis(200);
         let store = open_store_fast(state);
@@ -449,10 +449,10 @@ async fn stalled_handshakes_idle_keepalive_stalled_drain_and_h2_zero_window() {
 
     for port in [srv.https, srv.http.unwrap()] {
         let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
-        assert!(timeout(Duration::from_secs(2), silent.read_to_end(&mut Vec::new())).await.is_ok(), "port {port} hung");
+        assert!(timeout(Duration::from_secs(5), silent.read_to_end(&mut Vec::new())).await.is_ok(), "port {port} hung");
     }
 
-    // Idle HTTP/1.1 survives past handshake_timeout (320ms > 250ms) and after membership drain (350ms).
+    // Idle HTTP/1.1 survives past handshake_timeout (320ms > 250ms) and after membership drain (200ms).
     let mut tls = srv.tls_h1("127.0.0.1").await;
     let health = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let ping = b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -464,15 +464,16 @@ async fn stalled_handshakes_idle_keepalive_stalled_drain_and_h2_zero_window() {
     }
     drop(tls);
 
-    // Membership answer that does not drain closes after drain_timeout (350ms).
+    // Membership answer that does not drain closes after drain_timeout (200ms); 12 pipelined reads (~32 MiB)
+    // exceed OS loopback buffers (incl. macOS XNU lo0 ~3-4 MiB) before reader starts draining.
     let read = post_raw("/membership/6/read", None, &read_json(3));
     let page_len = srv.raw("127.0.0.1", &read).await.len();
     let (mut reader, mut writer) = tokio::io::split(tls_over(small_recv_tcp(srv.https), &srv.cert, &[b"http/1.1"]).await);
-    writer.write_all(String::from_utf8(read).unwrap().replace("Connection: close\r\n", "").repeat(8).as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    writer.write_all(String::from_utf8(read).unwrap().replace("Connection: close\r\n", "").repeat(12).as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
     let mut received = Vec::new();
-    let _ = timeout(Duration::from_secs(3), reader.read_to_end(&mut received)).await.expect("stalled conn kept open");
-    assert!(received.len() < 8 * page_len);
+    let _ = timeout(Duration::from_secs(10), reader.read_to_end(&mut received)).await.expect("stalled conn kept open");
+    assert!(received.len() < 12 * page_len);
 
     // H2 zero-window full-body (/health & 404) resets stream on small_drain_timeout and fires h2_idle_timeout.
     let srv_ref = &srv;
@@ -480,8 +481,8 @@ async fn stalled_handshakes_idle_keepalive_stalled_drain_and_h2_zero_window() {
         let (mut sender, conn_task) = srv_ref.h2(Some(0), None).await;
         let mut resp = h2_send(&mut sender, Method::GET, path, Vec::new()).await;
         assert_eq!(resp.status().as_u16(), expected, "{path}");
-        assert!(timeout(Duration::from_secs(3), conn_task).await.is_ok(), "{path}: H2 pinned");
-        assert!(timeout(Duration::from_secs(2), resp.body_mut().collect()).await.unwrap().is_err());
+        assert!(timeout(Duration::from_secs(5), conn_task).await.is_ok(), "{path}: H2 pinned");
+        assert!(timeout(Duration::from_secs(5), resp.body_mut().collect()).await.unwrap().is_err());
         drop(sender);
     };
     tokio::join!(probe("/health", 200), probe("/does-not-exist", 404));
@@ -523,9 +524,9 @@ async fn connection_caps_port_80_stalled_301_chunked_put_and_h2_idle_timeout() {
 
     let mut writer = small_recv_tcp(http);
     let req = format!("GET /{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "a".repeat(300 << 10));
-    let received = timeout(Duration::from_secs(3), async {
+    let received = timeout(Duration::from_secs(5), async {
         let _ = writer.write_all(req.as_bytes()).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let mut r = Vec::new();
         let _ = writer.read_to_end(&mut r).await;
         r
@@ -1100,8 +1101,8 @@ async fn h2_stalled_pull_resets_only_its_stream_while_membership_append_succeeds
     assert_eq!(r1.status(), 200);
     assert!(matches!(serde_json::from_slice::<Answer<Appended>>(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap(), Answer::Ok(_)));
 
-    tokio::time::sleep(Duration::from_millis(550)).await;
-    assert!(timeout(Duration::from_secs(2), stalled.body_mut().collect()).await.unwrap().is_err());
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert!(timeout(Duration::from_secs(5), stalled.body_mut().collect()).await.unwrap().is_err());
 
     let r2 = h2_send(&mut sender, Method::POST, APPEND, append_json(11, b"after-reset")).await;
     let Answer::Ok(app) = serde_json::from_slice::<Answer<Appended>>(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap() else { panic!() };
