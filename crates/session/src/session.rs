@@ -265,23 +265,9 @@ impl Session {
         }
     }
 
-    fn write_groups(&mut self) -> Result<()> {
+    fn write_groups(&self) -> Result<()> {
         let groups: Vec<String> = self.groups.iter().map(|gid| b64(&gid.0)).collect();
-        private_file(&self.config.dir.join("groups.json"), serde_json::to_string(&groups).expect("JSON").as_bytes())?;
-        // Track subgroups separately so `delete_stopped` ignores subgroups when checking last cover.
-        let subgroups: Vec<String> = self
-            .groups
-            .iter()
-            .filter(|gid| self.node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_some())
-            .map(|gid| b64(&gid.0))
-            .collect();
-        let path = self.config.dir.join("subgroups.json");
-        if subgroups.is_empty() {
-            let _ = std::fs::remove_file(&path);
-        } else if let Err(error) = private_file(&path, serde_json::to_string(&subgroups).expect("JSON").as_bytes()) {
-            self.warn(format!("writing this session's subgroups: {error:#}"));
-        }
-        Ok(())
+        private_file(&self.config.dir.join("groups.json"), serde_json::to_string(&groups).expect("JSON").as_bytes())
     }
 
     fn touch_groups(&mut self) -> Result<()> {
@@ -586,15 +572,11 @@ impl Session {
                         None
                     };
                     let target = match for_member {
-                        Some(fp) => Some(resolve_known_member(&node, &fp, existing_gid.as_ref()).await?),
+                        Some(fp) => Some(resolve_known_member(&node, &fp).await?),
                         None => None,
                     };
                     let gid = match existing_gid {
                         Some(gid) => {
-                            if let Some(sub) = node.settings(&gid.0)?.subgroup {
-                                let member = target.as_ref().context("inviting into a subgroup requires --for naming one of its declared members")?;
-                                ensure!(sub.members.contains(&member.key), "{} is not a declared member of this subgroup", fp(&member.key.0));
-                            }
                             if let Some(member) = &target {
                                 ensure!(!node.members(&gid.0)?.iter().any(|m| m.key == member.key), "{} is a member of {} already", fp(&member.key.0), b64(&gid.0));
                             }
@@ -655,15 +637,10 @@ impl Session {
                         };
                         node.set_carrier(&gid.0, next).await?;
                     }
-                    let settings = node.settings(&gid.0)?;
-                    let mode = if settings.subgroup.is_some() {
-                        "subgroup"
-                    } else {
-                        match settings.carrier {
-                            Some(Carrier::Directory) => "directory",
-                            Some(Carrier::Mailbox { .. }) => "mailbox",
-                            _ => "unknown",
-                        }
+                    let mode = match node.settings(&gid.0)?.carrier {
+                        Some(Carrier::Directory) => "directory",
+                        Some(Carrier::Mailbox { .. }) => "mailbox",
+                        _ => "unknown",
                     };
                     Ok(json!({ "group": b64(&gid.0), "carrier": node.carrier(&gid.0)?, "mode": mode }))
                 };
@@ -738,22 +715,18 @@ impl Session {
             let only_here: Vec<Value> =
                 self.node.only_here(&gid.0)?.iter().map(|(id, payload)| json!({ "what": payload["type"], "id": hex::encode(&id.0) })).collect();
             let lists = listed_lists(&self.node, &gid)?;
-            let mut item = json!({
+            let item = json!({
                 "group": b64(&gid.0), "size": presence.len(), "recent": 1 + presence.iter().filter(|(_, seen)| seen.is_some_and(|seen| now.saturating_sub(seen.at) < RECENT)).count(),
                 "carry": settings.carry, "membership": settings.membership, "carrier": self.node.carrier(&gid.0)?, "epoch": self.node.epoch(&gid.0)?, "only_here": only_here,
                 "admins": lists["admins"], "admitted": lists["admitted"],
             });
-            if let Some(sub) = settings.subgroup {
-                item["via_group"] = json!(b64(&sub.parent.0));
-            }
             groups.push(item);
         }
         Ok(json!({ "groups": groups }))
     }
 
     /// The group a request acts on: the one it names by id, or any unique beginning of it, or else the session's one
-    /// top-level group (subgroups are excluded from the default so a co-member opening a subgroup never breaks
-    /// commands run without `--group`).
+    /// group.
     fn resolve(&self, group: Option<String>) -> Result<Bytes> {
         let gids = self.node.groups();
         match group {
@@ -765,14 +738,11 @@ impl Session {
                     _ => bail!("several groups have ids that begin {group}; give more of it"),
                 }
             }
-            None => {
-                let top: Vec<Bytes> = gids.into_iter().filter(|gid| self.node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_none()).collect();
-                match &top[..] {
-                    [gid] => Ok(gid.clone()),
-                    [] => bail!("this session is in no group; create one with `invite`, or join one with `join`"),
-                    _ => bail!("this session is in several groups; pass --group"),
-                }
-            }
+            None => match &gids[..] {
+                [gid] => Ok(gid.clone()),
+                [] => bail!("this session is in no group; create one with `invite`, or join one with `join`"),
+                _ => bail!("this session is in several groups; pass --group"),
+            },
         }
     }
 
@@ -806,10 +776,10 @@ impl Session {
         let node = self.node.clone();
         let me = node.key();
         let mut durable_event_id: Option<(u64, bool)> = None;
-        let mut item = match event {
+        let item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
-            Event::Removed { event_id, group, by, not_kept, leave, parent, final_messages, final_reply_to_me } => {
+            Event::Removed { event_id, group, by, not_kept, leave, final_messages, final_reply_to_me, .. } => {
                 let event_id = *event_id;
                 // Mandatory ordering: complete_forget(gid) -> write_groups() -> keep_leave ->
                 // emit final_messages + "removed" -> only then node.ack_notification(event_id).
@@ -832,27 +802,16 @@ impl Session {
                         continue;
                     }
                     let reply_is_mine = reply_to_me_ids.contains(message.id.0.as_slice());
-                    let idx = self.out.len();
                     if let Err(err) = self.received_with_reply_to_me(message, reply_is_mine) {
                         self.out.truncate(out_before_finals);
                         return Err(err);
-                    }
-                    if let Some(parent) = parent
-                        && let Some((pushed, _, _)) = self.out.get_mut(idx)
-                        && pushed.get("via_group").is_none()
-                    {
-                        pushed["via_group"] = json!(b64(&parent.0));
                     }
                 }
                 if event_id > 0 {
                     durable_event_id = Some((event_id, ack_allowed));
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
-                let mut item = json!({ "type": "removed", "group": group, "by": by.as_ref().map(|by| describe(&me, by)), "not_kept": not_kept });
-                if let Some(parent) = parent {
-                    item["via_group"] = json!(b64(&parent.0));
-                }
-                item
+                json!({ "type": "removed", "group": group, "by": by.as_ref().map(|by| describe(&me, by)), "not_kept": not_kept })
             }
             Event::Message(message) if message.payload["type"] == "message" => {
                 if !self.taken(&message.id.0)? {
@@ -891,13 +850,6 @@ impl Session {
             }
             Event::Warning { group, text } => json!({ "type": "warning", "group": group, "text": text }),
         };
-        if item.get("via_group").is_none()
-            && let Some(gid_val) = item.get("group").cloned()
-            && let Ok(gid) = serde_json::from_value::<Bytes>(gid_val)
-            && let Some(sub) = node.settings(&gid.0).ok().and_then(|s| s.subgroup)
-        {
-            item["via_group"] = json!(b64(&sub.parent.0));
-        }
         let wake = wakes(&item, |id| self.mine(id));
         self.out.push((item, wake, durable_event_id));
         Ok(())
@@ -1062,9 +1014,6 @@ impl Session {
         let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs })).collect();
         let id = hex::encode(&message.id.0);
         let mut item = json!({ "type": "message", "group": gid, "id": id, "from": describe(&me, &message.sender), "seq": message.seq });
-        if let Some(sub) = self.node.settings(&gid.0).ok().and_then(|s| s.subgroup) {
-            item["via_group"] = json!(b64(&sub.parent.0));
-        }
         if !missing.is_empty() {
             item["missing"] = json!(missing);
         }
@@ -1214,17 +1163,14 @@ fn member_by_fp_in(gid: &Bytes, members: &[Member], prefix: &str) -> Result<Memb
     }
 }
 
-/// Resolves `fps` in `gid`, catching up once on a `--to <fp>` miss (or missing subgroup peer) so a send
+/// Resolves `fps` in `gid`, catching up once on a `--to <fp>` miss so a send
 /// right after a join does not race background sync.
-async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String], require_peer: bool) -> Result<Vec<Member>> {
+async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String]) -> Result<Vec<Member>> {
     let members = node.members(&gid.0)?;
-    let needs_catchup = (require_peer && members.len() <= 1)
-        || fps.iter().any(|t| !t.is_empty() && !members.iter().any(|m| fp(&m.key.0).starts_with(t)));
-    if needs_catchup {
+    if fps.iter().any(|t| !t.is_empty() && !members.iter().any(|m| fp(&m.key.0).starts_with(t))) {
         let _ = tokio::time::timeout(CATCHUP, node.caught_up_verified(&gid.0)).await;
     }
     let members = node.members(&gid.0)?;
-    ensure!(!require_peer || members.len() > 1, "no other member is in this subgroup");
     let mut addressed = Vec::new();
     for target in fps {
         let member = member_by_fp_in(gid, &members, target)?;
@@ -1232,19 +1178,14 @@ async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String], require_peer: b
             addressed.push(member);
         }
     }
-    if addressed.is_empty() && require_peer {
-        let me = node.key();
-        addressed = members.into_iter().filter(|m| m.key != me).collect();
-    }
     Ok(addressed)
 }
 
-/// Resolves recipients (catching up on the group's membership log once if a `--to` fingerprint or subgroup peer is not
+/// Resolves recipients (catching up on the group's membership log once if a `--to` fingerprint is not
 /// yet in local state) and sends a chat message, stamped with the time it is sent.
 async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
     let Prepared { gid, to, only, reply_to, urgent, attachment, text } = prepared;
-    let is_subgroup = node.settings(&gid.0)?.subgroup.is_some();
-    let addressed = members_by_fp(node, &gid, &to, is_subgroup).await?;
+    let addressed = members_by_fp(node, &gid, &to).await?;
     let pinned: Option<Vec<Bytes>> = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
     let to_hashes: Vec<Bytes> = addressed.iter().map(|m| Bytes(Sha256::digest(&m.key.0)[..8].to_vec())).collect();
     let to_hex: Vec<String> = to_hashes.iter().map(|to| hex::encode(&to.0)).collect();
@@ -1313,18 +1254,14 @@ fn find_known_member(node: &Node, prefix: &str) -> Result<Vec<Member>> {
     Ok(found)
 }
 
-/// Resolves `--for <prefix>` against known members of this session's groups, catching up candidate groups once on a
-/// zero-match miss (the parent group when `target_gid` names a subgroup, otherwise all top-level groups).
-async fn resolve_known_member(node: &Node, prefix: &str, target_gid: Option<&Bytes>) -> Result<Member> {
+/// Resolves `--for <prefix>` against known members of this session's groups, catching up all groups once on a
+/// zero-match miss.
+async fn resolve_known_member(node: &Node, prefix: &str) -> Result<Member> {
     let mut found = find_known_member(node, prefix)?;
     if found.is_empty() && !prefix.is_empty() {
-        let candidates: Vec<Bytes> = match target_gid.and_then(|gid| node.settings(&gid.0).ok()).and_then(|s| s.subgroup) {
-            Some(sub) => vec![sub.parent],
-            None => node.groups().into_iter().filter(|gid| node.settings(&gid.0).ok().and_then(|s| s.subgroup).is_none()).collect(),
-        };
         let _ = tokio::time::timeout(CATCHUP, async {
             let mut set = JoinSet::new();
-            for gid in candidates {
+            for gid in node.groups() {
                 let node = node.clone();
                 set.spawn_local(async move { let _ = node.caught_up(&gid.0).await; });
             }
@@ -1385,9 +1322,6 @@ fn listed_members(node: &Node, gid: &Bytes, all: bool) -> Result<Value> {
         }
     }
     let mut listed = json!({ "group": b64(&gid.0), "members": members });
-    if let Some(sub) = node.settings(&gid.0).ok().and_then(|s| s.subgroup) {
-        listed["via_group"] = json!(b64(&sub.parent.0));
-    }
     if offline > 0 {
         listed["offline"] = json!(offline);
     }

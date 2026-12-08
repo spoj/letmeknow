@@ -1547,7 +1547,7 @@ fn sessions_listing_and_gc_lifecycle() {
         let now = SystemTime::now();
         let day_secs = |d: u64| Duration::from_secs(d * 24 * 3600);
         let at_offset = |days_behind_newest: u64| (now + day_secs(10)) - day_secs(days_behind_newest);
-        let mk = |name: &str, days_behind: u64, g_json: Option<&str>, sub_json: Option<&str>, in_db: &str| {
+        let mk = |name: &str, days_behind: u64, g_json: Option<&str>, in_db: &str| {
             let d = home.path().join("sessions").join(name);
             std::fs::create_dir_all(&d).unwrap();
             let p = lmk_core::provider::SqliteProvider::open(&d.join("session.db")).unwrap();
@@ -1556,7 +1556,6 @@ fn sessions_listing_and_gc_lifecycle() {
             drop(p);
             std::fs::write(d.join("session.lock"), "").unwrap();
             if let Some(g) = g_json { std::fs::write(d.join("groups.json"), g).unwrap(); }
-            if let Some(s) = sub_json { std::fs::write(d.join("subgroups.json"), s).unwrap(); }
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 std::fs::File::options().write(true).open(e.path()).unwrap().set_modified(at_offset(days_behind)).unwrap();
             }
@@ -1584,23 +1583,22 @@ fn sessions_listing_and_gc_lifecycle() {
 
         let (covered_old, gid_a) = mk_real("covered-old", 10);
         let ga_json = serde_json::to_string(&vec![gid_a.clone()]).unwrap();
-        let newest = mk("newest", 0, Some(&ga_json), None, &ga_json);
-        let not_behind = mk("not-behind", 6, Some(&ga_json), None, &ga_json);
-        let last_cover = mk("last-cover", 20, Some(&serde_json::to_string(&vec![&gid_a, &"BBBB".into()]).unwrap()), None, &serde_json::to_string(&vec![&gid_a, &"BBBB".into()]).unwrap());
-        let running_dir = mk("running", 20, Some(&ga_json), None, &ga_json);
+        let newest = mk("newest", 0, Some(&ga_json), &ga_json);
+        let not_behind = mk("not-behind", 6, Some(&ga_json), &ga_json);
+        let last_cover = mk("last-cover", 20, Some(&serde_json::to_string(&vec![&gid_a, &"BBBB".into()]).unwrap()), &serde_json::to_string(&vec![&gid_a, &"BBBB".into()]).unwrap());
+        let running_dir = mk("running", 20, Some(&ga_json), &ga_json);
         let held_running = std::fs::File::options().write(true).open(running_dir.join("session.lock")).unwrap();
         held_running.try_lock().unwrap();
-        let empty = mk("empty", 20, Some("[]"), None, "[]");
-        let gone_crash = mk(".gone-crashed", 0, Some(&ga_json), None, "[]");
-        let missing_meta = mk("missing-meta", 10, None, None, &ga_json);
-        let corrupt_g = mk("corrupt-g", 10, Some("{bad"), None, "[]");
-        let corrupt_sub = mk("corrupt-sub", 10, Some(&ga_json), Some("{bad"), &ga_json);
-        let db_only = mk("db-only", 10, Some(&ga_json), None, &serde_json::to_string(&vec![gid_a, "DDDD".into()]).unwrap());
-        let corrupt_cover = mk("corrupt-cover", 1, Some("{bad"), None, r#"["CCCC"]"#);
-        let needs_cover = mk("needs-cover", 10, Some(r#"["CCCC"]"#), None, r#"["CCCC"]"#);
+        let empty = mk("empty", 20, Some("[]"), "[]");
+        let gone_crash = mk(".gone-crashed", 0, Some(&ga_json), "[]");
+        let missing_meta = mk("missing-meta", 10, None, &ga_json);
+        let corrupt_g = mk("corrupt-g", 10, Some("{bad"), "[]");
+        let db_only = mk("db-only", 10, Some(&ga_json), &serde_json::to_string(&vec![gid_a, "DDDD".into()]).unwrap());
+        let corrupt_cover = mk("corrupt-cover", 1, Some("{bad"), r#"["CCCC"]"#);
+        let needs_cover = mk("needs-cover", 10, Some(r#"["CCCC"]"#), r#"["CCCC"]"#);
         let (tie_a, gid_t) = mk_real("tie-a", 10);
         let gt_json = serde_json::to_string(&vec![gid_t]).unwrap();
-        let tie_b = mk("tie-b", 10, Some(&gt_json), None, &gt_json);
+        let tie_b = mk("tie-b", 10, Some(&gt_json), &gt_json);
         let tie_t = at_offset(10);
         for d in [&tie_a, &tie_b] {
             std::fs::File::options().write(true).open(d.join("groups.json")).unwrap().set_modified(tie_t).unwrap();
@@ -1622,7 +1620,7 @@ fn sessions_listing_and_gc_lifecycle() {
         drop(held_running);
         for (d, kept) in [
             (&newest, true), (&not_behind, true), (&last_cover, true), (&running_dir, true),
-            (&missing_meta, true), (&corrupt_g, true), (&corrupt_sub, true), (&db_only, true),
+            (&missing_meta, true), (&corrupt_g, true), (&db_only, true),
             (&corrupt_cover, true), (&needs_cover, true), (&tie_b, true), (&killed, true),
             (&covered_old, false), (&empty, false), (&gone_crash, false), (&tie_a, false),
         ] {
@@ -2229,30 +2227,4 @@ fn v0285_existing_session_db_and_directory_cache_upgrade() {
         assert!(!bob_dir.exists(), "upgraded 0.28.5 session cleans up on empty exit");
         alice.stop().await;
     });
-}
-
-// 20. A stopped session that ran last of a subgroup (`subgroups.json`) is deleted when another covers the parent.
-#[tokio::test]
-async fn delete_stopped_ignores_subgroups_when_checking_last() {
-    let home = tempfile::tempdir().unwrap();
-    let old = session_dir(home.path(), "old").unwrap();
-    let kept = session_dir(home.path(), "kept").unwrap();
-    let newer = session_dir(home.path(), "newer").unwrap();
-    for (dir, in_db) in [(&old, "[]"), (&kept, r#"["AAAA","BBBB"]"#), (&newer, r#"["AAAA"]"#)] {
-        std::fs::create_dir_all(dir).unwrap();
-        let db = lmk_core::provider::SqliteProvider::open(&dir.join("session.db")).unwrap();
-        lmk_node::create(&db).unwrap();
-        db.put(b"node/groups", in_db.as_bytes()).unwrap();
-        std::fs::write(dir.join("session.lock"), "").unwrap();
-    }
-    std::fs::write(old.join("groups.json"), r#"["AAAA","CCCC"]"#).unwrap();
-    std::fs::write(old.join("subgroups.json"), r#"["CCCC"]"#).unwrap();
-    std::fs::write(kept.join("groups.json"), r#"["AAAA","BBBB"]"#).unwrap();
-    std::fs::write(newer.join("groups.json"), r#"["AAAA"]"#).unwrap();
-    let ago = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
-    for dir in [&old, &kept] {
-        std::fs::File::options().write(true).open(dir.join("groups.json")).unwrap().set_modified(ago).unwrap();
-    }
-    assert!(crate::delete_stopped(home.path().to_owned(), session_dir(home.path(), "next").unwrap()).await.unwrap().is_empty());
-    assert!(!old.exists() && kept.exists() && newer.exists());
 }

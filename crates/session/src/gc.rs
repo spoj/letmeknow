@@ -51,7 +51,6 @@ fn read_json_list(path: &Path) -> MetadataRead<Vec<String>> {
 struct SessionSummary {
     ran: SystemTime,
     groups: MetadataRead<Vec<String>>,
-    subgroups: MetadataRead<Vec<String>>,
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -78,7 +77,6 @@ fn scan_sessions(sessions: &Path, own: &Path) -> Result<BTreeMap<String, Session
             SessionSummary {
                 ran,
                 groups: read_json_list(&dir.join("groups.json")),
-                subgroups: read_json_list(&dir.join("subgroups.json")),
             },
         );
     }
@@ -93,14 +91,9 @@ fn others_view(map: &BTreeMap<String, SessionSummary>, exclude: &str) -> (Option
             continue;
         }
         newest = Some(newest.map_or(summary.ran, |prev| prev.max(summary.ran)));
-        let MetadataRead::Present(mut groups) = summary.groups.clone() else {
+        let MetadataRead::Present(groups) = summary.groups.clone() else {
             continue;
         };
-        match &summary.subgroups {
-            MetadataRead::Present(subgroups) => groups.retain(|g| !subgroups.contains(g)),
-            MetadataRead::Missing => {}
-            MetadataRead::Invalid => continue,
-        }
         covering.push(OtherSession { name: name.clone(), ran: summary.ran, groups });
     }
     (newest, covering)
@@ -111,7 +104,6 @@ struct CandidateEvidence {
     name: String,
     actual_ran: SystemTime,
     groups_meta: MetadataRead<Vec<String>>,
-    subgroups_meta: MetadataRead<Vec<String>>,
     actual_groups: Vec<String>,
     has_pending_outbox: bool,
     has_pending_notifications: bool,
@@ -139,8 +131,7 @@ impl LockedCandidate {
             .and_then(|m| m.modified().ok())
             .unwrap_or(pre_lock_ran);
         let groups_meta = read_json_list(&dir.join("groups.json"));
-        let subgroups_meta = read_json_list(&dir.join("subgroups.json"));
-        if matches!(groups_meta, MetadataRead::Invalid) || matches!(subgroups_meta, MetadataRead::Invalid) {
+        if matches!(groups_meta, MetadataRead::Invalid) {
             return Ok(None);
         }
         let db_path = dir.join("session.db");
@@ -168,7 +159,6 @@ impl LockedCandidate {
                 name: name.to_owned(),
                 actual_ran,
                 groups_meta,
-                subgroups_meta,
                 actual_groups,
                 has_pending_outbox,
                 has_pending_notifications,
@@ -189,7 +179,6 @@ fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, 
         // once a stopped session is past `BEHIND`, its held rows have already aged past `KEEP`.
         || (candidate.has_held_lines && !is_behind)
         || matches!(candidate.groups_meta, MetadataRead::Invalid)
-        || matches!(candidate.subgroups_meta, MetadataRead::Invalid)
     {
         return false;
     }
@@ -202,12 +191,7 @@ fn is_eligible(candidate: &CandidateEvidence, newest_other: Option<SystemTime>, 
     } else if !matches!(candidate.groups_meta, MetadataRead::Present(_)) || !is_behind {
         false
     } else {
-        let subgroups: &[String] = match &candidate.subgroups_meta {
-            MetadataRead::Present(sub) => sub,
-            MetadataRead::Missing => &[],
-            MetadataRead::Invalid => return false,
-        };
-        candidate.actual_groups.iter().filter(|group| !subgroups.contains(group)).all(|group| {
+        candidate.actual_groups.iter().all(|group| {
             covering_others.iter().any(|other| {
                 other.groups.contains(group)
                     && (other.ran > candidate.actual_ran || (other.ran == candidate.actual_ran && other.name.as_str() > candidate.name.as_str()))
@@ -229,7 +213,7 @@ fn mark_aside(sessions: &Path, own: &Path, warnings: &mut Vec<String>) -> Result
         let Some(info) = summaries.get(name) else {
             continue;
         };
-        if matches!(info.groups, MetadataRead::Invalid) || matches!(info.subgroups, MetadataRead::Invalid) {
+        if matches!(info.groups, MetadataRead::Invalid) {
             continue;
         }
         let (newest_other, covering_others) = others_view(&summaries, name);
@@ -326,9 +310,9 @@ mod tests {
         MetadataRead::Present(items.iter().map(|&s| s.into()).collect())
     }
 
-    fn cand(name: &str, g_meta: MetadataRead<Vec<String>>, sub_meta: MetadataRead<Vec<String>>, actual: &[&str]) -> CandidateEvidence {
+    fn cand(name: &str, g_meta: MetadataRead<Vec<String>>, actual: &[&str]) -> CandidateEvidence {
         CandidateEvidence {
-            name: name.into(), actual_ran: ts(BASE), groups_meta: g_meta, subgroups_meta: sub_meta,
+            name: name.into(), actual_ran: ts(BASE), groups_meta: g_meta,
             actual_groups: actual.iter().map(|&g| g.into()).collect(),
             has_pending_outbox: false, has_pending_notifications: false, has_pending_joins: false, has_held_lines: false,
         }
@@ -351,29 +335,24 @@ mod tests {
         let cover_g1 = vec![other("b", BASE + 10 * DAY, &["g1"])];
         type Case = (&'static str, CandidateEvidence, Option<SystemTime>, Vec<OtherSession>, bool);
         let cases: &[Case] = &[
-            ("empty present", cand("a", present(&[]), MetadataRead::Missing, &[]), None, vec![], true),
-            ("empty held within BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 7 * DAY - 1)), vec![], false),
-            ("empty held past BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 7 * DAY)), vec![], true),
-            ("empty missing <BEHIND", cand("a", MetadataRead::Missing, MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY - 1)), vec![], false),
-            ("empty missing ==BEHIND", cand("a", MetadataRead::Missing, MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY)), vec![], true),
-            ("invalid groups", cand("a", MetadataRead::Invalid, MetadataRead::Missing, &[]), Some(ts(BASE + 10 * DAY)), vec![], false),
-            ("invalid subgroups", cand("a", present(&[]), MetadataRead::Invalid, &[]), Some(ts(BASE + 10 * DAY)), vec![], false),
-            ("pending outbox", CandidateEvidence { has_pending_outbox: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
-            ("pending notify", CandidateEvidence { has_pending_notifications: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
-            ("pending joins", CandidateEvidence { has_pending_joins: true, ..cand("a", present(&[]), MetadataRead::Missing, &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
-            ("nonempty missing meta", cand("a", MetadataRead::Missing, MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), cover_g1.clone(), false),
-            ("nonempty <BEHIND", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 7 * DAY - 1)), cover_g1.clone(), false),
-            ("nonempty ==BEHIND covered", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 7 * DAY)), cover_g1.clone(), true),
-            ("partial cover", cand("a", present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), cover_g1, false),
-            ("split cover", cand("a", present(&["g1", "g2"]), MetadataRead::Missing, &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"]), other("c", BASE + 2, &["g2"])], true),
-            ("older cannot cover", cand("a", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE - 1, &["g1"])], false),
-            ("tie smaller wins", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("aaa", BASE, &["g1"])], false),
-            ("tie same name", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("bbb", BASE, &["g1"])], false),
-            ("tie greater covers", cand("bbb", present(&["g1"]), MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("ccc", BASE, &["g1"])], true),
-            ("subgroup exempt", cand("a", present(&["g1", "sub1"]), present(&["sub1"]), &["g1", "sub1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], true),
-            ("unlabelled subgroup blocked", cand("a", present(&["g1", "sub1"]), MetadataRead::Missing, &["g1", "sub1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], false),
-            ("only subgroup", cand("a", present(&["sub1"]), present(&["sub1"]), &["sub1"]), Some(ts(BASE + 10 * DAY)), vec![], true),
-            ("invalid subgroup blocks", cand("a", present(&["g1"]), MetadataRead::Invalid, &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"])], false),
+            ("empty present", cand("a", present(&[]), &[]), None, vec![], true),
+            ("empty held within BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), &[]) }, Some(ts(BASE + 7 * DAY - 1)), vec![], false),
+            ("empty held past BEHIND", CandidateEvidence { has_held_lines: true, ..cand("a", present(&[]), &[]) }, Some(ts(BASE + 7 * DAY)), vec![], true),
+            ("empty missing <BEHIND", cand("a", MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY - 1)), vec![], false),
+            ("empty missing ==BEHIND", cand("a", MetadataRead::Missing, &[]), Some(ts(BASE + 7 * DAY)), vec![], true),
+            ("invalid groups", cand("a", MetadataRead::Invalid, &[]), Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending outbox", CandidateEvidence { has_pending_outbox: true, ..cand("a", present(&[]), &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending notify", CandidateEvidence { has_pending_notifications: true, ..cand("a", present(&[]), &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("pending joins", CandidateEvidence { has_pending_joins: true, ..cand("a", present(&[]), &[]) }, Some(ts(BASE + 10 * DAY)), vec![], false),
+            ("nonempty missing meta", cand("a", MetadataRead::Missing, &["g1"]), Some(ts(BASE + 10 * DAY)), cover_g1.clone(), false),
+            ("nonempty <BEHIND", cand("a", present(&["g1"]), &["g1"]), Some(ts(BASE + 7 * DAY - 1)), cover_g1.clone(), false),
+            ("nonempty ==BEHIND covered", cand("a", present(&["g1"]), &["g1"]), Some(ts(BASE + 7 * DAY)), cover_g1.clone(), true),
+            ("partial cover", cand("a", present(&["g1", "g2"]), &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), cover_g1, false),
+            ("split cover", cand("a", present(&["g1", "g2"]), &["g1", "g2"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE + 1, &["g1"]), other("c", BASE + 2, &["g2"])], true),
+            ("older cannot cover", cand("a", present(&["g1"]), &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("b", BASE - 1, &["g1"])], false),
+            ("tie smaller wins", cand("bbb", present(&["g1"]), &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("aaa", BASE, &["g1"])], false),
+            ("tie same name", cand("bbb", present(&["g1"]), &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("bbb", BASE, &["g1"])], false),
+            ("tie greater covers", cand("bbb", present(&["g1"]), &["g1"]), Some(ts(BASE + 10 * DAY)), vec![other("ccc", BASE, &["g1"])], true),
         ];
         for (label, c, newest, others, expected) in cases {
             assert_eq!(is_eligible(c, *newest, others), *expected, "case: {label}");
