@@ -32,25 +32,27 @@ fn decrypt(key: &[u8; 32], aad: &[u8], wire: &[u8]) -> Result<Vec<u8>> {
 
 fn filler() -> Vec<u8> { Entry { commit: vec![1; 32], sig: vec![2; 64] }.encode() }
 
+fn try_join(b: &Member, entry: &[u8], admission: &Admission, reference: &[u8; 32]) -> Result<Group> {
+    Group::join(&b.provider, entry, admission, reference, &group_of(entry), DOMAIN, &key())
+}
+
 #[test]
 fn epoch_zero_and_every_accepted_commit_rotate_once() {
     let mut w = World::new(&["A", "B", "C"]);
-    let a = &mut w.m[0];
-    a.group = Some(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).unwrap());
-    let zero = exports(a);
-    assert_eq!(a.g().epoch(), 0);
+    w.m[0].create();
+    let zero = exports(&w.m[0]);
+    assert_eq!(w.m[0].g().epoch(), 0);
     for i in [1, 2] {
-        let (package, before, epoch, carrier) = (w.key_package(i), exports(&w.m[0]), w.m[0].g().epoch(), w.m[0].carrier());
+        let (package, before, epoch) = (w.key_package(i), exports(&w.m[0]), w.m[0].g().epoch());
         let reference = key_package_reference(&w.m[i].provider, &package).unwrap();
-        let commit = w.m[0].commit(Change { carrier, add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
+        let commit = w.m[0].commit_add(vec![package.clone()]);
         assert_eq!(exports(&w.m[0]), before, "staging must not select successor exporters");
         let (inner, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.clone().unwrap());
         let position = w.post(commit.entry.clone());
         w.read(&(0..i).collect::<Vec<_>>());
         w.m[i].join(&inner, &admission, position, &package);
         let after = exports(&w.m[0]);
-        assert_ne!(before.0, after.0);
-        assert_ne!(before.1, after.1);
+        assert_ne!((before.0, before.1), (after.0, after.1));
         let sealed = w.m[0].seal_inner(&inner);
         for m in &mut w.m[..=i] {
             assert_eq!((m.open_inner(&sealed), exports(m), m.g().epoch()), (inner.clone(), after.clone(), epoch + 1));
@@ -59,12 +61,9 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
         for m in &mut w.m[..i] { assert_eq!(m.g().added().last().unwrap().key_package_ref, reference); }
     }
     assert_ne!(exports(&w.m[0]).0, zero.0);
-    for change in [
-        Change::default(),
-        Change { leaf: Some(Leaf { device: Some(Device::sign(&device(2), w.m[0].session.key())) }), ..Change::default() },
-    ] {
-        let (before, epoch, carrier) = (exports(&w.m[0]), w.m[0].g().epoch(), w.m[0].carrier());
-        let commit = w.m[0].commit(Change { carrier, ..change });
+    for leaf_upd in [None, Some(Leaf { device: Some(Device::sign(&device(2), w.m[0].session.key())) })] {
+        let (before, epoch) = (exports(&w.m[0]), w.m[0].g().epoch());
+        let commit = w.m[0].commit_with(|c| c.leaf = leaf_upd);
         assert_eq!(exports(&w.m[0]), before);
         w.post(commit.entry.clone());
         w.read(&[0, 1, 2]);
@@ -76,44 +75,35 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
         }
     }
     let (before, mut retained) = (exports(&w.m[2]), w.m[2].copy());
-    let (removed, removed_key, carrier) = (w.m[0].index_of_key(w.m[2].session.key()), Bytes(w.m[2].session.key().to_vec()), w.m[0].carrier());
-    let commit = w.m[0].commit(Change { carrier, remove: vec![removed], final_seqs: vec![(removed_key, 0)], ..Change::default() });
-    w.post(commit.entry);
-    w.read(&[0, 1, 2]);
+    let (removed, removed_key) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[2].key_bytes());
+    w.step(0, |c| { c.remove = vec![removed]; c.final_seqs = vec![(removed_key, 0)]; }, &[0, 1, 2]);
     let after = exports(&w.m[0]);
-    assert_eq!(after, exports(&w.m[1]));
-    assert_ne!((before.0, before.1), (after.0, after.1));
+    assert!(after == exports(&w.m[1]) && before.0 != after.0 && before.1 != after.1);
     let successor = w.m[0].seal_inner(&filler());
     let associated = aad(&w.m[0], successor.len());
-    assert!(decrypt(&after.1, &associated, &successor).is_ok());
-    assert!(decrypt(&before.1, &associated, &successor).is_err());
-    assert!(decrypt(&after.0, &associated, &successor).is_err());
+    assert!(decrypt(&after.1, &associated, &successor).is_ok() && decrypt(&before.1, &associated, &successor).is_err() && decrypt(&after.0, &associated, &successor).is_err());
     assert_eq!(exports(&retained), before);
     assert!(retained.group.as_ref().unwrap().open_entry(&retained.provider, &successor).is_err());
     retained.read(&w.log);
-    assert!(!retained.g().active());
-    assert!(retained.group.as_ref().unwrap().capability(&retained.provider).is_err());
-    assert!(retained.group.as_ref().unwrap().carrier_keys(&retained.provider).is_err());
+    assert!(!retained.g().active() && retained.gr().capability(&retained.provider).is_err() && retained.gr().carrier_keys(&retained.provider).is_err());
 }
 
 #[test]
 fn carrier_keys_agree_across_members_and_rotate_each_epoch() {
     let mut w = World::new(&["A", "B", "C"]);
     w.found(0, &[1, 2]);
-    let [k0_a, k0_b, k0_c] = [0, 1, 2].map(|i| w.m[i].group.as_ref().unwrap().carrier_keys(&w.m[i].provider).unwrap());
+    let [k0_a, k0_b, k0_c] = [0, 1, 2].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
     assert_eq!((k0_a.tag, k0_a.write_pk, k0_a.outer_aead_key, k0_a.nonce_key), (k0_b.tag, k0_b.write_pk, k0_b.outer_aead_key, k0_b.nonce_key));
     assert_eq!((k0_a.tag, k0_a.tag), (k0_c.tag, lmk_proto::sf::tag_from_pk(&k0_a.write_pk)));
     let sealed = lmk_proto::sf::seal_v1(&k0_a.tag, &k0_a.outer_aead_key, &k0_a.nonce_key, lmk_proto::sf::SF_KIND_INTRO, b"sync").unwrap();
     assert_eq!(lmk_proto::sf::open_v1(&k0_b.tag, &k0_b.outer_aead_key, &sealed).unwrap(), (lmk_proto::sf::SF_KIND_INTRO, b"sync".to_vec()));
 
-    let (c, c_key, carrier) = (w.m[0].index_of_key(w.m[2].session.key()), Bytes(w.m[2].session.key().to_vec()), w.m[0].carrier());
-    let commit = w.m[0].commit(Change { carrier, remove: vec![c], final_seqs: vec![(c_key, 0)], ..Change::default() });
-    w.post(commit.entry);
-    w.read(&[0, 1, 2]);
-    let [k1_a, k1_b] = [0, 1].map(|i| w.m[i].group.as_ref().unwrap().carrier_keys(&w.m[i].provider).unwrap());
+    let (c, c_key) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[2].key_bytes());
+    w.step(0, |ch| { ch.remove = vec![c]; ch.final_seqs = vec![(c_key, 0)]; }, &[0, 1, 2]);
+    let [k1_a, k1_b] = [0, 1].map(|i| w.m[i].gr().carrier_keys(&w.m[i].provider).unwrap());
     assert_eq!(k1_a.tag, k1_b.tag);
     assert_ne!((k0_a.tag, k0_a.outer_aead_key, k0_a.nonce_key), (k1_a.tag, k1_a.outer_aead_key, k1_a.nonce_key));
-    assert!(w.m[2].group.as_ref().unwrap().carrier_keys(&w.m[2].provider).is_err());
+    assert!(w.m[2].gr().carrier_keys(&w.m[2].provider).is_err());
 }
 
 #[test]
@@ -268,7 +258,7 @@ fn accepted_package_refs_survive_pending_serde_and_reenveloping() {
 fn welcome_exact_package_matching_and_rollback() {
     // 1. Intended vs other package + savepoint rollback.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    w.m[0].create();
     let (intended, other) = (w.key_package(1), w.key_package(1));
     let (intended_ref, other_ref) = (key_package_reference(&w.m[1].provider, &intended).unwrap(), key_package_reference(&w.m[1].provider, &other).unwrap());
     let commit = w.m[0].commit_add(vec![other]);
@@ -276,20 +266,18 @@ fn welcome_exact_package_matching_and_rollback() {
     let b = &w.m[1];
     let before = b.provider.rows();
     let sp = b.provider.begin_savepoint().unwrap();
-    assert!(Group::join(&b.provider, &entry, &admission, &intended_ref, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
+    assert!(try_join(b, &entry, &admission, &intended_ref).err().unwrap().to_string().contains("another KeyPackage"));
     sp.rollback().unwrap();
     assert_eq!(b.provider.rows(), before);
     let sp = b.provider.begin_savepoint().unwrap();
-    let joined = Group::join(&b.provider, &entry, &admission, &other_ref, &group_of(&entry), DOMAIN, &key()).unwrap();
-    assert_eq!(joined.members().len(), 2);
-    drop(joined);
+    assert_eq!(try_join(b, &entry, &admission, &other_ref).unwrap().members().len(), 2);
     sp.rollback().unwrap();
     assert_eq!(b.provider.rows(), before);
-    assert!(Group::join(&b.provider, &entry, &admission, &other_ref, &group_of(&entry), DOMAIN, &key()).is_ok());
+    assert!(try_join(b, &entry, &admission, &other_ref).is_ok());
 
     // 2. Multi-package Welcome cannot select another saved package.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    w.m[0].create();
     let b = &w.m[1];
     let other_signer = stranger();
     let other_kp = KeyPackage::builder().leaf_node_capabilities(capabilities()).leaf_node_extensions(leaf_extensions(&leaf()).unwrap()).key_package_lifetime(Lifetime::init(0, u64::MAX))
@@ -303,13 +291,13 @@ fn welcome_exact_package_matching_and_rollback() {
     let intended = refs.iter().find(|r| **r != first).unwrap();
     let b = &w.m[1];
     let before = b.provider.rows();
-    assert!(Group::join(&b.provider, &entry, &admission, intended, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
+    assert!(try_join(b, &entry, &admission, intended).err().unwrap().to_string().contains("another KeyPackage"));
     assert_eq!(b.provider.rows(), before);
-    assert!(Group::join(&b.provider, &entry, &admission, &first, &group_of(&entry), DOMAIN, &key()).is_ok());
+    assert!(try_join(b, &entry, &admission, &first).is_ok());
 
     // 3. Identical leaf + signature keys are NOT package identity.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    w.m[0].create();
     let (p1, p2) = (w.key_package(1), w.key_package(1));
     let b = &w.m[1];
     let (kp1, kp2) = (key_package_in(&b.provider, &p1).unwrap(), key_package_in(&b.provider, &p2).unwrap());
@@ -330,21 +318,20 @@ fn welcome_exact_package_matching_and_rollback() {
     let p2 = MlsMessageOut::from(bundle.key_package().clone()).to_bytes().unwrap();
     let (r1, r2) = (key_package_reference(&b.provider, &p1).unwrap(), key_package_reference(&b.provider, &p2).unwrap());
     assert_ne!(r1, r2);
-    let commit = w.m[0].commit_add(vec![p2.clone()]);
+    let commit = w.m[0].commit_add(vec![p2]);
     let (inner, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
     w.post(commit.entry);
     w.read(&[0]);
-    assert!(w.m[0].group.as_ref().unwrap().unchanged(&w.m[0].provider, &p1).unwrap());
-    assert_eq!(w.m[0].g().added().last().unwrap().key_package_ref, r2);
+    assert!(w.m[0].gr().unchanged(&w.m[0].provider, &p1).unwrap() && w.m[0].g().added().last().unwrap().key_package_ref == r2);
     let b = &w.m[1];
     let before = b.provider.rows();
-    assert!(Group::join(&b.provider, &inner, &admission, &r1, &group_of(&inner), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
+    assert!(try_join(b, &inner, &admission, &r1).err().unwrap().to_string().contains("another KeyPackage"));
     assert_eq!(b.provider.rows(), before);
-    assert_eq!(Group::join(&b.provider, &inner, &admission, &r2, &group_of(&inner), DOMAIN, &key()).unwrap().capability(&b.provider).unwrap(), w.m[0].group.as_ref().unwrap().capability(&w.m[0].provider).unwrap());
+    assert_eq!(try_join(b, &inner, &admission, &r2).unwrap().capability(&b.provider).unwrap(), w.m[0].gr().capability(&w.m[0].provider).unwrap());
 
     // 4. Last-resort packages do not bypass exact Welcome matching.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    w.m[0].create();
     let intended = w.key_package(1);
     let b = &w.m[1];
     let intended_ref = key_package_reference(&b.provider, &intended).unwrap();
@@ -357,9 +344,9 @@ fn welcome_exact_package_matching_and_rollback() {
     let (entry, admission) = (w.m[0].open_inner(&commit.entry), commit.admission.unwrap());
     let b = &w.m[1];
     let before = b.provider.rows();
-    assert!(Group::join(&b.provider, &entry, &admission, &intended_ref, &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
+    assert!(try_join(b, &entry, &admission, &intended_ref).err().unwrap().to_string().contains("another KeyPackage"));
     assert_eq!(b.provider.rows(), before);
-    assert!(Group::join(&b.provider, &entry, &admission, &lr_ref, &group_of(&entry), DOMAIN, &key()).is_ok());
+    assert!(try_join(b, &entry, &admission, &lr_ref).is_ok());
 }
 
 #[test]
@@ -379,8 +366,8 @@ fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
 
     // Unsupported authority in Welcome rolls back package consumption.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
-    let (pkg, ended, added, carrier) = (w.key_package(1), w.m[0].memberships(), vec![Bytes(w.m[1].session.key().to_vec())], w.m[0].carrier());
+    w.m[0].create();
+    let (pkg, ended, added, carrier) = (w.key_package(1), w.m[0].memberships(), vec![w.m[1].key_bytes()], w.m[0].carrier());
     let changed = Settings { membership: Service::Newer(serde_json::json!({"future": {}})), ..w.m[0].g().settings() };
     let (entry, adm) = stage_raw_add(&mut w.m[0], &[&pkg], ended, added.clone(), added, &carrier, &carrier, true, |b| {
         b.propose_group_context_extensions(context_extensions(&changed).unwrap()).unwrap()
@@ -391,7 +378,7 @@ fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
 
     // Wrong group, domain, or service key in joiner's link rolls back consumption; exact match succeeds.
     let mut w = World::new(&["A", "B"]);
-    w.m[0].group = Some(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), DEFAULT_CARRIER).unwrap());
+    w.m[0].create();
     let pkg = w.key_package(1);
     let reference = key_package_reference(&w.m[1].provider, &pkg).unwrap();
     let commit = w.m[0].commit_add(vec![pkg]);
@@ -409,45 +396,39 @@ fn unsupported_authorities_and_wrong_link_target_roll_back_cleanly() {
 
 #[test]
 fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
-    let dir = std::env::temp_dir().join(format!("lmk-core-epoch-join-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("epoch-join");
     let path = dir.join("joiner.db");
     let mut a = Member::new(memory(), "A");
-    a.group = Some(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).unwrap());
+    a.create();
     let b = Member::new(SqliteProvider::open(&path).unwrap(), "B");
     let packages = [b.session.key_package(&b.provider).unwrap(), b.session.key_package(&b.provider).unwrap()];
     let refs: Vec<_> = packages.iter().map(|kp| key_package_in(&b.provider, kp).unwrap().hash_ref(b.provider.crypto()).unwrap()).collect();
-    let commit = a.commit(Change { carrier: a.carrier(), add: vec![packages[1].clone()], invite: Some(invite()), ..Change::default() });
+    let commit = a.commit_add(vec![packages[1].clone()]);
     let (entry, admission, id) = (a.open_inner(&commit.entry), commit.admission.unwrap(), a.g().id().to_vec());
 
     b.provider.begin().unwrap();
     let sp = b.provider.begin_savepoint().unwrap();
-    assert!(Group::join(&b.provider, &entry, &admission, &refs[0].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).err().unwrap().to_string().contains("another KeyPackage"));
+    assert!(try_join(&b, &entry, &admission, &refs[0].as_slice().try_into().unwrap()).err().unwrap().to_string().contains("another KeyPackage"));
     sp.rollback().unwrap();
     b.provider.commit().unwrap();
     drop(b);
 
     let check_untouched = |p: &SqliteProvider| {
         for r in &refs { assert!(p.storage().key_package::<_, KeyPackageBundle>(r).unwrap().is_some()); }
-        assert!(MlsGroup::load(p.storage(), &GroupId::from_slice(&id)).unwrap().is_none());
-        assert!(p.get(&state_key(&id)).unwrap().is_none());
+        assert!(MlsGroup::load(p.storage(), &GroupId::from_slice(&id)).unwrap().is_none() && p.get(&state_key(&id)).unwrap().is_none());
     };
     let provider = SqliteProvider::open(&path).unwrap();
     check_untouched(&provider);
     provider.begin().unwrap();
     let sp = provider.begin_savepoint().unwrap();
-    let joined = Group::join(&provider, &entry, &admission, &refs[1].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).unwrap();
-    drop(joined);
+    drop(Group::join(&provider, &entry, &admission, &refs[1].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).unwrap());
     sp.rollback().unwrap();
     provider.commit().unwrap();
     drop(provider);
 
     let provider = SqliteProvider::open(&path).unwrap();
     check_untouched(&provider);
-    let joined = Group::join(&provider, &entry, &admission, &refs[1].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).unwrap();
-    assert_eq!(joined.members().len(), 2);
-    drop((provider, joined));
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(Group::join(&provider, &entry, &admission, &refs[1].as_slice().try_into().unwrap(), &group_of(&entry), DOMAIN, &key()).unwrap().members().len(), 2);
 }
 
 #[test]

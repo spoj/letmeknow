@@ -675,106 +675,50 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Node, test_support::TestNet};
-    use lmk_core::provider::SqliteProvider;
-    use serde_json::json;
+    use crate::test_support::{TestNet, exec_sql, msg, stop_node_tasks};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn begin_savepoint_failure_does_not_consume_sending_bucket_and_step_mark_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("node.db");
         let net = TestNet::new();
-        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let node = net.start_db(&db_path, 1).await.0;
         let gid = node.create(net.settings()).unwrap();
+        stop_node_tasks(&node).await;
 
-        // Stop background tasks so `polling` cannot mutate `st.events` / `st.carrier_out` or drain outbox.
-        node.inner.carrier.shutdown_and_wait().await;
-        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
-        for t in &tasks {
-            t.abort();
-        }
-        for t in tasks {
-            let _ = t.await;
-        }
-
-        // Leave exactly 1 message token in `g.sending` (using a future monotonic timestamp so wall time during
-        // the test does not refill the bucket).
+        // Leave 1 token in `g.sending`; failed `begin_savepoint()` must preserve StepMark & bucket token.
         {
             let mut st = node.inner.lock();
             let future_mono = st.mono_ms().saturating_add(10_000);
             let g = st.group_mut(&gid.0).unwrap();
-            for _ in 0..99 {
-                assert!(g.sending.take(0, 1.0, future_mono));
-            }
-            // Seed pre-call step outputs so StepMark rollback preserves existing entries without truncating past them.
+            for _ in 0..99 { assert!(g.sending.take(0, 1.0, future_mono)); }
             st.warn(None, "pre-existing-warning".into());
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
             st.scrub = true;
 
             FAIL_NEXT_SEND_SAVEPOINT.with(|f| f.set(true));
-            let err = node
-                .inner
-                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "sp-fail" }), None, None)
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("injected begin_savepoint failure"), "got: {err:#}");
-            assert_eq!(st.events.len(), 1);
-            assert_eq!(st.carrier_out.len(), 1);
-            assert!(st.scrub);
+            let err = node.inner.send(&mut st, &gid.0, &msg("sp-fail"), None, None).unwrap_err();
+            assert!(format!("{err:#}").contains("injected begin_savepoint failure") && st.events.len() == 1 && st.carrier_out.len() == 1 && st.scrub);
 
-            // The 1 remaining token must NOT have been consumed by the failed `begin_savepoint()`, so sending now
-            // succeeds once and only the subsequent send hits `SendError::Rate`.
-            let sent = node
-                .inner
-                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "sp-recovered" }), None, None)
-                .unwrap();
+            let sent = node.inner.send(&mut st, &gid.0, &msg("sp-recovered"), None, None).unwrap();
             assert!(st.record(&gid.0, &sent.0).unwrap().is_some());
-
-            let rate_err = node
-                .inner
-                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "rate-limited" }), None, None)
-                .unwrap_err();
-            assert!(
-                matches!(rate_err.downcast_ref::<SendError>(), Some(SendError::Rate)),
-                "expected SendError::Rate after consuming the single remaining token, got: {rate_err:#}"
-            );
+            let rate_err = node.inner.send(&mut st, &gid.0, &msg("rate-limited"), None, None).unwrap_err();
+            assert!(matches!(rate_err.downcast_ref::<SendError>(), Some(SendError::Rate)), "{rate_err:#}");
         }
 
-        // Also verify mid-savepoint failure restores `g.sending` AND `StepMark`.
-        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_send_outbox_meta
-                 BEFORE INSERT ON lmk
-                 WHEN substr(NEW.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f'
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected send outbox failure');
-                 END;",
-            )
-            .unwrap();
+        // Mid-savepoint failure restores `g.sending` AND truncates `deliver_in_parts` events via `StepMark`.
+        exec_sql(&db_path, "CREATE TRIGGER fail_send_outbox_meta BEFORE INSERT ON lmk WHEN substr(NEW.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f' BEGIN SELECT RAISE(ABORT, 'injected send outbox failure'); END;");
         {
             let mut st = node.inner.lock();
             let future_mono = st.mono_ms().saturating_add(200_000);
             let g = st.group_mut(&gid.0).unwrap();
-            for _ in 0..99 {
-                assert!(g.sending.take(0, 1.0, future_mono));
-            }
+            for _ in 0..99 { assert!(g.sending.take(0, 1.0, future_mono)); }
             st.warn(None, "before-mid-sp-fail".into());
-            let err = node
-                .inner
-                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "mid-sp-fail" }), None, None)
-                .unwrap_err();
-            assert!(format!("{err:#}").contains("injected send outbox failure"), "got: {err:#}");
-            assert_eq!(st.events.len(), 1, "StepMark must truncate deliver_in_parts events on rollback");
+            assert!(format!("{:#}", node.inner.send(&mut st, &gid.0, &msg("mid-sp-fail"), None, None).unwrap_err()).contains("injected send outbox failure"));
+            assert_eq!(st.events.len(), 1);
         }
-        trigger_conn.execute_batch("DROP TRIGGER fail_send_outbox_meta;").unwrap();
-        drop(trigger_conn);
-        {
-            let mut st = node.inner.lock();
-            node.inner
-                .send(&mut st, &gid.0, &json!({ "type": "message", "content": "after-mid-sp-fail" }), None, None)
-                .unwrap();
-        }
-
+        exec_sql(&db_path, "DROP TRIGGER fail_send_outbox_meta;");
+        node.inner.send(&mut node.inner.lock(), &gid.0, &msg("after-mid-sp-fail"), None, None).unwrap();
         node.shutdown().await.unwrap();
     }
 }

@@ -281,7 +281,7 @@ impl TestNet {
 
     pub fn with_domain(domain: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::initialize(&dir.path().join("membership")).unwrap();
+        let store = init_membership_store(&dir.path().join("membership"));
         let public = store.key().verifying_key().to_bytes();
         let membership = Membership::new(store, unlimited());
         let carrier = MemoryCarrier::new();
@@ -375,21 +375,15 @@ impl TestNet {
     }
 
     pub fn config_with_mock(&self, device_seed: u8, mock: MockCarrier) -> Config {
-        let mut cfg = self.config(device_seed);
-        let default_url = self.default_url();
-        let carriers = self.carriers.clone();
-        cfg.carriers = Arc::new(move |url: &str| {
-            if url == default_url {
-                Ok(Arc::new(mock.clone()) as Arc<dyn EnvelopeCarrier>)
-            } else {
-                carriers
-                    .lock()
-                    .unwrap()
-                    .get(url)
-                    .cloned()
-                    .map(|c| Arc::new(c) as Arc<dyn EnvelopeCarrier>)
-                    .ok_or_else(|| anyhow::anyhow!("no test carrier registered for {url}"))
-            }
+        self.config_single_mock(device_seed, &self.default_url(), mock)
+    }
+
+    pub fn config_single_mock(&self, seed: u8, url: &str, mock: MockCarrier) -> Config {
+        let mut cfg = self.config(seed);
+        let u = url.to_owned();
+        let base = cfg.carriers.clone();
+        cfg.carriers = Arc::new(move |t: &str| {
+            if t == u { Ok(Arc::new(mock.clone()) as Arc<dyn EnvelopeCarrier>) } else { (base)(t) }
         });
         cfg
     }
@@ -406,16 +400,132 @@ impl TestNet {
         }
     }
 
+    pub fn mailbox_settings(&self, url: &str) -> Settings {
+        Settings { carrier: Carrier::Mailbox { url: url.to_owned(), rest: Default::default() }, ..self.settings() }
+    }
+
     pub async fn start_mem(&self, seed: u8) -> (Node, UnboundedReceiver<Event>) {
-        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), self.config(seed)).await.unwrap()
+        self.start_cfg(self.config(seed)).await
+    }
+
+    pub async fn start_cfg(&self, cfg: Config) -> (Node, UnboundedReceiver<Event>) {
+        Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap()
+    }
+
+    pub async fn start_db(&self, db: &std::path::Path, seed: u8) -> (Node, UnboundedReceiver<Event>) {
+        self.start_db_cfg(db, self.config(seed)).await
+    }
+
+    pub async fn start_db_cfg(&self, db: &std::path::Path, cfg: Config) -> (Node, UnboundedReceiver<Event>) {
+        Node::start(SqliteProvider::open(db).unwrap(), cfg).await.unwrap()
+    }
+
+    pub async fn start_mock(&self, seed: u8, mock: MockCarrier) -> (Node, UnboundedReceiver<Event>) {
+        self.start_cfg(self.config_with_mock(seed, mock)).await
+    }
+
+    pub async fn start_db_mock(
+        &self,
+        db: &std::path::Path,
+        seed: u8,
+        mock: MockCarrier,
+    ) -> (Node, UnboundedReceiver<Event>) {
+        self.start_db_cfg(db, self.config_with_mock(seed, mock)).await
+    }
+
+    pub async fn open_group(&self, creator: &Node, settings: Settings, peers: &[&Node]) -> Bytes {
+        let gid = creator.create(settings).unwrap();
+        for p in peers {
+            p.join(&creator.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        }
+        creator.caught_up(&gid.0).await.unwrap();
+        for p in peers {
+            p.caught_up(&gid.0).await.unwrap();
+        }
+        gid
+    }
+
+    pub async fn join_all(&self, creator: &Node, peers: &[&Node]) -> Bytes {
+        self.open_group(creator, self.settings(), peers).await
     }
 
     pub async fn join_pair(&self, a: &Node, b: &Node) -> Bytes {
-        let gid = a.create(self.settings()).unwrap();
-        b.join(&a.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        a.caught_up(&gid.0).await.unwrap();
-        b.caught_up(&gid.0).await.unwrap();
-        gid
+        self.join_all(a, &[b]).await
+    }
+}
+
+pub(crate) fn init_membership_store(path: &std::path::Path) -> Store {
+    #[cfg(debug_assertions)]
+    {
+        Store::initialize_fast_for_test(path).unwrap()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Store::initialize(path).unwrap()
+    }
+}
+
+pub(crate) fn msg(text: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "message", "content": text })
+}
+
+pub(crate) fn dev_key(seed: u8) -> Bytes {
+    Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec())
+}
+
+pub(crate) fn exec_sql(db: &std::path::Path, sql: &str) {
+    rusqlite::Connection::open(db).unwrap().execute_batch(sql).unwrap();
+}
+
+pub(crate) async fn shutdown_all(nodes: impl IntoIterator<Item = Node>) {
+    for n in nodes {
+        n.shutdown().await.unwrap();
+    }
+}
+
+pub(crate) async fn wait_event<T>(
+    rx: &mut UnboundedReceiver<Event>,
+    limit: Duration,
+    mut f: impl FnMut(Event) -> Option<T>,
+) -> T {
+    tokio::time::timeout(limit, async {
+        while let Some(ev) = rx.recv().await {
+            if let Some(found) = f(ev) {
+                return found;
+            }
+        }
+        panic!("events channel closed before expected event")
+    })
+    .await
+    .expect("timed out waiting for event")
+}
+
+pub(crate) fn dummy_pending_join(
+    domain: &str,
+    group: [u8; 16],
+    carrier_url: String,
+    kp: Vec<u8>,
+    kp_ref: [u8; 32],
+) -> crate::admission::PendingJoin {
+    let (sk, pk) = lmk_proto::sf::x25519_keypair();
+    crate::admission::PendingJoin {
+        secret: [0x11; 16],
+        domain: domain.to_owned(),
+        service_key: [0x22; 32],
+        group,
+        by: [0x33; 32],
+        joined: 0,
+        invite_pk: pk,
+        carrier_url,
+        key_package: Bytes(kp),
+        key_package_ref: kp_ref,
+        joiner_eph_sk: *sk,
+        joiner_eph_pk: pk,
+        join_req_tag: [0x44; 32],
+        join_resp_tag: [0x55; 32],
+        leave: None,
+        expires: lmk_proto::clock::corrected() + 60_000,
+        created_local_ms: crate::now(),
     }
 }
 

@@ -6,15 +6,17 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use crate::admission::{PendingJoin, joining_key};
+use crate::admission::joining_key;
 use crate::directory::DirCarrier;
 use crate::held::{AuthorEpochQuota, Bucket, MAX_UNOPENED_PER_AUTHOR_BYTES, PutUnopened};
 use crate::sending::{MAX_OUTBOX_ITEMS, OutboxMeta};
-use crate::test_support::{MockCarrier, TestNet, eventually, mock_factory, outbox_empty, stop_node_tasks};
+use crate::test_support::{
+    MockCarrier, PutHook, TestNet, dev_key, dummy_pending_join, eventually, exec_sql, mock_factory, msg,
+    outbox_empty, shutdown_all, stop_node_tasks, wait_event,
+};
 use crate::{Config, Event, INVITE_VALID, Node, SendError, State, get, now, put};
 use ed25519_dalek::SigningKey;
 use lmk_carrier::{Cursor, MemoryCarrier, PullPage, PulledItem, StorageFullScope};
-use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::Carrier;
 use lmk_proto::held::Header;
@@ -23,7 +25,7 @@ use lmk_proto::sf;
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 
-/// Spawn-fenced teardown: blocks future spawns and joins every tracked node/carrier task to a fixpoint.
+/// Spawn-fenced teardown: blocks future spawns and joins every tracked node/carrier task without setting `shutdown`.
 async fn stop_all_background_tasks(node: &Node) {
     node.inner.block_spawns.store(true, Ordering::SeqCst);
     node.inner.carrier.block_spawns.store(true, Ordering::SeqCst);
@@ -49,15 +51,18 @@ async fn stop_all_background_tasks(node: &Node) {
     }
 }
 
-fn single_mock_cfg(net: &TestNet, seed: u8, url: &str, mock: &MockCarrier) -> Config {
-    let mut map = HashMap::new();
-    map.insert(url.to_owned(), mock.clone());
-    Config { carriers: mock_factory(Arc::new(Mutex::new(map))), ..net.config(seed) }
+fn held_inline_put_hook(tag_m: [u8; 32], aead: [u8; 32], rem: Arc<AtomicUsize>, err: CarrierError) -> PutHook {
+    Arc::new(move |tag, wire| {
+        (*tag == tag_m
+            && sf::open_v1(tag, &aead, wire).is_ok_and(|(k, _)| k == sf::SF_KIND_HELD_INLINE)
+            && rem.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok())
+        .then(|| err.clone())
+    })
 }
 
-/// F10 + F12 + F13 + M1: HalfOpen probe uses `Duration::ZERO` watch timeout and closes in 1 RTT; `PullCurrent`
-/// single-flight + cooldown prevents storms; 404 & `get_carrier()` egress errors trip breaker & clear
-/// `carrier_healthy`; 503 `Overloaded` never trips breaker and honors `Retry-After`.
+/// HalfOpen probe uses `Duration::ZERO` watch timeout and closes in 1 RTT; `PullCurrent` single-flight + cooldown
+/// prevents storms; 404 & `get_carrier()` egress errors trip breaker & clear `carrier_healthy`; 503 `Overloaded`
+/// never trips breaker and honors `Retry-After`.
 #[tokio::test(flavor = "multi_thread")]
 async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
     let net = TestNet::new();
@@ -69,16 +74,12 @@ async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
     mock.watch_hold_nonzero.store(true, Ordering::SeqCst);
     let bad_404 = MockCarrier::new();
     bad_404.set_error(CarrierError::Rejected(404, "not found".into()));
-    bad_404.fail_puts.store(100, Ordering::SeqCst);
-    bad_404.fail_pulls.store(100, Ordering::SeqCst);
-    bad_404.fail_watches.store(100, Ordering::SeqCst);
+    for c in [&bad_404.fail_puts, &bad_404.fail_pulls, &bad_404.fail_watches] {
+        c.store(100, Ordering::SeqCst);
+    }
 
-    let mut map = HashMap::new();
-    map.insert(url.clone(), mock.clone());
-    map.insert(bad_404_url.clone(), bad_404.clone());
-    let cfg = Config { carriers: mock_factory(Arc::new(Mutex::new(map))), ..net.config(1) };
-
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap().0;
+    let map = HashMap::from([(url.clone(), mock.clone()), (bad_404_url.clone(), bad_404)]);
+    let alice = net.start_cfg(Config { carriers: mock_factory(Arc::new(Mutex::new(map))), ..net.config(1) }).await.0;
     let gid = alice.create(net.settings()).unwrap();
 
     // 1. HalfOpen probe uses `Duration::ZERO` watch timeout and closes cleanly in 1 RTT.
@@ -93,12 +94,8 @@ async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
     mock.watch_release.notify_waiters();
 
     // 2. 404 and `get_carrier()` egress rejections trip breaker & set `carrier_healthy = false`.
-    let mut s1 = net.settings();
-    s1.carrier = Carrier::Mailbox { url: bad_404_url.clone(), rest: Default::default() };
-    let gid1 = alice.create(s1).unwrap();
-    let mut s2 = net.settings();
-    s2.carrier = Carrier::Mailbox { url: egress_url.clone(), rest: Default::default() };
-    let gid2 = alice.create(s2).unwrap();
+    let gid1 = alice.create(net.mailbox_settings(&bad_404_url)).unwrap();
+    let gid2 = alice.create(net.mailbox_settings(&egress_url)).unwrap();
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
     for _ in 0..CB_FAILURE_THRESHOLD {
@@ -122,33 +119,27 @@ async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
     sleep(Duration::from_millis(40)).await;
     assert_eq!(mock.pull_count.load(Ordering::SeqCst), 1, "cooldown must suppress immediate retry");
 
-    // 4. M1: 503 Overloaded never opens breaker and honors `Retry-After` backoff.
+    // 4. 503 Overloaded never opens breaker and honors `Retry-After` backoff.
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
     for _ in 0..(CB_FAILURE_THRESHOLD + 2) {
-        alice.inner.carrier.record_error(
-            &alice.inner,
-            &url,
-            &CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) },
-        );
+        alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) });
     }
     assert!(!alice.inner.carrier.is_open(&url) && alice.inner.carrier.is_backed_off(&url));
     assert!(alice.inner.carrier.try_acquire_attempt(&url).is_none());
-    let wait_ms = alice.inner.carrier.next_open_wait(&url).unwrap();
-    assert!((5_000..=7_500).contains(&wait_ms), "expected ~7s Retry-After wait, got {wait_ms}");
-
+    assert!((5_000..=7_500).contains(&alice.inner.carrier.next_open_wait(&url).unwrap()));
     alice.shutdown().await.unwrap();
 }
 
-/// F11 + Gate 5 + Outbox cap: Pending joins retry on recovery; single-URL outbox preserves strict `(epoch, seq)`
-/// MLS generation order across epoch advances; `MAX_OUTBOX_ITEMS = 256` fails with `OutboxFull` without consuming an MLS gen.
+/// Pending joins retry on recovery; single-URL outbox preserves strict `(epoch, seq)` MLS generation order across
+/// epoch advances; `MAX_OUTBOX_ITEMS = 256` fails with `OutboxFull` without consuming an MLS generation.
 #[tokio::test(flavor = "multi_thread")]
 async fn outbox_ordering_cap_and_pending_join_recovery() {
     let net = TestNet::new();
     let url = net.default_url();
     let mock = MockCarrier::new();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap().0;
+    let alice = net.start_mock(1, mock.clone()).await.0;
+    let bob = net.start_mock(2, mock.clone()).await.0;
     let gid = net.join_pair(&alice, &bob).await;
     sleep(Duration::from_millis(80)).await;
 
@@ -162,62 +153,35 @@ async fn outbox_ordering_cap_and_pending_join_recovery() {
 
     let mut expected = Vec::new();
     for i in 1..=3 {
-        let id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("ep1-{i}") }), None).await.unwrap();
+        let id = alice.send(&gid.0, &msg(&format!("ep1-{i}")), None).await.unwrap();
         expected.push((ep1, alice.message(&gid.0, &id.0).unwrap().unwrap().seq));
     }
-    let dev = Bytes(SigningKey::from_bytes(&[75; 32]).verifying_key().to_bytes().to_vec());
+    let dev = dev_key(75);
     alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
     let ep2 = alice.epoch(&gid.0).unwrap();
     let ec2 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep2].clone();
     for i in 1..=2 {
-        let id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("ep2-{i}") }), None).await.unwrap();
+        let id = alice.send(&gid.0, &msg(&format!("ep2-{i}")), None).await.unwrap();
         expected.push((ep2, alice.message(&gid.0, &id.0).unwrap().unwrap().seq));
     }
     eventually("outbox drained", Duration::from_secs(10), || outbox_empty(&alice, &gid.0)).await;
     *mock.put_delay.lock().unwrap() = Duration::ZERO;
 
-    let uploaded: Vec<(u64, u64)> = mock
-        .put_log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|(t, w)| {
-            let aead = if *t == ec1.keys.tag { &ec1.keys.outer_aead_key } else if *t == ec2.keys.tag { &ec2.keys.outer_aead_key } else { return None };
-            let (sf::SF_KIND_HELD_INLINE, ct) = sf::open_v1(t, aead, w).ok()? else { return None };
-            let claim = lmk_core::group::claim_unverified(&ct).ok()?;
-            (claim.key == alice_key).then_some((claim.epoch, claim.seq))
-        })
-        .collect();
+    let uploaded: Vec<(u64, u64)> = mock.put_log.lock().unwrap().iter().filter_map(|(t, w)| {
+        let aead = if *t == ec1.keys.tag { &ec1.keys.outer_aead_key } else if *t == ec2.keys.tag { &ec2.keys.outer_aead_key } else { return None };
+        let (sf::SF_KIND_HELD_INLINE, ct) = sf::open_v1(t, aead, w).ok()? else { return None };
+        let claim = lmk_core::group::claim_unverified(&ct).ok()?;
+        (claim.key == alice_key).then_some((claim.epoch, claim.seq))
+    }).collect();
     assert_eq!(uploaded, expected, "strict (epoch, seq) MLS generation order");
 
     // 2. PendingJoin retries on `complete_carrier_success` URL recovery.
     mock.fail_puts.store(100, Ordering::SeqCst);
-    let secret = [0x55u8; 16];
-    let secret_hash: [u8; 32] = Sha256::digest(secret).into();
-    let (_inv_sk, inv_pk) = sf::x25519_keypair();
-    let (eph_sk, eph_pk) = sf::x25519_keypair();
+    let mut pj = dummy_pending_join(&net.domain, [0x99u8; 16], url.clone(), vec![7, 8, 9], [4; 32]);
+    pj.secret = [0x55u8; 16];
+    let secret_hash: [u8; 32] = Sha256::digest(pj.secret).into();
     {
         let mut st = alice.inner.lock();
-        let other = [0x99u8; 16];
-        let pj = PendingJoin {
-            secret,
-            domain: net.domain.clone(),
-            service_key: [1; 32],
-            group: other,
-            by: [2; 32],
-            joined: 0,
-            invite_pk: inv_pk,
-            carrier_url: url.clone(),
-            key_package: Bytes(vec![7, 8, 9]),
-            key_package_ref: [4; 32],
-            joiner_eph_sk: *eph_sk,
-            joiner_eph_pk: eph_pk,
-            join_req_tag: sf::join_req_keys(&other, &[8; 32]).tag,
-            join_resp_tag: sf::join_resp_keys(&other, &[7; 32], &eph_pk).tag,
-            leave: None,
-            expires: now() + 60_000,
-            created_local_ms: now(),
-        };
         put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
         st.pending_joins.insert(secret_hash, pj.clone());
         st.enqueue_join_request(secret_hash, &pj).unwrap();
@@ -238,43 +202,32 @@ async fn outbox_ordering_cap_and_pending_join_recovery() {
         let mut st = alice.inner.lock();
         for i in 1..=(MAX_OUTBOX_ITEMS as u64) {
             let meta = OutboxMeta {
-                id: Bytes(vec![i as u8; 32]),
-                seq: 1000 + i,
-                epoch: ep2,
-                tag: [0; 32],
-                write_pk: [0; 32],
-                put_sig: [0; 64],
-                carrier_url: url.clone(),
-                what: "message".into(),
-                created_at: now(),
-                is_control: false,
-                wire_len: 4096,
+                id: Bytes(vec![i as u8; 32]), seq: 1000 + i, epoch: ep2, tag: [0; 32], write_pk: [0; 32],
+                put_sig: [0; 64], carrier_url: url.clone(), what: "message".into(), created_at: now(),
+                is_control: false, wire_len: 4096,
             };
             put(&st.provider, &outbox_meta_key(&gid.0, ep2, 1000 + i), &meta).unwrap();
         }
-        let prev_last = st.group(&gid.0).unwrap().rec.own_last.clone();
-        let prev_state = st.group(&gid.0).unwrap().rec.own_epoch_state;
-        let err = alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "over-cap" }), None, None).unwrap_err();
+        let prev = (st.group(&gid.0).unwrap().rec.own_last.clone(), st.group(&gid.0).unwrap().rec.own_epoch_state);
+        let err = alice.inner.send(&mut st, &gid.0, &msg("over-cap"), None, None).unwrap_err();
         assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::OutboxFull(_))), "{err:#}");
-        assert_eq!((st.group(&gid.0).unwrap().rec.own_last.clone(), st.group(&gid.0).unwrap().rec.own_epoch_state), (prev_last, prev_state));
+        assert_eq!((st.group(&gid.0).unwrap().rec.own_last.clone(), st.group(&gid.0).unwrap().rec.own_epoch_state), prev);
         st.provider.delete(&outbox_meta_key(&gid.0, ep2, 1000 + MAX_OUTBOX_ITEMS as u64)).unwrap();
-        assert!(alice.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "fits" }), None, None).is_ok());
+        assert!(alice.inner.send(&mut st, &gid.0, &msg("fits"), None, None).is_ok());
     }
-
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
-/// F15 + F31 + L1: Backpressure never advances durable cursor; durable cursor is monotonic & never resurrects evicted
-/// epochs; L1 empty-page skips stay strictly ephemeral without spinning on expired tags; 3x 11.5 MiB offline catch-up
+/// Backpressure never advances durable cursor; durable cursor is monotonic & never resurrects evicted epochs;
+/// L1 empty-page skips stay strictly ephemeral without spinning on expired tags; 3x 11.5 MiB offline catch-up
 /// buffers 3rd message in SQLite `unopened` and delivers all 3.
 #[tokio::test(flavor = "multi_thread")]
 async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
     let net = TestNet::new();
     let url = net.default_url();
     let mock = MockCarrier::new();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap().0;
+    let alice = net.start_mock(1, mock.clone()).await.0;
+    let bob = net.start_mock(2, mock.clone()).await.0;
     let gid = net.join_pair(&alice, &bob).await;
     stop_node_tasks(&alice).await;
     stop_node_tasks(&bob).await;
@@ -292,17 +245,8 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
         (ep, g_a.epochs[&ep].clone(), ak, aj, ns, es, pe, pr)
     };
     let hdr = Header {
-        group: gid.clone(),
-        author: alice_key.clone(),
-        joined: alice_joined,
-        seq: next_seq,
-        epoch: ep,
-        epoch_seq,
-        prior_epoch,
-        prev: prev_ref,
-        deps: vec![],
-        reply_to: None,
-        payload: serde_json::json!({ "type": "message", "content": "must-not-skip" }),
+        group: gid.clone(), author: alice_key.clone(), joined: alice_joined, seq: next_seq, epoch: ep,
+        epoch_seq, prior_epoch, prev: prev_ref, deps: vec![], reply_to: None, payload: msg("must-not-skip"),
     };
     let ct = {
         let mut st = alice.inner.lock();
@@ -323,29 +267,24 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
     }
     let roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep, outer_aead_key: ec.keys.outer_aead_key }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = bob.inner.carrier.store_epoch_gen(&url);
-    let tok = epoch_gen.token().unwrap();
+    let tok = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
     let bp_page = PullPage { items: vec![PulledItem { cursor: Cursor::from_u64(5), wire }], next_cursor: Cursor::from_u64(5), has_more: false, store_epoch: None };
     assert_eq!(bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &bp_page, 5, &mut eph, tok), IngestOutcome::Backpressure);
     assert!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap().unwrap_or(0) < 5);
 
     // 2. Monotonicity + evicted epoch non-resurrection + L1 empty-page ephemeral skip (incl. u64::MAX clamp).
     put(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &10u64).unwrap();
-    let empty_low = PullPage { items: vec![], next_cursor: Cursor::from_u64(3), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_low, 3, &mut eph, tok);
+    let empty_page = |n: u64| PullPage { items: vec![], next_cursor: Cursor::from_u64(n), has_more: false, store_epoch: None };
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_page(3), 3, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
     let ev_roles = vec![TagRole::GroupEpoch { gid: gid.0.clone(), epoch: ep + 99, outer_aead_key: ec.keys.outer_aead_key }];
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &ev_roles, &empty_low, 7, &mut eph, tok);
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &ev_roles, &empty_page(3), 7, &mut eph, tok);
     assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep + 99, &url)).unwrap(), None);
 
-    let poison = PullPage { items: vec![], next_cursor: Cursor::from_u64(u64::MAX), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &poison, u64::MAX, &mut eph, tok);
-    assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
-    assert_eq!(eph.ephemeral_for(&ec.keys.tag), Some(7));
-    let jump = PullPage { items: vec![], next_cursor: Cursor::from_u64(500_000), has_more: false, store_epoch: None };
-    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &jump, 500_000, &mut eph, tok);
-    assert_eq!(get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(10));
-    assert_eq!(eph.ephemeral_for(&ec.keys.tag), Some(500_000));
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_page(u64::MAX), u64::MAX, &mut eph, tok);
+    assert_eq!((get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), eph.ephemeral_for(&ec.keys.tag)), (Some(10), Some(7)));
+    bob.inner.carrier.ingest_pull_page(&bob.inner, &url, ec.keys.tag, &roles, &empty_page(500_000), 500_000, &mut eph, tok);
+    assert_eq!((get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), eph.ephemeral_for(&ec.keys.tag)), (Some(10), Some(500_000)));
 
     // Evicted tag does not spin watcher, yet subsequent real item advances durable cursor.
     put(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &0u64).unwrap();
@@ -364,15 +303,14 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
         get::<u64>(&bob.inner.lock().provider, &cursor_key(&gid.0, ep, &url)).unwrap().unwrap_or(0) > ev_head
     })
     .await;
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 
-    // 3. F15 3x 11.5 MiB offline catch-up: 2 open immediately, 3rd buffers in SQLite unopened, all 3 deliver after refill!
+    // 3. 3x 11.5 MiB offline catch-up: 2 open immediately, 3rd buffers in SQLite unopened, all 3 deliver after refill!
     let net2 = TestNet::new();
     let dir = tempfile::tempdir().unwrap();
     let bob_db = dir.path().join("bob.db");
-    let alice2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net2.config(1)).await.unwrap().0;
-    let bob2 = Node::start(SqliteProvider::open(&bob_db).unwrap(), net2.config(2)).await.unwrap().0;
+    let alice2 = net2.start_mem(1).await.0;
+    let bob2 = net2.start_db(&bob_db, 2).await.0;
     let gid2 = net2.join_pair(&alice2, &bob2).await;
     bob2.shutdown().await.unwrap();
 
@@ -384,7 +322,7 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
         ids.push(alice2.send(&gid2.0, &serde_json::json!({ "type": "message", "idx": idx, "blob": big }), None).await.unwrap());
         eventually("big msg landed", Duration::from_secs(30), || net2.carrier.item_count() > before).await;
     }
-    let bob2 = Node::start(SqliteProvider::open(&bob_db).unwrap(), net2.config(2)).await.unwrap().0;
+    let bob2 = net2.start_db(&bob_db, 2).await.0;
     eventually("2 delivered + 3rd buffered", Duration::from_secs(30), || {
         let st = bob2.inner.lock();
         st.message(&gid2.0, &ids[0].0).unwrap().is_some()
@@ -401,19 +339,17 @@ async fn cursor_backpressure_monotonicity_l1_empty_page_and_large_catchup() {
     for id in &ids {
         assert!(bob2.message(&gid2.0, &id.0).unwrap().is_some());
     }
-    alice2.shutdown().await.unwrap();
-    bob2.shutdown().await.unwrap();
+    shutdown_all([alice2, bob2]).await;
 }
 
-/// F30 + F34 + F49 + Wakeup: Forged intros never arm 10 s cooldown; shutdown aborts outbox workers & guards callbacks;
+/// Forged intros never consume sliding-window quota; shutdown aborts outbox workers & guards callbacks;
 /// `ensure_epoch_keys` prunes old `epoch_quotas` & no-op `refresh_directories` stays quiet; `trigger_wakeup` records
 /// pending hints and applies cooldown on no-op.
 #[tokio::test(flavor = "multi_thread")]
 async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     let net = TestNet::new();
     let url = net.default_url();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
     let gid = net.join_pair(&alice, &bob).await;
 
     // 1. Trigger wakeup records pending hint, advances epoch, and applies cooldown on no-op.
@@ -487,20 +423,21 @@ async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     }
     alice.inner.refresh_directories().await;
     let _ = timeout(Duration::from_millis(1), alice.inner.poke.notified()).await;
-    let poked = alice.inner.poke.notified();
-    tokio::pin!(poked);
-    poked.as_mut().enable();
-    alice.inner.refresh_directories().await;
-    assert!(timeout(Duration::from_millis(40), poked).await.is_err());
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    {
+        let poked = alice.inner.poke.notified();
+        tokio::pin!(poked);
+        poked.as_mut().enable();
+        alice.inner.refresh_directories().await;
+        assert!(timeout(Duration::from_millis(40), poked).await.is_err());
+    }
+    shutdown_all([alice, bob]).await;
 
-    // 4. F34: Shutdown aborts in-flight outbox workers and makes post-shutdown callbacks no-ops.
+    // 4. Shutdown aborts in-flight outbox workers and makes post-shutdown callbacks no-ops.
     let mock = MockCarrier::new();
     *mock.put_delay.lock().unwrap() = Duration::from_secs(10);
-    let node = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 3, &url, &mock)).await.unwrap().0;
+    let node = net.start_mock(3, mock.clone()).await.0;
     let gid3 = node.create(net.settings()).unwrap();
-    node.send(&gid3.0, &serde_json::json!({ "type": "message", "content": "slow" }), None).await.unwrap();
+    node.send(&gid3.0, &msg("slow"), None).await.unwrap();
     eventually("put entered", Duration::from_secs(2), || mock.put_count.load(Ordering::SeqCst) > 0).await;
     let before = mock.inner.item_count();
     node.shutdown().await.unwrap();
@@ -512,13 +449,12 @@ async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     assert_eq!(mock.inner.item_count(), before);
 }
 
-/// M2: Join-request semaphore saturation and per-invite rate limit cap `WatchCursors` ephemeral cursor and retry cleanly.
+/// Join-request semaphore saturation and per-invite rate limit cap `WatchCursors` ephemeral cursor and retry cleanly.
 #[tokio::test(flavor = "multi_thread")]
 async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let net = TestNet::new();
     let url = net.default_url();
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap().0;
+    let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
     let gid = alice.create(net.settings()).unwrap();
     let invite = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     let invite_hash: [u8; 32] = lmk_core::group::Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret).hash(&invite.group).0.try_into().unwrap();
@@ -536,8 +472,7 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let held: Vec<_> = (0..(MAX_CONCURRENT_JOIN_HANDLERS - 2)).map(|_| alice.inner.carrier.join_handler_sem.clone().try_acquire_owned().unwrap()).collect();
     let roles = vec![TagRole::InviteReq { gid: gid.0.clone(), invite_hash, invite_sk }];
     let mut eph = WatchCursors::default();
-    let epoch_gen = alice.inner.carrier.store_epoch_gen(&url);
-    let tok = epoch_gen.token().unwrap();
+    let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
     let p1 = PullPage { items: (1..=6).map(make_item).collect(), next_cursor: Cursor::from_u64(6), has_more: false, store_epoch: None };
     assert_eq!(alice.inner.carrier.ingest_pull_page(&alice.inner, &url, req_ch.tag, &roles, &p1, 6, &mut eph, tok), IngestOutcome::Backpressure);
     assert_eq!((eph.ephemeral_for(&req_ch.tag), alice.inner.join_req_times.lock().unwrap().count(&(gid.0.clone(), invite_hash))), (Some(2), 2));
@@ -556,15 +491,11 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     alice.shutdown().await.unwrap();
 
     // End-to-end join waits while all permits are held and succeeds once released.
-    let alice2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(3)).await.unwrap().0;
+    let alice2 = net.start_mem(3).await.0;
     let gid2 = alice2.create(net.settings()).unwrap();
     let inv2 = alice2.invite(&gid2.0, INVITE_VALID, None).await.unwrap();
     let all: Vec<_> = (0..MAX_CONCURRENT_JOIN_HANDLERS).map(|_| alice2.inner.carrier.join_handler_sem.clone().try_acquire_owned().unwrap()).collect();
-    let bj = tokio::spawn(async move {
-        let r = bob.join(&inv2, None).await;
-        let _ = bob.shutdown().await;
-        r
-    });
+    let bj = tokio::spawn(async move { let r = bob.join(&inv2, None).await; let _ = bob.shutdown().await; r });
     sleep(Duration::from_millis(200)).await;
     assert!(!bj.is_finished());
     drop(all);
@@ -572,9 +503,9 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     alice2.shutdown().await.unwrap();
 }
 
-/// Gate 1 + R1 Astra H5 + R2 Astra Low1 + R2 Opus N2 + R7 Astra M2: Outbox worker handles targeted 429,
-/// non-semantic 403 retry, semantic 400 `SendFailed` without wedging, Tag vs Other 507 StorageFull (never tripping
-/// breaker), headerless carrier 507 Tag unstranding, and SQLite I/O backoff without destroying rows.
+/// Outbox worker handles targeted 429, non-semantic 403 retry, semantic 400 `SendFailed` without wedging,
+/// Tag vs Other 507 StorageFull (never tripping breaker), headerless carrier 507 Tag unstranding, and SQLite
+/// I/O backoff without destroying rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
     // 1. Targeted 429, non-semantic 403 retry, and semantic 400 SendFailed.
@@ -582,84 +513,41 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
         let net = TestNet::new();
         let url = net.default_url();
         let mock = MockCarrier::new();
-        let (alice, mut a_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap();
-        let (bob, mut b_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap();
+        let (alice, mut a_ev) = net.start_mock(1, mock.clone()).await;
+        let (bob, mut b_ev) = net.start_mock(2, mock.clone()).await;
         let gid = net.join_pair(&alice, &bob).await;
         sleep(Duration::from_millis(80)).await;
         while a_ev.try_recv().is_ok() {}
         let ep = alice.epoch(&gid.0).unwrap();
         let ec = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep].clone();
+        let (tag_m, aead) = (ec.keys.tag, ec.keys.outer_aead_key);
 
         let rem_429 = Arc::new(AtomicUsize::new(2));
-        let tag_m = ec.keys.tag;
-        let aead = ec.keys.outer_aead_key;
-        {
-            let rem = rem_429.clone();
-            mock.set_put_hook(Some(Arc::new(move |tag, wire| {
-                if *tag == tag_m && sf::open_v1(tag, &aead, wire).is_ok_and(|(k, _)| k == sf::SF_KIND_HELD_INLINE)
-                    && rem.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
-                {
-                    return Some(CarrierError::RateLimited { retry_after: Some(Duration::from_millis(250)) });
-                }
-                None
-            })));
-        }
+        mock.set_put_hook(Some(held_inline_put_hook(tag_m, aead, rem_429.clone(), CarrierError::RateLimited { retry_after: Some(Duration::from_millis(250)) })));
         let mut ids = Vec::new();
         for i in 1..=3 {
-            ids.push(alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("rl-{i}") }), None).await.unwrap());
+            ids.push(alice.send(&gid.0, &msg(&format!("rl-{i}")), None).await.unwrap());
         }
         let mut rec = Vec::new();
-        timeout(Duration::from_secs(10), async {
-            while rec.len() < 3 {
-                if let Some(Event::Message(m)) = b_ev.recv().await { rec.push(m.id); }
-            }
-        })
-        .await
-        .unwrap();
+        wait_event(&mut b_ev, Duration::from_secs(10), |e| match e {
+            Event::Message(m) => { rec.push(m.id); (rec.len() == 3).then_some(()) }
+            _ => None,
+        }).await;
         assert_eq!((rec, rem_429.load(Ordering::SeqCst), alice.inner.carrier.is_open(&url)), (ids, 0, false));
 
         // Transient 403 retries and delivers; semantic 400 fails immediately & advances FIFO.
-        let once_403 = Arc::new(AtomicUsize::new(1));
-        {
-            let o = once_403.clone();
-            mock.set_put_hook(Some(Arc::new(move |tag, wire| {
-                if *tag == tag_m && sf::open_v1(tag, &aead, wire).is_ok_and(|(k, _)| k == sf::SF_KIND_HELD_INLINE)
-                    && o.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
-                {
-                    return Some(CarrierError::Rejected(403, "proxy 403".into()));
-                }
-                None
-            })));
-        }
-        let id_403 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "retry-403" }), None).await.unwrap();
+        mock.set_put_hook(Some(held_inline_put_hook(tag_m, aead, Arc::new(AtomicUsize::new(1)), CarrierError::Rejected(403, "proxy 403".into()))));
+        let id_403 = alice.send(&gid.0, &msg("retry-403"), None).await.unwrap();
         eventually("403 delivered", Duration::from_secs(10), || bob.message(&gid.0, &id_403.0).unwrap().is_some()).await;
 
-        let once_400 = Arc::new(AtomicUsize::new(1));
-        {
-            let o = once_400.clone();
-            mock.set_put_hook(Some(Arc::new(move |tag, wire| {
-                if *tag == tag_m && sf::open_v1(tag, &aead, wire).is_ok_and(|(k, _)| k == sf::SF_KIND_HELD_INLINE)
-                    && o.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
-                {
-                    return Some(CarrierError::Rejected(400, "permanent".into()));
-                }
-                None
-            })));
-        }
-        let bad_id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "perm-400" }), None).await.unwrap();
-        let _ok_id = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "after-400" }), None).await.unwrap();
-        timeout(Duration::from_secs(5), async {
-            while let Some(ev) = a_ev.recv().await {
-                if matches!(ev, Event::SendFailed { group, id, .. } if group == gid && id == bad_id) { break; }
-            }
-        })
-        .await
-        .unwrap();
+        mock.set_put_hook(Some(held_inline_put_hook(tag_m, aead, Arc::new(AtomicUsize::new(1)), CarrierError::Rejected(400, "permanent".into()))));
+        let bad_id = alice.send(&gid.0, &msg("perm-400"), None).await.unwrap();
+        let _ok_id = alice.send(&gid.0, &msg("after-400"), None).await.unwrap();
+        wait_event(&mut a_ev, Duration::from_secs(5), |ev| matches!(ev, Event::SendFailed { group, id, .. } if group == gid && id == bad_id).then_some(())).await;
         assert!(alice.inner.read_state().record(&gid.0, &bad_id.0).unwrap().unwrap().send_failed);
         eventually("FIFO drained past 400", Duration::from_secs(5), || outbox_empty(&alice, &gid.0)).await;
         mock.set_put_hook(None);
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
     // 2. Scoped 507 Tag (rotates, never trips breaker, fails old row, uploads e+1) vs Other (no rotation, no breaker trip)
@@ -669,15 +557,15 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
         let url = net.default_url();
         let mock = MockCarrier::wrap(net.carrier.clone());
         mock.strip_store_epoch.store(true, Ordering::SeqCst);
-        let (alice, mut a_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap();
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap().0;
+        let (alice, mut a_ev) = net.start_mock(1, mock.clone()).await;
+        let bob = net.start_mock(2, mock.clone()).await.0;
         let gid = net.join_pair(&alice, &bob).await;
         let ep0 = alice.epoch(&gid.0).unwrap();
         let tag0 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep0].keys.tag;
 
         // First verify Other-scoped 507 does not rotate or trip breaker.
         mock.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(60)) }))));
-        let _ = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "global-full" }), None).await.unwrap();
+        let _ = alice.send(&gid.0, &msg("global-full"), None).await.unwrap();
         eventually("other 507 attempted", Duration::from_secs(5), || mock.put_count.load(Ordering::SeqCst) > 0).await;
         sleep(Duration::from_millis(120)).await;
         assert_eq!(alice.epoch(&gid.0).unwrap(), ep0);
@@ -689,21 +577,14 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
 
         // Now fill `tag0` on headerless carrier -> Tag 507 self-rotates to `ep0 + 1`, fails `id_old`, delivers `id_new`!
         net.carrier.set_tag_full(&tag0, true);
-        let id_old = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "full-tag-old" }), None).await.unwrap();
+        let id_old = alice.send(&gid.0, &msg("full-tag-old"), None).await.unwrap();
         eventually("507 Tag rotated", Duration::from_secs(10), || alice.epoch(&gid.0).unwrap() > ep0).await;
         assert!(alice.inner.carrier.registry.try_acquire_attempt(&url).is_some());
         bob.caught_up(&gid.0).await.unwrap();
-        let id_new = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "new-ep-ok" }), None).await.unwrap();
-        timeout(Duration::from_secs(10), async {
-            while let Some(ev) = a_ev.recv().await {
-                if matches!(ev, Event::SendFailed { group, id, .. } if group == gid && id == id_old) { break; }
-            }
-        })
-        .await
-        .unwrap();
+        let id_new = alice.send(&gid.0, &msg("new-ep-ok"), None).await.unwrap();
+        wait_event(&mut a_ev, Duration::from_secs(10), |ev| matches!(ev, Event::SendFailed { group, id, .. } if group == gid && id == id_old).then_some(())).await;
         eventually("new-ep delivered", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id_new)).await;
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
     // 3. SQLite I/O error on outbox delete backs off without destroying row or busy-spinning, then retires on recovery.
@@ -711,37 +592,29 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("alice.db");
         let net = TestNet::new();
-        let url = net.default_url();
         let mock = MockCarrier::new();
-        let (alice, mut ev) = Node::start(SqliteProvider::open(&db).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap();
+        let (alice, mut ev) = net.start_db_mock(&db, 1, mock.clone()).await;
         let gid = alice.create(net.settings()).unwrap();
-        let trig = rusqlite::Connection::open(&db).unwrap();
-        trig.execute_batch(
-            "CREATE TRIGGER fail_ob_del BEFORE DELETE ON lmk
-             WHEN SUBSTR(OLD.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f'
-             BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
-        )
-        .unwrap();
-        let mid = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "sqlite-io" }), None).await.unwrap();
+        exec_sql(&db, "CREATE TRIGGER fail_ob_del BEFORE DELETE ON lmk WHEN SUBSTR(OLD.key, 1, 17) = X'6e6f64652f6f7574626f785f6d6574612f' BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;");
+        let mid = alice.send(&gid.0, &msg("sqlite-io"), None).await.unwrap();
         for _ in 0..10 {
             alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
             sleep(Duration::from_millis(50)).await;
         }
-        assert!((1..=4).contains(&mock.put_count.load(Ordering::SeqCst)));
-        assert!(!outbox_empty(&alice, &gid.0));
+        assert!((1..=4).contains(&mock.put_count.load(Ordering::SeqCst)) && !outbox_empty(&alice, &gid.0));
         while let Ok(e) = ev.try_recv() {
             assert!(!matches!(e, Event::SendFailed { id, .. } if id == mid));
         }
-        trig.execute_batch("DROP TRIGGER fail_ob_del;").unwrap();
+        exec_sql(&db, "DROP TRIGGER fail_ob_del;");
         alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
         eventually("retired after SQLite recovery", Duration::from_secs(6), || outbox_empty(&alice, &gid.0)).await;
         alice.shutdown().await.unwrap();
     }
 }
 
-/// F32 + R1 Astra H6 + N2 eager preload: First-contact `None -> Some(ep)` persists without bumping `store_epoch_gen`;
-/// restart preloads `store_epoch` so mismatch bumps gen & resets cursors unconditionally (even inside cooldown);
-/// in-flight PUT fenced against wipe retries exact bytes; SQLite failure during reset rolls back atomically.
+/// First-contact `None -> Some(ep)` persists without bumping `store_epoch_gen`; restart preloads `store_epoch` so
+/// mismatch bumps gen & resets cursors unconditionally; in-flight PUT fenced against wipe retries exact bytes;
+/// SQLite failure during reset rolls back atomically.
 #[tokio::test(flavor = "multi_thread")]
 async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback() {
     let dir = tempfile::tempdir().unwrap();
@@ -780,7 +653,7 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
             })
         })));
     }
-    let alice = Node::start(SqliteProvider::open(&db).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
+    let alice = net.start_db_mock(&db, 1, mock.clone()).await.0;
     let gid = alice.create(net.settings()).unwrap();
 
     // First-contact `None -> Some(ep)` persists without bumping `store_epoch_gen`.
@@ -797,7 +670,7 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     let entered = first_entered.notified();
     tokio::pin!(entered);
     entered.as_mut().enable();
-    alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "fenced-put" }), None).await.unwrap();
+    alice.send(&gid.0, &msg("fenced-put"), None).await.unwrap();
     if put_calls.load(Ordering::SeqCst) == 0 {
         timeout(Duration::from_secs(5), entered).await.unwrap();
     }
@@ -811,17 +684,11 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     // Atomic SQLite rollback on cursor reset failure, then unconditional second wipe reset inside cooldown.
     let ep = alice.epoch(&gid.0).unwrap();
     put(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &99u64).unwrap();
-    let trig = rusqlite::Connection::open(&db).unwrap();
-    trig.execute_batch(
-        "CREATE TRIGGER fail_cur BEFORE INSERT ON lmk
-         WHEN SUBSTR(NEW.key, 1, 20) = X'6e6f64652f636172726965722f637572736f722f'
-         BEGIN SELECT RAISE(ABORT, 'injected cursor reset fail'); END;",
-    )
-    .unwrap();
+    exec_sql(&db, "CREATE TRIGGER fail_cur BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key, 1, 20) = X'6e6f64652f636172726965722f637572736f722f' BEGIN SELECT RAISE(ABORT, 'injected cursor reset fail'); END;");
     assert!(!alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-C"));
     assert_eq!(get::<String>(&alice.inner.read_state().provider, &super::keys::store_epoch_key(&url)).unwrap().as_deref(), Some("ep-B"));
     assert_eq!(get::<u64>(&alice.inner.read_state().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(99));
-    trig.execute_batch("DROP TRIGGER fail_cur;").unwrap();
+    exec_sql(&db, "DROP TRIGGER fail_cur;");
     *store_ep.lock().unwrap() = "ep-C".into();
     assert!(alice.inner.carrier.on_store_epoch_changed(&alice.inner, &url, "ep-C"));
     assert_eq!(get::<u64>(&alice.inner.read_state().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(0));
@@ -831,7 +698,7 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     put(&alice.inner.lock().provider, &cursor_key(&gid.0, ep, &url), &42u64).unwrap();
     alice.shutdown().await.unwrap();
 
-    let alice2 = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap().0;
+    let alice2 = net.start_db(&db, 1).await.0;
     let ep_gen = alice2.inner.carrier.store_epoch_gen(&url);
     let t_pre = ep_gen.token().unwrap();
     let comp = alice2.inner.carrier.complete_carrier_success(&alice2.inner, &url, Some("ep-new".into()), t_pre);
@@ -839,11 +706,10 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     assert_eq!(get::<u64>(&alice2.inner.read_state().provider, &cursor_key(&gid.0, ep, &url)).unwrap(), Some(0));
     alice2.shutdown().await.unwrap();
 
-    // F32: PUT-driven wipe clears watcher ephemeral cursors so joiner at post-wipe seq 1 succeeds!
+    // PUT-driven wipe clears watcher ephemeral cursors so joiner at post-wipe seq 1 succeeds!
     let net3 = TestNet::new();
     let u3 = net3.default_url();
-    let a3 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net3.config(1)).await.unwrap().0;
-    let b3 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net3.config(2)).await.unwrap().0;
+    let (a3, b3) = (net3.start_mem(1).await.0, net3.start_mem(2).await.0);
     let g3 = a3.create(net3.settings()).unwrap();
     let inv = a3.invite(&g3.0, INVITE_VALID, None).await.unwrap();
     let ih: [u8; 32] = lmk_core::group::Invited::new(Bytes(inv.by.to_vec()), inv.joined, &inv.secret).hash(&inv.group).0.try_into().unwrap();
@@ -852,17 +718,21 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     net3.carrier.put(&rch.tag, &rch.write_sk, dum).await.unwrap();
     sleep(Duration::from_millis(120)).await;
     let _ = net3.carrier.wipe();
-    let e3 = a3.epoch(&g3.0).unwrap();
-    let ec3 = a3.inner.read_state().group(&g3.0).unwrap().epochs[&e3].clone();
+    let ep3 = a3.epoch(&g3.0).unwrap();
+    let ec3 = a3.inner.read_state().group(&g3.0).unwrap().epochs[&ep3].clone();
     let pw = sf::seal_v1(&ec3.keys.tag, &ec3.keys.outer_aead_key, &ec3.keys.nonce_key, 99, b"probe").unwrap();
     let (wpk, psig) = sf::put_signature_bytes(&ec3.keys.write_sk, &ec3.keys.tag, &pw);
-    assert!(matches!(a3.inner.carrier.put_signed_once(&a3.inner, &u3, &ec3.keys.tag, &wpk, &psig, pw).await, PutOutcome::Ok(_)));
+    let mut out = PutOutcome::AdmissionWait;
+    for _ in 0..20 {
+        out = a3.inner.carrier.put_signed_once(&a3.inner, &u3, &ec3.keys.tag, &wpk, &psig, pw.clone()).await;
+        if !matches!(out, PutOutcome::AdmissionWait) { break; }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(matches!(out, PutOutcome::Ok(_)), "unexpected put outcome: {out:?}");
     assert_eq!(b3.join(&inv, None).await.unwrap(), g3);
-    a3.shutdown().await.unwrap();
-    b3.shutdown().await.unwrap();
+    shutdown_all([a3, b3]).await;
 }
 
-/// R1 Neon C1 + v0.28.5 pre-pull timeout + paginated EvictPull + N2 blackholed EvictPull select timeout:
 /// Transient pull blip retries promptly; outer pre-pull timeout leaves breaker clean (Closed & HalfOpen);
 /// paginated EvictPull leaves `rec.lost` empty; blackholed EvictPull times out cleanly & records `catchup_since`.
 #[tokio::test(flavor = "multi_thread")]
@@ -870,18 +740,16 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
     // 1. Transient pull blip retries promptly + partial multi-target Evict arms short backoff.
     {
         let net = TestNet::new();
-        let url = net.default_url();
         let mock = MockCarrier::new();
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap().0;
+        let (alice, bob) = (net.start_mock(1, mock.clone()).await.0, net.start_mock(2, mock.clone()).await.0);
         let gid = net.join_pair(&alice, &bob).await;
-        let d1 = Bytes(SigningKey::from_bytes(&[101; 32]).verifying_key().to_bytes().to_vec());
+        let d1 = dev_key(101);
         alice.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
         let ep_before = bob.epoch(&gid.0).unwrap();
 
         mock.fail_pulls.store(1, Ordering::SeqCst);
-        let d2 = Bytes(SigningKey::from_bytes(&[102; 32]).verifying_key().to_bytes().to_vec());
+        let d2 = dev_key(102);
         timeout(Duration::from_secs(8), async {
             alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
             bob.caught_up(&gid.0).await.unwrap();
@@ -900,8 +768,7 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         evict.pull_done(5);
         evict.arm_retry_backoff(50_010, None);
         assert!(evict.next_wakeup().is_some_and(|w| w < 55_000));
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
     // 2. Outer pre-pull timeout leaves breaker clean (Closed & HalfOpen) + blackholed `run_evict_pull` select timeout.
@@ -914,22 +781,10 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let dropped = Arc::new(AtomicBool::new(false));
         let page1_item: Arc<Mutex<Option<PulledItem>>> = Arc::new(Mutex::new(None));
         let scripted = Arc::new(AtomicBool::new(false));
-        struct DropFlag(Arc<AtomicBool>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
-        }
         {
-            let sc = scripted.clone();
-            let cur = cursors.clone();
-            let hi = hang_imm.clone();
-            let dr = dropped.clone();
-            let p1 = page1_item.clone();
+            let (sc, cur, hi, dr, p1) = (scripted.clone(), cursors.clone(), hang_imm.clone(), dropped.clone(), page1_item.clone());
             mock.set_async_pull_hook(Some(Arc::new(move |_tag, cursor, _limit| {
-                let sc = sc.load(Ordering::SeqCst);
-                let cur = cur.clone();
-                let hi = hi.load(Ordering::SeqCst);
-                let dr = dr.clone();
-                let p1 = p1.clone();
+                let (sc, cur, hi, dr, p1) = (sc.load(Ordering::SeqCst), cur.clone(), hi.load(Ordering::SeqCst), dr.clone(), p1.clone());
                 Box::pin(async move {
                     if !sc { return None; }
                     let idx = { let mut v = cur.lock().unwrap(); let i = v.len(); v.push(cursor.as_u64().unwrap_or(0)); i };
@@ -937,16 +792,14 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
                         let item = p1.lock().unwrap().clone().unwrap();
                         return Some(Ok(PullPage { items: vec![item], next_cursor: Cursor::from_u64(10), has_more: true, store_epoch: Some("stable".into()) }));
                     }
-                    let _g = DropFlag(dr);
+                    let _g = crate::Defer::new(move || dr.store(true, Ordering::SeqCst));
                     std::future::pending::<()>().await;
                     unreachable!()
                 })
             })));
         }
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
-        let mut s = net.settings();
-        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
-        let gid = alice.create(s).unwrap();
+        let alice = net.start_cfg(net.config_single_mock(1, &url, mock)).await.0;
+        let gid = alice.create(net.mailbox_settings(&url)).unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         stop_all_background_tasks(&alice).await;
 
@@ -994,25 +847,20 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         bob_mock.pull_page_cap.store(1, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.db");
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), single_mock_cfg(&net, 2, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap().0;
-        let mut s = net.settings();
-        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
-        let gid = alice.create(s).unwrap();
-        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&gid.0).await.unwrap();
-        bob.caught_up(&gid.0).await.unwrap();
+        let alice = net.start_cfg(net.config_single_mock(1, &url, MockCarrier::wrap(shared.clone()))).await.0;
+        let bob = net.start_db_cfg(&bob_db, net.config_single_mock(2, &url, MockCarrier::wrap(shared.clone()))).await.0;
+        let gid = net.open_group(&alice, net.mailbox_settings(&url), &[&bob]).await;
         bob.shutdown().await.unwrap();
 
         let b0 = shared.item_count();
-        let id1 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "m1" }), None).await.unwrap();
-        let id2 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "m2" }), None).await.unwrap();
+        let id1 = alice.send(&gid.0, &msg("m1"), None).await.unwrap();
+        let id2 = alice.send(&gid.0, &msg("m2"), None).await.unwrap();
         eventually("2 msgs uploaded", Duration::from_secs(5), || shared.item_count() >= b0 + 2).await;
         for seed in [71u8, 72u8] {
-            let ex = Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec());
+            let ex = dev_key(seed);
             alice.change_settings(&gid.0, |s| s.admitted.push(ex.clone())).await.unwrap();
         }
-        let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), single_mock_cfg(&net, 2, &url, &bob_mock)).await.unwrap().0;
+        let bob = net.start_db_cfg(&bob_db, net.config_single_mock(2, &url, bob_mock)).await.0;
         bob.caught_up(&gid.0).await.unwrap();
         let ids: Vec<Bytes> = bob.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
         assert!(ids.contains(&id1) && ids.contains(&id2));
@@ -1020,14 +868,13 @@ async fn evict_pull_transient_retry_pagination_and_clean_timeout_breaker() {
         let g = st.group(&gid.0).unwrap();
         assert!(g.rec.lost.is_empty() && g.rec.authors.iter().all(|a| a.lost.is_empty()));
         drop(st);
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 }
 
-/// R1 Astra H1 + Neon C2 + Opus L2 + Neon H5 + R2 Opus N3 + R2 Astra H8: Unjudged garbage entry never destroys
-/// valid `e - 1` outbox row; permanent 400 on blocking own-outbox row wakes waiting EvictPull; restarted node gates
-/// subscriptions & pre-startup outbox on `initial_head_checked` while brand-new sends upload during P1 outage.
+/// Unjudged garbage entry never destroys valid `e - 1` outbox row; permanent 400 on blocking own-outbox row wakes
+/// waiting EvictPull; restarted node gates subscriptions & pre-startup outbox on `initial_head_checked` while
+/// brand-new sends upload during P1 outage.
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
     // 1. Unjudged garbage entry preserves `e - 1` outbox row; semantic 400 wakes waiting `EvictPull`.
@@ -1035,13 +882,13 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
         let net = TestNet::new();
         let url = net.default_url();
         let mock = MockCarrier::new();
-        let (alice, mut a_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap();
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &MockCarrier::wrap(mock.inner.clone()))).await.unwrap().0;
+        let (alice, mut a_ev) = net.start_mock(1, mock.clone()).await;
+        let bob = net.start_mock(2, MockCarrier::wrap(mock.inner.clone())).await.0;
         let gid = net.join_pair(&bob, &alice).await;
 
         mock.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold".into())))));
-        let m_prev = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "survive-unjudged" }), None).await.unwrap();
-        let d1 = Bytes(SigningKey::from_bytes(&[103; 32]).verifying_key().to_bytes().to_vec());
+        let m_prev = alice.send(&gid.0, &msg("survive-unjudged"), None).await.unwrap();
+        let d1 = dev_key(103);
         bob.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         let e_cur = alice.epoch(&gid.0).unwrap();
@@ -1065,15 +912,15 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
             assert!(!matches!(ev, Event::SendFailed { id, .. } if id == m_prev));
         }
 
-        // Opus L2: semantic 400 on blocking own-outbox row wakes waiting EvictPull immediately.
+        // Semantic 400 on blocking own-outbox row wakes waiting EvictPull immediately.
         let rej = Arc::new(AtomicBool::new(false));
         let rf = rej.clone();
         mock.set_put_hook(Some(Arc::new(move |_, _| {
             if rf.load(Ordering::SeqCst) { Some(CarrierError::Rejected(400, "reject".into())) } else { Some(CarrierError::Transport("hold".into())) }
         })));
-        let _ = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "block-400" }), None).await.unwrap();
+        let _ = alice.send(&gid.0, &msg("block-400"), None).await.unwrap();
         for seed in [104u8, 105u8] {
-            let d = Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec());
+            let d = dev_key(seed);
             bob.change_settings(&gid.0, |s| s.admitted.push(d.clone())).await.unwrap();
             if seed == 104 { alice.caught_up(&gid.0).await.unwrap(); }
         }
@@ -1084,8 +931,7 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
         alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
         timeout(Duration::from_secs(5), alice.caught_up(&gid.0)).await.unwrap().unwrap();
         assert_eq!(alice.epoch(&gid.0).unwrap(), e_cur + 2);
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
     // 2. Startup `!initial_head_checked` holds pre-startup outbox + gates subscriptions while brand-new same-gid send uploads!
@@ -1097,18 +943,18 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
         let mock = MockCarrier::new();
         mock.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("offline".into())))));
         let (gid, pre_id) = {
-            let a = Node::start(SqliteProvider::open(&db).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
+            let a = net.start_db_mock(&db, 1, mock.clone()).await.0;
             let gid = a.create(net.settings()).unwrap();
-            let pre_id = a.send(&gid.0, &serde_json::json!({ "type": "message", "content": "pre-startup" }), None).await.unwrap();
+            let pre_id = a.send(&gid.0, &msg("pre-startup"), None).await.unwrap();
             a.shutdown().await.unwrap();
             (gid, pre_id)
         };
 
         mock.set_put_hook(None);
         let p1_down = Arc::new(AtomicBool::new(true));
-        let mut cfg = single_mock_cfg(&net, 1, &url, &mock);
+        let mut cfg = net.config_with_mock(1, mock);
         cfg.post = net.post_gated(p1_down.clone());
-        let alice2 = Node::start(SqliteProvider::open(&db).unwrap(), cfg).await.unwrap().0;
+        let alice2 = net.start_db_cfg(&db, cfg).await.0;
         sleep(Duration::from_millis(120)).await;
         assert!(!alice2.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
         alice2.inner.carrier.sync_subscriptions(&alice2.inner);
@@ -1117,7 +963,7 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
         // Fresh post-startup send in same `(gid, url)` uploads past held pre-startup row during P1 outage!
         let fresh_id = {
             let mut st = alice2.inner.lock();
-            alice2.inner.send(&mut st, &gid.0, &serde_json::json!({ "type": "message", "content": "fresh-same-gid" }), None, None).unwrap()
+            alice2.inner.send(&mut st, &gid.0, &msg("fresh-same-gid"), None, None).unwrap()
         };
         eventually("fresh uploaded", Duration::from_secs(5), || !alice2.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == fresh_id)).await;
         assert!(alice2.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == pre_id));
@@ -1132,18 +978,14 @@ async fn startup_heads_gate_unjudged_outbox_p1_outage_and_fail_wakes_evict() {
     }
 }
 
-/// R1 Opus H1 + Neon H6 + R2 Astra M3 + Opus L-N6 + Neon L2 + R1 Opus L5 + W2 MonoClock:
 /// `set_carrier(Directory)` resolves split-host/rotated URLs; stale `dir_carriers` never reverts carrier-neutral edits;
 /// live directory rollback `A -> B -> A` re-adopts; demoted admin fails `NOT_ADMIN`; dead old carrier fails closed via `MonoClock`.
 #[tokio::test(flavor = "multi_thread")]
 async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono() {
     let net = TestNet::new();
-    let url_a = "https://sf-a.rot.example".to_owned();
-    let url_b = "https://sf-b.rot.example".to_owned();
-    let url_c = "https://sf-c.rot.example".to_owned();
+    let (url_a, url_b, url_c) = ("https://sf-a.rot.example".to_owned(), "https://sf-b.rot.example".to_owned(), "https://sf-c.rot.example".to_owned());
     let ca = net.add_carrier(&url_a);
-    let _cb = net.add_carrier(&url_b);
-    let _cc = net.add_carrier(&url_c);
+    let (_cb, _cc) = (net.add_carrier(&url_b), net.add_carrier(&url_c));
     let svc_key: [u8; 32] = match &net.service { lmk_proto::group::Service::Serve { key, .. } => key.0.as_slice().try_into().unwrap(), _ => panic!() };
     net.directories.lock().unwrap().insert(net.domain.clone(), lmk_proto::directory::Directory { key: svc_key, carriers: vec![url_a.clone()] });
 
@@ -1152,12 +994,8 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     let bob = net.start_mem(2).await.0;
     bob.inner.wait_resumed().await;
 
-    let mut s = net.settings();
-    s.carrier = Carrier::Mailbox { url: url_a.clone(), rest: Default::default() };
-    let gid = alice.create(s).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    let gid = net.open_group(&alice, net.mailbox_settings(&url_a), &[&bob]).await;
     alice.change_settings(&gid.0, |s| s.admins.push(bob.key())).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
     bob.caught_up(&gid.0).await.unwrap();
 
     // Unreachable & uncached Mailbox -> Directory fails clearly without mutating carrier.
@@ -1170,7 +1008,7 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     assert!(alice.set_carrier(&gid.0, Carrier::Directory).await.unwrap());
     assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
     alice.inner.lock().dir_carriers.insert((net.domain.clone(), svc_key), DirCarrier { url: url_a.clone(), verified_at: 1, service_key: Some(svc_key), verified_mono: 0 });
-    let dev = Bytes(SigningKey::from_bytes(&[91; 32]).verifying_key().to_bytes().to_vec());
+    let dev = dev_key(91);
     assert!(alice.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap());
     assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
 
@@ -1194,7 +1032,7 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     }
     let opened = alice.inner.carrier.open_since(&url_a).unwrap();
     assert!(opened > 0 && opened < 1_000_000_000);
-    let stuck = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "dead-old" }), None).await.unwrap();
+    let stuck = alice.send(&gid.0, &msg("dead-old"), None).await.unwrap();
     alice.set_evict_wait_ms(200);
     assert!(alice.set_carrier(&gid.0, Carrier::Mailbox { url: url_c.clone(), rest: Default::default() }).await.unwrap());
     alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
@@ -1202,34 +1040,24 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
     assert!(alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == stuck));
     alice.inner.mono.advance(crate::reading::EVICT_WAIT_MS + 1_000);
     alice.inner.carrier.notify_outbox_workers_for_group(&gid.0);
-    timeout(Duration::from_secs(10), async {
-        while let Some(ev) = a_ev.recv().await {
-            if let Event::SendFailed { group, id, reason, .. } = ev && group == gid && id == stuck {
-                assert!(reason.contains("failover"), "{reason}");
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    wait_event(&mut a_ev, Duration::from_secs(10), |ev| match ev {
+        Event::SendFailed { group, id, reason, .. } if group == gid && id == stuck => { assert!(reason.contains("failover"), "{reason}"); Some(()) }
+        _ => None,
+    }).await;
+    shutdown_all([alice, bob]).await;
 }
 
-/// R2 Astra M7 + Neon M2 + W2 MonoClock timers + v0.28.5 `EpochMoved` survives immediate `ForgetGroup` (`leave --end`).
+/// Repeated Leave rejection backoff, `MonoClock` heads timers, and `EpochMoved` surviving immediate `ForgetGroup`.
 #[tokio::test(flavor = "multi_thread")]
 async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget() {
     // 1. Repeated Leave semantic rejection persists `leave_reject_streak` + backoff on `G` and clears on success.
     {
         let net = TestNet::new();
-        let url = net.default_url();
         let mock = MockCarrier::new();
         let rej = Arc::new(AtomicBool::new(false));
         let rf = rej.clone();
         mock.set_put_hook(Some(Arc::new(move |_, _| rf.load(Ordering::SeqCst).then(|| CarrierError::Rejected(400, "reject".into())))));
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &mock)).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &mock)).await.unwrap().0;
+        let (alice, bob) = (net.start_mock(1, mock.clone()).await.0, net.start_mock(2, mock.clone()).await.0);
         let gid = net.join_pair(&alice, &bob).await;
         stop_node_tasks(&alice).await;
 
@@ -1258,11 +1086,10 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
             g.leave_reject_streak == 0 && g.leave_retry_after == 0 && g.left(&bk.0).is_some()
         })
         .await;
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
-    // 2. W2: `heads_safety_loop` timers, offline clamp, and wipe rearm operate strictly on `MonoClock`.
+    // 2. `heads_safety_loop` timers, offline clamp, and wipe rearm operate strictly on `MonoClock`.
     {
         let net = TestNet::new();
         let url = net.default_url();
@@ -1308,57 +1135,38 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
         alice.shutdown().await.unwrap();
     }
 
-    // 3. v0.28.5: Node-scoped `EpochMoved` PUT survives immediate `ForgetGroup` (`leave --end`) and wakes peer!
+    // 3. Node-scoped `EpochMoved` PUT survives immediate `ForgetGroup` (`leave --end`) and wakes peer!
     {
         let net = TestNet::new();
         let url = "https://leave-end.example".to_owned();
         let shared = MemoryCarrier::new();
         let alice_mock = MockCarrier::wrap(shared.clone());
         type HoldKey = Arc<Mutex<Option<([u8; 32], [u8; 32])>>>;
-    let hold_key: HoldKey = Arc::new(Mutex::new(None));
+        let hold_key: HoldKey = Arc::new(Mutex::new(None));
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let started = Arc::new(Mutex::new(Some(started_tx)));
         let (rel_tx, rel_rx) = tokio::sync::watch::channel(false);
-        let completed = Arc::new(AtomicBool::new(false));
-        let aborted = Arc::new(AtomicBool::new(false));
-        struct AbortGuard(Arc<AtomicBool>, Arc<AtomicBool>);
-        impl Drop for AbortGuard {
-            fn drop(&mut self) { if !self.0.load(Ordering::SeqCst) { self.1.store(true, Ordering::SeqCst); } }
-        }
+        let (completed, aborted) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         {
-            let hk = hold_key.clone();
-            let stx = started.clone();
-            let comp = completed.clone();
-            let ab = aborted.clone();
-            let inner = shared.clone();
+            let (hk, stx, comp, ab) = (hold_key.clone(), started.clone(), completed.clone(), aborted.clone());
             alice_mock.set_async_put_hook(Some(Arc::new(move |tag, body| {
                 let should_hold = hk.lock().unwrap().is_some_and(|(t, k)| t == tag && sf::open_v1(&tag, &k, &body).is_ok_and(|(kind, _)| kind == sf::SF_KIND_EPOCH_MOVED));
-                let stx = stx.clone();
-                let mut r = rel_rx.clone();
-                let comp = comp.clone();
-                let ab = ab.clone();
-                let inner = inner.clone();
+                let (stx, mut r, comp, ab) = (stx.clone(), rel_rx.clone(), comp.clone(), ab.clone());
                 Box::pin(async move {
                     if !should_hold { return None; }
-                    let _g = AbortGuard(comp.clone(), ab);
+                    let comp_d = comp.clone();
+                    let _g = crate::Defer::new(move || if !comp_d.load(Ordering::SeqCst) { ab.store(true, Ordering::SeqCst); });
                     if let Some(tx) = stx.lock().unwrap().take() { let _ = tx.send(()); }
                     let _ = r.wait_for(|v| *v).await;
-                    // Return `None` so MockCarrier executes inner `put_signed` with real `(write_pk, put_sig)`!
-                    let _ = inner;
                     comp.store(true, Ordering::SeqCst);
                     None
                 })
             })));
         }
 
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 1, &url, &alice_mock)).await.unwrap().0;
-        let (bob, mut bob_ev) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), single_mock_cfg(&net, 2, &url, &MockCarrier::wrap(shared.clone()))).await.unwrap();
-        let mut s = net.settings();
-        s.carrier = Carrier::Mailbox { url: url.clone(), rest: Default::default() };
-        let gid = alice.create(s).unwrap();
-        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&gid.0).await.unwrap();
-        bob.caught_up(&gid.0).await.unwrap();
+        let alice = net.start_cfg(net.config_single_mock(1, &url, alice_mock)).await.0;
+        let (bob, mut bob_ev) = net.start_cfg(net.config_single_mock(2, &url, MockCarrier::wrap(shared))).await;
+        let gid = net.open_group(&alice, net.mailbox_settings(&url), &[&bob]).await;
         eventually("bob healthy", Duration::from_secs(5), || bob.inner.read_state().group(&gid.0).is_ok_and(|g| g.carrier_healthy && g.initial_head_checked)).await;
 
         let ep = alice.epoch(&gid.0).unwrap();
@@ -1374,15 +1182,8 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
         sleep(Duration::from_millis(40)).await;
         assert!(!aborted.load(Ordering::SeqCst), "ForgetGroup must not abort EpochMoved");
         let _ = rel_tx.send(true);
-        timeout(Duration::from_secs(10), async {
-            while let Some(ev) = bob_ev.recv().await {
-                if matches!(ev, Event::Removed { group, .. } if group == gid) { break; }
-            }
-        })
-        .await
-        .unwrap();
+        wait_event(&mut bob_ev, Duration::from_secs(10), |ev| matches!(ev, Event::Removed { group, .. } if group == gid).then_some(())).await;
         assert!(completed.load(Ordering::SeqCst));
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 }

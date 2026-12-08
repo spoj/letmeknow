@@ -456,20 +456,25 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn mem_db() -> SqliteProvider { SqliteProvider::open(Path::new(":memory:")).unwrap() }
+
     #[test]
     fn delete_and_list_prefix_handle_ranges_and_boundaries() {
-        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
-        provider.put(b"node/carrier/epoch/g1/0", b"e0").unwrap();
-        provider.put(b"node/carrier/epoch/g1/1", b"e1").unwrap();
-        provider.put(b"node/carrier/epoch/g2/0", b"other").unwrap();
-        provider.put(&[0x01, 0xff, 0x00], b"ff0").unwrap();
-        provider.put(&[0x01, 0xff, 0xff], b"ffff").unwrap();
-        provider.put(&[0x02, 0x00], b"after_ff").unwrap();
-        provider.put(&[0xff, 0xff], b"max1").unwrap();
-        provider.put(&[0xff, 0xff, 0x01], b"max2").unwrap();
+        let provider = mem_db();
+        for (k, v) in [
+            (b"node/carrier/epoch/g1/0".as_slice(), b"e0".as_slice()),
+            (b"node/carrier/epoch/g1/1", b"e1"),
+            (b"node/carrier/epoch/g2/0", b"other"),
+            (&[0x01, 0xff, 0x00], b"ff0"),
+            (&[0x01, 0xff, 0xff], b"ffff"),
+            (&[0x02, 0x00], b"after_ff"),
+            (&[0xff, 0xff], b"max1"),
+            (&[0xff, 0xff, 0x01], b"max2"),
+        ] {
+            provider.put(k, v).unwrap();
+        }
 
-        let listed = provider.list_prefix(b"node/carrier/epoch/g1/").unwrap();
-        assert_eq!(listed, vec![
+        assert_eq!(provider.list_prefix(b"node/carrier/epoch/g1/").unwrap(), vec![
             (b"node/carrier/epoch/g1/0".to_vec(), b"e0".to_vec()),
             (b"node/carrier/epoch/g1/1".to_vec(), b"e1".to_vec()),
         ]);
@@ -477,62 +482,26 @@ mod tests {
         assert!(provider.list_prefix(b"node/carrier/epoch/g1/").unwrap().is_empty());
         assert_eq!(provider.get(b"node/carrier/epoch/g2/0").unwrap(), Some(b"other".to_vec()));
 
-        // Trailing 0xff byte in prefix increments preceding byte.
-        assert_eq!(provider.list_prefix(&[0x01, 0xff]).unwrap().len(), 2);
-        assert_eq!(provider.delete_prefix(&[0x01, 0xff]).unwrap(), 2);
-        assert_eq!(provider.get(&[0x02, 0x00]).unwrap(), Some(b"after_ff".to_vec()));
-
-        // All-0xff prefix deletes everything >= prefix with no upper bound.
-        assert_eq!(provider.list_prefix(&[0xff, 0xff]).unwrap().len(), 2);
-        assert_eq!(provider.delete_prefix(&[0xff, 0xff]).unwrap(), 2);
-        assert!(provider.list_prefix(&[0xff, 0xff]).unwrap().is_empty());
-
-        // Remaining rows still present; empty prefix clears all.
-        assert_eq!(provider.list_prefix(b"").unwrap().len(), 2);
-        assert_eq!(provider.delete_prefix(b"").unwrap(), 2);
-        assert!(provider.list_prefix(b"").unwrap().is_empty());
+        // Trailing 0xff byte increments preceding byte; all-0xff has no upper bound; empty clears all.
+        for prefix in [&[0x01u8, 0xff][..], &[0xff, 0xff][..], b""] {
+            assert_eq!(provider.list_prefix(prefix).unwrap().len(), 2);
+            assert_eq!(provider.delete_prefix(prefix).unwrap(), 2);
+            assert!(provider.list_prefix(prefix).unwrap().is_empty());
+        }
     }
 
     #[test]
     fn list_range_enforces_inclusive_bounds_ordering_and_limit() {
-        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+        let provider = mem_db();
         let key = |seq: u64| [b"node/seq/g/".as_slice(), &seq.to_be_bytes()].concat();
-        for seq in [1u64, 5, 10, 15, 20, 25, 30] {
-            provider.put(&key(seq), &seq.to_be_bytes()).unwrap();
-        }
-        // Unrelated surrounding prefixes must never bleed into the range.
+        for seq in [1u64, 5, 10, 15, 20, 25, 30] { provider.put(&key(seq), &seq.to_be_bytes()).unwrap(); }
         provider.put(b"node/seq/f/zzzz", b"before").unwrap();
         provider.put(b"node/seq/h/0000", b"after").unwrap();
 
-        // Inclusive start and end bounds, strictly ordered ascending.
-        let full = provider.list_range(&key(5), &key(25), 100).unwrap();
-        assert_eq!(
-            full,
-            vec![5u64, 10, 15, 20, 25]
-                .into_iter()
-                .map(|s| (key(s), s.to_be_bytes().to_vec()))
-                .collect::<Vec<_>>()
-        );
-
-        // `limit` truncates to the earliest matching rows in ascending key order.
-        let limited = provider.list_range(&key(5), &key(25), 2).unwrap();
-        assert_eq!(
-            limited,
-            vec![(key(5), 5u64.to_be_bytes().to_vec()), (key(10), 10u64.to_be_bytes().to_vec())]
-        );
-
-        // Bounds falling between keys include only inner keys.
-        let inner = provider.list_range(&key(6), &key(24), 10).unwrap();
-        assert_eq!(
-            inner.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            vec![key(10), key(15), key(20)]
-        );
-
-        // Exact single-key match, empty match, limit == 0, and inverted range.
-        assert_eq!(
-            provider.list_range(&key(15), &key(15), 10).unwrap(),
-            vec![(key(15), 15u64.to_be_bytes().to_vec())]
-        );
+        assert_eq!(provider.list_range(&key(5), &key(25), 100).unwrap(), [5u64, 10, 15, 20, 25].into_iter().map(|s| (key(s), s.to_be_bytes().to_vec())).collect::<Vec<_>>());
+        assert_eq!(provider.list_range(&key(5), &key(25), 2).unwrap(), vec![(key(5), 5u64.to_be_bytes().to_vec()), (key(10), 10u64.to_be_bytes().to_vec())]);
+        assert_eq!(provider.list_range(&key(6), &key(24), 10).unwrap().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec![key(10), key(15), key(20)]);
+        assert_eq!(provider.list_range(&key(15), &key(15), 10).unwrap(), vec![(key(15), 15u64.to_be_bytes().to_vec())]);
         assert!(provider.list_range(&key(11), &key(14), 10).unwrap().is_empty());
         assert!(provider.list_range(&key(1), &key(30), 0).unwrap().is_empty());
         assert!(provider.list_range(&key(25), &key(5), 10).unwrap().is_empty());
@@ -540,123 +509,70 @@ mod tests {
 
     #[test]
     fn savepoint_counter_is_checked_and_updated_after_sql() {
-        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
-
-        // Depth-0 rollback/release return Err without panicking or wrapping.
-        assert!(provider.rollback_to().is_err());
-        assert_eq!(provider.savepoints.get(), 0);
-        assert!(provider.release().is_err());
-        assert_eq!(provider.savepoints.get(), 0);
-
-        // Overflow at u32::MAX returns Err without panicking or mutating counter.
+        let provider = mem_db();
+        assert!(provider.rollback_to().is_err() && provider.release().is_err() && provider.savepoints.get() == 0);
         provider.savepoints.set(u32::MAX);
-        assert!(provider.savepoint().is_err());
-        assert_eq!(provider.savepoints.get(), u32::MAX);
+        assert!(provider.savepoint().is_err() && provider.savepoints.get() == u32::MAX);
         provider.savepoints.set(0);
 
-        // Normal nested savepoints work and roll back cleanly.
         provider.savepoint().unwrap();
-        assert_eq!(provider.savepoints.get(), 1);
         provider.put(b"outer", b"1").unwrap();
         provider.savepoint().unwrap();
         assert_eq!(provider.savepoints.get(), 2);
         provider.put(b"inner", b"2").unwrap();
         provider.rollback_to().unwrap();
-        assert_eq!(provider.savepoints.get(), 1);
-        assert_eq!(provider.get(b"outer").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(provider.get(b"inner").unwrap(), None);
+        assert_eq!((provider.savepoints.get(), provider.get(b"outer").unwrap(), provider.get(b"inner").unwrap()), (1, Some(b"1".to_vec()), None));
         provider.release().unwrap();
         assert_eq!(provider.savepoints.get(), 0);
 
-        // If SQLite fails on RELEASE or ROLLBACK TO, the counter is NOT mutated.
+        // External SQL failure leaves counter unchanged.
         provider.savepoint().unwrap();
-        assert_eq!(provider.savepoints.get(), 1);
         provider.db.execute_batch("RELEASE s1").unwrap();
-        assert!(provider.release().is_err());
-        assert_eq!(provider.savepoints.get(), 1);
-        assert!(provider.rollback_to().is_err());
-        assert_eq!(provider.savepoints.get(), 1);
+        assert!(provider.release().is_err() && provider.rollback_to().is_err() && provider.savepoints.get() == 1);
     }
 
     #[test]
     fn savepoint_guard_release_drop_and_release_failure_rollback() {
-        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
-
-        // 1. release() commits writes to the enclosing scope and resets the counter.
+        let provider = mem_db();
+        // 1. release() commits writes; Drop rolls back on early return.
         {
             let sp = provider.begin_savepoint().unwrap();
-            assert_eq!(provider.savepoints.get(), 1);
             provider.put(b"kept", b"yes").unwrap();
             sp.release().unwrap();
         }
-        assert_eq!(provider.savepoints.get(), 0);
-        assert_eq!(provider.get(b"kept").unwrap(), Some(b"yes".to_vec()));
-
-        // 2. Drop rolls back writes on early return without an explicit rollback() call.
         let early: Result<()> = (|| {
             let _sp = provider.begin_savepoint()?;
-            assert_eq!(provider.savepoints.get(), 1);
             provider.put(b"aborted", b"nope")?;
             anyhow::bail!("early exit");
         })();
-        assert!(early.is_err());
-        assert_eq!(provider.savepoints.get(), 0);
-        assert_eq!(provider.get(b"aborted").unwrap(), None);
-        assert_eq!(provider.get(b"kept").unwrap(), Some(b"yes".to_vec()));
+        assert!(early.is_err() && provider.savepoints.get() == 0);
+        assert_eq!((provider.get(b"aborted").unwrap(), provider.get(b"kept").unwrap()), (None, Some(b"yes".to_vec())));
 
-        // 3. A failed RELEASE rolls back all writes made under the savepoint and returns ReleaseError::RolledBack.
-        provider
-            .db
-            .execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 CREATE TABLE parent_fk (id INTEGER PRIMARY KEY);
-                 CREATE TABLE child_fk (pid INTEGER REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED);",
-            )
-            .unwrap();
+        // 2. Failed RELEASE rolls back deferred FK writes and reports ReleaseError::RolledBack.
+        provider.db.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE parent_fk (id INTEGER PRIMARY KEY); CREATE TABLE child_fk (pid INTEGER REFERENCES parent_fk(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
         let sp = provider.begin_savepoint().unwrap();
         provider.put(b"half_applied", b"must_not_survive").unwrap();
         provider.db.execute("INSERT INTO child_fk (pid) VALUES (999)", []).unwrap();
-        let err = sp.release().unwrap_err();
-        assert!(
-            matches!(err, ReleaseError::RolledBack { .. }),
-            "expected clean rollback on deferred FK RELEASE failure, got: {err:?}"
-        );
-        assert_eq!(provider.savepoints.get(), 0);
-        assert_eq!(
-            provider.get(b"half_applied").unwrap(),
-            None,
-            "failed RELEASE must roll back writes so enclosing Step cannot commit them"
-        );
+        assert!(matches!(sp.release().unwrap_err(), ReleaseError::RolledBack { .. }));
+        assert_eq!((provider.savepoints.get(), provider.get(b"half_applied").unwrap()), (0, None));
 
-        // 4. If both RELEASE and ROLLBACK TO fail, ReleaseError::RollbackFailed is reported and Drop does not double-rollback.
+        // 3. Externally invalidated savepoint reports ReleaseError::RollbackFailed without double-rollback on Drop.
         let sp = provider.begin_savepoint().unwrap();
-        assert_eq!(provider.savepoints.get(), 1);
         provider.db.execute_batch("RELEASE s1").unwrap();
-        let err = sp.release().unwrap_err();
-        assert!(
-            matches!(err, ReleaseError::RollbackFailed { .. }),
-            "expected RollbackFailed when savepoint was externally invalidated, got: {err:?}"
-        );
-        assert_eq!(provider.savepoints.get(), 1);
+        assert!(matches!(sp.release().unwrap_err(), ReleaseError::RollbackFailed { .. }) && provider.savepoints.get() == 1);
     }
 
     #[test]
     fn savepoint_guard_enforces_lifo_nesting_order() {
-        let provider = SqliteProvider::open(Path::new(":memory:")).unwrap();
+        let provider = mem_db();
         let outer = provider.begin_savepoint().unwrap();
         provider.put(b"outer", b"1").unwrap();
         let inner = provider.begin_savepoint().unwrap();
         provider.put(b"inner", b"2").unwrap();
-        // Attempting to roll back `outer` while `inner` is still active must fail without touching `inner`.
-        assert!(outer.rollback().is_err());
-        assert_eq!(provider.savepoints.get(), 2);
-        // Inner can still roll back cleanly, followed by rolling back the remaining outer savepoint.
+        assert!(outer.rollback().is_err() && provider.savepoints.get() == 2);
         inner.rollback().unwrap();
-        assert_eq!(provider.savepoints.get(), 1);
-        assert_eq!(provider.get(b"inner").unwrap(), None);
-        assert_eq!(provider.get(b"outer").unwrap(), Some(b"1".to_vec()));
+        assert_eq!((provider.savepoints.get(), provider.get(b"inner").unwrap(), provider.get(b"outer").unwrap()), (1, None, Some(b"1".to_vec())));
         provider.rollback_to().unwrap();
-        assert_eq!(provider.savepoints.get(), 0);
-        assert_eq!(provider.get(b"outer").unwrap(), None);
+        assert_eq!((provider.savepoints.get(), provider.get(b"outer").unwrap()), (0, None));
     }
 }

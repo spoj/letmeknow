@@ -473,39 +473,26 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Node, test_support::TestNet};
-    use lmk_core::provider::SqliteProvider;
-    use serde_json::json;
+    use std::time::Duration;
 
-    /// F48: if SQLite fails mid-`forget()` (even on the very last write after prefix deletes and `mls.delete`),
-    /// the savepoint rolls back every mutation, preserves in-memory group state, and keeps restart reload intact.
+    use crate::test_support::{
+        TestNet, dummy_pending_join, eventually, exec_sql, msg, shutdown_all, stop_node_tasks, wait_event,
+    };
+
+    /// If SQLite fails mid-`forget()`, the savepoint rolls back every mutation, preserves full in-memory `G`, and
+    /// keeps restart reload intact.
     #[tokio::test(flavor = "multi_thread")]
     async fn f48_forget_rolls_back_savepoint_and_preserves_group_on_sqlite_error() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("node.db");
         let net = TestNet::new();
-        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let node = net.start_db(&db_path, 1).await.0;
         let gid = node.create(net.settings()).unwrap();
-        let msg_id = node.send(&gid.0, &json!({ "type": "message", "content": "persist-across-rollback" }), None).await.unwrap();
+        let msg_id = node.send(&gid.0, &msg("persist-across-rollback"), None).await.unwrap();
 
-        // Inject a trigger on `lmk` (the `SqliteProvider` KV table) that aborts the final `put(b"node/groups", ...)`
-        // write inside `forget()` after all prefix deletes and `mls.delete()` have already executed.
-        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_node_groups_write
-                 BEFORE INSERT ON lmk
-                 WHEN NEW.key = X'6e6f64652f67726f757073'
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected forget failure');
-                 END;",
-            )
-            .unwrap();
-
+        exec_sql(&db_path, "CREATE TRIGGER fail_node_groups_write BEFORE INSERT ON lmk WHEN NEW.key = X'6e6f64652f67726f757073' BEGIN SELECT RAISE(ABORT, 'injected forget failure'); END;");
         {
             let mut st = node.inner.lock();
-            // Seed non-persisted runtime state on `G` (evict, retry lanes, pull timestamps, timers) to prove
-            // `forget()` rollback preserves the full `G` rather than rebuilding a blank `G::new(...)`.
             {
                 let g = st.group_mut(&gid.0).unwrap();
                 g.evict.mark_drained(1, 0, "https://test.example", crate::carrier::GenToken::test_dummy());
@@ -513,303 +500,122 @@ mod tests {
                 g.next_heads_check_at = 99_999;
                 while g.sending.take(0, 1.0, 1_000) {}
             }
-            let err = node.inner.forget(&mut st, &gid.0).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("injected forget failure"),
-                "expected injected SQLite failure, got: {err:#}"
-            );
-            let g = st.groups.get_mut(&gid.0).expect("in-memory group must be restored on savepoint rollback");
-            assert!(g.evict.is_drained(1, 0), "evict state must survive forget() rollback");
-            assert_eq!(g.last_pull_started_mono.get(&0), Some(&77_777), "pull timestamps must survive forget() rollback");
-            assert_eq!(g.next_heads_check_at, 99_999, "next_heads_check_at must survive forget() rollback");
-            assert!(!g.sending.take(0, 1.0, 1_000), "sending bucket state must survive forget() rollback");
-            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some(), "message record must survive rollback");
+            assert!(format!("{:#}", node.inner.forget(&mut st, &gid.0).unwrap_err()).contains("injected forget failure"));
+            let g = st.groups.get_mut(&gid.0).expect("in-memory group restored");
+            assert!(g.evict.is_drained(1, 0) && g.last_pull_started_mono.get(&0) == Some(&77_777) && g.next_heads_check_at == 99_999 && !g.sending.take(0, 1.0, 1_000));
+            assert!(st.record(&gid.0, &msg_id.0).unwrap().is_some());
         }
 
-        trigger_conn.execute_batch("DROP TRIGGER fail_node_groups_write;").unwrap();
-        drop(trigger_conn);
+        exec_sql(&db_path, "DROP TRIGGER fail_node_groups_write;");
         node.shutdown().await.unwrap();
 
-        // Reopen from disk to prove zero partial deletes were committed.
-        let (reopened, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
-        assert!(reopened.groups().contains(&gid), "group must reload cleanly after rollback");
-        assert!(reopened.message(&gid.0, &msg_id.0).unwrap().is_some(), "message must reload cleanly after rollback");
+        let reopened = net.start_db(&db_path, 1).await.0;
+        assert!(reopened.groups().contains(&gid) && reopened.message(&gid.0, &msg_id.0).unwrap().is_some());
         reopened.shutdown().await.unwrap();
     }
 
-    /// Round 2 Astra M9: `forget_db_in()` MUST propagate `delete_key_package` SQLite errors through the outer
-    /// savepoint instead of ignoring them and deleting `node/joining/*` with orphaned private key package material!
+    /// `forget_db_in()` propagates `delete_key_package` SQLite errors through the outer savepoint.
     #[tokio::test(flavor = "multi_thread")]
     async fn r2_astra_m9_forget_rolls_back_on_key_package_delete_error() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("node.db");
         let net = TestNet::new();
-        let (node, _) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let node = net.start_db(&db_path, 1).await.0;
         let gid = node.create(net.settings()).unwrap();
-        // Stop background tasks before seeding a synthetic PendingJoin for `gid` so `resume()` does not cancel it.
-        node.inner.carrier.shutdown();
-        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
-        for t in tasks {
-            t.abort();
-            let _ = t.await;
-        }
+        stop_node_tasks(&node).await;
 
-        // Seed a genuine OpenMLS KeyPackage + matching `PendingJoin` for `gid`.
         let secret_hash = [0x5Au8; 32];
         {
             let mut st = node.inner.lock();
             let kp = st.session.key_package(&st.provider).unwrap();
-            let pj = crate::admission::PendingJoin {
-                secret: [0x11; 16],
-                domain: net.domain.clone(),
-                service_key: [0x22; 32],
-                group: gid.0.clone().try_into().unwrap(),
-                by: [0x33; 32],
-                joined: 0,
-                invite_pk: [0x44; 32],
-                carrier_url: format!("https://{}", net.domain),
-                key_package: lmk_proto::Bytes(kp),
-                key_package_ref: [0x55; 32],
-                joiner_eph_sk: [0x66; 32],
-                joiner_eph_pk: [0x77; 32],
-                join_req_tag: [0x88; 32],
-                join_resp_tag: [0x99; 32],
-                leave: None,
-                expires: lmk_proto::clock::corrected() + 600_000,
-                created_local_ms: crate::now(),
-            };
+            let pj = dummy_pending_join(&net.domain, gid.0.clone().try_into().unwrap(), net.default_url(), kp, [0x55; 32]);
             crate::put(&st.provider, &crate::admission::joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);
         }
 
-        // Inject SQLite abort on DELETE from `openmls_key_packages`.
-        let trigger_conn = rusqlite::Connection::open(&db_path).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_kp_delete
-                 BEFORE DELETE ON openmls_key_packages
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected key package delete failure');
-                 END;",
-            )
-            .unwrap();
-
+        exec_sql(&db_path, "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages BEGIN SELECT RAISE(ABORT, 'injected key package delete failure'); END;");
         {
             let mut st = node.inner.lock();
-            let err = node.inner.forget(&mut st, &gid.0).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("injected key package delete failure"),
-                "Astra M9: expected key_package delete error to propagate, got: {err:#}"
-            );
-            assert!(st.groups.contains_key(&gid.0), "group must remain in memory after rollback");
-            assert!(st.pending_joins.contains_key(&secret_hash), "PendingJoin must remain in memory after rollback");
-            assert!(
-                st.provider.get(&crate::admission::joining_key(&secret_hash)).unwrap().is_some(),
-                "node/joining/ row must survive savepoint rollback"
-            );
+            assert!(format!("{:#}", node.inner.forget(&mut st, &gid.0).unwrap_err()).contains("injected key package delete failure"));
+            assert!(st.groups.contains_key(&gid.0) && st.pending_joins.contains_key(&secret_hash));
+            assert!(st.provider.get(&crate::admission::joining_key(&secret_hash)).unwrap().is_some());
         }
-
-        // Drop trigger -> forget now succeeds cleanly and deletes both KeyPackage and joining record.
-        trigger_conn.execute_batch("DROP TRIGGER fail_kp_delete;").unwrap();
-        drop(trigger_conn);
+        exec_sql(&db_path, "DROP TRIGGER fail_kp_delete;");
         {
             let mut st = node.inner.lock();
             node.inner.forget(&mut st, &gid.0).unwrap();
-            assert!(!st.groups.contains_key(&gid.0));
-            assert!(!st.pending_joins.contains_key(&secret_hash));
+            assert!(!st.groups.contains_key(&gid.0) && !st.pending_joins.contains_key(&secret_hash));
         }
-
         node.shutdown().await.unwrap();
     }
 
-    /// Round 11 Astra M2 / Neon L2: If `load_notify_messages` fails right after `forget_with_removed()` commits,
-    /// `gone_checked()` MUST reset `st.notifications_replayed = false` so `polling` automatically replays
-    /// `Event::Removed` (with all `final_messages`) in-process once storage reads recover, without needing a restart!
+    /// If `load_notify_messages` fails right after `forget_with_removed()` commits, `gone_checked()` resets
+    /// `st.notifications_replayed = false` so `polling` automatically replays `Event::Removed` in-process on recovery.
     #[tokio::test(flavor = "multi_thread")]
     async fn r11_astra_m2_neon_l2_load_notify_messages_error_retries_in_process() {
-        use std::time::Duration;
-        use tokio::time::{sleep, timeout};
-
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("bob.db");
         let net = TestNet::new();
-        let alice = Node::start(lmk_core::provider::SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1))
-            .await
-            .unwrap()
-            .0;
-        let (bob, mut bob_events) =
-            Node::start(lmk_core::provider::SqliteProvider::open(&db_path).unwrap(), net.config(2)).await.unwrap();
+        let alice = net.start_mem(1).await.0;
+        let (bob, mut bob_events) = net.start_db(&db_path, 2).await;
+        let gid = net.join_pair(&alice, &bob).await;
 
-        let gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&gid.0).await.unwrap();
-        bob.caught_up(&gid.0).await.unwrap();
-
-        // Deliver 1 unshown message from Alice to Bob so `forget_with_removed` writes a `node/notify_msg/*` row.
-        let msg_id = alice
-            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "r11-m2-final" }), None)
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("Bob must deliver Alice's message");
+        let msg_id = alice.send(&gid.0, &msg("r11-m2-final"), None).await.unwrap();
+        eventually("Bob delivers msg", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == msg_id)).await;
         assert!(bob.inner.read_state().notifications_replayed);
 
-        // Save the original payload on an AFTER INSERT trigger and corrupt `node/notify_msg/*` once so the forget
-        // savepoint commits cleanly while the immediate `load_notify_messages` read fails!
-        let side = rusqlite::Connection::open(&db_path).unwrap();
-        side.execute_batch(
+        exec_sql(&db_path,
             "CREATE TABLE saved_notify_msg (key BLOB PRIMARY KEY, value BLOB NOT NULL);
-             CREATE TRIGGER corrupt_notify_msg_once
-             AFTER INSERT ON lmk
+             CREATE TRIGGER corrupt_notify_msg_once AFTER INSERT ON lmk
              WHEN substr(NEW.key, 1, 16) = X'6e6f64652f6e6f746966795f6d73672f'
              BEGIN
                  INSERT OR REPLACE INTO saved_notify_msg (key, value) VALUES (NEW.key, NEW.value);
                  UPDATE lmk SET value = X'7b626164' WHERE key = NEW.key;
-             END;",
-        )
-        .unwrap();
-
-        // Trigger `gone_checked` directly -> savepoint commits, `load_notify_messages` fails, `notifications_replayed`
-        // MUST be reset to `false`!
+             END;");
         {
             let mut st = bob.inner.lock();
             bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
-            assert!(!st.groups.contains_key(&gid.0), "group must be forgotten");
-            assert!(
-                !st.notifications_replayed,
-                "Astra R11 M2 / Neon R11 L2: load_notify_messages error MUST reset notifications_replayed = false"
-            );
+            assert!(!st.groups.contains_key(&gid.0) && !st.notifications_replayed);
         }
-
-        // Restore the valid `node/notify_msg/*` bytes and drop the trigger -> polling MUST automatically replay
-        // `Event::Removed` with the unshown final message in-process without restarting Bob!
-        side.execute_batch(
+        exec_sql(&db_path,
             "DROP TRIGGER corrupt_notify_msg_once;
              UPDATE lmk SET value = (SELECT value FROM saved_notify_msg WHERE saved_notify_msg.key = lmk.key)
-             WHERE key IN (SELECT key FROM saved_notify_msg);",
-        )
-        .unwrap();
-        drop(side);
+             WHERE key IN (SELECT key FROM saved_notify_msg);");
         bob.inner.poke.notify_one();
 
-        let removed = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(crate::Event::Removed { group, final_messages, .. }) = bob_events.recv().await
-                    && group == gid
-                {
-                    return final_messages;
-                }
-            }
-        })
-        .await
-        .expect("Astra R11 M2 / Neon R11 L2: polling must replay Event::Removed in-process after read recovery");
-        assert!(
-            removed.iter().any(|m| m.id == msg_id),
-            "replayed Event::Removed must preserve the unshown final message"
-        );
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        let removed = wait_event(&mut bob_events, Duration::from_secs(5), |ev| match ev {
+            crate::Event::Removed { group, final_messages, .. } if group == gid => Some(final_messages),
+            _ => None,
+        }).await;
+        assert!(removed.iter().any(|m| m.id == msg_id));
+        shutdown_all([alice, bob]).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gone_matches_into_event_live_and_replayed() {
-        use std::time::Duration;
-        use tokio::time::{sleep, timeout};
-
         let net = TestNet::new();
-        let (alice, _alice_events) =
-            Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
-        let (bob, _bob_events) =
-            Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(2)).await.unwrap();
+        let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
+        let gid = net.join_pair(&alice, &bob).await;
 
-        let gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&gid.0).await.unwrap();
-        bob.caught_up(&gid.0).await.unwrap();
-
-        let bob_msg = bob.send(&gid.0, &json!({ "type": "message", "content": "bob-orig" }), None).await.unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let alice_reply = alice
-            .send(&gid.0, &json!({ "type": "message", "content": "alice-reply" }), Some(&bob_msg.0))
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            while !bob.messages(&gid.0).unwrap().iter().any(|m| m.id == alice_reply) {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        bob.inner.carrier.shutdown_and_wait().await;
-        let tasks: Vec<_> = bob.inner.tasks.lock().unwrap().drain(..).collect();
-        for t in &tasks {
-            t.abort();
-        }
-        for t in tasks {
-            let _ = t.await;
-        }
+        let bob_msg = bob.send(&gid.0, &msg("bob-orig"), None).await.unwrap();
+        eventually("Alice got bob_msg", Duration::from_secs(10), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == bob_msg)).await;
+        let alice_reply = alice.send(&gid.0, &msg("alice-reply"), Some(&bob_msg.0)).await.unwrap();
+        eventually("Bob got alice_reply", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == alice_reply)).await;
+        stop_node_tasks(&bob).await;
 
         let gone_eid = {
             let mut st = bob.inner.lock();
             bob.inner.gone_checked(&mut st, &gid.0, None).unwrap();
-            let live_idx = st
-                .events
-                .iter()
-                .rposition(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == gid))
-                .expect("live Event::Removed must be queued");
-            let live = &st.events[live_idx];
-            let crate::Event::Removed {
-                event_id,
-                group,
-                by,
-                not_kept,
-                leave,
-                final_messages,
-                final_reply_to_me,
-            } = live
-            else {
-                unreachable!()
-            };
-            assert!(*event_id > 0 && !final_messages.is_empty());
-            assert!(final_reply_to_me.contains(&alice_reply));
+            let live = st.events.iter().rev().find(|ev| matches!(ev, crate::Event::Removed { group, .. } if *group == gid)).expect("live Event::Removed");
+            let crate::Event::Removed { event_id, final_messages, final_reply_to_me, .. } = live else { unreachable!() };
+            assert!(*event_id > 0 && !final_messages.is_empty() && final_reply_to_me.contains(&alice_reply));
 
             let raw = st.provider.get(&crate::carrier::notify_key(*event_id)).unwrap().unwrap();
-            let persisted: crate::sending::PersistedNotification = serde_json::from_slice(&raw).unwrap();
-            let replayed = persisted.into_event(&st.provider).unwrap();
-            let crate::Event::Removed {
-                event_id: r_eid,
-                group: r_group,
-                by: r_by,
-                not_kept: r_not_kept,
-                leave: r_leave,
-                final_messages: r_final_messages,
-                final_reply_to_me: r_final_reply_to_me,
-            } = &replayed
-            else {
-                panic!("expected Event::Removed from into_event");
-            };
-            assert_eq!((r_eid, r_group, r_not_kept, r_leave.is_some()), (event_id, group, not_kept, leave.is_some()));
-            assert_eq!(r_by.as_ref().map(|m| &m.key), by.as_ref().map(|m| &m.key));
-            assert_eq!((r_final_messages.len(), &r_final_messages[0].id, &r_final_messages[0].payload, r_final_reply_to_me), (final_messages.len(), &final_messages[0].id, &final_messages[0].payload, final_reply_to_me));
+            let replayed = serde_json::from_slice::<crate::sending::PersistedNotification>(&raw).unwrap().into_event(&st.provider).unwrap();
             assert_eq!(format!("{live:?}"), format!("{replayed:?}"));
             *event_id
         };
         assert!(bob.inner.read_state().emitted_notify_ids.contains(&gone_eid));
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 }

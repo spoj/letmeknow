@@ -743,30 +743,17 @@ mod tests {
         // Non-bucket size rejected.
         assert!(open_v1(&keys.tag, &keys.outer_aead_key, &wire1[..4095]).is_err());
 
-        // Non-canonical bucket (small payload placed into 16 KiB bucket) rejected.
-        let big_bucket = 16 << 10;
-        let mut pt = vec![0u8; big_bucket - 41];
-        pt[0] = SF_KIND_INTRO;
-        pt[1..5].copy_from_slice(&4u32.to_be_bytes());
-        pt[5..9].copy_from_slice(b"tiny");
-        let aad = aad_v1(&keys.tag, big_bucket);
-        let nonce = detnonce(&keys.nonce_key, &aad, &pt);
-        let ct = XChaCha20Poly1305::new((&keys.outer_aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
-        let noncanonical = [&[SF_VERSION_V1][..], &nonce, &ct].concat();
-        assert!(open_v1(&keys.tag, &keys.outer_aead_key, &noncanonical).unwrap_err().to_string().contains("noncanonical"));
-
-        // Non-zero padding rejected.
-        let bucket = 4 << 10;
-        let mut pt = vec![0u8; bucket - 41];
-        pt[0] = SF_KIND_INTRO;
-        pt[1..5].copy_from_slice(&4u32.to_be_bytes());
-        pt[5..9].copy_from_slice(b"tiny");
-        pt[20] = 1;
-        let aad = aad_v1(&keys.tag, bucket);
-        let nonce = detnonce(&keys.nonce_key, &aad, &pt);
-        let ct = XChaCha20Poly1305::new((&keys.outer_aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
-        let bad_pad = [&[SF_VERSION_V1][..], &nonce, &ct].concat();
-        assert!(open_v1(&keys.tag, &keys.outer_aead_key, &bad_pad).unwrap_err().to_string().contains("nonzero"));
+        // Non-canonical bucket and non-zero padding rejected.
+        let forge_v1 = |bucket: usize, pad_byte: u8| {
+            let mut pt = pack_envelope_plaintext(bucket - 41, SF_KIND_INTRO, b"tiny");
+            pt[20] = pad_byte;
+            let aad = aad_v1(&keys.tag, bucket);
+            let nonce = detnonce(&keys.nonce_key, &aad, &pt);
+            let ct = XChaCha20Poly1305::new((&keys.outer_aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
+            [&[SF_VERSION_V1][..], &nonce, &ct].concat()
+        };
+        assert!(open_v1(&keys.tag, &keys.outer_aead_key, &forge_v1(16 << 10, 0)).unwrap_err().to_string().contains("noncanonical"));
+        assert!(open_v1(&keys.tag, &keys.outer_aead_key, &forge_v1(4 << 10, 1)).unwrap_err().to_string().contains("nonzero"));
     }
 
     #[test]
@@ -810,33 +797,19 @@ mod tests {
             assert!(open_v2(&req_ch.tag, &invite_sk, &forged).unwrap_err().to_string().contains("low-order"));
         }
 
-        // Non-canonical v2 bucket rejected.
-        let secret = StaticSecret::from(*joiner_sk);
-        let shared = secret.diffie_hellman(&PublicKey::from(invite_pk));
+        // Non-canonical v2 bucket and non-zero v2 padding rejected.
+        let shared = StaticSecret::from(*joiner_sk).diffie_hellman(&PublicKey::from(invite_pk));
         let (aead_key, nonce_key) = derive_v2_keys(shared.as_bytes(), &req_ch.tag, &joiner_pk, &invite_pk);
-        let big_bucket = 16 << 10;
-        let mut pt = vec![0u8; big_bucket - 73];
-        pt[0] = SF_KIND_JOIN_REQUEST;
-        pt[1..5].copy_from_slice(&4u32.to_be_bytes());
-        pt[5..9].copy_from_slice(b"tiny");
-        let aad = aad_v2(&req_ch.tag, &joiner_pk, big_bucket);
-        let nonce = detnonce(&nonce_key, &aad, &pt);
-        let ct = XChaCha20Poly1305::new((&*aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
-        let noncanonical = [&[SF_VERSION_V2][..], &joiner_pk, &nonce, &ct].concat();
-        assert!(open_v2(&req_ch.tag, &invite_sk, &noncanonical).unwrap_err().to_string().contains("noncanonical"));
-
-        // Non-zero v2 padding rejected.
-        let bucket = 4 << 10;
-        let mut pt = vec![0u8; bucket - 73];
-        pt[0] = SF_KIND_JOIN_REQUEST;
-        pt[1..5].copy_from_slice(&4u32.to_be_bytes());
-        pt[5..9].copy_from_slice(b"tiny");
-        pt[20] = 0x55;
-        let aad = aad_v2(&req_ch.tag, &joiner_pk, bucket);
-        let nonce = detnonce(&nonce_key, &aad, &pt);
-        let ct = XChaCha20Poly1305::new((&*aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
-        let bad_pad = [&[SF_VERSION_V2][..], &joiner_pk, &nonce, &ct].concat();
-        assert!(open_v2(&req_ch.tag, &invite_sk, &bad_pad).unwrap_err().to_string().contains("nonzero"));
+        let forge_v2 = |bucket: usize, pad_byte: u8| {
+            let mut pt = pack_envelope_plaintext(bucket - 73, SF_KIND_JOIN_REQUEST, b"tiny");
+            pt[20] = pad_byte;
+            let aad = aad_v2(&req_ch.tag, &joiner_pk, bucket);
+            let nonce = detnonce(&nonce_key, &aad, &pt);
+            let ct = XChaCha20Poly1305::new((&*aead_key).into()).encrypt((&nonce).into(), Payload { msg: &pt, aad: &aad }).unwrap();
+            [&[SF_VERSION_V2][..], &joiner_pk, &nonce, &ct].concat()
+        };
+        assert!(open_v2(&req_ch.tag, &invite_sk, &forge_v2(16 << 10, 0)).unwrap_err().to_string().contains("noncanonical"));
+        assert!(open_v2(&req_ch.tag, &invite_sk, &forge_v2(4 << 10, 0x55)).unwrap_err().to_string().contains("nonzero"));
 
         // Admitter -> Joiner on join_resp_tag using fresh ephemeral key.
         let (resp_wire, reply_pk) = seal_v2(&resp_ch.tag, &sender_pk, SF_KIND_JOIN_RESPONSE, b"welcome").unwrap();

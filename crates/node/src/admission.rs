@@ -1019,7 +1019,11 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::test_support::{MockCarrier, TestNet, dummy_pending_join, eventually, exec_sql, msg, shutdown_all};
+    use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier};
 
     #[test]
     fn admit_refusal_display_and_downcast_classification() {
@@ -1031,394 +1035,173 @@ mod tests {
             AdmitRefusal::NotAdmitted.to_string(),
             "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"
         );
-
-        let wrapped = anyhow::Error::new(AdmitRefusal::Unknown).context("extra context must not change classification");
+        let wrapped = anyhow::Error::new(AdmitRefusal::Unknown).context("extra context");
         assert!(matches!(classify_admit_commit_error(wrapped), AdmitError::Policy(AdmitRefusal::Unknown)));
     }
 
     #[test]
     fn n3_local_clock_pending_join_and_saved_invite_sk_expiry_with_legacy_compat() {
         let t = now();
-        let pj = PendingJoin {
-            secret: [1; 16],
-            domain: "example.test".into(),
-            service_key: [2; 32],
-            group: [3; 16],
-            by: [4; 32],
-            joined: 0,
-            invite_pk: [5; 32],
-            carrier_url: "https://example.test".into(),
-            key_package: Bytes(vec![1]),
-            key_package_ref: [6; 32],
-            joiner_eph_sk: [7; 32],
-            joiner_eph_pk: [8; 32],
-            join_req_tag: [9; 32],
-            join_resp_tag: [10; 32],
-            leave: None,
-            expires: 0,
-            created_local_ms: t,
-        };
-        assert!(!pj.is_expired(t + JOIN_PENDING_TTL_MS - 1));
-        assert!(pj.is_expired(t + JOIN_PENDING_TTL_MS));
+        let mut pj = dummy_pending_join("example.test", [3; 16], "https://example.test".into(), vec![1], [6; 32]);
+        (pj.expires, pj.created_local_ms) = (0, t);
+        assert!(!pj.is_expired(t + JOIN_PENDING_TTL_MS - 1) && pj.is_expired(t + JOIN_PENDING_TTL_MS));
 
         // Legacy 0.28.5 row lacking `created_local_ms` falls back to `expires + MAX_OFFSET`.
         let mut legacy_pj = pj.clone();
-        legacy_pj.created_local_ms = 0;
-        legacy_pj.expires = t;
-        assert!(!legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1));
-        assert!(legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET));
+        (legacy_pj.created_local_ms, legacy_pj.expires) = (0, t);
+        assert!(!legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1) && legacy_pj.is_expired(t + lmk_proto::clock::MAX_OFFSET));
 
         // SavedInviteSk deserializes 0.28.5 rows containing removed `issued_local_only` field cleanly.
-        let legacy_sk_json = serde_json::json!({
-            "sk": vec![1u8; 32],
-            "pk": vec![2u8; 32],
-            "carrier_url": "https://example.test",
-            "expires": t,
-            "expires_local_ms": 0,
-            "issued_local_only": true,
-        });
-        let legacy_sk: SavedInviteSk = serde_json::from_value(legacy_sk_json).unwrap();
-        assert!(!legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1));
-        assert!(legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET));
+        let legacy_sk: SavedInviteSk = serde_json::from_value(serde_json::json!({
+            "sk": vec![1u8; 32], "pk": vec![2u8; 32], "carrier_url": "https://example.test",
+            "expires": t, "expires_local_ms": 0, "issued_local_only": true,
+        })).unwrap();
+        assert!(!legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1) && legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET));
     }
 
-    /// Critical N3 guard: when a live inviter's one-shot `Admitted` PUT is dropped by the carrier, joiner's
-    /// `PendingJoin` retry seals `SfJoinRequest` with a random 24-byte nonce (bypassing real `(tag, sha256)` dedup
-    /// on `MemoryCarrier`), advances `join_req_tag` head `seq = 1 -> 2` to wake the live inviter's `/sf/1/watch`,
-    /// hits `logged_commit() -> re_reply_admitted()`, and admits the joiner cleanly!
+    /// Dropped one-shot `Admitted` PUT recovers on a live inviter via `PendingJoin` random-nonce retry past
+    /// `(tag, sha256)` dedup -> `logged_commit() -> re_reply_admitted()`.
     #[tokio::test(flavor = "multi_thread")]
     async fn n3_dropped_admitted_put_recovers_on_live_inviter_via_random_nonce_pending_join_retry() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier};
-        use lmk_core::provider::SqliteProvider;
-        use crate::test_support::{MockCarrier, TestNet};
-
         let net = TestNet::new();
         let mock = MockCarrier::wrap(net.carrier.clone());
         let req_tag_slot: Arc<std::sync::Mutex<Option<[u8; 32]>>> = Arc::new(std::sync::Mutex::new(None));
         let drop_first_resp = Arc::new(AtomicBool::new(true));
         {
-            let tag_slot = req_tag_slot.clone();
-            let drop_flag = drop_first_resp.clone();
+            let (tag_slot, drop_flag) = (req_tag_slot.clone(), drop_first_resp.clone());
             mock.set_put_hook(Some(Arc::new(move |tag, wire| {
                 let req_tag = (*tag_slot.lock().unwrap())?;
-                // Only `SfJoinRequest` (`tag == req_tag`) and `SfJoinResponse` (`tag == resp_tag != req_tag`) use v2
-                // envelopes (`wire[0] == 2`), so this never accidentally drops `EpochMoved`/`Intro` v1 envelopes.
-                if wire.first() == Some(&2) && *tag != req_tag && drop_flag.swap(false, Ordering::SeqCst) {
-                    return Some(CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()));
-                }
-                None
+                (wire.first() == Some(&2) && *tag != req_tag && drop_flag.swap(false, Ordering::SeqCst))
+                    .then(|| CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()))
             })));
         }
 
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config_with_mock(1, mock.clone())).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config_with_mock(2, mock)).await.unwrap().0;
-
+        let (alice, bob) = (net.start_mock(1, mock.clone()).await.0, net.start_mock(2, mock).await.0);
         let gid = alice.create(net.settings()).unwrap();
         let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
-        let invited = Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret);
-        let invite_hash: [u8; 32] = invited.hash(&invite.group).0.as_slice().try_into().unwrap();
+        let invite_hash: [u8; 32] = Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret).hash(&invite.group).0.as_slice().try_into().unwrap();
         *req_tag_slot.lock().unwrap() = Some(sf::join_req_keys(&invite.group, &invite_hash).tag);
 
         // Verify inviter `SavedInviteSk` local TTL is aligned with `JOIN_PENDING_TTL_MS`.
-        {
-            let st = alice.inner.read_state();
-            let sk = &st.invite_sks[&(gid.0.clone(), invite_hash)];
-            assert!(
-                sk.expires_local_ms >= now().saturating_add(JOIN_PENDING_TTL_MS).saturating_sub(10_000),
-                "SavedInviteSk local TTL must be aligned with JOIN_PENDING_TTL_MS"
-            );
-        }
+        let sk_exp = alice.inner.read_state().invite_sks[&(gid.0.clone(), invite_hash)].expires_local_ms;
+        assert!(sk_exp >= now().saturating_add(JOIN_PENDING_TTL_MS).saturating_sub(10_000));
 
-        let bob_join = {
-            let bob_cl = bob.clone();
-            let inv = invite.clone();
-            tokio::spawn(async move { bob_cl.join(&inv, None).await })
-        };
+        let (bob_cl, inv) = (bob.clone(), invite.clone());
+        let bob_join = tokio::spawn(async move { bob_cl.join(&inv, None).await });
 
-        // Wait until Alice committed Bob's Add AND Alice's first one-shot Admitted PUT was dropped!
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while alice.members(&gid.0).unwrap().len() < 2 || drop_first_resp.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("Alice must commit Bob and have first one-shot Admitted PUT dropped");
-        assert!(bob.groups().is_empty(), "Bob must still be waiting after first Admitted PUT was dropped");
+        eventually("Alice committed Bob & dropped first Admitted PUT", Duration::from_secs(10), || {
+            alice.members(&gid.0).unwrap().len() >= 2 && !drop_first_resp.load(Ordering::SeqCst)
+        }).await;
+        assert!(bob.groups().is_empty());
 
-        // Advance Bob's monotonic clock past the 30 s `JOIN_REUPLOAD_BACKOFF_MS[0]` rung and poke Bob's poll loop ->
-        // Bob retries `SfJoinRequest` with a random 24-byte nonce -> fresh seq (2 > 1) wakes live Alice!
+        // Advance Bob's mono clock past 30 s retry rung -> random-nonce retry advances seq 1 -> 2 and wakes live Alice!
         bob.inner.mono.advance(35_000);
         bob.inner.poke.notify_one();
-
-        let joined_gid = tokio::time::timeout(Duration::from_secs(10), bob_join)
-            .await
-            .expect("PendingJoin random-nonce retry must wake live inviter and deliver Admitted")
-            .unwrap()
-            .unwrap();
-        assert_eq!(joined_gid, gid);
+        assert_eq!(timeout(Duration::from_secs(10), bob_join).await.unwrap().unwrap().unwrap(), gid);
         assert!(bob.groups().contains(&gid));
 
         let req_tag = req_tag_slot.lock().unwrap().unwrap();
         let page = net.carrier.pull(&req_tag, &Cursor::from_u64(0), 16).await.unwrap();
         let seqs: Vec<u64> = page.items.iter().filter_map(|it| it.cursor.as_u64().ok()).collect();
-        assert!(
-            seqs.len() >= 2 && seqs[1] > seqs[0],
-            "random-nonce SfJoinRequest retry must advance carrier seq past (tag, sha256) dedup, got seqs={seqs:?}"
-        );
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        assert!(seqs.len() >= 2 && seqs[1] > seqs[0], "expected seqs to advance past dedup, got {seqs:?}");
+        shutdown_all([alice, bob]).await;
     }
 
-    /// Round 2 Astra H3 + N3 WatchCursors guard: If SQLite fails on `b"node/groups"` inside `welcome_commit()`
-    /// AFTER `Group::join()` ran, the outer savepoint rolls back the consumed KeyPackage, preserves `PendingJoin`,
-    /// resets `WatchCursors[join_resp_tag]` to `0` and sleeps 1 s (no tight loop), and retrying succeeds cleanly!
+    /// SQLite failure on `node/groups` inside `welcome_commit()` rolls back KeyPackage consumption, preserves
+    /// `PendingJoin`, resets `WatchCursors[join_resp_tag]` + sleeps 1 s, and completes on recovery.
     #[tokio::test(flavor = "multi_thread")]
     async fn r2_astra_h3_welcomed_storage_failure_preserves_key_package_and_retries() {
-        use crate::test_support::TestNet;
-        use lmk_core::provider::SqliteProvider;
-
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.db");
         let net = TestNet::new();
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap().0;
-
+        let (alice, bob) = (net.start_mem(1).await.0, net.start_db(&bob_db, 2).await.0);
         let gid = alice.create(net.settings()).unwrap();
         let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
 
-        let trigger_conn = rusqlite::Connection::open(&bob_db).unwrap();
-        trigger_conn
-            .execute_batch(
-                "CREATE TRIGGER fail_bob_node_groups
-                 BEFORE INSERT ON lmk
-                 WHEN NEW.key = X'6e6f64652f67726f757073'
-                 BEGIN
-                     SELECT RAISE(ABORT, 'injected welcomed node/groups failure');
-                 END;",
-            )
-            .unwrap();
+        exec_sql(&bob_db, "CREATE TRIGGER fail_bob_node_groups BEFORE INSERT ON lmk WHEN NEW.key = X'6e6f64652f67726f757073' BEGIN SELECT RAISE(ABORT, 'injected welcomed node/groups failure'); END;");
+        let (bob_cl, inv) = (bob.clone(), invite.clone());
+        let bob_join = tokio::spawn(async move { bob_cl.join(&inv, None).await });
 
-        let bob_join = {
-            let bob_clone = bob.clone();
-            let inv = invite.clone();
-            tokio::spawn(async move { bob_clone.join(&inv, None).await })
-        };
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while alice.members(&gid.0).unwrap().len() < 2 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("Alice must admit Bob");
+        eventually("Alice admits Bob", Duration::from_secs(10), || alice.members(&gid.0).unwrap().len() >= 2).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(bob.groups().is_empty(), "Bob must not register group while node/groups fails");
-        assert!(!bob.inner.read_state().pending_joins.is_empty(), "PendingJoin must remain intact on storage error");
-        let kp_count: i64 = trigger_conn
-            .query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get(0))
-            .unwrap();
-        assert!(kp_count >= 1, "KeyPackage must NOT be consumed after welcome_commit() rollback");
+        assert!(bob.groups().is_empty() && !bob.inner.read_state().pending_joins.is_empty());
+        let kp_count: i64 = rusqlite::Connection::open(&bob_db).unwrap().query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get(0)).unwrap();
+        assert!(kp_count >= 1, "KeyPackage must NOT be consumed after rollback");
 
-        trigger_conn.execute_batch("DROP TRIGGER fail_bob_node_groups;").unwrap();
-        drop(trigger_conn);
-
-        let joined_gid = tokio::time::timeout(Duration::from_secs(15), bob_join)
-            .await
-            .expect("Bob join must complete cleanly via WatchCursors reset + 1s sleep after storage recovers")
-            .unwrap()
-            .unwrap();
-        assert_eq!(joined_gid, gid);
-        assert!(bob.groups().contains(&gid));
-        assert!(bob.inner.read_state().pending_joins.is_empty());
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        exec_sql(&bob_db, "DROP TRIGGER fail_bob_node_groups;");
+        assert_eq!(timeout(Duration::from_secs(15), bob_join).await.unwrap().unwrap().unwrap(), gid);
+        assert!(bob.groups().contains(&gid) && bob.inner.read_state().pending_joins.is_empty());
+        shutdown_all([alice, bob]).await;
     }
 
-    /// Round 3 Opus L13a: `cancel_pending_join` MUST propagate OpenMLS `delete_key_package` errors and roll back
-    /// atomically instead of silently discarding the error and dropping `pending_joins` / `node/joining/`.
+    /// `cancel_pending_join` propagates OpenMLS `delete_key_package` errors and rolls back atomically.
     #[tokio::test(flavor = "multi_thread")]
     async fn r3_opus_l13a_cancel_pending_join_propagates_key_package_delete_error() {
-        use lmk_core::provider::SqliteProvider;
-        use crate::test_support::TestNet;
-
         let dir = tempfile::tempdir().unwrap();
         let bob_db = dir.path().join("bob.db");
         let net = TestNet::new();
-        let (bob, _) = Node::start(SqliteProvider::open(&bob_db).unwrap(), net.config(2)).await.unwrap();
+        let bob = net.start_db(&bob_db, 2).await.0;
 
         let secret_hash = [0x5Au8; 32];
         {
             let mut st = bob.inner.lock();
             let kp = st.session.key_package(&st.provider).unwrap();
             let kp_ref = key_package_reference(&st.provider, &kp).unwrap();
-            let pj = PendingJoin {
-                secret: [0x11; 16],
-                domain: net.domain.clone(),
-                service_key: [0x22; 32],
-                group: [0x33; 16],
-                by: [0x44; 32],
-                joined: 0,
-                invite_pk: [0x55; 32],
-                carrier_url: format!("https://{}", net.domain),
-                key_package: Bytes(kp),
-                key_package_ref: kp_ref,
-                joiner_eph_sk: [0x66; 32],
-                joiner_eph_pk: [0x77; 32],
-                join_req_tag: [0x88; 32],
-                join_resp_tag: [0x99; 32],
-                leave: None,
-                expires: now() + 60_000,
-                created_local_ms: now(),
-            };
+            let pj = dummy_pending_join(&net.domain, [0x33; 16], net.default_url(), kp, kp_ref);
             put(&st.provider, &joining_key(&secret_hash), &pj).unwrap();
             st.pending_joins.insert(secret_hash, pj);
         }
 
-        let conn = rusqlite::Connection::open(&bob_db).unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages
-             BEGIN
-                 SELECT RAISE(ABORT, 'injected key_package delete failure');
-             END;",
-        )
-        .unwrap();
-
+        exec_sql(&bob_db, "CREATE TRIGGER fail_kp_delete BEFORE DELETE ON openmls_key_packages BEGIN SELECT RAISE(ABORT, 'injected key_package delete failure'); END;");
         {
             let mut st = bob.inner.lock();
-            let err = st.cancel_pending_join(&secret_hash).unwrap_err();
-            assert!(format!("{err:#}").contains("injected key_package delete failure"));
-            assert!(st.pending_joins.contains_key(&secret_hash));
-            assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_some());
+            assert!(format!("{:#}", st.cancel_pending_join(&secret_hash).unwrap_err()).contains("injected key_package delete failure"));
+            assert!(st.pending_joins.contains_key(&secret_hash) && st.provider.get(&joining_key(&secret_hash)).unwrap().is_some());
         }
-
-        conn.execute_batch("DROP TRIGGER fail_kp_delete;").unwrap();
-        drop(conn);
-
+        exec_sql(&bob_db, "DROP TRIGGER fail_kp_delete;");
         {
             let mut st = bob.inner.lock();
             st.cancel_pending_join(&secret_hash).unwrap();
-            assert!(!st.pending_joins.contains_key(&secret_hash));
-            assert!(st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
+            assert!(!st.pending_joins.contains_key(&secret_hash) && st.provider.get(&joining_key(&secret_hash)).unwrap().is_none());
         }
-
         bob.shutdown().await.unwrap();
     }
 
-    /// Round 3 Astra H2 (Path 3): A delayed Welcome MUST start with `initial_head_checked = false` so the joiner
-    /// verifies the current log head via `read_group()` BEFORE subscribing to the carrier tag or delivering peer
-    /// messages above a winning removal's `final_seq`.
+    /// Delayed Welcome starts with `initial_head_checked = false` so joiner verifies current head before subscribing
+    /// to carrier tags or delivering peer messages above a winning removal's `final_seq`.
     #[tokio::test(flavor = "multi_thread")]
     async fn r3_astra_h2_delayed_welcome_gated_on_initial_head_check() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use lmk_core::provider::SqliteProvider;
-        use crate::test_support::TestNet;
-
         let net = TestNet::new();
-        let (alice, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let alice = net.start_mem(1).await.0;
+        let (block_bob_p1, block_carol_p1) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let gated = |seed: u8, flag: &Arc<AtomicBool>| crate::Config { post: net.post_gated(flag.clone()), ..net.config(seed) };
+        let bob = net.start_cfg(gated(2, &block_bob_p1)).await.0;
+        let carol = net.start_cfg(gated(3, &block_carol_p1)).await.0;
 
-        let block_bob_p1 = Arc::new(AtomicBool::new(false));
-        let mut bob_cfg = net.config(2);
-        {
-            let base_post = net.post();
-            let block_cl = block_bob_p1.clone();
-            bob_cfg.post = Arc::new(move |domain, route, body| {
-                let base = base_post.clone();
-                let blocked = block_cl.load(Ordering::SeqCst);
-                Box::pin(async move {
-                    if blocked {
-                        anyhow::bail!("simulated Plane 1 block for Bob");
-                    }
-                    base(domain, route, body).await
-                })
-            });
-        }
-        let (bob, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap();
-
-        let block_carol_p1 = Arc::new(AtomicBool::new(true));
-        let base_post = net.post();
-        let block_cl = block_carol_p1.clone();
-        let mut carol_cfg = net.config(3);
-        carol_cfg.post = Arc::new(move |domain, route, body| {
-            let base = base_post.clone();
-            let blocked = block_cl.load(Ordering::SeqCst);
-            Box::pin(async move {
-                if blocked {
-                    anyhow::bail!("simulated Plane 1 delay for Carol");
-                }
-                base(domain, route, body).await
-            })
-        });
-        let (carol, _) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
-
-        let gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        alice.caught_up(&gid.0).await.unwrap();
-        bob.caught_up(&gid.0).await.unwrap();
-
+        let gid = net.join_pair(&alice, &bob).await;
         let invite_carol = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
-        let carol_join = {
-            let c = carol.clone();
-            let inv = invite_carol.clone();
-            tokio::spawn(async move { c.join(&inv, None).await })
-        };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !carol.groups().contains(&gid) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("Carol must receive Welcome and register group");
+        let (c, inv) = (carol.clone(), invite_carol);
+        let carol_join = tokio::spawn(async move { c.join(&inv, None).await });
+        eventually("Carol registered group", Duration::from_secs(10), || carol.groups().contains(&gid)).await;
         let _ = carol_join.await.unwrap().unwrap();
-
         assert!(!carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
 
         alice.caught_up(&gid.0).await.unwrap();
         bob.caught_up(&gid.0).await.unwrap();
         let bob_key = bob.key();
-        let id1 = bob
-            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-seq-1-allowed" }), None)
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id1) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("Alice must receive Bob seq 1");
+        let id1 = bob.send(&gid.0, &msg("bob-seq-1-allowed"), None).await.unwrap();
+        eventually("Alice got Bob seq 1", Duration::from_secs(5), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id1)).await;
         block_bob_p1.store(true, Ordering::SeqCst);
         assert!(alice.remove(&gid.0, std::slice::from_ref(&bob_key)).await.unwrap());
-        let id2 = {
-            let mut st = bob.inner.lock();
-            bob.inner
-                .send_from_duties(
-                    &mut st,
-                    &gid.0,
-                    &serde_json::json!({ "type": "message", "content": "bob-seq-2-excluded" }),
-                )
-                .unwrap()
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !bob.only_here(&gid.0).unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let id2 = { let mut st = bob.inner.lock(); bob.inner.send_from_duties(&mut st, &gid.0, &msg("bob-seq-2-excluded")).unwrap() };
+        eventually("Bob uploaded excluded seq 2", Duration::from_secs(5), || bob.only_here(&gid.0).unwrap().is_empty()).await;
 
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(!carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id2));
-
         block_carol_p1.store(false, Ordering::SeqCst);
         carol.caught_up(&gid.0).await.unwrap();
         assert!(carol.inner.read_state().group(&gid.0).unwrap().initial_head_checked);
         assert!(!carol.messages(&gid.0).unwrap().iter().any(|m| m.id == id2));
-
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
-        carol.shutdown().await.unwrap();
+        shutdown_all([alice, bob, carol]).await;
     }
 }

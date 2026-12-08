@@ -166,6 +166,9 @@ struct World {
 impl World {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(debug_assertions)]
+        let store = Store::initialize_fast_for_test(&dir.path().join("membership")).unwrap();
+        #[cfg(not(debug_assertions))]
         let store = Store::initialize(&dir.path().join("membership")).unwrap();
         let service_sk = store.key().clone();
         let public = service_sk.verifying_key().to_bytes();
@@ -268,7 +271,11 @@ impl World {
     }
 
     async fn mem(&self, seed: u8) -> Session {
-        let (node, events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), self.config(seed)).await.unwrap();
+        self.mem_with(self.config(seed)).await
+    }
+
+    async fn mem_with(&self, cfg: Config) -> Session {
+        let (node, events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap();
         Session { node, events }
     }
 
@@ -281,6 +288,49 @@ impl World {
         let (node, events) = Node::start(SqliteProvider::open(db).unwrap(), cfg).await.unwrap();
         Session { node, events }
     }
+
+    fn single_carrier_cfg(&self, seed: u8, url: &str, c: HookCarrier) -> Config {
+        let mut cfg = self.config(seed);
+        let u = url.to_owned();
+        cfg.carriers = Arc::new(move |t: &str| {
+            if t == u { Ok(Arc::new(c.clone()) as Arc<dyn EnvelopeCarrier>) } else { anyhow::bail!("unknown {t}") }
+        });
+        cfg
+    }
+
+    async fn open(&self, creator: &Session, carrier: Carrier, peers: &[&Session]) -> Bytes {
+        let gid = creator.node.create(self.settings(carrier)).unwrap();
+        for p in peers {
+            p.node.join(&creator.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+        }
+        self.sync(&gid, creator, peers).await;
+        gid
+    }
+
+    async fn open_dir(&self, creator: &Session, peers: &[&Session]) -> Bytes {
+        self.open(creator, Carrier::Directory, peers).await
+    }
+
+    async fn sync(&self, gid: &Bytes, first: &Session, rest: &[&Session]) {
+        first.node.caught_up(&gid.0).await.unwrap();
+        for s in rest {
+            s.node.caught_up(&gid.0).await.unwrap();
+        }
+    }
+}
+
+fn mailbox(url: &str) -> Carrier {
+    Carrier::Mailbox { url: url.to_owned(), rest: Default::default() }
+}
+
+fn dev_key(seed: u8) -> Bytes {
+    Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec())
+}
+
+async fn shutdown_all(sessions: impl IntoIterator<Item = Session>) {
+    for s in sessions {
+        s.node.shutdown().await.unwrap();
+    }
 }
 
 struct Session {
@@ -289,6 +339,10 @@ struct Session {
 }
 
 impl Session {
+    async fn send(&self, gid: &Bytes, text: &str) -> Bytes {
+        self.node.send(&gid.0, &msg(text), None).await.unwrap()
+    }
+
     async fn until<T>(&mut self, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
         tokio::time::timeout(WAIT, async {
             loop {
@@ -300,6 +354,31 @@ impl Session {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out awaiting event"))
+    }
+
+    async fn wait_msg(&mut self, text: &str) {
+        wait_message(&mut self.events, text).await;
+    }
+
+    async fn wait_id(&mut self, id: &Bytes) -> lmk_node::Message {
+        self.until(|e| match e { Event::Message(m) if m.id == *id => Some(m), _ => None }).await
+    }
+
+    async fn wait_send_failed(&mut self, gid: &Bytes, id: &Bytes, needle: &str) {
+        self.until(|e| match e {
+            Event::SendFailed { group, id: mid, reason, .. } if group == *gid && mid == *id => {
+                assert!(reason.contains(needle), "{reason}");
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    fn assert_no_warnings(&mut self) {
+        while let Ok(ev) = self.events.try_recv() {
+            assert!(!matches!(ev, Event::Warning { .. }), "unexpected warning: {ev:?}");
+        }
     }
 }
 
@@ -357,7 +436,7 @@ async fn chat_causal_order_pinned_offline_service_and_removal() {
 
     let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
     // Alone send retires on carrier ACK and never reaches later joiners.
-    let solo = alice.node.send(&gid.0, &msg("alone"), None).await.unwrap();
+    let solo = alice.send(&gid, "alone").await;
     eventually("Alice solo outbox retires", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
 
     let link = alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
@@ -366,19 +445,16 @@ async fn chat_causal_order_pinned_offline_service_and_removal() {
     assert!(bob.node.message(&gid.0, &solo.0).unwrap().is_none(), "pre-join msg must not reach joiner");
 
     carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for s in [&alice, &bob, &carol] {
-        s.node.caught_up(&gid.0).await.unwrap();
-    }
+    world.sync(&gid, &alice, &[&bob, &carol]).await;
 
     // Causal order + reply_to + mark_shown across 3 members.
-    let a1 = alice.node.send(&gid.0, &msg("one"), None).await.unwrap();
-    let got_a1 = bob.until(|e| match e { Event::Message(m) if m.id == a1 => Some(m), _ => None }).await;
+    let a1 = alice.send(&gid, "one").await;
+    let got_a1 = bob.wait_id(&a1).await;
     assert_eq!((got_a1.payload["content"].as_str(), got_a1.sender.key), (Some("one"), alice.node.key()));
     bob.node.mark_shown(&gid.0, from_ref(&a1)).unwrap();
     assert!(bob.node.shown(&gid.0, &a1.0).unwrap());
     let b1 = bob.node.send(&gid.0, &msg("two"), Some(&a1.0)).await.unwrap();
-    let got_b1 = alice.until(|e| match e { Event::Message(m) if m.id == b1 => Some(m), _ => None }).await;
-    assert_eq!(got_b1.reply_to.as_ref(), Some(&a1));
+    assert_eq!(alice.wait_id(&b1).await.reply_to.as_ref(), Some(&a1));
 
     let c1 = carol.until(|e| match e { Event::Message(m) => Some(m), _ => None }).await;
     let c2 = carol.until(|e| match e { Event::Message(m) => Some(m), _ => None }).await;
@@ -387,15 +463,15 @@ async fn chat_causal_order_pinned_offline_service_and_removal() {
     // Pinned send succeeds on exact recipient set, rejects wrong recipient, and fails closed when P1 is down
     // while ordinary chat still delivers over S&F.
     let pin_ok = alice.node.send_pinned(&gid.0, &msg("pinned"), None, Some(&[bob.node.key(), carol.node.key()])).await.unwrap();
-    bob.until(|e| matches!(e, Event::Message(m) if m.id == pin_ok).then_some(())).await;
+    bob.wait_id(&pin_ok).await;
     let err = alice.node.send_pinned(&gid.0, &msg("bad"), None, Some(&[Bytes(vec![9; 32])])).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Pinned(_))), "{err:#}");
 
     world.service_down.store(true, Ordering::SeqCst);
     let err = alice.node.send_pinned(&gid.0, &msg("unverified"), None, Some(&[bob.node.key()])).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))), "{err:#}");
-    let p1_down = alice.node.send(&gid.0, &msg("works-offline-p1"), None).await.unwrap();
-    bob.until(|e| matches!(e, Event::Message(m) if m.id == p1_down).then_some(())).await;
+    let p1_down = alice.send(&gid, "works-offline-p1").await;
+    bob.wait_id(&p1_down).await;
     world.service_down.store(false, Ordering::SeqCst);
 
     eventually("Alice only_here clears", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
@@ -408,9 +484,7 @@ async fn chat_causal_order_pinned_offline_service_and_removal() {
     bob.until(|e| matches!(e, Event::Removed { group, by: Some(by), .. } if group == gid && by.key == alice.node.key()).then_some(())).await;
     assert!(!bob.node.groups().contains(&gid));
 
-    for s in [alice, bob, carol] {
-        s.node.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -466,7 +540,7 @@ async fn inviter_only_invite_rules_leaves_intros_and_forget_scrub() {
     let daves_inv = dave.node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     assert!(format!("{:#}", erin.node.join(&daves_inv, None).await.unwrap_err()).contains("neither admitted nor an admin"));
 
-    let erin_dev = Bytes(SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes().to_vec());
+    let erin_dev = dev_key(3);
     alice.node.change_settings(&gid.0, |s| s.admitted.push(erin_dev.clone())).await.unwrap();
     dave.node.caught_up(&gid.0).await.unwrap();
     assert_eq!(erin.node.join(&dave.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap(), gid);
@@ -478,19 +552,16 @@ async fn inviter_only_invite_rules_leaves_intros_and_forget_scrub() {
     let _ = bob.node.read_group(&gid.0).await;
     bob.until(|e| matches!(e, Event::Removed { group, .. } if group == gid).then_some(())).await;
 
-    let id = alice.node.send(&gid.0, &msg("secret"), None).await.unwrap();
+    let id = alice.send(&gid, "secret").await;
     alice.node.redact(&gid.0, &id.0, json!({ "type": "message", "content": "[redacted]" })).unwrap();
     assert_eq!(alice.node.message(&gid.0, &id.0).unwrap().unwrap().payload["content"], "[redacted]");
 
     // Dying invite when inviter leaves (pause other peers so Dave isn't removed before Carol tries).
-    bob.node.shutdown().await.unwrap();
-    erin.node.shutdown().await.unwrap();
-    alice.node.shutdown().await.unwrap();
+    shutdown_all([bob, erin, alice]).await;
     let dying = dave.node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     dave.node.leave(&gid.0).unwrap();
     assert!(format!("{:#}", carol.node.join(&dying, None).await.unwrap_err()).contains("inviter left"));
-    carol.node.shutdown().await.unwrap();
-    dave.node.shutdown().await.unwrap();
+    shutdown_all([carol, dave]).await;
 
     // Reopen Alice, remove remaining members, leave alone -> atomic forget scrubs all prefixes.
     let alice = world.stored(&alice_db, 1).await;
@@ -521,65 +592,54 @@ async fn inviter_only_invite_rules_leaves_intros_and_forget_scrub() {
 #[tokio::test(flavor = "multi_thread")]
 async fn single_url_mailbox_and_dead_carrier_admin_failover() {
     let world = World::new();
-    let url1 = "https://sf1.failover.example";
-    let url2 = "https://sf2.failover.example";
-    let url3 = "https://sf3.failover.example";
-    let c1 = world.add_carrier(url1);
-    let c2 = world.add_carrier(url2);
-    let c3 = world.add_carrier(url3);
+    let (url1, url2, url3) = ("https://sf1.failover.example", "https://sf2.failover.example", "https://sf3.failover.example");
+    let (c1, c2, c3) = (world.add_carrier(url1), world.add_carrier(url2), world.add_carrier(url3));
 
     let alice = world.mem(1).await;
     let mut bob = world.mem(2).await;
     alice.node.set_evict_wait_ms(300);
     bob.node.set_evict_wait_ms(300);
+    let gid = world.open(&alice, mailbox(url1), &[&bob]).await;
 
-    let gid = alice.node.create(world.settings(Carrier::Mailbox { url: url1.into(), rest: Default::default() })).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
-
-    let m1 = alice.node.send(&gid.0, &msg("on-sf1"), None).await.unwrap();
-    bob.until(|e| matches!(e, Event::Message(m) if m.id == m1).then_some(())).await;
+    let m1 = alice.send(&gid, "on-sf1").await;
+    bob.wait_id(&m1).await;
     assert!(c1.inner.item_count() >= 1 && c2.inner.item_count() == 0);
 
     // Live failover url1 -> url2.
-    let cfg2 = Carrier::Mailbox { url: url2.into(), rest: Default::default() };
+    let cfg2 = mailbox(url2);
     alice.node.change_settings(&gid.0, |s| s.carrier = cfg2.clone()).await.unwrap();
     bob.node.caught_up(&gid.0).await.unwrap();
     assert_eq!((alice.node.carrier(&gid.0).unwrap(), bob.node.carrier(&gid.0).unwrap()), (url2.into(), url2.into()));
-    let m2 = alice.node.send(&gid.0, &msg("on-sf2"), None).await.unwrap();
-    bob.until(|e| matches!(e, Event::Message(m) if m.id == m2).then_some(())).await;
+    let m2 = alice.send(&gid, "on-sf2").await;
+    bob.wait_id(&m2).await;
     assert!(c2.inner.item_count() >= 1);
 
     // Dead-carrier failover url2 (offline!) -> url3 completes cleanly within bounded evict wait.
     c2.set_offline(true);
     let started = Instant::now();
-    let cfg3 = Carrier::Mailbox { url: url3.into(), rest: Default::default() };
-    let alice_fut = alice.node.change_settings(&gid.0, |s| s.carrier = cfg3.clone());
-    let bob_fut = async {
-        loop {
-            bob.node.caught_up(&gid.0).await?;
-            if bob.node.settings(&gid.0)?.carrier == cfg3 {
-                return Ok::<(), anyhow::Error>(());
+    let cfg3 = mailbox(url3);
+    let (changed, bob_res) = tokio::join!(
+        alice.node.change_settings(&gid.0, |s| s.carrier = cfg3.clone()),
+        async {
+            loop {
+                bob.node.caught_up(&gid.0).await?;
+                if bob.node.settings(&gid.0)?.carrier == cfg3 { return Ok::<(), anyhow::Error>(()); }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    };
-    let (changed, bob_res) = tokio::join!(alice_fut, bob_fut);
+    );
     assert!(changed.unwrap());
     bob_res.unwrap();
     assert!(started.elapsed() < Duration::from_secs(10), "dead failover took {:?}", started.elapsed());
 
-    alice.node.send(&gid.0, &msg("on-sf3"), None).await.unwrap();
-    wait_message(&mut bob.events, "on-sf3").await;
+    alice.send(&gid, "on-sf3").await;
+    bob.wait_msg("on-sf3").await;
     assert!(c3.inner.item_count() >= 1);
-
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
-/// R8 Astra H4 + R9 Neon M1: Non-chat application payloads and large unshown `final_messages` are stored per-row
-/// under `node/notify_msg/<event_id_be>/<idx_be>` (respecting 10 KiB row cap), replay in exact order across crash,
+/// Non-chat application payloads and large unshown `final_messages` are stored per-row under
+/// `node/notify_msg/<event_id_be>/<idx_be>` (respecting 10 KiB row cap), replay in exact order across crash,
 /// remain backward-compatible with legacy inline `final_messages`, and clean up atomically on `ack_notification`.
 #[tokio::test(flavor = "multi_thread")]
 async fn final_messages_non_chat_per_row_storage_replay_and_legacy_compat() {
@@ -589,11 +649,7 @@ async fn final_messages_non_chat_per_row_storage_replay_and_legacy_compat() {
     let alice = world.mem(1).await;
     let bob = world.stored(&bob_db, 2).await;
     let bob_key = bob.node.key();
-
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    let gid = world.open_dir(&alice, &[&bob]).await;
     bob.node.shutdown().await.unwrap();
 
     let receipt = json!({ "type": "receipt", "value": 1 });
@@ -680,45 +736,36 @@ async fn final_messages_non_chat_per_row_storage_replay_and_legacy_compat() {
 async fn offline_to_offline_delivery_and_dropbox_wipe_cursor_reset() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
-    let alice_db = dir.path().join("alice.db");
-    let bob_db = dir.path().join("bob.db");
-
+    let (alice_db, bob_db) = (dir.path().join("alice.db"), dir.path().join("bob.db"));
     let alice = world.stored(&alice_db, 1).await;
     let bob = world.stored(&bob_db, 2).await;
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    let gid = world.open_dir(&alice, &[&bob]).await;
 
     // Offline-to-offline: Bob stops -> Alice sends & retires outbox & stops -> Bob wakes and receives!
     bob.node.shutdown().await.unwrap();
     let before = world.carrier.inner.item_count();
-    let offline_id = alice.node.send(&gid.0, &msg("offline-hello"), None).await.unwrap();
+    let offline_id = alice.send(&gid, "offline-hello").await;
     eventually("offline msg uploaded", || world.carrier.inner.item_count() > before).await;
     eventually("Alice outbox retires", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
     assert!(alice.node.message(&gid.0, &offline_id.0).unwrap().is_some());
     alice.node.shutdown().await.unwrap();
 
     let mut bob = world.stored(&bob_db, 2).await;
-    wait_message(&mut bob.events, "offline-hello").await;
+    bob.wait_msg("offline-hello").await;
 
     // Dropbox wipe: advance cursors past seq 1, wipe dropbox (rotates X-Lmk-Store-Epoch), post-wipe seq 1 delivers!
     let alice = world.stored(&alice_db, 1).await;
     for i in 1..=3 {
         let t = format!("pre-wipe-{i}");
-        alice.node.send(&gid.0, &msg(&t), None).await.unwrap();
-        wait_message(&mut bob.events, &t).await;
+        alice.send(&gid, &t).await;
+        bob.wait_msg(&t).await;
     }
-    let old_ep = world.carrier.inner.store_epoch();
-    let new_ep = world.carrier.inner.wipe();
-    assert_ne!(old_ep, new_ep);
+    assert_ne!(world.carrier.inner.store_epoch(), world.carrier.inner.wipe());
     assert_eq!(world.carrier.inner.item_count(), 0);
 
-    alice.node.send(&gid.0, &msg("post-wipe-seq-1"), None).await.unwrap();
-    wait_message(&mut bob.events, "post-wipe-seq-1").await;
-
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    alice.send(&gid, "post-wipe-seq-1").await;
+    bob.wait_msg("post-wipe-seq-1").await;
+    shutdown_all([alice, bob]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -766,10 +813,9 @@ async fn crash_safe_inviter_only_async_admission_and_forged_refusal_rejection() 
     eventually("Bob auto-completed durable join", || bob.node.groups().contains(&gid)).await;
 
     alice.node.caught_up(&gid.0).await.unwrap();
-    alice.node.send(&gid.0, &msg("welcome-after-crash"), None).await.unwrap();
-    wait_message(&mut bob.events, "welcome-after-crash").await;
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    alice.send(&gid, "welcome-after-crash").await;
+    bob.wait_msg("welcome-after-crash").await;
+    shutdown_all([alice, bob]).await;
 }
 
 // ── Split-host HTTPS + Review regressions (F14, F16, F17, F23, F25/F35, F32) ───────────────────────────────
@@ -868,10 +914,9 @@ async fn f17_inviter_crash_recovery_across_rule_expires() {
         .await;
     assert_eq!(tokio::time::timeout(WAIT, bob_join).await.unwrap().unwrap().unwrap(), gid);
     alice.node.caught_up(&gid.0).await.unwrap();
-    alice.node.send(&gid.0, &msg("survived-crash-past-expiry"), None).await.unwrap();
-    wait_message(&mut bob.events, "survived-crash-past-expiry").await;
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    alice.send(&gid, "survived-crash-past-expiry").await;
+    bob.wait_msg("survived-crash-past-expiry").await;
+    shutdown_all([alice, bob]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -963,17 +1008,13 @@ async fn f16_transient_evict_pull_failure_retries_without_false_lost() {
     let bob_db = dir.path().join("bob.db");
     let alice = world.mem(1).await;
     let bob = world.stored(&bob_db, 1).await;
-
-    let gid = alice.node.create(world.settings(Carrier::Mailbox { url: url1.into(), rest: Default::default() })).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    let gid = world.open(&alice, mailbox(url1), &[&bob]).await;
     bob.node.shutdown().await.unwrap();
 
     let before = c1.inner.item_count();
-    alice.node.send(&gid.0, &msg("survives-evict-pull-retry"), None).await.unwrap();
+    alice.send(&gid, "survives-evict-pull-retry").await;
     eventually("msg landed", || c1.inner.item_count() > before).await;
-    let extra = Bytes(SigningKey::from_bytes(&[88; 32]).verifying_key().to_bytes().to_vec());
+    let extra = dev_key(88);
     alice.node.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
 
     c1.fail_pulls.store(1, Ordering::SeqCst);
@@ -981,10 +1022,7 @@ async fn f16_transient_evict_pull_failure_retries_without_false_lost() {
     let mut got_lost = false;
     bob.until(|e| match e {
         Event::Message(m) if m.payload["content"] == "survives-evict-pull-retry" => Some(()),
-        Event::Lost(_) => {
-            got_lost = true;
-            None
-        }
+        Event::Lost(_) => { got_lost = true; None }
         _ => None,
     })
     .await;
@@ -993,8 +1031,7 @@ async fn f16_transient_evict_pull_failure_retries_without_false_lost() {
         got_lost |= matches!(ev, Event::Lost(_));
     }
     assert!(!got_lost, "transient EvictPull failure must not emit Event::Lost");
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1020,37 +1057,30 @@ async fn f23_refused_commit_appended_later_merges_and_admits_without_copied_warn
             })
         });
     }
-    let (alice_node, mut alice_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap();
+    let mut alice = world.mem_with(alice_cfg).await;
     let mut bob = world.mem(1).await;
-    let gid = alice_node.create(world.settings(Carrier::Directory)).unwrap();
+    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
 
     // Part 1: Lying Busy on Add commit -> merges cancelled commit & admits Bob via logged_commit()!
     lies.lock().unwrap().push_back(Refusal::Busy);
-    let link = alice_node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
+    let link = alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     assert_eq!(bob.node.join(&link, None).await.unwrap(), gid);
-    alice_node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    world.sync(&gid, &alice, &[&bob]).await;
 
     // Part 2: Lying Policy on settings commit -> merges without Verdict::Copied or warnings!
-    let extra = Bytes(SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
+    let extra = dev_key(77);
     lies.lock().unwrap().push_back(Refusal::Policy);
-    let err = alice_node.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap_err();
+    let err = alice.node.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(Refusal::Policy))), "{err:#}");
-    alice_node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    world.sync(&gid, &alice, &[&bob]).await;
 
-    alice_node.send(&gid.0, &msg("after-refused"), None).await.unwrap();
-    wait_message(&mut bob.events, "after-refused").await;
-    bob.node.send(&gid.0, &msg("bob-ack-f23"), None).await.unwrap();
-    wait_message(&mut alice_events, "bob-ack-f23").await;
-    while let Ok(ev) = alice_events.try_recv() {
-        assert!(!matches!(ev, Event::Warning { .. }), "unexpected Alice warning: {ev:?}");
-    }
-    while let Ok(ev) = bob.events.try_recv() {
-        assert!(!matches!(ev, Event::Warning { .. }), "unexpected Bob warning: {ev:?}");
-    }
-    alice_node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    alice.send(&gid, "after-refused").await;
+    bob.wait_msg("after-refused").await;
+    bob.send(&gid, "bob-ack-f23").await;
+    alice.wait_msg("bob-ack-f23").await;
+    alice.assert_no_warnings();
+    bob.assert_no_warnings();
+    shutdown_all([alice, bob]).await;
 }
 
 /// F32 (paused virtual clock): >10 s slow multi-page `EvictPull` paginates from page 1's cursor, delivers every
@@ -1112,63 +1142,45 @@ async fn f32_slow_multipage_evict_pull_exceeding_10s_delivers_all_with_zero_lost
         }));
     }
 
-    let make_cfg = |seed: u8, c: HookCarrier| {
-        let mut cfg = world.config(seed);
-        let u = url1.to_owned();
-        cfg.carriers = Arc::new(move |url: &str| {
-            if url == u { Ok(Arc::new(c.clone()) as Arc<dyn EnvelopeCarrier>) } else { anyhow::bail!("unknown {url}") }
-        });
-        cfg
-    };
-
     let dir = tempfile::tempdir().unwrap();
     let bob_db = dir.path().join("bob.db");
-    let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), make_cfg(1, alice_carrier.clone())).await.unwrap().0;
-    let bob = world.stored_with(&bob_db, make_cfg(2, bob_carrier.clone())).await;
-    let gid = alice.create(world.settings(Carrier::Mailbox { url: url1.into(), rest: Default::default() })).unwrap();
-    bob.node.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    let alice = world.mem_with(world.single_carrier_cfg(1, url1, alice_carrier.clone())).await;
+    let bob = world.stored_with(&bob_db, world.single_carrier_cfg(2, url1, bob_carrier.clone())).await;
+    let gid = world.open(&alice, mailbox(url1), &[&bob]).await;
     bob.node.shutdown().await.unwrap();
 
     let c0 = shared_mem.item_count();
-    let id1 = alice.send(&gid.0, &msg("slow-evict-page-1"), None).await.unwrap();
+    let id1 = alice.send(&gid, "slow-evict-page-1").await;
     eventually("page-1 landed", || shared_mem.item_count() > c0).await;
     let retiring_tag = alice_carrier.put_log.lock().unwrap().last().unwrap().0;
 
     let c1 = shared_mem.item_count();
-    let id2 = alice.send(&gid.0, &msg("slow-evict-page-2"), None).await.unwrap();
+    let id2 = alice.send(&gid, "slow-evict-page-2").await;
     eventually("page-2 landed", || shared_mem.item_count() > c1).await;
 
     for seed in [91u8, 92u8] {
-        let extra = Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec());
-        alice.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
+        let extra = dev_key(seed);
+        alice.node.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
     }
     let c2 = shared_mem.item_count();
-    let id3 = alice.send(&gid.0, &msg("post-evict-head-msg"), None).await.unwrap();
+    let id3 = alice.send(&gid, "post-evict-head-msg").await;
     eventually("head msg landed", || shared_mem.item_count() > c2).await;
 
     *gated_tag.lock().unwrap() = Some(retiring_tag);
     gate_enabled.store(true, Ordering::SeqCst);
 
-    let mut bob = world.stored_with(&bob_db, make_cfg(2, bob_carrier.clone())).await;
+    let mut bob = world.stored_with(&bob_db, world.single_carrier_cfg(2, url1, bob_carrier.clone())).await;
     tokio::time::timeout(WAIT, bob.node.caught_up(&gid.0)).await.unwrap().unwrap();
     eventually("retiring drained", || retiring_drained.load(Ordering::SeqCst)).await;
 
-    let marker = alice.send(&gid.0, &msg("evict-barrier"), None).await.unwrap();
+    let marker = alice.send(&gid, "evict-barrier").await;
     let targets = [id1.clone(), id2.clone(), id3.clone()];
     let mut delivered = Vec::new();
     let mut lost = 0usize;
     bob.until(|e| match e {
         Event::Message(m) if m.id == marker => Some(()),
-        Event::Message(m) if targets.contains(&m.id) => {
-            delivered.push(m.id);
-            None
-        }
-        Event::Lost(_) => {
-            lost += 1;
-            None
-        }
+        Event::Message(m) if targets.contains(&m.id) => { delivered.push(m.id); None }
+        Event::Lost(_) => { lost += 1; None }
         _ => None,
     })
     .await;
@@ -1177,9 +1189,7 @@ async fn f32_slow_multipage_evict_pull_exceeding_10s_delivers_all_with_zero_lost
     assert_eq!(delivered, vec![id1, id2, id3]);
     let cursors = recorded_cursors.lock().unwrap().clone();
     assert!(cursors.len() >= 2 && cursors[1] > cursors[0], "expected paginated cursors: {cursors:?}");
-
-    alice.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
 // ── 0.28 Mandatory End-to-End Regressions (#1, #2, #3, #4, #10, #11, #13) ──────────────────────────────────
@@ -1191,61 +1201,38 @@ async fn v028_01_and_02_durable_outbox_crash_resume_and_cross_epoch_429_ordering
     let alice_db = dir.path().join("alice.db");
     let alice = world.stored(&alice_db, 1).await;
     let mut bob = world.mem(2).await;
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    alice.node.caught_up(&gid.0).await.unwrap();
-    bob.node.caught_up(&gid.0).await.unwrap();
+    let gid = world.open_dir(&alice, &[&bob]).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // #1: Crash-safe durable outbox resumes exact persisted wire bytes (zero resealing, zero write_sk stored).
     world.carrier.set_offline(true);
     let mut ids = Vec::new();
     for i in 1..=3 {
-        ids.push(alice.node.send(&gid.0, &msg(&format!("crash-safe-{i}")), None).await.unwrap());
+        ids.push(alice.send(&gid, &format!("crash-safe-{i}")).await);
     }
     assert_eq!(alice.node.only_here(&gid.0).unwrap().len(), 3);
     alice.node.shutdown().await.unwrap();
 
     let expected_wires: Vec<([u8; 32], Vec<u8>)> = {
         let db = SqliteProvider::open(&alice_db).unwrap();
-        let metas = db.list_prefix(b"node/outbox_meta/").unwrap();
-        let wires = db.list_prefix(b"node/outbox_wire/").unwrap();
+        let (metas, wires) = (db.list_prefix(b"node/outbox_meta/").unwrap(), db.list_prefix(b"node/outbox_wire/").unwrap());
         assert_eq!((metas.len(), wires.len()), (3, 3));
-        metas
-            .into_iter()
-            .zip(wires)
-            .map(|((_, mv), (_, wv))| {
-                assert!(!std::str::from_utf8(&mv).unwrap().contains("write_sk"));
-                let v: Value = serde_json::from_slice(&mv).unwrap();
-                (serde_json::from_value(v["tag"].clone()).unwrap(), wv)
-            })
-            .collect()
+        metas.into_iter().zip(wires).map(|((_, mv), (_, wv))| {
+            assert!(!std::str::from_utf8(&mv).unwrap().contains("write_sk"));
+            let v: Value = serde_json::from_slice(&mv).unwrap();
+            (serde_json::from_value(v["tag"].clone()).unwrap(), wv)
+        }).collect()
     };
 
     world.carrier.put_log.lock().unwrap().clear();
     world.carrier.set_offline(false);
     let alice = world.stored(&alice_db, 1).await;
     let mut rec = Vec::new();
-    bob.until(|e| match e {
-        Event::Message(m) => {
-            rec.push(m.id);
-            (rec.len() == 3).then_some(())
-        }
-        _ => None,
-    })
-    .await;
+    bob.until(|e| match e { Event::Message(m) => { rec.push(m.id); (rec.len() == 3).then_some(()) } _ => None }).await;
     assert_eq!(rec, ids);
     eventually("Alice outbox empty", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
 
-    let mut matched: Vec<_> = world
-        .carrier
-        .put_log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| expected_wires.contains(p))
-        .cloned()
-        .collect();
+    let mut matched: Vec<_> = world.carrier.put_log.lock().unwrap().iter().filter(|p| expected_wires.contains(p)).cloned().collect();
     matched.dedup();
     assert_eq!(matched, expected_wires, "exact persisted ciphertext bytes in order, zero resealing");
 
@@ -1259,26 +1246,17 @@ async fn v028_01_and_02_durable_outbox_crash_resume_and_cross_epoch_429_ordering
                 .map(|_| CarrierError::RateLimited { retry_after: Some(Duration::from_millis(250)) })
         })
     }));
-    let m_old = alice.node.send(&gid.0, &msg("epoch-e-429"), None).await.unwrap();
-    let extra = Bytes(SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes().to_vec());
+    let m_old = alice.send(&gid, "epoch-e-429").await;
+    let extra = dev_key(33);
     alice.node.change_settings(&gid.0, |s| s.admitted.push(extra.clone())).await.unwrap();
-    let m_new = alice.node.send(&gid.0, &msg("epoch-e+1-after"), None).await.unwrap();
+    let m_new = alice.send(&gid, "epoch-e+1-after").await;
     bob.node.caught_up(&gid.0).await.unwrap();
 
     let mut rec2 = Vec::new();
-    bob.until(|e| match e {
-        Event::Message(m) => {
-            rec2.push(m.id);
-            (rec2.len() == 2).then_some(())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(rec2, vec![m_old, m_new]);
-    assert_eq!(rem_429.load(Ordering::SeqCst), 0);
+    bob.until(|e| match e { Event::Message(m) => { rec2.push(m.id); (rec2.len() == 2).then_some(()) } _ => None }).await;
+    assert_eq!((rec2, rem_429.load(Ordering::SeqCst)), (vec![m_old, m_new], 0));
     world.carrier.set_put_hook(None);
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1293,42 +1271,29 @@ async fn v028_03_stale_outbox_fails_closed_live_and_on_startup() {
         n.set_evict_wait_ms(300);
     }
 
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    let bob_key = bob.node.key();
-    let carol_key = carol.node.key();
+    let gid = world.open_dir(&alice, &[&bob, &carol]).await;
+    let (bob_key, carol_key) = (bob.node.key(), carol.node.key());
     alice.node.change_settings(&gid.0, |s| s.admins.push(bob_key.clone())).await.unwrap();
-    for s in [&alice, &bob, &carol] {
-        s.node.caught_up(&gid.0).await.unwrap();
-    }
+    world.sync(&gid, &alice, &[&bob, &carol]).await;
     while alice.events.try_recv().is_ok() {}
 
     // Part A (live): PUTs blocked across e -> e+1 (retained) -> e+2 (evicted -> Event::SendFailed).
     world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("block puts".into())))));
-    let live_id = alice.node.send(&gid.0, &msg("live-stale"), None).await.unwrap();
+    let live_id = alice.send(&gid, "live-stale").await;
     assert_eq!(alice.node.only_here(&gid.0).unwrap().len(), 1);
-    let d1 = Bytes(SigningKey::from_bytes(&[41; 32]).verifying_key().to_bytes().to_vec());
+    let d1 = dev_key(41);
     bob.node.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
     alice.node.caught_up(&gid.0).await.unwrap();
     assert_eq!(alice.node.only_here(&gid.0).unwrap().len(), 1);
     bob.node.remove(&gid.0, from_ref(&carol_key)).await.unwrap();
     alice.node.caught_up(&gid.0).await.unwrap();
 
-    alice
-        .until(|e| match e {
-            Event::SendFailed { group, id, reason, .. } if group == gid && id == live_id => {
-                assert!(reason.contains("upload unconfirmed before epoch closed"), "{reason}");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    alice.wait_send_failed(&gid, &live_id, "upload unconfirmed before epoch closed").await;
     assert!(alice.node.only_here(&gid.0).unwrap().is_empty());
     carol.node.shutdown().await.unwrap();
 
     // Part B (startup 2 epochs behind `/heads`): 0 PUTs to evicted tag, fails closed with Event::SendFailed.
-    let startup_id = alice.node.send(&gid.0, &msg("startup-stale"), None).await.unwrap();
+    let startup_id = alice.send(&gid, "startup-stale").await;
     alice.node.shutdown().await.unwrap();
     let evicted_tag: [u8; 32] = {
         let db = SqliteProvider::open(&alice_db).unwrap();
@@ -1338,85 +1303,54 @@ async fn v028_03_stale_outbox_fails_closed_live_and_on_startup() {
 
     world.carrier.set_put_hook(None);
     for seed in [43u8, 44u8] {
-        let d = Bytes(SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes().to_vec());
+        let d = dev_key(seed);
         bob.node.change_settings(&gid.0, |s| s.admitted.push(d.clone())).await.unwrap();
     }
     let evicted_puts = Arc::new(AtomicUsize::new(0));
     world.carrier.set_put_hook(Some({
         let c = evicted_puts.clone();
-        Arc::new(move |tag, _| {
-            if *tag == evicted_tag {
-                c.fetch_add(1, Ordering::SeqCst);
-            }
-            None
-        })
+        Arc::new(move |tag, _| { if *tag == evicted_tag { c.fetch_add(1, Ordering::SeqCst); } None })
     }));
 
     let mut alice = world.stored(&alice_db, 1).await;
     alice.node.set_evict_wait_ms(300);
-    alice
-        .until(|e| match e {
-            Event::SendFailed { group, id, reason, .. } if group == gid && id == startup_id => {
-                assert!(reason.contains("upload unconfirmed before epoch closed"), "{reason}");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
+    alice.wait_send_failed(&gid, &startup_id, "upload unconfirmed before epoch closed").await;
     assert_eq!(evicted_puts.load(Ordering::SeqCst), 0, "startup /heads hold must prevent evicted-tag PUTs");
     assert!(alice.node.only_here(&gid.0).unwrap().is_empty());
 
     world.carrier.set_put_hook(None);
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn v028_04_and_10_final_seqs_silence_and_send_after_expire() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
-    let alice_db = dir.path().join("alice.db");
-    let bob_db = dir.path().join("bob.db");
-    let carol_db = dir.path().join("carol.db");
-
+    let (alice_db, bob_db, carol_db) = (dir.path().join("alice.db"), dir.path().join("bob.db"), dir.path().join("carol.db"));
     let alice = world.stored(&alice_db, 1).await;
     let bob = world.stored(&bob_db, 2).await;
     let carol = world.stored(&carol_db, 3).await;
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for s in [&alice, &bob, &carol] {
-        s.node.caught_up(&gid.0).await.unwrap();
-    }
+    let gid = world.open_dir(&alice, &[&bob, &carol]).await;
     carol.node.shutdown().await.unwrap();
 
     // #4: Bob sends m1 (seq 1, accepted), then offline m2 (seq 2 > final_seq) & m3 (post-removal).
-    let m1 = bob.node.send(&gid.0, &msg("bob-before-removal"), None).await.unwrap();
+    let m1 = bob.send(&gid, "bob-before-removal").await;
     eventually("Alice got m1", || alice.node.message(&gid.0, &m1.0).unwrap().is_some()).await;
 
     world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::Transport("hold".into())))));
-    let m2 = bob.node.send(&gid.0, &msg("bob-exceeds-final"), None).await.unwrap();
-    let m3 = bob.node.send(&gid.0, &msg("bob-post-removal"), None).await.unwrap();
+    let m2 = bob.send(&gid, "bob-exceeds-final").await;
+    let m3 = bob.send(&gid, "bob-post-removal").await;
     let bob_key = bob.node.key();
     bob.node.shutdown().await.unwrap();
 
     let staged: Vec<SignedWire> = {
         let db = SqliteProvider::open(&bob_db).unwrap();
-        db.list_prefix(b"node/outbox_meta/")
-            .unwrap()
-            .into_iter()
-            .zip(db.list_prefix(b"node/outbox_wire/").unwrap())
+        db.list_prefix(b"node/outbox_meta/").unwrap().into_iter().zip(db.list_prefix(b"node/outbox_wire/").unwrap())
             .map(|((_, mv), (_, wv))| {
                 let v: Value = serde_json::from_slice(&mv).unwrap();
                 let sig: Bytes = serde_json::from_value(v["put_sig"].clone()).unwrap();
-                (
-                    serde_json::from_value(v["tag"].clone()).unwrap(),
-                    serde_json::from_value(v["write_pk"].clone()).unwrap(),
-                    sig.0.try_into().unwrap(),
-                    wv,
-                )
-            })
-            .collect()
+                (serde_json::from_value(v["tag"].clone()).unwrap(), serde_json::from_value(v["write_pk"].clone()).unwrap(), sig.0.try_into().unwrap(), wv)
+            }).collect()
     };
 
     world.carrier.set_put_hook(None);
@@ -1425,26 +1359,23 @@ async fn v028_04_and_10_final_seqs_silence_and_send_after_expire() {
     world.carrier.inner.put_signed(t2, pk2, s2, w2.clone()).await.unwrap();
 
     let mut carol = world.stored(&carol_db, 3).await;
-    wait_message(&mut carol.events, "bob-before-removal").await;
+    carol.wait_msg("bob-before-removal").await;
     carol.node.caught_up(&gid.0).await.unwrap();
     assert!(carol.node.message(&gid.0, &m1.0).unwrap().is_some());
-    assert!(carol.node.message(&gid.0, &m2.0).unwrap().is_none());
-    assert!(alice.node.message(&gid.0, &m2.0).unwrap().is_none());
+    assert!(carol.node.message(&gid.0, &m2.0).unwrap().is_none() && alice.node.message(&gid.0, &m2.0).unwrap().is_none());
 
     let (t3, pk3, s3, w3) = &staged[1];
     world.carrier.inner.put_signed(t3, pk3, s3, w3.clone()).await.unwrap();
-    let a_msg = alice.node.send(&gid.0, &msg("after-bob-removed"), None).await.unwrap();
-    wait_message(&mut carol.events, "after-bob-removed").await;
-    assert!(carol.node.message(&gid.0, &m3.0).unwrap().is_none());
-    assert!(alice.node.message(&gid.0, &m3.0).unwrap().is_none());
+    let a_msg = alice.send(&gid, "after-bob-removed").await;
+    carol.wait_msg("after-bob-removed").await;
+    assert!(carol.node.message(&gid.0, &m3.0).unwrap().is_none() && alice.node.message(&gid.0, &m3.0).unwrap().is_none());
 
     // #10: Backdate Alice's stored Records past 7-day carry so `expire()` deletes them; `send()` still works via `own_last`!
     eventually("Alice outbox retired", || alice.node.only_here(&gid.0).unwrap().is_empty()).await;
     alice.node.shutdown().await.unwrap();
     {
         let db = SqliteProvider::open(&alice_db).unwrap();
-        let prefix = [b"node/message/".as_slice(), gid.0.as_slice(), b"/"].concat();
-        for (k, raw) in db.list_prefix(&prefix).unwrap() {
+        for (k, raw) in db.list_prefix(&[b"node/message/".as_slice(), gid.0.as_slice(), b"/"].concat()).unwrap() {
             let mut v: Value = serde_json::from_slice(&raw).unwrap();
             if let Some(at) = v["delivered"]["at"].as_u64() {
                 v["delivered"]["at"] = json!(at.saturating_sub(8 * 86_400 * 1000));
@@ -1454,42 +1385,28 @@ async fn v028_04_and_10_final_seqs_silence_and_send_after_expire() {
     }
     let mut alice = world.stored(&alice_db, 1).await;
     eventually("expire deletes a_msg", || alice.node.message(&gid.0, &a_msg.0).unwrap().is_none()).await;
-    let a_next = alice.node.send(&gid.0, &msg("after-expire"), None).await.unwrap();
-    wait_message(&mut carol.events, "after-expire").await;
-    assert_eq!(
-        carol.node.message(&gid.0, &a_next.0).unwrap().unwrap().seq,
-        carol.node.message(&gid.0, &a_msg.0).unwrap().unwrap().seq + 1
-    );
-    while let Ok(ev) = alice.events.try_recv() {
-        assert!(!matches!(ev, Event::Warning { .. }), "unexpected warning: {ev:?}");
-    }
-    alice.node.shutdown().await.unwrap();
-    carol.node.shutdown().await.unwrap();
+    let a_next = alice.send(&gid, "after-expire").await;
+    carol.wait_msg("after-expire").await;
+    assert_eq!(carol.node.message(&gid.0, &a_next.0).unwrap().unwrap().seq, carol.node.message(&gid.0, &a_msg.0).unwrap().unwrap().seq + 1);
+    alice.assert_no_warnings();
+    shutdown_all([alice, carol]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn v028_13_ordinary_leave_stale_recovery() {
     let world = World::new();
-    let alice = world.mem(1).await;
-    let bob = world.mem(2).await;
-    let carol = world.mem(3).await;
+    let (alice, bob, carol) = (world.mem(1).await, world.mem(2).await, world.mem(3).await);
     for n in [&alice.node, &bob.node, &carol.node] {
         n.set_evict_wait_ms(300);
     }
     let (ak, bk, ck) = (alice.node.key(), bob.node.key(), carol.node.key());
-    let gid = alice.node.create(world.settings(Carrier::Directory)).unwrap();
-    bob.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.node.join(&alice.node.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
+    let gid = world.open_dir(&alice, &[&bob, &carol]).await;
     alice.node.change_settings(&gid.0, |s| s.admins.push(bk.clone())).await.unwrap();
-    for s in [&alice, &bob, &carol] {
-        s.node.caught_up(&gid.0).await.unwrap();
-    }
+    world.sync(&gid, &alice, &[&bob, &carol]).await;
 
-    world.carrier.set_put_hook(Some(Arc::new(|_, _| {
-        Some(CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) })
-    })));
+    world.carrier.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::RateLimited { retry_after: Some(Duration::from_secs(1)) }))));
     assert!(alice.node.leave(&gid.0).unwrap().is_some());
-    let d1 = Bytes(SigningKey::from_bytes(&[51; 32]).verifying_key().to_bytes().to_vec());
+    let d1 = dev_key(51);
     bob.node.change_settings(&gid.0, |s| s.admitted.push(d1.clone())).await.unwrap();
     bob.node.remove(&gid.0, from_ref(&ck)).await.unwrap();
     alice.node.caught_up(&gid.0).await.unwrap();
@@ -1497,6 +1414,5 @@ async fn v028_13_ordinary_leave_stale_recovery() {
     world.carrier.set_put_hook(None);
     eventually("Bob removes Alice", || !bob.node.members(&gid.0).unwrap().iter().any(|m| m.key == ak)).await;
     eventually("Alice forgets group", || !alice.node.groups().contains(&gid)).await;
-    alice.node.shutdown().await.unwrap();
-    bob.node.shutdown().await.unwrap();
+    shutdown_all([alice, bob, carol]).await;
 }

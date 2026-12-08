@@ -921,22 +921,21 @@ pub fn fp(key: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestNet;
-    use lmk_proto::group::{Carrier, PROTOCOL, Service, Settings, UPDATE};
+    use crate::test_support::{TestNet, dev_key, msg, stop_node_tasks, wait_event};
+    use ed25519_dalek::{Signer, SigningKey};
+    use lmk_membership::Refused;
+    use lmk_proto::group::Service;
+    use lmk_proto::head::{self, Head};
+    use lmk_proto::membership::{Answer, Append, Page, Read, Refusal, refusal_message};
+    use std::time::Duration;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_signed_log_fork_is_reported_once_from_the_service() {
-        use ed25519_dalek::SigningKey;
         use lmk_membership::Contradiction;
-        use lmk_proto::{head::{self, Head}, membership::{Answer, Page, Read}};
 
         let net = TestNet::new();
         let key = SigningKey::from_bytes(&[7; 32]);
-        let service = Service::Serve {
-            key: Bytes(key.verifying_key().to_bytes().to_vec()),
-            domain: net.domain.clone(),
-            rest: Default::default(),
-        };
+        let service = Service::Serve { key: Bytes(key.verifying_key().to_bytes().to_vec()), domain: net.domain.clone(), rest: Default::default() };
         let signing = key.clone();
         let post: Post = Arc::new(move |_, route, body| {
             assert!(route.ends_with("/read"));
@@ -944,22 +943,10 @@ mod tests {
             let id = head::reference(signing.verifying_key().as_bytes(), &read.capability);
             let hash = head::next(&head::start(signing.verifying_key().as_bytes(), &id), b"theirs");
             let head = Head::sign(&signing, &id, 1, hash, now());
-            Box::pin(async move {
-                Ok(serde_json::to_vec(&Answer::Ok(Page { after: read.after, entries: vec![], head })).unwrap())
-            })
+            Box::pin(async move { Ok(serde_json::to_vec(&Answer::Ok(Page { after: read.after, entries: vec![], head })).unwrap()) })
         });
-        let config = Config { post, ..net.config(9) };
-        let (alice, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), config).await.unwrap();
-        let settings = Settings {
-            protocol: PROTOCOL,
-            carry: 7,
-            update: UPDATE,
-            membership: service,
-            carrier: Carrier::Directory,
-            admins: vec![],
-            admitted: vec![],
-        };
-        let gid = alice.create(settings).unwrap();
+        let (alice, mut events) = net.start_cfg(Config { post, ..net.config(9) }).await;
+        let gid = alice.create(lmk_proto::group::Settings { membership: service, ..net.settings() }).unwrap();
         let id: [u8; 32] = alice.log(&gid.0).unwrap().0.try_into().unwrap();
         let start = head::start(key.verifying_key().as_bytes(), &id);
         let ours = Head::sign(&key, &id, 1, head::next(&start, b"ours"), now());
@@ -972,18 +959,17 @@ mod tests {
         }
         for _ in 0..2 {
             let error = alice.inner.read(&id).await.unwrap_err();
-            let contradiction = error.downcast_ref::<Contradiction>().unwrap();
-            assert_eq!((&contradiction.ours, contradiction.theirs.hash), (&ours, theirs.hash));
+            let c = error.downcast_ref::<Contradiction>().unwrap();
+            assert_eq!((&c.ours, c.theirs.hash), (&ours, theirs.hash));
         }
         {
             let mut st = alice.inner.lock();
             alice.inner.contradicted(&mut st, &id, &Contradiction { ours: theirs.clone(), theirs: ours.clone() }, "a peer");
         }
-        let Event::Warning { group, text } =
-            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap()
-        else {
-            panic!("a fork must warn");
-        };
+        let (group, text) = wait_event(&mut events, Duration::from_secs(5), |ev| match ev {
+            Event::Warning { group, text } => Some((group, text)),
+            _ => None,
+        }).await;
         assert_eq!(group, Some(gid));
         assert_eq!(text, format!(
             "the membership service showed this session another version of the group's log: length 1 with hash {} here, length 1 with hash {} there",
@@ -992,25 +978,16 @@ mod tests {
         assert!(events.try_recv().is_err(), "the same heads, even reversed, warn only once");
         {
             let st = alice.inner.lock();
-            assert_eq!(st.log(&id).unwrap().head.as_ref(), Some(&ours));
-            assert_eq!(st.entry(&id, 1).unwrap().unwrap(), b"ours");
+            assert_eq!((st.log(&id).unwrap().head.as_ref(), st.entry(&id, 1).unwrap().as_deref()), (Some(&ours), Some(b"ours".as_slice())));
         }
         alice.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_refused_for_good_is_no_longer_pending() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use lmk_membership::Refused;
-        use lmk_proto::{head::{self, Head}, membership::{Answer, Append, Page, Read, Refusal, refusal_message}};
-
         let net = TestNet::new();
         let key = SigningKey::from_bytes(&[7; 32]);
-        let service = Service::Serve {
-            key: Bytes(key.verifying_key().to_bytes().to_vec()),
-            domain: net.domain.clone(),
-            rest: Default::default(),
-        };
+        let service = Service::Serve { key: Bytes(key.verifying_key().to_bytes().to_vec()), domain: net.domain.clone(), rest: Default::default() };
         for refusal in [Refusal::Policy, Refusal::Size] {
             let signing = key.clone();
             let post: Post = Arc::new(move |_, route, body| {
@@ -1028,28 +1005,16 @@ mod tests {
                 };
                 Box::pin(async move { Ok(serde_json::to_vec(&answer).unwrap()) })
             });
-            let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), Config { post, ..net.config(9) }).await.unwrap().0;
-            let settings = Settings {
-                protocol: PROTOCOL,
-                carry: 7,
-                update: UPDATE,
-                membership: service.clone(),
-                carrier: Carrier::Directory,
-                admins: vec![],
-                admitted: vec![],
-            };
-            let gid = alice.create(settings).unwrap();
-            let before = alice.settings(&gid.0).unwrap();
-            let epoch = alice.epoch(&gid.0).unwrap();
+            let alice = net.start_cfg(Config { post, ..net.config(9) }).await.0;
+            let gid = alice.create(lmk_proto::group::Settings { membership: service.clone(), ..net.settings() }).unwrap();
+            let (before, epoch) = (alice.settings(&gid.0).unwrap(), alice.epoch(&gid.0).unwrap());
             for device in [8, 9] {
-                let admitted = Bytes(SigningKey::from_bytes(&[device; 32]).verifying_key().to_bytes().to_vec());
-                let error = alice.change_settings(&gid.0, |settings| settings.admitted.push(admitted.clone())).await.unwrap_err();
+                let admitted = dev_key(device);
+                let error = alice.change_settings(&gid.0, |s| s.admitted.push(admitted.clone())).await.unwrap_err();
                 assert!(matches!(error.downcast_ref::<Refused>(), Some(Refused(code)) if *code == refusal), "{error:#}");
                 let st = alice.inner.lock();
                 let group = &st.group(&gid.0).unwrap().mls;
-                assert!(group.posted().is_none(), "a permanent refusal cancels the pending commit");
-                assert_eq!(group.epoch(), epoch);
-                assert_eq!(group.settings(), before);
+                assert!(group.posted().is_none() && group.epoch() == epoch && group.settings() == before);
                 assert!(Group::load(&st.provider, &gid.0).unwrap().posted().is_none(), "cancellation is stored");
             }
             alice.shutdown().await.unwrap();
@@ -1059,30 +1024,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_commit_refused_for_now_stays_pending_only_if_posted_before() {
         use std::collections::VecDeque;
-        use ed25519_dalek::Signer;
-        use lmk_membership::Refused;
-        use lmk_proto::membership::{Answer, Refusal, refusal_message};
 
-        enum Fault {
-            Refuse(Refusal),
-            Lost,
-        }
+        enum Fault { Refuse(Refusal), Lost }
 
         let net = TestNet::new();
         let store_dir = tempfile::tempdir().unwrap();
-        let store = lmk_membership::store::Store::initialize(&store_dir.path().join("s")).unwrap();
+        let store = crate::test_support::init_membership_store(&store_dir.path().join("s"));
         let service_key = store.key().clone();
-        let service = Service::Serve {
-            key: Bytes(service_key.verifying_key().to_bytes().to_vec()),
-            domain: net.domain.clone(),
-            rest: Default::default(),
-        };
+        let service = Service::Serve { key: Bytes(service_key.verifying_key().to_bytes().to_vec()), domain: net.domain.clone(), rest: Default::default() };
         let mem_svc = lmk_membership::service::Service::new(store, lmk_membership::service::Policy::default());
         let faults: Arc<Mutex<VecDeque<Fault>>> = Arc::default();
         let queued = faults.clone();
         let post: Post = Arc::new(move |_, route, body| {
-            let mem_svc = mem_svc.clone();
-            let service_key = service_key.clone();
+            let (mem_svc, service_key) = (mem_svc.clone(), service_key.clone());
             let fault = if route.ends_with("/append") { queued.lock().unwrap().pop_front() } else { None };
             Box::pin(async move {
                 match fault {
@@ -1099,18 +1053,9 @@ mod tests {
                 }
             })
         });
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), Config { post, ..net.config(9) }).await.unwrap().0;
-        let settings = Settings {
-            protocol: PROTOCOL,
-            carry: 7,
-            update: UPDATE,
-            membership: service,
-            carrier: Carrier::Directory,
-            admins: vec![],
-            admitted: vec![],
-        };
-        let gid = alice.create(settings).unwrap();
-        let device = Bytes(ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes().to_vec());
+        let alice = net.start_cfg(Config { post, ..net.config(9) }).await.0;
+        let gid = alice.create(lmk_proto::group::Settings { membership: service, ..net.settings() }).unwrap();
+        let device = dev_key(8);
         // First post refused transiently: never landed before, so cancelled.
         faults.lock().unwrap().push_back(Fault::Refuse(Refusal::Busy));
         let err = alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap_err();
@@ -1118,13 +1063,10 @@ mod tests {
         assert!(alice.inner.lock().group(&gid.0).unwrap().mls.posted().is_none());
 
         // Lost reply followed by transient refusal: stays pending because earlier attempt may have landed.
-        faults.lock().unwrap().push_back(Fault::Lost);
-        faults.lock().unwrap().push_back(Fault::Refuse(Refusal::Busy));
-        // Second call sees posted commit from first attempt, retries append, hits Busy -> keeps pending!
+        faults.lock().unwrap().extend([Fault::Lost, Fault::Refuse(Refusal::Busy)]);
         let err = alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap_err();
         assert!(matches!(err.downcast_ref::<Refused>(), Some(Refused(Refusal::Busy))), "{err:#}");
         assert!(alice.inner.lock().group(&gid.0).unwrap().mls.posted().is_some());
-        // Next retry succeeds cleanly.
         assert!(alice.change_settings(&gid.0, |s| s.admitted.push(device.clone())).await.unwrap());
         alice.shutdown().await.unwrap();
     }
@@ -1180,17 +1122,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn in_step_warnings_wait_for_step_drop_commit() {
         let net = TestNet::new();
-        let (node, mut events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let (node, mut events) = net.start_mem(1).await;
         let gid = node.create(net.settings()).unwrap();
         {
             let mut st = node.inner.lock();
             st.warn(Some(&gid.0), "first warning".into());
             st.warn(None, "second warning".into());
-            // While `Step` is still held (before SQLite COMMIT), nothing may be published on `events`.
             assert!(events.try_recv().is_err(), "warning must not publish before Step::drop");
         }
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
         assert!(matches!(first, Event::Warning { group: Some(ref g), ref text } if *g == gid && text == "first warning"));
         assert!(matches!(second, Event::Warning { group: None, ref text } if text == "second warning"));
         node.shutdown().await.unwrap();
@@ -1201,25 +1142,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("node.db");
         let net = TestNet::new();
-        let (node, _events) = Node::start(SqliteProvider::open(&db_path).unwrap(), net.config(1)).await.unwrap();
+        let node = net.start_db(&db_path, 1).await.0;
         let gid = node.create(net.settings()).unwrap();
-        let msg_id = node
-            .send(&gid.0, &serde_json::json!({ "type": "message", "content": "hello" }), None)
-            .await
-            .unwrap();
+        let msg_id = node.send(&gid.0, &msg("hello"), None).await.unwrap();
 
-        // Stop and join all background tasks (carrier + node) so only direct calls below can trigger `poke`.
-        node.inner.carrier.shutdown_and_wait().await;
-        let tasks: Vec<_> = node.inner.tasks.lock().unwrap().drain(..).collect();
-        for task in &tasks {
-            task.abort();
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
-
-        // Drain any stored `poke` permit left by `create()` / `send()` before `polling()` was aborted.
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(1), node.inner.poke.notified()).await;
+        stop_node_tasks(&node).await;
+        let _ = tokio::time::timeout(Duration::from_millis(1), node.inner.poke.notified()).await;
 
         // Hold SQLite's write lock on a second connection via `BEGIN IMMEDIATE`: any read-only getter that
         // erroneously opened a transactional `Step` (`BEGIN IMMEDIATE`) would block here for `BUSY` (60 s).
@@ -1231,44 +1159,28 @@ mod tests {
         notified.as_mut().enable();
 
         let me = node.key();
-        assert!(node.groups().contains(&gid));
-        assert_eq!(node.epoch(&gid.0).unwrap(), 0);
-        let _ = node.settings(&gid.0).unwrap();
-        let _ = node.carrier(&gid.0).unwrap();
-        assert_eq!(node.members(&gid.0).unwrap().len(), 1);
-        assert_eq!(node.presence(&gid.0).unwrap().len(), 1);
-        assert!(node.admin(&gid.0, &me.0).unwrap());
-        assert!(!node.leaving(&gid.0));
-        assert!(!node.left(&gid.0, &me.0).unwrap());
-        assert!(node.message(&gid.0, &msg_id.0).unwrap().is_some());
-        assert!(!node.messages(&gid.0).unwrap().is_empty());
-        let _ = node.only_here(&gid.0).unwrap();
-        let _ = node.shown(&gid.0, &msg_id.0).unwrap();
-        let _ = node.log(&gid.0).unwrap();
-        let _ = node.intros(&gid.0).unwrap();
+        assert!(node.groups().contains(&gid) && node.epoch(&gid.0).unwrap() == 0);
+        let _ = (node.settings(&gid.0).unwrap(), node.carrier(&gid.0).unwrap(), node.only_here(&gid.0).unwrap(), node.shown(&gid.0, &msg_id.0).unwrap(), node.log(&gid.0).unwrap(), node.intros(&gid.0).unwrap());
+        assert_eq!((node.members(&gid.0).unwrap().len(), node.presence(&gid.0).unwrap().len()), (1, 1));
+        assert!(node.admin(&gid.0, &me.0).unwrap() && !node.leaving(&gid.0) && !node.left(&gid.0, &me.0).unwrap());
+        assert!(node.message(&gid.0, &msg_id.0).unwrap().is_some() && !node.messages(&gid.0).unwrap().is_empty());
 
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut notified).await.is_err(),
-            "read-only Node getters must not wake polling() / poke"
-        );
-
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut notified).await.is_err(), "read-only getters must not wake poke");
         writer.execute_batch("ROLLBACK").unwrap();
         drop(writer);
 
         // Sanity control: a transactional `lock()` Step DOES wake `poke`.
         drop(node.inner.lock());
-        tokio::time::timeout(std::time::Duration::from_secs(1), &mut notified).await.unwrap();
-
+        tokio::time::timeout(Duration::from_secs(1), &mut notified).await.unwrap();
         node.shutdown().await.unwrap();
     }
 
-    /// Round 9 Opus L2: When a group's log is both `contradicted` (service equivocated) AND `catchup_fence_at` is
-    /// set, `refresh()` MUST fail closed immediately with `SendError::Unverified` instead of looping endlessly between
-    /// `/heads` and `caught_up_with`.
+    /// When a group's log is both `contradicted` AND `catchup_fence_at` is set, `refresh()` fails closed immediately
+    /// with `SendError::Unverified` instead of looping endlessly between `/heads` and `caught_up_with`.
     #[tokio::test(flavor = "multi_thread")]
     async fn r9_opus_l2_refresh_fails_closed_when_contradicted_and_fenced() {
         let net = TestNet::new();
-        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), net.config(1)).await.unwrap();
+        let alice = net.start_mem(1).await.0;
         let gid = alice.create(net.settings()).unwrap();
         {
             let mut st = alice.inner.lock();
@@ -1276,29 +1188,22 @@ mod tests {
             st.logs.get_mut(&log_id).unwrap().contradicted = true;
             st.group_mut(&gid.0).unwrap().catchup_fence_at = Some(tokio::time::Instant::now());
         }
-        let err = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            alice.inner.refresh(&gid.0, logs::Check::Cached),
-        )
-        .await
-        .expect("Opus R9 L2: refresh() must not loop endlessly when contradicted and fenced")
-        .expect_err("refresh() must fail closed on contradicted+fenced log");
-        assert!(
-            matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))),
-            "expected SendError::Unverified, got: {err:#}"
-        );
+        let err = tokio::time::timeout(Duration::from_secs(2), alice.inner.refresh(&gid.0, logs::Check::Cached))
+            .await
+            .expect("refresh() must not loop when contradicted and fenced")
+            .expect_err("refresh() must fail closed on contradicted+fenced log");
+        assert!(matches!(err.downcast_ref::<SendError>(), Some(SendError::Unverified(_))), "{err:#}");
         alice.shutdown().await.unwrap();
     }
 
-    /// Regression: `Node::shutdown()` must fence new task spawns and await all background node + carrier task exit
-    /// BEFORE closing `st.provider` (so a still-stopping worker thread cannot hit the closed empty in-memory DB).
+    /// `Node::shutdown()` fences new task spawns and awaits all background node + carrier tasks BEFORE closing `provider`.
     #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_waits_for_tasks_before_closing_provider() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("node.db");
         let net = TestNet::new();
         for i in 0..8u8 {
-            let (node, _events) = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap();
+            let node = net.start_db(&db, 1).await.0;
             if i == 0 {
                 let _gid = node.create(net.settings()).unwrap();
             } else if let Some(gid) = node.groups().into_iter().next() {
@@ -1306,8 +1211,7 @@ mod tests {
                 node.inner.poke.notify_one();
             }
             node.shutdown().await.unwrap();
-            assert!(node.inner.tasks.lock().unwrap().is_empty());
-            assert!(node.inner.read_state().groups.is_empty());
+            assert!(node.inner.tasks.lock().unwrap().is_empty() && node.inner.read_state().groups.is_empty());
         }
     }
 }

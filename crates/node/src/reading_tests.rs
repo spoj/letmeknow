@@ -5,14 +5,16 @@ use std::time::Duration;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, MemoryCarrier};
 use lmk_core::group::{Change, Session};
 use lmk_core::provider::SqliteProvider;
-use lmk_proto::group::{Carrier, Leaf, Settings};
+use lmk_proto::group::Leaf;
 use lmk_proto::head::Head;
 use lmk_proto::held::Header;
 use lmk_proto::sf::{self, EpochMoved};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::*;
-use crate::test_support::{MockCarrier, TestNet, eventually, stop_node_tasks};
+use crate::test_support::{
+    MockCarrier, TestNet, dev_key, eventually, exec_sql, msg, shutdown_all, stop_node_tasks, wait_event,
+};
 use crate::{INVITE_VALID, Node};
 
 fn seal_manual(node: &Node, gid: &Bytes, seq: u64, epoch: u64, prev: Option<(Bytes, u64)>, text: &str) -> (Bytes, Vec<u8>) {
@@ -20,22 +22,24 @@ fn seal_manual(node: &Node, gid: &Bytes, seq: u64, epoch: u64, prev: Option<(Byt
     let author = Bytes(st.me().to_vec());
     let joined = st.group(&gid.0).unwrap().mls.joined(&author.0).unwrap();
     let header = Header {
-        group: gid.clone(),
-        author,
-        joined,
-        seq,
-        epoch,
-        epoch_seq: seq,
-        prior_epoch: 0,
-        prev,
-        deps: vec![],
-        reply_to: None,
-        payload: serde_json::json!({ "type": "message", "content": text }),
+        group: gid.clone(), author, joined, seq, epoch, epoch_seq: seq, prior_epoch: 0, prev,
+        deps: vec![], reply_to: None, payload: msg(text),
     };
     let pt = header.encode();
     let State { provider, session, groups, .. } = &mut *st;
     let ct = groups.get_mut(&gid.0).unwrap().mls.seal(provider, session, &pt).unwrap();
     (Bytes(lmk_proto::held::id(&pt).to_vec()), ct)
+}
+
+fn mark_cur_drained(node: &Node, st: &mut State, gid: &[u8]) -> u64 {
+    let (cur, pos, url) = { let g = st.group(gid).unwrap(); (g.mls.epoch(), g.rec.position + 1, g.mls.carrier().to_owned()) };
+    let tok = node.inner.carrier.store_epoch_gen(&url).token().unwrap();
+    let ev = &mut st.group_mut(gid).unwrap().evict;
+    ev.mark_drained(pos, cur, &url, tok);
+    if let Some(prev) = cur.checked_sub(1) {
+        ev.mark_drained(pos, prev, &url, tok);
+    }
+    pos
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -63,39 +67,23 @@ async fn copied_session_and_commit_membership_events() {
     }
 
     // 2. Commit membership events (`Joined`, `Left`, `Removed`) emit in the step that applies the commit.
-    let alice = net.start_mem(1).await.0;
-    let bob = net.start_mem(2).await.0;
-    let carol = net.start_mem(3).await.0;
-    let dave = net.start_mem(4).await.0;
-    let gid = alice.create(net.settings()).unwrap();
-    for peer in [&bob, &carol] {
-        peer.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    }
-    for n in [&alice, &bob, &carol] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
+    let (alice, bob, carol, dave) = (net.start_mem(1).await.0, net.start_mem(2).await.0, net.start_mem(3).await.0, net.start_mem(4).await.0);
+    let gid = net.join_all(&alice, &[&bob, &carol]).await;
     stop_node_tasks(&bob).await;
     stop_node_tasks(&carol).await;
 
     let kp = { let st = dave.inner.lock(); st.session.key_package(&st.provider).unwrap() };
     let carol_key = carol.key();
     let log = bob.log(&gid.0).unwrap();
-    alice
-        .inner
-        .commit(&gid.0, |_, g| {
-            let remove = g.mls.members().into_iter().filter(|m| m.key == carol_key.0).map(|m| m.index).collect();
-            Ok(Some(Change { add: vec![kp.clone()], invite: Some(core::Invited::new(Bytes(vec![1; 32]), 0, &[1; 16])), remove, ..Change::default() }))
-        })
-        .await
-        .unwrap();
+    alice.inner.commit(&gid.0, |_, g| {
+        let remove = g.mls.members().into_iter().filter(|m| m.key == carol_key.0).map(|m| m.index).collect();
+        Ok(Some(Change { add: vec![kp.clone()], invite: Some(core::Invited::new(Bytes(vec![1; 32]), 0, &[1; 16])), remove, ..Change::default() }))
+    }).await.unwrap();
     let commit = alice.inner.lock().entry(&log.0, 1).unwrap().unwrap();
     {
         let mut st = bob.inner.lock();
-        let (cur, pos, url) = { let g = st.group(&gid.0).unwrap(); (g.mls.epoch(), g.rec.position, g.mls.carrier().to_owned()) };
-        let tok = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos + 1, cur.saturating_sub(1), &url, tok);
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos + 1, cur, &url, tok);
-        assert!(bob.inner.judge(&mut st, &gid.0, pos + 1, &commit).unwrap());
+        let pos = mark_cur_drained(&bob, &mut st, &gid.0);
+        assert!(bob.inner.judge(&mut st, &gid.0, pos, &commit).unwrap());
         assert!(matches!(&st.events[..], [Event::Joined { member: j, .. }, Event::Left { member: l, .. }] if j.key == dave.key() && l.key == carol_key));
     }
 
@@ -103,17 +91,12 @@ async fn copied_session_and_commit_membership_events() {
     let removal = alice.inner.lock().entry(&bob.log(&gid.0).unwrap().0, 1).unwrap().unwrap();
     {
         let mut st = bob.inner.lock();
-        let (cur, pos, url) = { let g = st.group(&gid.0).unwrap(); (g.mls.epoch(), g.rec.position, g.mls.carrier().to_owned()) };
-        let tok = bob.inner.carrier.store_epoch_gen(&url).token().unwrap();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos + 1, cur.saturating_sub(1), &url, tok);
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos + 1, cur, &url, tok);
-        assert!(!bob.inner.judge(&mut st, &gid.0, pos + 1, &removal).unwrap());
+        let pos = mark_cur_drained(&bob, &mut st, &gid.0);
+        assert!(!bob.inner.judge(&mut st, &gid.0, pos, &removal).unwrap());
         assert!(!st.groups.contains_key(&gid.0));
         assert!(matches!(&st.events[..], [Event::Removed { by: Some(by), .. }] if by.key == alice.key()));
     }
-    for n in [alice, bob, carol, dave] {
-        n.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol, dave]).await;
 }
 
 /// Evict state machine & wait bounds: waiting commit keeps past-window unopened ciphertexts; uniform 30 s bound;
@@ -160,7 +143,7 @@ async fn evict_state_machine_wait_bounds_and_past_window_preservation() {
     let ep = alice.epoch(&gid.0).unwrap();
     let (id501, past) = seal_manual(&alice, &gid, 501, ep, Some((Bytes(vec![0; 32]), ep)), "501");
     let (_, first) = seal_manual(&alice, &gid, 1, ep, None, "1");
-    let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes().to_vec());
+    let dev = dev_key(7);
     bob.change_settings(&gid.0, |s| s.admitted.push(dev.clone())).await.unwrap();
     stop_node_tasks(&alice).await;
     stop_node_tasks(&bob).await;
@@ -182,33 +165,24 @@ async fn evict_state_machine_wait_bounds_and_past_window_preservation() {
     assert!(!bob.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
     st.advance_mono_ms(1_000);
     assert!(bob.inner.cleared(&mut st, &gid.0, pos, false, false, false, &[]).unwrap());
-    // F36: subsequent commit shares `catchup_since` and clears immediately without stalling another 30 s!
+    // Subsequent commit shares `catchup_since` and clears immediately without stalling another 30 s!
     assert!(bob.inner.cleared(&mut st, &gid.0, pos + 1, false, false, false, &[]).unwrap());
-    // Astra H9: clearing catchup still attempts bounded EvictPull regardless of transition age.
+    // Clearing catchup still attempts bounded EvictPull regardless of transition age.
     st.group_mut(&gid.0).unwrap().evict.clear_catchup();
     assert!(!bob.inner.cleared(&mut st, &gid.0, pos, true, false, false, &[]).unwrap());
     drop(st);
-    alice.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    shutdown_all([alice, bob]).await;
 }
 
-/// 0.28 Mandatory #9 + R1 Neon H1/Opus M3: Eviction never underflows `0 -> 1`, moves intra-epoch (incl. `given_up`)
-/// and cross-epoch `prior_epoch <= e_evicted` gaps into `author.lost` & `rec.lost` (while skipping retained `e+1`
-/// and ended authors), unions `author.lost` into `Message.missing`, and finalizes `!baseline_exact` joiner authors
-/// from `epoch_bases[e' <= e_evicted]` before pruning so gating floor never collapses to 0.
+/// Eviction never underflows `0 -> 1`, moves intra-epoch (incl. `given_up`) and cross-epoch `prior_epoch <= e_evicted`
+/// gaps into `author.lost` & `rec.lost` (while skipping retained `e+1` and ended authors), unions `author.lost` into
+/// `Message.missing`, and finalizes `!baseline_exact` joiner authors from `epoch_bases[e' <= e_evicted]` before pruning.
 #[tokio::test(flavor = "multi_thread")]
 async fn eviction_deterministic_lost_missing_union_and_joiner_floor() {
     let net = TestNet::new();
-    let alice = net.start_mem(1).await.0;
-    let bob = net.start_mem(2).await.0;
-    let carol = net.start_mem(3).await.0;
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for n in [&alice, &bob, &carol] {
-        n.caught_up(&gid.0).await.unwrap();
-        stop_node_tasks(n).await;
-    }
+    let (alice, bob, carol) = (net.start_mem(1).await.0, net.start_mem(2).await.0, net.start_mem(3).await.0);
+    let gid = net.join_all(&alice, &[&bob, &carol]).await;
+    for n in [&alice, &bob, &carol] { stop_node_tasks(n).await; }
 
     let (ak, bk, ck) = (alice.key(), bob.key(), carol.key());
     let mems = alice.inner.read_state().group(&gid.0).unwrap().mls.memberships().to_vec();
@@ -272,7 +246,7 @@ async fn eviction_deterministic_lost_missing_union_and_joiner_floor() {
             header: Header {
                 group: gid.clone(), author: bk.clone(), joined: bj, seq: 5, epoch: 1, epoch_seq: 2,
                 prior_epoch: 0, prev: Some((Bytes(vec![0x44; 32]), 1)), deps: vec![], reply_to: None,
-                payload: serde_json::json!({ "type": "message", "content": "after-evict" }),
+                payload: msg("after-evict"),
             },
             opened: crate::now(), released_deps: vec![], send_failed: false, delivered: None,
         };
@@ -280,7 +254,7 @@ async fn eviction_deterministic_lost_missing_union_and_joiner_floor() {
         assert_eq!(st.message(&gid.0, &[0x55; 32]).unwrap().unwrap().missing, vec![Seqs { key: bk.clone(), joined: bj, seqs: [1u64, 3].into_iter().collect() }]);
     }
 
-    // Part B (Neon H1/Opus M3): Evicting epoch 6 finalizes Carol's `!baseline_exact` Alice record from `epoch_bases[6]`.
+    // Part B: Evicting epoch 6 finalizes Carol's `!baseline_exact` Alice record from `epoch_bases[6]`.
     {
         let mut st = carol.inner.lock();
         {
@@ -301,26 +275,22 @@ async fn eviction_deterministic_lost_missing_union_and_joiner_floor() {
         let a = st.group(&gid.0).unwrap().author(&ak.0, aj).unwrap();
         assert!(a.baseline_exact && a.baseline == 40 && a.gating_floor(5) == 40 && a.lost == Ranges::range(41, 41) && a.through(42, 5));
     }
-    for n in [alice, bob, carol] {
-        n.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol]).await;
 }
 
-/// R1 Astra C1 + R2 Astra H1/H2/Neon H1/L3: `apply()` savepoint rolls back atomically on injected SQLite failures
-/// across Welcome (`node/commit/`), `node/log/`, `node/logs`, and `node/group/` (leaving zero phantom logs in `st.logs`,
-/// preserving `self_rotate`, allowing sibling group commits & reopen), and recovers via public `caught_up()`.
+/// `apply()` savepoint rolls back atomically on injected SQLite failures across Welcome (`node/commit/`), `node/log/`,
+/// `node/logs`, and `node/group/` (leaving zero phantom logs in `st.logs`, preserving `self_rotate`), and recovers
+/// via public `caught_up()`.
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_savepoint_rollback_and_caught_up_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("alice.db");
     let net = TestNet::new();
-    let alice = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap().0;
+    let alice = net.start_db(&db, 1).await.0;
     let bob = net.start_mem(2).await.0;
-    let gid1 = alice.create(net.settings()).unwrap();
+    let gid1 = net.join_pair(&alice, &bob).await;
     let gid2 = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid1.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     alice.change_settings(&gid1.0, |s| s.admins.push(bob.key())).await.unwrap();
-    alice.caught_up(&gid1.0).await.unwrap();
     bob.caught_up(&gid1.0).await.unwrap();
     stop_node_tasks(&alice).await;
 
@@ -342,59 +312,49 @@ async fn apply_savepoint_rollback_and_caught_up_recovery() {
     let cap = alice.inner.read_state().capability(&log_b.0).unwrap();
     alice.inner.clients.client(&alice.settings(&gid2.0).unwrap().membership).unwrap().append(&cap, std::slice::from_ref(&entry)).await.unwrap();
 
-    let trig = rusqlite::Connection::open(&db).unwrap();
-    trig.execute_batch(
-        "CREATE TRIGGER f_wel BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,12)=X'6e6f64652f636f6d6d69742f' BEGIN SELECT RAISE(ABORT,'wel fail'); END;",
-    ).unwrap();
+    exec_sql(&db, "CREATE TRIGGER f_wel BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,12)=X'6e6f64652f636f6d6d69742f' BEGIN SELECT RAISE(ABORT,'wel fail'); END;");
     assert!(format!("{:#}", alice.inner.read(&log_b.0).await.unwrap_err()).contains("wel fail"));
     {
         let st = alice.inner.read_state();
         assert_eq!((st.group(&gid2.0).unwrap().mls.epoch(), st.group(&gid2.0).unwrap().rec.position), (ep_b, pos_b));
         assert!(SqliteProvider::open(&db).unwrap().get(&commit_key(&gid2.0, ep_b)).unwrap().is_none());
     }
-    trig.execute_batch(
-        "DROP TRIGGER f_wel; CREATE TRIGGER f_log BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,9)=X'6e6f64652f6c6f672f' BEGIN SELECT RAISE(ABORT,'log fail'); END;",
-    ).unwrap();
+    exec_sql(&db, "DROP TRIGGER f_wel; CREATE TRIGGER f_log BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,9)=X'6e6f64652f6c6f672f' BEGIN SELECT RAISE(ABORT,'log fail'); END;");
     assert!(format!("{:#}", alice.inner.advance(&mut alice.inner.lock(), &gid2.0).unwrap_err()).contains("log fail"));
-    trig.execute_batch("DROP TRIGGER f_log;").unwrap();
+    exec_sql(&db, "DROP TRIGGER f_log;");
     alice.inner.advance(&mut alice.inner.lock(), &gid2.0).unwrap();
     assert_eq!(alice.epoch(&gid2.0).unwrap(), ep_b + 1);
 
     // 2. `b"node/logs"` and `node/group/` roll back with zero phantom logs & restored `self_rotate`.
-    let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[81; 32]).verifying_key().to_bytes().to_vec());
+    let dev = dev_key(81);
     bob.change_settings(&gid1.0, |s| s.admitted.push(dev.clone())).await.unwrap();
     let (ep1_b, logs_b, log1_b) = {
         let mut st = alice.inner.lock();
-        let g = st.group_mut(&gid1.0).unwrap();
-        g.self_rotate = true;
-        let (ep, pos, url, lb) = (g.mls.epoch(), g.rec.position + 1, g.mls.carrier().to_owned(), g.rec.log.0.clone());
-        let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
-        if let Some(prev) = ep.checked_sub(1) { g.evict.mark_drained(pos, prev, &url, tok); }
+        let (ep, lb) = { let g = st.group_mut(&gid1.0).unwrap(); g.self_rotate = true; (g.mls.epoch(), g.rec.log.0.clone()) };
+        let _ = mark_cur_drained(&alice, &mut st, &gid1.0);
         (ep, st.logs.len(), lb)
     };
-    trig.execute_batch("CREATE TRIGGER f_logs BEFORE INSERT ON lmk WHEN NEW.key=X'6e6f64652f6c6f6773' BEGIN SELECT RAISE(ABORT,'logs fail'); END;").unwrap();
+    exec_sql(&db, "CREATE TRIGGER f_logs BEFORE INSERT ON lmk WHEN NEW.key=X'6e6f64652f6c6f6773' BEGIN SELECT RAISE(ABORT,'logs fail'); END;");
     assert!(format!("{:#}", alice.inner.read(&log1_b).await.unwrap_err()).contains("logs fail"));
     assert_eq!(alice.inner.read_state().logs.len(), logs_b);
     assert!(alice.inner.read_state().group(&gid1.0).unwrap().self_rotate);
 
     let rec_hex = crate::hex(&crate::rec_key(&gid1.0)).to_uppercase();
-    trig.execute_batch(&format!("DROP TRIGGER f_logs; CREATE TRIGGER f_rec BEFORE INSERT ON lmk WHEN hex(NEW.key)='{rec_hex}' BEGIN SELECT RAISE(ABORT,'rec fail'); END;")).unwrap();
+    exec_sql(&db, &format!("DROP TRIGGER f_logs; CREATE TRIGGER f_rec BEFORE INSERT ON lmk WHEN hex(NEW.key)='{rec_hex}' BEGIN SELECT RAISE(ABORT,'rec fail'); END;"));
     assert!(format!("{:#}", alice.inner.advance(&mut alice.inner.lock(), &gid1.0).unwrap_err()).contains("rec fail"));
     assert_eq!(alice.inner.read_state().logs.len(), logs_b);
-    trig.execute_batch("DROP TRIGGER f_rec;").unwrap();
+    exec_sql(&db, "DROP TRIGGER f_rec;");
     alice.shutdown().await.unwrap();
 
     // 3. Reopen & test public `caught_up()` recovery after `apply()` rollback without private `advance()` or restart!
-    let alice2 = Node::start(SqliteProvider::open(&db).unwrap(), net.config(1)).await.unwrap().0;
+    let alice2 = net.start_db(&db, 1).await.0;
     alice2.caught_up(&gid1.0).await.unwrap();
     assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep1_b + 1);
     let ep_pb = alice2.epoch(&gid1.0).unwrap();
     let lb2 = alice2.inner.read_state().group(&gid1.0).unwrap().rec.log.0.clone();
     let lb2_hex = crate::hex(&crate::logs::log_key(&lb2)).to_uppercase();
-    trig.execute_batch(&format!(
-        "CREATE TRIGGER f_b BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,9)=X'6e6f64652f6c6f672f' AND hex(NEW.key)!='{lb2_hex}' BEGIN SELECT RAISE(ABORT,'part b'); END;"
-    )).unwrap();
-    let dev3 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[83; 32]).verifying_key().to_bytes().to_vec());
+    exec_sql(&db, &format!("CREATE TRIGGER f_b BEFORE INSERT ON lmk WHEN SUBSTR(NEW.key,1,9)=X'6e6f64652f6c6f672f' AND hex(NEW.key)!='{lb2_hex}' BEGIN SELECT RAISE(ABORT,'part b'); END;"));
+    let dev3 = dev_key(83);
     bob.change_settings(&gid1.0, |s| s.admitted.push(dev3.clone())).await.unwrap();
     let _ = alice2.inner.read(&lb2).await;
     eventually("unapplied entry stored", Duration::from_secs(5), || {
@@ -402,29 +362,20 @@ async fn apply_savepoint_rollback_and_caught_up_recovery() {
         st.held_to(&gid1.0).unwrap() > st.group(&gid1.0).unwrap().rec.position
     })
     .await;
-    trig.execute_batch("DROP TRIGGER f_b;").unwrap();
+    exec_sql(&db, "DROP TRIGGER f_b;");
     timeout(Duration::from_secs(5), alice2.caught_up(&gid1.0)).await.unwrap().unwrap();
     assert_eq!(alice2.epoch(&gid1.0).unwrap(), ep_pb + 1);
-    alice2.shutdown().await.unwrap();
-    bob.shutdown().await.unwrap();
+    shutdown_all([alice2, bob]).await;
 }
 
-/// R1 Astra H3 + R2 Astra H7/Opus L-N8/Neon M3: Removal quiescence drains buffered `epoch_seq = 501 <= final_seq`
-/// while dropping `502 > final_seq`; non-admin removal builds `removed_bounds` strictly from `removed_keys` so a
-/// surviving peer with a held `Control::Leave` is untouched!
+/// Removal quiescence drains buffered `epoch_seq = 501 <= final_seq` while dropping `502 > final_seq`; non-admin
+/// removal builds `removed_bounds` strictly from `removed_keys` so a surviving peer with a held `Control::Leave` is untouched!
 #[tokio::test(flavor = "multi_thread")]
 async fn removal_quiescence_final_seqs_and_strict_removed_keys() {
     let net = TestNet::new();
-    let alice = net.start_mem(1).await.0;
-    let bob = net.start_mem(2).await.0;
-    let carol = net.start_mem(3).await.0;
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for n in [&alice, &bob, &carol] {
-        n.caught_up(&gid.0).await.unwrap();
-        stop_node_tasks(n).await;
-    }
+    let (alice, bob, carol) = (net.start_mem(1).await.0, net.start_mem(2).await.0, net.start_mem(3).await.0);
+    let gid = net.join_all(&alice, &[&bob, &carol]).await;
+    for n in [&alice, &bob, &carol] { stop_node_tasks(n).await; }
 
     let ep = alice.epoch(&gid.0).unwrap();
     let (bk, ck) = (bob.key(), carol.key());
@@ -449,10 +400,7 @@ async fn removal_quiescence_final_seqs_and_strict_removed_keys() {
                 remove: vec![bob_idx], carrier: carrier.clone(), final_seqs: vec![(bk.clone(), 501)], ..Change::default()
             }).unwrap()
         };
-        let pos = st.group(&gid.0).unwrap().rec.position + 1;
-        let tok = alice.inner.carrier.store_epoch_gen(&carrier).token().unwrap();
-        st.group_mut(&gid.0).unwrap().evict.mark_drained(pos, ep, &carrier, tok);
-        if let Some(prev) = ep.checked_sub(1) { st.group_mut(&gid.0).unwrap().evict.mark_drained(pos, prev, &carrier, tok); }
+        let pos = mark_cur_drained(&alice, &mut st, &gid.0);
         assert!(alice.inner.apply(&mut st, &gid.0, pos, &commit.entry, true, false, false, vec![bk.clone()], vec![(bk.clone(), 501)]).unwrap());
         assert!(st.record(&gid.0, &b_id501.0).unwrap().is_some(), "501 <= final_seq must open");
         assert!(st.record(&gid.0, &b_id502.0).unwrap().is_none(), "502 > final_seq must drop");
@@ -460,38 +408,28 @@ async fn removal_quiescence_final_seqs_and_strict_removed_keys() {
         assert!(st.group(&gid.0).unwrap().unopened_meta.contains_key(&(ck.clone(), cj, 501)));
         assert!(st.group(&gid.0).unwrap().author(&ck.0, cj).unwrap().epoch_skipped.is_empty());
     }
-    for n in [alice, bob, carol] {
-        n.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol]).await;
 }
 
-/// R6 Astra H1 + B-L1 + R3/R4/R5: 35 forged `EpochMoved` hints never fence or clear `log.verified`; a genuine
-/// `EpochMoved` hint in the SAME carrier page as excluded seq 12 and excluded `Control::Lost` fences BEFORE page
-/// delivery (never emitting seq 12 or `Event::Lost`); stale pre-hint `/heads` answer is caught by `seen_heads`;
-/// unblocking Plane 1 catches up, purges excluded records, and delivers allowed seq 11!
+/// 35 forged `EpochMoved` hints never fence or clear `log.verified`; a genuine `EpochMoved` hint in the SAME carrier
+/// page as excluded seq 12 and excluded `Control::Lost` fences BEFORE page delivery (never emitting seq 12 or
+/// `Event::Lost`); stale pre-hint `/heads` answer is caught by `seen_heads`; unblocking Plane 1 catches up, purges
+/// excluded records, and delivers allowed seq 11!
 #[tokio::test(flavor = "multi_thread")]
 async fn epoch_moved_forged_flood_same_page_fence_and_stale_heads() {
     let net = TestNet::new();
     let alice = net.start_mem(1).await.0;
+    let gated = |seed: u8, flag: &Arc<AtomicBool>, mock: MockCarrier| {
+        let mut c = net.config_with_mock(seed, mock);
+        c.post = net.post_gated(flag.clone());
+        c
+    };
+    let (bob_p1, bob_carrier) = (Arc::new(AtomicBool::new(false)), MockCarrier::wrap(net.carrier.clone()));
+    let bob = net.start_cfg(gated(2, &bob_p1, bob_carrier.clone())).await.0;
+    let (carol_p1, carol_carrier) = (Arc::new(AtomicBool::new(false)), MockCarrier::wrap(net.carrier.clone()));
+    let (carol, mut carol_events) = net.start_cfg(gated(3, &carol_p1, carol_carrier.clone())).await;
 
-    let bob_p1 = Arc::new(AtomicBool::new(false));
-    let bob_carrier = MockCarrier::wrap(net.carrier.clone());
-    let mut bob_cfg = net.config_with_mock(2, bob_carrier.clone());
-    bob_cfg.post = net.post_gated(bob_p1.clone());
-    let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
-
-    let carol_p1 = Arc::new(AtomicBool::new(false));
-    let carol_carrier = MockCarrier::wrap(net.carrier.clone());
-    let mut carol_cfg = net.config_with_mock(3, carol_carrier.clone());
-    carol_cfg.post = net.post_gated(carol_p1.clone());
-    let (carol, mut carol_events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), carol_cfg).await.unwrap();
-
-    let gid = alice.create(net.settings()).unwrap();
-    bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for n in [&alice, &bob, &carol] {
-        n.caught_up(&gid.0).await.unwrap();
-    }
+    let gid = net.join_all(&alice, &[&bob, &carol]).await;
     carol.inner.refresh(&gid.0, crate::logs::Check::Strict).await.unwrap();
 
     // 1. B-L1: Flood 35 forged `EpochMoved` hints while Carol's Plane 1 is down -> NEVER fences Carol!
@@ -518,14 +456,14 @@ async fn epoch_moved_forged_flood_same_page_fence_and_stale_heads() {
     .await;
     assert!(carol.inner.read_state().group(&gid.0).unwrap().at_log_head);
     assert!(!carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
-    assert!(carol.send(&gid.0, &serde_json::json!({ "type": "message", "content": "carol-1" }), None).await.is_ok());
+    assert!(carol.send(&gid.0, &msg("carol-1"), None).await.is_ok());
 
     // Unblock Carol's P1 briefly to capture a genuine pre-hint `/heads` response at length 0.
     carol_p1.store(false, Ordering::SeqCst);
     let (bk, ck) = (bob.key(), carol.key());
     let cj = carol.inner.read_state().group(&gid.0).unwrap().mls.joined(&ck.0).unwrap();
     for i in 1..=10u64 {
-        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": format!("m-{i}") }), None).await.unwrap();
+        bob.send(&gid.0, &msg(&format!("m-{i}")), None).await.unwrap();
     }
     eventually("10 bob msgs delivered", Duration::from_secs(10), || {
         alice.messages(&gid.0).unwrap().len() >= 11 && carol.messages(&gid.0).unwrap().len() >= 10 && carol.only_here(&gid.0).unwrap().is_empty()
@@ -539,7 +477,7 @@ async fn epoch_moved_forged_flood_same_page_fence_and_stale_heads() {
     carol_p1.store(true, Ordering::SeqCst);
     carol_carrier.set_blocked(true);
     sleep(Duration::from_millis(5)).await;
-    let id11 = bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": "seq-11-ok" }), None).await.unwrap();
+    let id11 = bob.send(&gid.0, &msg("seq-11-ok"), None).await.unwrap();
     eventually("Alice got seq 11", Duration::from_secs(10), || {
         alice.messages(&gid.0).unwrap().iter().any(|m| m.id == id11) && bob.only_here(&gid.0).unwrap().is_empty()
     })
@@ -552,7 +490,7 @@ async fn epoch_moved_forged_flood_same_page_fence_and_stale_heads() {
     eventually("EpochMoved uploaded", Duration::from_secs(5), || net.carrier.tag_item_count(&ec.keys.tag) > items_before).await;
 
     // Bob seals excluded seq 12 (chat) + seq 13 (`Control::Lost`) and uploads them right AFTER Alice's `EpochMoved`!
-    let id12 = bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": "seq-12-excluded" }), None).await.unwrap();
+    let id12 = bob.send(&gid.0, &msg("seq-12-excluded"), None).await.unwrap();
     {
         let mut st = bob.inner.lock();
         let lost = lmk_proto::group::Control::Lost { lost: vec![Seqs { key: ck.clone(), joined: cj, seqs: Ranges::range(1, 1) }] };
@@ -598,26 +536,23 @@ async fn epoch_moved_forged_flood_same_page_fence_and_stale_heads() {
     }
     let stored: Vec<Bytes> = carol.messages(&gid.0).unwrap().into_iter().map(|m| m.id).collect();
     assert!(stored.contains(&id11) && !stored.contains(&id12));
-    for n in [alice, bob, carol] {
-        n.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol]).await;
 }
 
-/// R10 H1 + R11 Neon M1/Astra M6 + Astra 6.2: Persisted `rec.catchup_fenced = true` (from verified `EpochMoved` OR
-/// delayed Welcome) survives restart to block `send()` and defer `set_intro()` (zero old-epoch leaks), SQLite failure
-/// while clearing `catchup_fenced` keeps fence & `pre_startup_outbox` intact, and Plane 1 recovery clears cleanly.
+/// Persisted `rec.catchup_fenced = true` (from verified `EpochMoved` OR delayed Welcome) survives restart to block
+/// `send()` and defer `set_intro()` (zero old-epoch leaks); SQLite failure while clearing `catchup_fenced` keeps
+/// fence & `pre_startup_outbox` intact; Plane 1 recovery clears cleanly.
 #[tokio::test(flavor = "multi_thread")]
 async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
     let dir = tempfile::tempdir().unwrap();
     let carol_db = dir.path().join("carol.db");
     let net = TestNet::new();
-    let alice = net.start_mem(1).await.0;
-    let bob = net.start_mem(2).await.0;
+    let (alice, bob) = (net.start_mem(1).await.0, net.start_mem(2).await.0);
     let p1_block = Arc::new(AtomicBool::new(true));
     let carol_cfg = || { let mut c = net.config(3); c.post = net.post_gated(p1_block.clone()); c };
 
     let gid = net.join_pair(&alice, &bob).await;
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), carol_cfg()).await.unwrap().0;
+    let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
     carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
     let e_wel = carol.epoch(&gid.0).unwrap();
     let tag_wel = carol.inner.read_state().group(&gid.0).unwrap().epochs[&e_wel].keys.tag;
@@ -633,14 +568,14 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
 
     // Restart Carol while P1 stays down -> `send()` fails closed AND `set_intro()` leaks 0 bytes onto `tag_wel`!
     carol.shutdown().await.unwrap();
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), carol_cfg()).await.unwrap().0;
+    let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
     assert!(carol.inner.read_state().group(&gid.0).unwrap().rec.catchup_fenced);
-    assert!(carol.send(&gid.0, &serde_json::json!({ "type": "message", "content": "blocked" }), None).await.is_err());
+    assert!(carol.send(&gid.0, &msg("blocked"), None).await.is_err());
     carol.set_intro(&gid.0, Some("deferred-secret-intro".into())).unwrap();
     sleep(Duration::from_millis(150)).await;
     assert!(net.carrier.pull(&tag_wel, &Cursor::from_u64(0), 100).await.unwrap().items.is_empty());
 
-    // Astra 6.2: SQLite failure when clearing `catchup_fenced` keeps fence, `pre_startup_outbox`, & `verified = None` intact!
+    // SQLite failure when clearing `catchup_fenced` keeps fence, `pre_startup_outbox`, & `verified = None` intact!
     stop_node_tasks(&carol).await;
     let log_id = carol.inner.read_state().group(&gid.0).unwrap().rec.log.0.clone();
     {
@@ -650,9 +585,8 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
         st.pre_startup_outbox.insert((gid.0.clone(), e_wel, 1));
         st.carrier_out.clear();
     }
-    let conn = rusqlite::Connection::open(&carol_db).unwrap();
     let rec_hex = crate::hex(&crate::rec_key(&gid.0)).to_uppercase();
-    conn.execute_batch(&format!("CREATE TRIGGER f_clr BEFORE INSERT ON lmk WHEN hex(NEW.key)='{rec_hex}' BEGIN SELECT RAISE(ABORT,'clr fail'); END;")).unwrap();
+    exec_sql(&carol_db, &format!("CREATE TRIGGER f_clr BEFORE INSERT ON lmk WHEN hex(NEW.key)='{rec_hex}' BEGIN SELECT RAISE(ABORT,'clr fail'); END;"));
     {
         let mut st = carol.inner.lock();
         let asked = Instant::now();
@@ -662,12 +596,12 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
         assert!(g.rec.catchup_fenced && !g.head_ready() && st.logs[&log_id].verified.is_none());
         assert!(st.pre_startup_outbox.contains(&(gid.0.clone(), e_wel, 1)) && st.carrier_out.is_empty());
     }
-    conn.execute_batch("DROP TRIGGER f_clr;").unwrap();
+    exec_sql(&carol_db, "DROP TRIGGER f_clr;");
     carol.shutdown().await.unwrap();
 
     // Unblock P1 -> Carol catches up to `e_after`, clears `catchup_fenced`, delivers deferred intro ONLY under new epoch!
     p1_block.store(false, Ordering::SeqCst);
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), carol_cfg()).await.unwrap().0;
+    let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
     let ck = carol.key();
     eventually("Carol caught up & delivered deferred intro", Duration::from_secs(15), || {
         carol.epoch(&gid.0).unwrap() >= e_after
@@ -680,36 +614,25 @@ async fn catchup_fenced_survives_restart_defers_intro_and_clear_save_failure() {
     // Clean restart with P1 down again -> offline send within STALE succeeds!
     carol.shutdown().await.unwrap();
     p1_block.store(true, Ordering::SeqCst);
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), carol_cfg()).await.unwrap().0;
-    let ok_id = carol.send(&gid.0, &serde_json::json!({ "type": "message", "content": "clean-offline" }), None).await.unwrap();
+    let carol = net.start_db_cfg(&carol_db, carol_cfg()).await.0;
+    let ok_id = carol.send(&gid.0, &msg("clean-offline"), None).await.unwrap();
     eventually("Alice got clean offline send", Duration::from_secs(10), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == ok_id)).await;
-    alice.shutdown().await.unwrap();
-    carol.shutdown().await.unwrap();
+    shutdown_all([alice, carol]).await;
 }
 
-/// R5 Astra M7 + R6 Astra H3 + Neon R6 L1 + R6 Astra M2: Transient `node/delivered/` & `node/notify/` errors during
-/// self-removal survive restart alongside healthy `gid2`, deliver final messages (including previously ended Bob's
-/// allowed seq 2 behind missing seq 1!) BEFORE forgetting, and preserve `Event::Removed { by: Some(alice) }`.
+/// Transient `node/delivered/` & `node/notify/` errors during self-removal survive restart alongside healthy `gid2`,
+/// deliver final messages (including previously ended Bob's allowed seq 2 behind missing seq 1!) BEFORE forgetting,
+/// and preserve `Event::Removed { by: Some(alice) }`.
 #[tokio::test(flavor = "multi_thread")]
 async fn self_removal_delivery_and_forget_retry_across_restart_and_ended_author() {
     let dir = tempfile::tempdir().unwrap();
     let carol_db = dir.path().join("carol.db");
     let net = TestNet::new();
-    let alice = net.start_mem(1).await.0;
-    let bob = net.start_mem(2).await.0;
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+    let (alice, bob, carol) = (net.start_mem(1).await.0, net.start_mem(2).await.0, net.start_db(&carol_db, 3).await.0);
 
-    let gid1 = alice.create(net.settings()).unwrap();
-    let gid2 = alice.create(net.settings()).unwrap();
     // Carol joins BEFORE Bob so Bob starts with `baseline_exact = true, baseline = 0`.
-    carol.join(&alice.invite(&gid1.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    bob.join(&alice.invite(&gid1.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    carol.join(&alice.invite(&gid2.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-    for g in [&gid1, &gid2] {
-        alice.caught_up(&g.0).await.unwrap();
-        carol.caught_up(&g.0).await.unwrap();
-    }
-    bob.caught_up(&gid1.0).await.unwrap();
+    let gid1 = net.join_all(&alice, &[&carol, &bob]).await;
+    let gid2 = net.join_pair(&alice, &carol).await;
     assert!(!carol.inner.read_state().group(&gid2.0).unwrap().deliver_retry_needed);
 
     let (ak, bk, ck) = (alice.key(), bob.key(), carol.key());
@@ -719,13 +642,13 @@ async fn self_removal_delivery_and_forget_retry_across_restart_and_ended_author(
     carol.shutdown().await.unwrap();
 
     // Bob sends seq 1 (evicted from carrier!) + seq 2 (kept so Carol holds seq 2 behind missing seq 1).
-    let b1 = bob.send(&gid1.0, &serde_json::json!({ "type": "message", "content": "b1-drop" }), None).await.unwrap();
+    let b1 = bob.send(&gid1.0, &msg("b1-drop"), None).await.unwrap();
     eventually("Alice got b1", Duration::from_secs(5), || alice.messages(&gid1.0).unwrap().iter().any(|m| m.id == b1) && bob.only_here(&gid1.0).unwrap().is_empty()).await;
     net.carrier.evict_tag(&tag_e);
-    let b2 = bob.send(&gid1.0, &serde_json::json!({ "type": "message", "content": "b2-keep" }), None).await.unwrap();
+    let b2 = bob.send(&gid1.0, &msg("b2-keep"), None).await.unwrap();
     eventually("Alice got b2", Duration::from_secs(5), || alice.messages(&gid1.0).unwrap().iter().any(|m| m.id == b2) && bob.only_here(&gid1.0).unwrap().is_empty()).await;
 
-    let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap().0;
+    let carol = net.start_db(&carol_db, 3).await.0;
     eventually("Carol holds b2 behind missing b1", Duration::from_secs(5), || {
         carol.inner.read_state().group(&gid1.0).unwrap().author(&bk.0, bj).is_some_and(|a| a.held.contains(2) && !a.delivered.contains(2))
     })
@@ -734,16 +657,15 @@ async fn self_removal_delivery_and_forget_retry_across_restart_and_ended_author(
 
     // 3-commit sequence while Carol is offline: remove Bob (`final_seq=2`), ordinary update, Alice final msg + remove Carol!
     assert!(alice.remove(&gid1.0, std::slice::from_ref(&bk)).await.unwrap());
-    let d1 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[95; 32]).verifying_key().to_bytes().to_vec());
+    let d1 = dev_key(95);
     assert!(alice.change_settings(&gid1.0, |s| s.admitted.push(d1.clone())).await.unwrap());
-    let msg_final = alice.send(&gid1.0, &serde_json::json!({ "type": "message", "content": "final-a" }), None).await.unwrap();
+    let msg_final = alice.send(&gid1.0, &msg("final-a"), None).await.unwrap();
     eventually("final-a uploaded", Duration::from_secs(5), || alice.only_here(&gid1.0).unwrap().is_empty()).await;
     assert!(alice.remove(&gid1.0, std::slice::from_ref(&ck)).await.unwrap());
 
     // Inject transient `node/delivered/` error -> Carol persists inactive `gid1` without forgetting!
-    let conn = rusqlite::Connection::open(&carol_db).unwrap();
-    conn.execute_batch("CREATE TRIGGER f_del BEFORE INSERT ON lmk WHEN substr(NEW.key,1,15)=CAST('node/delivered/' AS BLOB) BEGIN SELECT RAISE(ABORT,'del fail'); END;").unwrap();
-    let (carol, _) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    exec_sql(&carol_db, "CREATE TRIGGER f_del BEFORE INSERT ON lmk WHEN substr(NEW.key,1,15)=CAST('node/delivered/' AS BLOB) BEGIN SELECT RAISE(ABORT,'del fail'); END;");
+    let (carol, _) = net.start_db(&carol_db, 3).await;
     eventually("inactive gid1 persisted", Duration::from_secs(10), || {
         carol.inner.read_state().groups.get(&gid1.0).is_some_and(|g| !g.mls.active() && g.deliver_retry_needed)
     })
@@ -753,51 +675,37 @@ async fn self_removal_delivery_and_forget_retry_across_restart_and_ended_author(
     // Swap trigger to `node/notify/` and restart Carol -> `Node::start()` MUST succeed without `UseAfterEviction`,
     // deliver BOTH Bob's allowed seq 2 (with missing [1], zero Lost for ended Bob) AND Alice's `msg_final`, then on
     // trigger drop forget `gid1` with `by: Some(alice)` while keeping healthy `gid2` operational!
-    conn.execute_batch(
-        "DROP TRIGGER f_del; CREATE TRIGGER f_not BEFORE INSERT ON lmk WHEN substr(NEW.key,1,12)=CAST('node/notify/' AS BLOB) BEGIN SELECT RAISE(ABORT,'not fail'); END;",
-    ).unwrap();
-    let (carol, mut c_ev) = Node::start(SqliteProvider::open(&carol_db).unwrap(), net.config(3)).await.unwrap();
+    exec_sql(&carol_db, "DROP TRIGGER f_del; CREATE TRIGGER f_not BEFORE INSERT ON lmk WHEN substr(NEW.key,1,12)=CAST('node/notify/' AS BLOB) BEGIN SELECT RAISE(ABORT,'not fail'); END;");
+    let (carol, mut c_ev) = net.start_db(&carol_db, 3).await;
     let (mut got_b2, mut got_final, mut bob_lost) = (None, false, false);
-    timeout(Duration::from_secs(10), async {
-        while got_b2.is_none() || !got_final {
-            match c_ev.recv().await.unwrap() {
-                Event::Message(m) if m.group == gid1 && m.id == b2 => got_b2 = Some(m),
-                Event::Message(m) if m.group == gid1 && m.id == msg_final => got_final = true,
-                Event::Lost(l) if l.group == gid1 && l.messages.iter().any(|m| m.from.key == bk) => bob_lost = true,
-                _ => {}
-            }
+    wait_event(&mut c_ev, Duration::from_secs(10), |ev| {
+        match ev {
+            Event::Message(m) if m.group == gid1 && m.id == b2 => got_b2 = Some(m),
+            Event::Message(m) if m.group == gid1 && m.id == msg_final => got_final = true,
+            Event::Lost(l) if l.group == gid1 && l.messages.iter().any(|m| m.from.key == bk) => bob_lost = true,
+            _ => {}
         }
-    })
-    .await
-    .unwrap();
+        (got_b2.is_some() && got_final).then_some(())
+    }).await;
     assert!(got_b2.unwrap().missing.iter().any(|s| s.key == bk && s.seqs.contains(1)) && !bob_lost);
     assert!(carol.inner.read_state().groups.contains_key(&gid1.0));
 
-    conn.execute_batch("DROP TRIGGER f_not;").unwrap();
-    let mut saw_removed = false;
-    timeout(Duration::from_secs(10), async {
-        while let Some(ev) = c_ev.recv().await {
-            if let Event::Removed { group, by, .. } = ev && group == gid1 {
-                saw_removed = by.as_ref().is_some_and(|m| m.key == ak);
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    exec_sql(&carol_db, "DROP TRIGGER f_not;");
+    let saw_removed = wait_event(&mut c_ev, Duration::from_secs(10), |ev| match ev {
+        Event::Removed { group, by, .. } if group == gid1 => Some(by.as_ref().is_some_and(|m| m.key == ak)),
+        _ => None,
+    }).await;
     assert!(saw_removed && !carol.inner.read_state().groups.contains_key(&gid1.0));
 
-    let g2_msg = alice.send(&gid2.0, &serde_json::json!({ "type": "message", "content": "gid2-ok" }), None).await.unwrap();
+    let g2_msg = alice.send(&gid2.0, &msg("gid2-ok"), None).await.unwrap();
     eventually("gid2 healthy", Duration::from_secs(10), || carol.messages(&gid2.0).unwrap().iter().any(|m| m.id == g2_msg)).await;
     assert!(!carol.inner.read_state().group(&gid2.0).unwrap().deliver_retry_needed);
-    for n in [alice, bob, carol] {
-        n.shutdown().await.unwrap();
-    }
+    shutdown_all([alice, bob, carol]).await;
 }
 
-/// R6 Opus M1/Neon M1/Astra M7 + R10 H2/M3: Retiring own outbox row unblocking `EvictPull` immediately follows
-/// `ReadGroup` to deliver `e+1`; failed hint `/read` resets `next_heads_check_at`; consecutive removals on the SAME
-/// URL where Commit 1 has a failing prior tag STILL pull healthy `tag_{e+1}` on Commit 2!
+/// Retiring own outbox row unblocking `EvictPull` immediately follows `ReadGroup` to deliver `e+1`; failed hint
+/// `/read` resets `next_heads_check_at`; consecutive removals on the SAME URL where Commit 1 has a failing prior
+/// tag STILL pull healthy `tag_{e+1}` on Commit 2!
 #[tokio::test(flavor = "multi_thread")]
 async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
     // 1. Retiring own outbox unblocking `EvictPull` follows `ReadGroup`; failed hint `/read` recovers via heads timer.
@@ -808,27 +716,22 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         let fail_reads = Arc::new(AtomicUsize::new(0));
         let mut bob_cfg = net.config_with_mock(2, bob_mock.clone());
         {
-            let base = net.post();
-            let fr = fail_reads.clone();
+            let (base, fr) = (net.post(), fail_reads.clone());
             bob_cfg.post = Arc::new(move |d, r, b| {
                 let base = base.clone();
                 let fail = r == "/read" && fr.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
                 Box::pin(async move { if fail { anyhow::bail!("transient /read") } else { base(d, r, b).await } })
             });
         }
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), bob_cfg).await.unwrap().0;
-        let carol = net.start_mem(3).await.0;
-        let gid = alice.create(net.settings()).unwrap();
-        bob.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        carol.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap();
-        for n in [&alice, &bob, &carol] { n.caught_up(&gid.0).await.unwrap(); }
+        let (bob, carol) = (net.start_cfg(bob_cfg).await.0, net.start_mem(3).await.0);
+        let gid = net.join_all(&alice, &[&bob, &carol]).await;
         let ck = carol.key();
         carol.shutdown().await.unwrap();
 
         let e0 = bob.epoch(&gid.0).unwrap();
         { let mut st = bob.inner.lock(); let m = st.mono_ms(); st.group_mut(&gid.0).unwrap().next_heads_check_at = m + 900_000; st.quiet = true; }
         bob_mock.set_puts_blocked(true);
-        bob.send(&gid.0, &serde_json::json!({ "type": "message", "content": "bob-hold" }), None).await.unwrap();
+        bob.send(&gid.0, &msg("bob-hold"), None).await.unwrap();
         assert!(alice.remove(&gid.0, std::slice::from_ref(&ck)).await.unwrap());
         eventually("Bob waiting on own outbox", Duration::from_secs(5), || {
             let st = bob.inner.read_state();
@@ -837,7 +740,7 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
             g.mls.epoch() == e0 && g.evict.is_waiting() && g.evict.is_drained(pos, e0) && g.evict.is_drained(pos, e0.saturating_sub(1))
         })
         .await;
-        let m_e1 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "e1-msg" }), None).await.unwrap();
+        let m_e1 = alice.send(&gid.0, &msg("e1-msg"), None).await.unwrap();
         bob_mock.set_puts_blocked(false);
         eventually("Bob followed ReadGroup & delivered e1", Duration::from_secs(5), || {
             bob.epoch(&gid.0).unwrap() == e0 + 1 && bob.inner.read_state().group(&gid.0).unwrap().at_log_head && bob.messages(&gid.0).unwrap().iter().any(|m| m.id == m_e1)
@@ -847,18 +750,17 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         // Failed hint `/read` resets `next_heads_check_at` so `heads_safety_loop` recovers promptly!
         { let mut st = bob.inner.lock(); let m = st.mono_ms(); st.group_mut(&gid.0).unwrap().next_heads_check_at = m + 900_000; st.quiet = true; }
         fail_reads.store(1, Ordering::SeqCst);
-        let d2 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+        let d2 = dev_key(92);
         alice.change_settings(&gid.0, |s| s.admitted.push(d2.clone())).await.unwrap();
-        let m_e2 = alice.send(&gid.0, &serde_json::json!({ "type": "message", "content": "e2-msg" }), None).await.unwrap();
+        let m_e2 = alice.send(&gid.0, &msg("e2-msg"), None).await.unwrap();
         eventually("heads_safety_loop recovered after failed hint read", Duration::from_secs(10), || {
             bob.epoch(&gid.0).unwrap() == e0 + 2 && bob.inner.read_state().group(&gid.0).unwrap().at_log_head && bob.messages(&gid.0).unwrap().iter().any(|m| m.id == m_e2)
         })
         .await;
-        alice.shutdown().await.unwrap();
-        bob.shutdown().await.unwrap();
+        shutdown_all([alice, bob]).await;
     }
 
-    // 2. R10 H2/M3: Consecutive removals on SAME URL with failing `tag_prev` on Commit 1 STILL pull healthy `tag_1` on Commit 2!
+    // 2. Consecutive removals on SAME URL with failing `tag_prev` on Commit 1 STILL pull healthy `tag_1` on Commit 2!
     {
         let dir = tempfile::tempdir().unwrap();
         let carol_db = dir.path().join("carol.db");
@@ -869,8 +771,7 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         let fail_tag: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
         let fail_active = Arc::new(AtomicBool::new(false));
         {
-            let ft = fail_tag.clone();
-            let fa = fail_active.clone();
+            let (ft, fa) = (fail_tag.clone(), fail_active.clone());
             carol_mock.set_pull_hook(Some(Arc::new(move |tag, _, _| {
                 (fa.load(Ordering::SeqCst) && ft.lock().unwrap().is_some_and(|t| t == *tag))
                     .then(|| Err(CarrierError::Transport("prior tag failing".into())))
@@ -878,24 +779,21 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
         }
         let mk_cfg = |seed: u8, c: Arc<dyn EnvelopeCarrier>| {
             let mut cfg = net.config(seed);
-            let base = cfg.carriers.clone();
-            let u = url.clone();
+            let (base, u) = (cfg.carriers.clone(), url.clone());
             cfg.carriers = Arc::new(move |t: &str| if t == u { Ok(c.clone()) } else { (base)(t) });
             cfg
         };
         let sh_arc: Arc<dyn EnvelopeCarrier> = Arc::new(shared);
         let c_arc: Arc<dyn EnvelopeCarrier> = Arc::new(carol_mock);
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), mk_cfg(1, sh_arc.clone())).await.unwrap().0;
-        let bob = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), mk_cfg(2, sh_arc.clone())).await.unwrap().0;
-        let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), mk_cfg(3, c_arc.clone())).await.unwrap().0;
-        let dave = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), mk_cfg(4, sh_arc)).await.unwrap().0;
+        let alice = net.start_cfg(mk_cfg(1, sh_arc.clone())).await.0;
+        let bob = net.start_cfg(mk_cfg(2, sh_arc.clone())).await.0;
+        let carol = net.start_db_cfg(&carol_db, mk_cfg(3, c_arc.clone())).await.0;
+        let dave = net.start_cfg(mk_cfg(4, sh_arc)).await.0;
 
-        let gid = alice.create(Settings { carrier: Carrier::Mailbox { url: url.clone(), rest: Default::default() }, ..net.settings() }).unwrap();
-        for p in [&bob, &carol, &dave] { p.join(&alice.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap(); }
-        for n in [&alice, &bob, &carol, &dave] { n.caught_up(&gid.0).await.unwrap(); }
+        let gid = net.open_group(&alice, net.mailbox_settings(&url), &[&bob, &carol, &dave]).await;
         let ep_prev = carol.epoch(&gid.0).unwrap();
         *fail_tag.lock().unwrap() = Some(carol.inner.read_state().group(&gid.0).unwrap().epochs[&ep_prev].keys.tag);
-        let d92 = Bytes(ed25519_dalek::SigningKey::from_bytes(&[92; 32]).verifying_key().to_bytes().to_vec());
+        let d92 = dev_key(92);
         alice.change_settings(&gid.0, |s| s.admitted.push(d92.clone())).await.unwrap();
         for n in [&alice, &bob, &carol, &dave] { n.caught_up(&gid.0).await.unwrap(); }
         let ep_cur = carol.epoch(&gid.0).unwrap();
@@ -904,13 +802,13 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
 
         alice.remove(&gid.0, std::slice::from_ref(&bk)).await.unwrap();
         dave.caught_up(&gid.0).await.unwrap();
-        let dave_ok = dave.send(&gid.0, &serde_json::json!({ "type": "message", "content": "dave-tag-e1" }), None).await.unwrap();
+        let dave_ok = dave.send(&gid.0, &msg("dave-tag-e1"), None).await.unwrap();
         eventually("Alice got dave_ok", Duration::from_secs(10), || alice.messages(&gid.0).unwrap().iter().any(|m| m.id == dave_ok)).await;
         alice.remove(&gid.0, std::slice::from_ref(&dk)).await.unwrap();
         let ep_2 = alice.epoch(&gid.0).unwrap();
 
         fail_active.store(true, Ordering::SeqCst);
-        let carol = Node::start(SqliteProvider::open(&carol_db).unwrap(), mk_cfg(3, c_arc)).await.unwrap().0;
+        let carol = net.start_db_cfg(&carol_db, mk_cfg(3, c_arc)).await.0;
         eventually("Commit 1 drained healthy tag_cur", Duration::from_secs(10), || {
             let st = carol.inner.read_state();
             let g = st.group(&gid.0).unwrap();
@@ -924,6 +822,6 @@ async fn outbox_unblock_follows_read_group_and_mixed_pass_prior_tag_fail() {
             carol.epoch(&gid.0).unwrap() >= ep_2 && carol.messages(&gid.0).unwrap().iter().any(|m| m.id == dave_ok)
         })
         .await;
-        for n in [alice, bob, carol, dave] { n.shutdown().await.unwrap(); }
+        shutdown_all([alice, bob, carol, dave]).await;
     }
 }

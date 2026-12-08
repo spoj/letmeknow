@@ -317,48 +317,43 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use lmk_core::provider::SqliteProvider;
-    use lmk_membership::client::ResolvedDirectory;
-    use lmk_proto::Bytes;
+    use lmk_membership::client::{DirectorySource, ResolvedDirectory};
     use lmk_proto::directory::Directory;
     use lmk_proto::group::Service;
 
-    use crate::test_support::TestNet;
-    use crate::Node;
+    use crate::Config;
+    use crate::test_support::{TestNet, dev_key, eventually, shutdown_all};
+
+    fn svc_key(net: &TestNet) -> [u8; 32] {
+        let Service::Serve { key, .. } = &net.service else { panic!() };
+        key.0.as_slice().try_into().unwrap()
+    }
+
+    fn resolving_cfg(net: &TestNet, seed: u8, reply: &Arc<Mutex<ResolvedDirectory>>) -> Config {
+        let r_cl = reply.clone();
+        Config {
+            resolve: Arc::new(move |_| {
+                let r = r_cl.lock().unwrap().clone();
+                Box::pin(async move { Ok(r) })
+            }),
+            ..net.config(seed)
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn service_key_isolation_live_only_adoption_and_mono_causality() {
-        let net1 = TestNet::with_domain("shared.test.example");
-        let net2 = TestNet::with_domain("shared.test.example");
-        let url_a = "https://shared.test.example".to_owned();
-        let url_b = "https://carrier-b.test.example".to_owned();
-        let url_c = "https://carrier-c.test.example".to_owned();
+        let (net1, net2) = (TestNet::with_domain("shared.test.example"), TestNet::with_domain("shared.test.example"));
+        let (url_a, url_b, url_c) = ("https://shared.test.example".to_owned(), "https://carrier-b.test.example".to_owned(), "https://carrier-c.test.example".to_owned());
         net1.add_carrier(&url_b);
         net1.add_carrier(&url_c);
+        let (svc1_key, svc2_key) = (svc_key(&net1), svc_key(&net2));
 
-        let svc1_key = {
-            let Service::Serve { key, .. } = &net1.service else { panic!() };
-            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
-        };
-        let svc2_key = {
-            let Service::Serve { key, .. } = &net2.service else { panic!() };
-            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
-        };
-
-        let reply: Arc<std::sync::Mutex<ResolvedDirectory>> = Arc::new(std::sync::Mutex::new(
-            ResolvedDirectory::offline_fallback(Directory { key: svc1_key, carriers: vec![url_b.clone()] }),
-        ));
-        let reply_cl = reply.clone();
-        let mut cfg = net1.config(1);
-        cfg.resolve = Arc::new(move |_domain: String| {
-            let r = reply_cl.lock().unwrap().clone();
-            Box::pin(async move { Ok(r) })
-        });
-        let (alice, _events) = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), cfg).await.unwrap();
-        let gid1 = alice.create(net1.settings()).unwrap();
-        let gid2 = alice.create(net2.settings()).unwrap();
+        let reply = Arc::new(Mutex::new(ResolvedDirectory::offline_fallback(Directory { key: svc1_key, carriers: vec![url_b.clone()] })));
+        let alice = net1.start_cfg(resolving_cfg(&net1, 1, &reply)).await.0;
+        let (gid1, gid2) = (alice.create(net1.settings()).unwrap(), alice.create(net2.settings()).unwrap());
         assert_eq!(alice.carrier(&gid1.0).unwrap(), url_a);
 
         // 1. OfflineFallback seeds empty slot (`verified_mono == 0`), bootstraps fresh `create()`,
@@ -366,131 +361,63 @@ mod tests {
         alice.note_directory(&net1.domain, &reply.lock().unwrap().clone());
         {
             let st = alice.inner.read_state();
-            let dc = st.dir_carriers.get(&(net1.domain.clone(), svc1_key)).unwrap();
-            assert_eq!(dc.url, url_b);
-            assert_eq!(dc.verified_mono, 0);
-            assert_eq!(st.desired_carrier_for_adoption(&gid1.0).unwrap(), url_a);
+            let dc = &st.dir_carriers[&(net1.domain.clone(), svc1_key)];
+            assert_eq!((dc.url.as_str(), dc.verified_mono, st.desired_carrier_for_adoption(&gid1.0).unwrap()), (url_b.as_str(), 0, url_a.clone()));
         }
-        let gid_boot = alice.create(net1.settings()).unwrap();
-        assert_eq!(alice.carrier(&gid_boot.0).unwrap(), url_b);
+        assert_eq!(alice.carrier(&alice.create(net1.settings()).unwrap().0).unwrap(), url_b);
 
-        *reply.lock().unwrap() = ResolvedDirectory::offline_fallback(Directory {
-            key: svc1_key,
-            carriers: vec![url_c.clone()],
-        });
+        *reply.lock().unwrap() = ResolvedDirectory::offline_fallback(Directory { key: svc1_key, carriers: vec![url_c.clone()] });
         alice.inner.refresh_directories().await;
         assert_eq!(alice.inner.read_state().desired_carrier_for_adoption(&gid1.0).unwrap(), url_a);
-        assert_eq!(
-            alice.inner.read_state().dir_carriers.get(&(net1.domain.clone(), svc1_key)).unwrap().url,
-            url_b,
-            "OfflineFallback must never overwrite existing dir_carriers"
-        );
+        assert_eq!(alice.inner.read_state().dir_carriers[&(net1.domain.clone(), svc1_key)].url, url_b);
 
         // 2. Live refresh for `svc1_key` adopts `url_b` on `gid1` without touching `gid2` (`svc2_key`).
         *reply.lock().unwrap() = ResolvedDirectory::live(Directory { key: svc1_key, carriers: vec![url_b.clone()] });
         alice.inner.refresh_directories().await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while alice.carrier(&gid1.0).unwrap() != url_b {
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("gid1 must auto-adopt url_b from live directory matching svc1_key");
+        eventually("gid1 adopts url_b", Duration::from_secs(5), || alice.carrier(&gid1.0).unwrap() == url_b).await;
         {
             let st = alice.inner.read_state();
             assert_eq!(st.desired_carrier_for_adoption(&gid2.0).unwrap(), url_a);
-            assert!(st.dir_carriers.get(&(net1.domain.clone(), svc1_key)).unwrap().verified_mono > 0);
-            assert!(!st.dir_carriers.contains_key(&(net1.domain.clone(), svc2_key)));
+            assert!(st.dir_carriers[&(net1.domain.clone(), svc1_key)].verified_mono > 0 && !st.dir_carriers.contains_key(&(net1.domain.clone(), svc2_key)));
         }
 
-        // 3. Ordinary non-carrier commit on `gid1` does not invalidate a newer Live(url_c) observation,
-        //    while an actual carrier transition (`A -> B`) advances `last_carrier_change_mono` so pre-transition
-        //    `Live(url_a)` cannot revert `B -> A`, whereas a fresh post-transition `Live(url_a)` DOES roll back `B -> A`.
+        // 3. Pre-transition `Live(url_a)` cannot revert `B -> A`, whereas fresh post-transition `Live(url_a)` DOES.
         let stale_mono = alice.inner.read_state().group(&gid1.0).unwrap().last_carrier_change_mono - 1;
-        alice.inner.apply_resolved_directories(
-            vec![(
-                net1.domain.clone(),
-                svc1_key,
-                super::ResolvedCarrier {
-                    url: url_a.clone(),
-                    verified_at: crate::now(),
-                    source: lmk_membership::client::DirectorySource::Live,
-                    fetch_mono: stale_mono,
-                },
-            )],
-            None,
-        );
+        alice.inner.apply_resolved_directories(vec![(
+            net1.domain.clone(), svc1_key,
+            super::ResolvedCarrier { url: url_a.clone(), verified_at: crate::now(), source: DirectorySource::Live, fetch_mono: stale_mono },
+        )], None);
         assert_eq!(alice.inner.read_state().desired_carrier_for_adoption(&gid1.0).unwrap(), url_b);
 
-        // Fresh post-transition Live(url_a) is newer on MonoClock -> authorizes rollback `B -> A`.
         *reply.lock().unwrap() = ResolvedDirectory::live(Directory { key: svc1_key, carriers: vec![url_a.clone()] });
         alice.inner.refresh_directories().await;
         assert_eq!(alice.inner.read_state().desired_carrier_for_adoption(&gid1.0).unwrap(), url_a);
-        // Ordinary non-carrier commit preserves `last_carrier_change_mono`, so `desired_carrier_for_adoption` stays `url_a`
-        // until adoption commits `B -> A`.
-        let dev = Bytes(ed25519_dalek::SigningKey::from_bytes(&[77; 32]).verifying_key().to_bytes().to_vec());
+        let dev = dev_key(77);
         let _ = alice.change_settings(&gid1.0, |s| s.admitted.push(dev.clone())).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while alice.carrier(&gid1.0).unwrap() != url_a {
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("fresh post-transition Live(url_a) must roll back B -> A");
-
+        eventually("rollback B -> A", Duration::from_secs(5), || alice.carrier(&gid1.0).unwrap() == url_a).await;
         alice.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn welcomed_admin_with_prejoin_live_observation_never_reverts_carrier() {
         let net = TestNet::with_domain("welcomed.test.example");
-        let url_a = "https://welcomed.test.example".to_owned();
-        let url_b = "https://carrier-b.welcomed.test.example".to_owned();
-        let url_c = "https://carrier-c.welcomed.test.example".to_owned();
+        let (url_a, url_b, url_c) = ("https://welcomed.test.example".to_owned(), "https://carrier-b.welcomed.test.example".to_owned(), "https://carrier-c.welcomed.test.example".to_owned());
         net.add_carrier(&url_b);
         net.add_carrier(&url_c);
-        let svc_key = {
-            let Service::Serve { key, .. } = &net.service else { panic!() };
-            <[u8; 32]>::try_from(key.0.as_slice()).unwrap()
-        };
+        let key = svc_key(&net);
 
-        let alice_reply = Arc::new(std::sync::Mutex::new(ResolvedDirectory::live(Directory {
-            key: svc_key,
-            carriers: vec![url_b.clone()],
-        })));
-        let alice_reply_cl = alice_reply.clone();
-        let mut alice_cfg = net.config(1);
-        alice_cfg.resolve = Arc::new(move |_| {
-            let r = alice_reply_cl.lock().unwrap().clone();
-            Box::pin(async move { Ok(r) })
-        });
-        let alice = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), alice_cfg).await.unwrap().0;
-        alice.note_directory(
-            &net.domain,
-            &ResolvedDirectory::live(Directory { key: svc_key, carriers: vec![url_b.clone()] }),
-        );
+        let alice_reply = Arc::new(Mutex::new(ResolvedDirectory::live(Directory { key, carriers: vec![url_b.clone()] })));
+        let alice = net.start_cfg(resolving_cfg(&net, 1, &alice_reply)).await.0;
+        alice.note_directory(&net.domain, &alice_reply.lock().unwrap().clone());
         let gid = alice.create(net.settings()).unwrap();
         assert_eq!(alice.carrier(&gid.0).unwrap(), url_b);
 
         // S2 shares Alice's admin device key AND already holds a pre-join Live(A) observation.
-        let s2_reply = Arc::new(std::sync::Mutex::new(ResolvedDirectory::offline_fallback(Directory {
-            key: svc_key,
-            carriers: vec![url_a.clone()],
-        })));
-        let s2_reply_cl = s2_reply.clone();
-        let mut s2_cfg = net.config(1);
-        s2_cfg.resolve = Arc::new(move |_| {
-            let r = s2_reply_cl.lock().unwrap().clone();
-            Box::pin(async move { Ok(r) })
-        });
-        let s2 = Node::start(SqliteProvider::open(":memory:".as_ref()).unwrap(), s2_cfg).await.unwrap().0;
-        s2.note_directory(
-            &net.domain,
-            &ResolvedDirectory::live(Directory { key: svc_key, carriers: vec![url_a.clone()] }),
-        );
+        let s2_reply = Arc::new(Mutex::new(ResolvedDirectory::offline_fallback(Directory { key, carriers: vec![url_a.clone()] })));
+        let s2 = net.start_cfg(resolving_cfg(&net, 1, &s2_reply)).await.0;
+        s2.note_directory(&net.domain, &ResolvedDirectory::live(Directory { key, carriers: vec![url_a.clone()] }));
 
-        let invite_s2 = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
-        s2.join(&invite_s2, None).await.unwrap();
+        s2.join(&alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         alice.caught_up(&gid.0).await.unwrap();
         s2.caught_up(&gid.0).await.unwrap();
         assert!(s2.admin(&gid.0, &s2.key().0).unwrap());
@@ -499,22 +426,15 @@ mod tests {
         assert_eq!(s2.carrier(&gid.0).unwrap(), url_b);
 
         // Genuine post-join Live(C) observation IS adopted cleanly.
-        *s2_reply.lock().unwrap() = ResolvedDirectory::live(Directory {
-            key: svc_key,
-            carriers: vec![url_c.clone()],
-        });
+        *s2_reply.lock().unwrap() = ResolvedDirectory::live(Directory { key, carriers: vec![url_c.clone()] });
         s2.inner.refresh_directories().await;
         assert_eq!(s2.inner.read_state().desired_carrier_for_adoption(&gid.0).unwrap(), url_c);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while alice.carrier(&gid.0).unwrap() != url_c {
                 let _ = alice.caught_up(&gid.0).await;
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-        })
-        .await
-        .expect("welcomed admin must adopt genuine post-join Live(C)");
-
-        alice.shutdown().await.unwrap();
-        s2.shutdown().await.unwrap();
+        }).await.expect("welcomed admin must adopt genuine post-join Live(C)");
+        shutdown_all([alice, s2]).await;
     }
 }
