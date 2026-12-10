@@ -1292,3 +1292,26 @@ async fn pull_503_refuses_without_uncharged_sqlite_read_amplification() {
     }
     assert_eq!(srv.sf_pull(&client, &keys.tag, 0, 16).await.status(), 429);
 }
+
+#[tokio::test]
+async fn storage_full_507_refunds_put_bytes_day_and_never_escalates_to_429() {
+    let srv = TestServer::start(false, |cfg, _| {
+        cfg.carrier = Some(CarrierPolicy {
+            max_source_bytes: Some(256 << 10),
+            put_bytes_per_day: 512 << 10,
+            ..CarrierPolicy::ram_only_default()
+        });
+    })
+    .await;
+    let client = srv.client_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let (k1, w1, s1) = signed_bucket(0xe1, 3); // 256 KiB fills max_source_bytes
+    assert_eq!(srv.sf_put(&client, &k1, s1, w1).await.status(), 200);
+
+    // Repeated 256 KiB retries must keep returning 507 (never burning put_bytes_day into 429).
+    let (k2, w2, s2) = signed_bucket(0xe2, 3); // 256 KiB
+    for i in 0..5 {
+        let resp = srv.sf_put(&client, &k2, s2, w2.clone()).await;
+        assert_eq!(resp.status(), 507, "retry {i} must stay 507, not escalate to 429");
+        assert_eq!(resp.headers().get("x-lmk-full").and_then(|v| v.to_str().ok()), Some("source"));
+    }
+}

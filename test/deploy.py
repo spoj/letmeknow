@@ -33,6 +33,7 @@ for required in [
     "--max-connections 1024",
     "--sf-disk 3072",
     "--sf-min-free 1024",
+    "--sf-source-mib 1024",
     "--sf-mib-at-once 48",
     "--sf-mib-at-once-in-all 128",
     "--sf-watches-total 2048",

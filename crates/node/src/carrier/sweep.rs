@@ -104,11 +104,11 @@ impl CarrierManager {
         limit: Duration,
         context: &str,
     ) -> Option<PullResult> {
-        let _attempt = self.try_acquire_attempt(url)?;
+        let mut attempt = self.try_acquire_attempt(url)?;
         let carrier = match self.get_carrier(url) {
             Ok(c) => c,
             Err(err) => {
-                self.record_error(inner, url, &CarrierError::Transport(format!("{err:#}")));
+                self.record_error(inner, url, attempt.take_probe_id(), &CarrierError::Transport(format!("{err:#}")));
                 tracing::debug!("{context} handle for {url} failed: {err:#}");
                 return None;
             }
@@ -117,7 +117,7 @@ impl CarrierManager {
             Ok(res) if !res.backpressure && res.token.is_some() => Some(res),
             Ok(_) => None,
             Err(err) => {
-                self.record_error(inner, url, &err);
+                self.record_error(inner, url, attempt.take_probe_id(), &err);
                 tracing::debug!("{context} on {url} failed: {err}");
                 None
             }

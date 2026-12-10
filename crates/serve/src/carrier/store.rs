@@ -516,6 +516,38 @@ fn init_schema(conn: &mut Connection, bump_existing_seq: bool) -> Result<[u8; 8]
              ON items (source_key, created_at)
              WHERE source_key IS NOT NULL;",
     )?;
+    // One-time migration for pre-0.28.6 DBs that stored native IPv6 `/48` keys in `items.source_group_key`
+    // and incremented both `/64` and `/48` rows in `source_meta`. Re-attributes live legacy rows onto `/48`
+    // and rebuilds `source_meta` so already-expired pre-upgrade rows cannot permanently leak `/48` bytes.
+    let user_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 1 {
+        let has_legacy_group_key: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info(items)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                if name? == "source_group_key" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if has_legacy_group_key {
+            tx.execute_batch(
+                "UPDATE items
+                 SET source_key = source_group_key, source_group_key = NULL
+                 WHERE source_group_key IS NOT NULL;
+                 DELETE FROM source_meta;
+                 INSERT INTO source_meta (source_key, total_bytes)
+                 SELECT source_key, SUM(size)
+                 FROM items
+                 WHERE source_key IS NOT NULL
+                 GROUP BY source_key;",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 1;")?;
+    }
     let existing: Option<(u32, Vec<u8>)> = tx
         .query_row("SELECT format, store_epoch FROM meta WHERE id = 1", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -1480,12 +1512,17 @@ mod tests {
                 params![old_tag.as_slice(), old_wire.len() as i64],
             ).unwrap();
             conn.execute("INSERT INTO source_meta VALUES (?1, ?2)", params![old_src.as_slice(), old_wire.len() as i64]).unwrap();
+            // Simulate 0.28.5 dual-key /48 accounting plus an already-leaked orphan /48 entry from expired pre-upgrade rows.
+            conn.execute("INSERT INTO source_meta VALUES (?1, ?2)", params![old_grp.as_slice(), (old_wire.len() as i64) + 19_000_000]).unwrap();
+            let leaked_grp = [0x99u8; 32];
+            conn.execute("INSERT INTO source_meta VALUES (?1, ?2)", params![leaked_grp.as_slice(), 19_000_000i64]).unwrap();
         }
 
-        // Opening the 0.28.5 carrier.db drops `items_source_group_created_at` and accepts new inserts cleanly.
+        // Opening the 0.28.5 carrier.db drops `items_source_group_created_at`, migrates live legacy rows onto `/48`,
+        // rebuilds `source_meta` to heal leaked `/48` bytes, and accepts new inserts cleanly.
         let store = MailboxStore::open(
             Some(dir.path().to_path_buf()),
-            StoreConfig { sf_min_free: Some(0), ..StoreConfig::default() },
+            StoreConfig { sf_min_free: Some(0), sf_ttl: Duration::from_secs(3600), ..StoreConfig::default() },
         )
         .unwrap();
         let idx_count: i64 = store
@@ -1500,6 +1537,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_count, 0, "legacy items_source_group_created_at index must be dropped");
+        assert_eq!(store.source_live_bytes(&old_src).unwrap(), 0, "legacy /64 source_meta must be cleared");
+        assert_eq!(store.source_live_bytes(&old_grp).unwrap(), old_wire.len() as u64, "live row must re-attribute onto /48 without leaked bytes");
+        assert_eq!(store.source_live_bytes(&[0x99u8; 32]).unwrap(), 0, "leaked orphan /48 source_meta must be healed");
 
         let new_wire = vec![0xBBu8; 4096];
         let new_sha: [u8; 32] = Sha256::digest(&new_wire).into();
@@ -1513,5 +1553,10 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].1, old_wire);
         assert_eq!(page.items[1].1, new_wire);
+
+        // Expiring the migrated legacy row must decrement its /48 source_meta cleanly to 0.
+        store.maintain(1_000 + 3_600_000 + 1).unwrap();
+        assert_eq!(store.source_live_bytes(&old_grp).unwrap(), 0);
+        assert_eq!(store.source_live_bytes(&v6_key).unwrap(), new_wire.len() as u64);
     }
 }

@@ -96,7 +96,7 @@ async fn breaker_half_open_pull_single_flight_404_and_503_overloaded() {
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
     for _ in 0..(CB_FAILURE_THRESHOLD + 2) {
-        alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) });
+        alice.inner.carrier.record_error(&alice.inner, &url, None, &CarrierError::Overloaded { retry_after: Some(Duration::from_secs(7)) });
     }
     assert!(!alice.inner.carrier.is_open(&url) && alice.inner.carrier.is_backed_off(&url));
     assert!(alice.inner.carrier.try_acquire_attempt(&url).is_none());
@@ -408,7 +408,7 @@ async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     let tok = node.inner.carrier.store_epoch_gen(&url).token().unwrap();
     let comp = node.inner.carrier.complete_carrier_success(&node.inner, &url, Some("abcdef0123456789".into()), tok);
     assert!(!comp.recovered && !comp.wiped);
-    node.inner.carrier.record_error(&node.inner, &url, &CarrierError::Timeout);
+    node.inner.carrier.record_error(&node.inner, &url, None, &CarrierError::Timeout);
     assert!(!node.inner.carrier.on_store_epoch_changed(&node.inner, &url, "abcdef0123456789"));
     assert_eq!(mock.inner.item_count(), before);
 }
@@ -527,11 +527,17 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
         let ep0 = alice.epoch(&gid.0).unwrap();
         let tag0 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep0].keys.tag;
 
-        // First verify Other-scoped 507 does not rotate or trip breaker.
+        // First verify Other-scoped 507 does not rotate or trip breaker, emits a warning, and honors Retry-After on new sends.
         mock.set_put_hook(Some(Arc::new(|_, _| Some(CarrierError::StorageFull { scope: StorageFullScope::Other, retry_after: Some(Duration::from_secs(60)) }))));
         let _ = alice.send(&gid.0, &msg("global-full"), None).await.unwrap();
         eventually("other 507 attempted", Duration::from_secs(5), || mock.put_count.load(Ordering::SeqCst) > 0).await;
+        wait_event(&mut a_ev, Duration::from_secs(5), |ev| {
+            matches!(ev, Event::Warning { group: Some(g), text } if g == gid && text.contains("carrier storage full")).then_some(())
+        }).await;
+        let puts_after_first = mock.put_count.load(Ordering::SeqCst);
+        let _ = alice.send(&gid.0, &msg("queued-behind-507"), None).await.unwrap();
         sleep(Duration::from_millis(120)).await;
+        assert_eq!(mock.put_count.load(Ordering::SeqCst), puts_after_first, "new enqueue must not hammer carrier inside 507 Retry-After");
         assert_eq!(alice.epoch(&gid.0).unwrap(), ep0);
         assert!(!alice.inner.read_state().group(&gid.0).unwrap().self_rotate);
         assert!(alice.inner.carrier.registry.try_acquire_attempt(&url).is_some());
@@ -548,6 +554,22 @@ async fn outbox_429_403_400_scoped_507_headerless_and_sqlite_backoff() {
         let id_new = alice.send(&gid.0, &msg("new-ep-ok"), None).await.unwrap();
         wait_event(&mut a_ev, Duration::from_secs(10), |ev| matches!(ev, Event::SendFailed { group, id, .. } if group == gid && id == id_old).then_some(())).await;
         eventually("new-ep delivered", Duration::from_secs(10), || bob.messages(&gid.0).unwrap().iter().any(|m| m.id == id_new)).await;
+
+        // Verify Tag-scoped 507 on a large same-epoch row skips head-of-line so a smaller same-epoch row uploads immediately.
+        let ep1 = alice.epoch(&gid.0).unwrap();
+        let tag1 = alice.inner.read_state().group(&gid.0).unwrap().epochs[&ep1].keys.tag;
+        mock.set_put_hook(Some(Arc::new(move |tag, wire| {
+            (*tag == tag1 && wire.len() > 16 * 1024).then_some(CarrierError::StorageFull {
+                scope: StorageFullScope::Tag,
+                retry_after: Some(Duration::from_secs(60)),
+            })
+        })));
+        let _big_id = alice.send(&gid.0, &msg(&"x".repeat(40_000)), None).await.unwrap();
+        let small_id = alice.send(&gid.0, &msg("small-overtakes-tag-full"), None).await.unwrap();
+        eventually("small row overtook Tag-full large row without 60s wait", Duration::from_secs(5), || {
+            !alice.only_here(&gid.0).unwrap().iter().any(|(id, _)| *id == small_id)
+        }).await;
+        mock.set_put_hook(None);
         shutdown_all([alice, bob]).await;
     }
 
@@ -1010,7 +1032,7 @@ async fn carrier_rotation_anti_flapping_demoted_admin_and_dead_old_carrier_mono(
 
     cc.set_offline(true);
     for _ in 0..CB_FAILURE_THRESHOLD {
-        alice.inner.carrier.record_error(&alice.inner, &url_c, &CarrierError::Transport("dead".into()));
+        alice.inner.carrier.record_error(&alice.inner, &url_c, None, &CarrierError::Transport("dead".into()));
     }
     let opened = alice.inner.carrier.open_since(&url_c).unwrap();
     assert!(opened > 0 && opened < 1_000_000_000);
@@ -1096,7 +1118,7 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
             assert_eq!(st.take_due_head_checks().len(), 1);
         }
         for _ in 0..CB_FAILURE_THRESHOLD {
-            alice.inner.carrier.record_error(&alice.inner, &url, &CarrierError::Transport("offline".into()));
+            alice.inner.carrier.record_error(&alice.inner, &url, None, &CarrierError::Transport("offline".into()));
         }
         {
             let mut st = alice.inner.lock();

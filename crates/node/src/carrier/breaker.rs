@@ -66,6 +66,13 @@ pub(super) struct AttemptGuard {
     pub(super) probe_id: Option<u64>,
 }
 
+impl AttemptGuard {
+    /// Consumes the half-open probe ownership so `record_error` can release only the matching probe slot.
+    pub(super) fn take_probe_id(&mut self) -> Option<u64> {
+        self.probe_id.take()
+    }
+}
+
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         let Some(my_id) = self.probe_id else { return };
@@ -272,11 +279,14 @@ impl ServerRegistry {
     /// Updates breaker / rate-limit state for `url` on error. Returns `true` iff the breaker transitioned to open.
     ///
     /// **Guard:** `507 StorageFull` NEVER increments `failures` or sets URL-wide `backoff_until`/`rate_limited_until`.
-    pub(super) fn record_error(&self, url: &str, err: &CarrierError) -> bool {
+    pub(super) fn record_error(&self, url: &str, probe_id: Option<u64>, err: &CarrierError) -> bool {
         let mut reg = self.inner.lock().unwrap();
         let mono_now = self.mono.ms();
         let st = reg.entry_mut(url);
-        let was_probe = st.probe_id.take().is_some();
+        let was_probe = probe_id.is_some() && st.probe_id == probe_id;
+        if was_probe {
+            st.probe_id = None;
+        }
 
         if matches!(err, CarrierError::StorageFull { .. }) {
             // 507 StorageFull is a quota refusal, NEVER a carrier outage or URL-wide rate limit.
@@ -317,8 +327,8 @@ impl ServerRegistry {
                 return true;
             }
             false
-        } else if !was_probe && mono_now < st.backoff_until {
-            // Already open before probe_at: do not compound trips on concurrent in-flight errors.
+        } else if !was_probe && (mono_now < st.backoff_until || st.probe_id.is_some()) {
+            // Already open before probe_at or while another probe owns the half-open slot: do not compound trips on stale in-flight errors.
             false
         } else {
             st.trips = st.trips.saturating_add(1);
@@ -422,8 +432,8 @@ mod tests {
         let reg = ServerRegistry::new(MonoClock::new(), HashMap::new());
         let err = CarrierError::Transport("boom".into());
         for _ in 0..CB_FAILURE_THRESHOLD {
-            reg.record_error(u1, &err);
-            reg.record_error(u2, &err);
+            reg.record_error(u1, None, &err);
+            reg.record_error(u2, None, &err);
         }
         assert_ne!(reg.next_open_wait(u1), reg.next_open_wait(u2));
     }
@@ -441,7 +451,7 @@ mod tests {
             scope: lmk_carrier::StorageFullScope::Tag,
             retry_after: Some(Duration::from_secs(30)),
         };
-        assert!(!reg.record_error(url, &full));
+        assert!(!reg.record_error(url, None, &full));
         assert_eq!(reg.breaker_failures_for_test(url), Some(0));
         assert!(!reg.is_backed_off(url));
         assert!(reg.next_open_wait(url).is_none());
@@ -460,19 +470,33 @@ mod tests {
         // Breaker opens after CB_FAILURE_THRESHOLD, probes after backoff_until, and recovers.
         let err = CarrierError::Transport("down".into());
         for _ in 0..CB_FAILURE_THRESHOLD {
-            reg.record_error(url, &err);
+            reg.record_error(url, None, &err);
         }
         assert!(reg.is_open(url));
         assert!(reg.try_acquire_attempt(url).is_none());
         let wait = reg.next_open_wait(url).unwrap();
         mono.advance(wait + 1);
-        let probe = reg.try_acquire_attempt(url).expect("single probe allowed");
-        assert!(probe.probe_id.is_some());
+        let mut probe = reg.try_acquire_attempt(url).expect("single probe allowed");
+        let probe_id = probe.probe_id;
+        assert!(probe_id.is_some());
         assert!(reg.try_acquire_attempt(url).is_none(), "concurrent probe rejected");
+
+        // Stale non-probe error must NOT steal the active half-open probe slot or escalate trips.
+        let trips_before = reg.breaker_trips_for_test(url);
+        assert!(!reg.record_error(url, None, &err));
+        assert_eq!(reg.breaker_trips_for_test(url), trips_before);
+        assert!(reg.try_acquire_attempt(url).is_none(), "probe slot must remain held by active probe");
+        // Probe's own error consumes the probe slot and escalates trips.
+        assert!(reg.record_error(url, probe.take_probe_id(), &err));
+        assert_eq!(reg.breaker_trips_for_test(url), Some(trips_before.unwrap() + 1));
+
+        let wait2 = reg.next_open_wait(url).unwrap();
+        mono.advance(wait2 + 1);
+        let probe2 = reg.try_acquire_attempt(url).expect("second probe allowed");
         let tok1 = reg.store_epoch_gen(url).token().unwrap();
         let rec = reg.record_success(url, Some("ep-2".into()), tok1);
         assert!(rec.recovered);
         assert!(reg.is_healthy(url));
-        drop(probe);
+        drop(probe2);
     }
 }

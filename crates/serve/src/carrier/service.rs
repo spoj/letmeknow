@@ -516,6 +516,14 @@ impl CarrierService {
                 return self.retry_response(StatusCode::TOO_MANY_REQUESTS, retry_after);
             }
             Ok(Err(PutError::StorageFull { scope })) => {
+                // Refund daily PUT bytes on 507 so legitimate Retry-After retries never burn
+                // `put_bytes_day` into URL-wide 429 (per-minute `puts` count stays charged).
+                self.0
+                    .budgets
+                    .lock()
+                    .unwrap()
+                    .put_bytes_day
+                    .refund(at, source, content_len as u64);
                 return self.storage_full_response(scope);
             }
             Ok(Err(PutError::TooLarge)) => return self.empty_response(StatusCode::BAD_REQUEST),

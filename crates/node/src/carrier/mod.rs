@@ -329,11 +329,11 @@ impl CarrierManager {
         self.registry.next_open_wait(url)
     }
 
-    fn record_error(&self, inner: &Arc<Inner>, url: &str, err: &CarrierError) {
+    fn record_error(&self, inner: &Arc<Inner>, url: &str, probe_id: Option<u64>, err: &CarrierError) {
         if self.is_shutdown() {
             return;
         }
-        let transitioned_open = self.registry.record_error(url, err);
+        let transitioned_open = self.registry.record_error(url, probe_id, err);
         if transitioned_open {
             self.update_group_health_from_breakers(inner);
         }

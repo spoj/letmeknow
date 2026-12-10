@@ -1,13 +1,14 @@
 //! Single-flight retry lane (`OutboxLane`), unified single-URL outbound carrier operations (`Upload`, `CarrierOp`),
 //! SQLite-authoritative `(gid, carrier_url)` outbox workers, and single-URL `put_signed_once`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use lmk_carrier::{CarrierError, StorageFullScope};
-use lmk_proto::sf;
+use lmk_proto::{Bytes, sf};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
@@ -18,11 +19,12 @@ use super::sweep::EvictTarget;
 use super::{CarrierManager, PULL_CURRENT_COOLDOWN_MS, jitter_ms};
 use crate::reading::EVICT_WAIT_MS;
 use crate::sending::OutboxMeta;
-use crate::{Inner, Work, hex};
+use crate::{Event, Inner, Work, hex};
 
 const OUTBOX_RETRY_MIN_MS: u64 = 250;
 const OUTBOX_RETRY_MAX_MS: u64 = 60_000;
 const DB_IO_RETRY_SLEEP: Duration = Duration::from_secs(2);
+const STORAGE_FULL_WARN_INTERVAL_MS: u64 = 15 * 60 * 1000;
 
 static NEXT_OUTBOX_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -206,6 +208,7 @@ async fn sleep_or_notify(notify: &Notify, dur: Duration) {
 pub(super) struct OutboxWorkerState {
     pub(super) worker_id: u64,
     pub(super) dirty: bool,
+    pub(super) force_wake_gen: u64,
     pub(super) notify: Arc<Notify>,
     pub(super) handle: JoinHandle<()>,
 }
@@ -345,18 +348,20 @@ impl CarrierManager {
     }
 
     pub(crate) fn notify_outbox_workers_for_group(&self, gid: &[u8]) {
-        let workers = self.outbox_workers.lock().unwrap();
-        for ((g, _), w) in workers.iter() {
+        let mut workers = self.outbox_workers.lock().unwrap();
+        for ((g, _), w) in workers.iter_mut() {
             if g.as_slice() == gid {
+                w.force_wake_gen = w.force_wake_gen.wrapping_add(1);
                 w.notify.notify_one();
             }
         }
     }
 
     pub(super) fn notify_outbox_workers_for_url(&self, url: &str) {
-        let workers = self.outbox_workers.lock().unwrap();
-        for ((_, u), w) in workers.iter() {
+        let mut workers = self.outbox_workers.lock().unwrap();
+        for ((_, u), w) in workers.iter_mut() {
             if u == url {
+                w.force_wake_gen = w.force_wake_gen.wrapping_add(1);
                 w.notify.notify_one();
             }
         }
@@ -392,7 +397,7 @@ impl CarrierManager {
         let handle = tokio::spawn(async move {
             mgr.outbox_worker_loop(inner, gid_task, url_task, worker_id, notify_task).await;
         });
-        workers.insert(key, OutboxWorkerState { worker_id, dirty: false, notify, handle });
+        workers.insert(key, OutboxWorkerState { worker_id, dirty: false, force_wake_gen: 0, notify, handle });
     }
 
     async fn outbox_worker_loop(
@@ -415,14 +420,21 @@ impl CarrierManager {
         });
         let mut attempt: u32 = 0;
         let mut last_row_id: Option<(u64, u64)> = None;
+        // Per-row `Tag`-scoped `507 StorageFull` backoff fenced by store generation so one oversized
+        // row never head-of-line blocks smaller same-epoch or post-rotation `e + 1` rows.
+        let mut row_tag_full_until: HashMap<(u64, u64), (u64, GenToken)> = HashMap::new();
+        let mut last_storage_full_warn_mono: Option<u64> = None;
 
         loop {
             if self.is_shutdown() {
                 return;
             }
+            let mono_now = self.mono_ms();
+            let epoch_gen = self.store_epoch_gen(&carrier_url);
+            row_tag_full_until.retain(|_, (until, tok)| mono_now < *until && epoch_gen.still(tok));
             let dead_old_carrier = self
                 .open_since(&carrier_url)
-                .is_some_and(|opened| self.mono_ms().saturating_sub(opened) >= EVICT_WAIT_MS);
+                .is_some_and(|opened| mono_now.saturating_sub(opened) >= EVICT_WAIT_MS);
 
             let peek = {
                 let st = inner.read_state();
@@ -438,6 +450,7 @@ impl CarrierManager {
                     Err(err) => Err(err),
                     Ok(rows) => {
                         let mut any_matching = false;
+                        let mut earliest_tag_wake: Option<u64> = None;
                         let mut chosen: Option<(OutboxMeta, Option<(&'static str, bool)>)> = None;
                         for (_, val) in rows {
                             let Ok(meta) = serde_json::from_slice::<OutboxMeta>(&val) else { continue };
@@ -453,6 +466,14 @@ impl CarrierManager {
                                 chosen = Some((meta, Some(("old carrier unreachable after failover", true))));
                                 break;
                             }
+                            if let Some(&(until, _)) = row_tag_full_until.get(&(meta.epoch, meta.seq)) {
+                                if meta.epoch < applied_epoch {
+                                    chosen = Some((meta, Some(("carrier tag full in past epoch", false))));
+                                    break;
+                                }
+                                earliest_tag_wake = Some(earliest_tag_wake.map_or(until, |e| e.min(until)));
+                                continue;
+                            }
                             let is_pre_startup = meta.created_at < inner.started_at
                                 || st.pre_startup_outbox.contains(&(gid.clone(), meta.epoch, meta.seq));
                             if !initial_head_checked && is_pre_startup {
@@ -464,7 +485,7 @@ impl CarrierManager {
                             chosen = Some((meta, None));
                             break;
                         }
-                        Ok((applied_epoch, any_matching, chosen))
+                        Ok((applied_epoch, any_matching, earliest_tag_wake, chosen))
                     }
                 }
             };
@@ -475,8 +496,8 @@ impl CarrierManager {
                     sleep(DB_IO_RETRY_SLEEP).await;
                     continue;
                 }
-                Ok((applied_epoch, _, Some((meta, fail)))) => (meta, applied_epoch, fail),
-                Ok((_, false, None)) => {
+                Ok((applied_epoch, _, _, Some((meta, fail)))) => (meta, applied_epoch, fail),
+                Ok((_, false, _, None)) => {
                     let mut workers = self.outbox_workers.lock().unwrap();
                     if let Some(w) = workers.get_mut(&key)
                         && w.worker_id == worker_id
@@ -489,7 +510,12 @@ impl CarrierManager {
                     }
                     return;
                 }
-                Ok((_, true, None)) => {
+                Ok((_, true, Some(until), None)) => {
+                    let wait_ms = until.saturating_sub(self.mono_ms()).clamp(10, OUTBOX_RETRY_MAX_MS);
+                    sleep_or_notify(&notify, Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                Ok((_, true, None, None)) => {
                     sleep_or_notify(&notify, Duration::from_millis(500)).await;
                     continue;
                 }
@@ -506,6 +532,7 @@ impl CarrierManager {
                     sleep(DB_IO_RETRY_SLEEP).await;
                     continue;
                 }
+                row_tag_full_until.remove(&(meta.epoch, meta.seq));
                 attempt = 0;
                 continue;
             }
@@ -521,6 +548,7 @@ impl CarrierManager {
                         sleep(DB_IO_RETRY_SLEEP).await;
                         continue;
                     }
+                    row_tag_full_until.remove(&(meta.epoch, meta.seq));
                     attempt = 0;
                     continue;
                 }
@@ -565,6 +593,8 @@ impl CarrierManager {
                         continue;
                     }
                     attempt = 0;
+                    row_tag_full_until.remove(&(meta.epoch, meta.seq));
+                    last_storage_full_warn_mono = None;
                     if fenced {
                         continue;
                     }
@@ -582,6 +612,7 @@ impl CarrierManager {
                         sleep(DB_IO_RETRY_SLEEP).await;
                         continue;
                     }
+                    row_tag_full_until.remove(&(meta.epoch, meta.seq));
                     attempt = 0;
                 }
                 PutOutcome::StorageFull { scope, retry_after, token } => {
@@ -616,23 +647,72 @@ impl CarrierManager {
                                 sleep(DB_IO_RETRY_SLEEP).await;
                                 continue;
                             }
+                            row_tag_full_until.remove(&(meta.epoch, meta.seq));
                             attempt = 0;
                             continue;
                         }
-                        let mut st = inner.lock();
-                        if epoch_gen.still(&token)
-                            && let Some(g) = st.groups.get_mut(&gid)
-                            && g.mls.epoch() == meta.epoch
-                            && !g.self_rotate
                         {
-                            g.self_rotate = true;
-                            inner.work.send(Work::Duties(gid.clone())).ok();
-                        } else {
-                            st.quiet = true;
+                            let mut st = inner.lock();
+                            if epoch_gen.still(&token)
+                                && let Some(g) = st.groups.get_mut(&gid)
+                                && g.mls.epoch() == meta.epoch
+                                && !g.self_rotate
+                            {
+                                g.self_rotate = true;
+                                inner.work.send(Work::Duties(gid.clone())).ok();
+                            } else {
+                                st.quiet = true;
+                            }
+                        }
+                        let retry_at = self.mono_ms().saturating_add(wait_ms);
+                        row_tag_full_until.insert((meta.epoch, meta.seq), (retry_at, token));
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    let warn_now = self.mono_ms();
+                    if last_storage_full_warn_mono
+                        .is_none_or(|prev| warn_now.saturating_sub(prev) >= STORAGE_FULL_WARN_INTERVAL_MS)
+                    {
+                        last_storage_full_warn_mono = Some(warn_now);
+                        tracing::warn!(
+                            "carrier {carrier_url} returned 507 StorageFull (source/disk) for {}; retrying in {}s",
+                            hex(&gid),
+                            wait_ms.div_ceil(1_000)
+                        );
+                        let mut st = inner.lock();
+                        st.events.push(Event::Warning {
+                            group: Some(Bytes(gid.clone())),
+                            text: format!(
+                                "carrier storage full at {carrier_url} (source or disk quota); upload waiting for carrier space"
+                            ),
+                        });
+                    }
+                    // Honor `Retry-After` across new enqueues (`ensure_outbox_worker`), breaking early
+                    // only on explicit force wakes (`notify_outbox_workers_*`, wipe, recovery) or shutdown.
+                    let wake_gen = self
+                        .outbox_workers
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .map_or(0, |w| w.force_wake_gen);
+                    let deadline = self.mono_ms().saturating_add(wait_ms);
+                    attempt = attempt.saturating_add(1);
+                    loop {
+                        let rem = deadline.saturating_sub(self.mono_ms());
+                        if rem == 0 || self.is_shutdown() {
+                            break;
+                        }
+                        sleep_or_notify(&notify, Duration::from_millis(rem)).await;
+                        let cur_gen = self
+                            .outbox_workers
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .map_or(wake_gen.wrapping_add(1), |w| w.force_wake_gen);
+                        if cur_gen != wake_gen {
+                            break;
                         }
                     }
-                    attempt = attempt.saturating_add(1);
-                    sleep_or_notify(&notify, Duration::from_millis(wait_ms)).await;
                 }
                 PutOutcome::AdmissionWait | PutOutcome::Retry => {
                     if self.is_shutdown() {
@@ -679,19 +759,20 @@ impl CarrierManager {
         let Some(token) = epoch_gen.token() else {
             return PutOutcome::AdmissionWait;
         };
-        let Some(_attempt) = self.try_acquire_attempt(url) else {
+        let Some(mut attempt) = self.try_acquire_attempt(url) else {
             return PutOutcome::AdmissionWait;
         };
         let carrier = match self.get_carrier(url) {
             Ok(c) => c,
             Err(err) => {
                 tracing::debug!("carrier handle for {url} failed: {err:#}");
-                self.record_error(inner, url, &CarrierError::Transport(format!("{err:#}")));
+                self.record_error(inner, url, attempt.take_probe_id(), &CarrierError::Transport(format!("{err:#}")));
                 return PutOutcome::Retry;
             }
         };
         match carrier.put_signed(tag, write_pk, put_sig, wire).await {
             Ok(store_epoch) => {
+                let _ = attempt.take_probe_id();
                 let completion = self.complete_carrier_success(inner, url, store_epoch, token);
                 if completion.persist_failed {
                     PutOutcome::Retry
@@ -701,7 +782,7 @@ impl CarrierManager {
             }
             Err(err) => {
                 tracing::debug!("carrier put to {url} failed: {err}");
-                self.record_error(inner, url, &err);
+                self.record_error(inner, url, attempt.take_probe_id(), &err);
                 if is_semantic_put_rejection(&err) {
                     PutOutcome::SemanticRejected(err.to_string())
                 } else if let CarrierError::StorageFull { scope, retry_after } = err {

@@ -15,6 +15,7 @@ use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
 use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroize;
 
+use super::breaker::AttemptGuard;
 use super::keys::cursor_key;
 use super::store_epoch::{GenToken, WatchCursors};
 use super::uplink::advance_backoff;
@@ -238,6 +239,7 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         mark_pulled: bool,
         context: &str,
+        attempt: &mut AttemptGuard,
     ) -> Result<bool, ()> {
         match self.pull_tag_to_head(inner, url, carrier, tag, roles, cursors, None).await {
             Ok(res) => {
@@ -253,7 +255,7 @@ impl CarrierManager {
             }
             Err(err) => {
                 tracing::debug!("{context} on {url} failed: {err}");
-                self.record_error(inner, url, &err);
+                self.record_error(inner, url, attempt.take_probe_id(), &err);
                 Err(())
             }
         }
@@ -305,7 +307,7 @@ impl CarrierManager {
 
             cursors.retain_subscribed(&tag_map);
 
-            let Some(attempt) = self.try_acquire_attempt(&url) else {
+            let Some(mut attempt) = self.try_acquire_attempt(&url) else {
                 let wait_ms = self.next_open_wait(&url).unwrap_or(5_000);
                 let notified = self.sub_notify.notified();
                 tokio::select! {
@@ -319,7 +321,7 @@ impl CarrierManager {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::debug!("carrier handle for {url} failed in watcher: {err:#}");
-                    self.record_error(&inner, &url, &CarrierError::Transport(format!("{err:#}")));
+                    self.record_error(&inner, &url, attempt.take_probe_id(), &CarrierError::Transport(format!("{err:#}")));
                     drop(attempt);
                     self.wait_or_sub_notify(&url, Duration::from_secs(1)).await;
                     continue;
@@ -333,7 +335,7 @@ impl CarrierManager {
                 if cursors.was_pulled(&tag) {
                     continue;
                 }
-                match self.pull_and_note_tag(&inner, &url, &carrier, tag, roles, &mut cursors, true, "initial pull").await {
+                match self.pull_and_note_tag(&inner, &url, &carrier, tag, roles, &mut cursors, true, "initial pull", &mut attempt).await {
                     Ok(bp) => any_backpressure |= bp,
                     Err(()) => {
                         pull_failed = true;
@@ -415,7 +417,7 @@ impl CarrierManager {
                                 continue;
                             }
                             match self
-                                .pull_and_note_tag(&inner, &url, &carrier, ready_tag, roles, &mut cursors, false, "ready pull")
+                                .pull_and_note_tag(&inner, &url, &carrier, ready_tag, roles, &mut cursors, false, "ready pull", &mut attempt)
                                 .await
                             {
                                 Ok(bp) => any_backpressure |= bp,
@@ -431,7 +433,7 @@ impl CarrierManager {
                     }
                     Err(err) => {
                         tracing::debug!("watch on {url} failed: {err}");
-                        self.record_error(&inner, &url, &err);
+                        self.record_error(&inner, &url, attempt.take_probe_id(), &err);
                         watch_failed = true;
                         break;
                     }

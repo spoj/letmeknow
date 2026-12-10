@@ -132,6 +132,17 @@ impl Quota {
         fits
     }
 
+    /// Refunds up to `amount` previously charged to `key` in the same window as `at` (ms).
+    /// No-op if the window has already rolled past `at`.
+    pub fn refund(&mut self, at: u64, key: Source, amount: u64) {
+        self.roll(at);
+        if at / self.period == self.window
+            && let Some(entry) = self.spent.get_mut(&key)
+        {
+            *entry = entry.saturating_sub(amount);
+        }
+    }
+
     fn roll(&mut self, at: u64) {
         if at / self.period > self.window {
             self.window = at / self.period;
@@ -411,6 +422,16 @@ mod tests {
         assert_eq!(quota.retry_after_secs(0), 60);
         assert_eq!(quota.retry_after_secs(59_500), 1);
         assert_eq!(quota.retry_after_secs(60_000), 60);
+
+        // Same-window refund restores headroom; cross-window refund is a no-op.
+        let mut rq = Quota::new(MINUTE, 10, 16);
+        assert!(rq.take(100, v4(1), 8));
+        assert!(!rq.fits(101, v4(1), 4));
+        rq.refund(100, v4(1), 8);
+        assert!(rq.take(102, v4(1), 8));
+        assert!(rq.take(MINUTE + 10, v4(1), 8));
+        rq.refund(102, v4(1), 8); // stale previous window must not refund new window
+        assert!(!rq.fits(MINUTE + 11, v4(1), 4));
 
         // Burst map shrinks on roll.
         let mut big = Quota::new(MINUTE, 10, 1 << 20);
