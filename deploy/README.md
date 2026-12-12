@@ -20,7 +20,11 @@ Its domain, directory (`key` and advertised `carriers`), and public key are in `
 
 ## A new minor
 
-Its sessions share no group with the previous minor's: links (`#17.`), groups and homes (`letmeknow-v17`) are each minor's own, while `<data_local_dir>/letmeknow/device.json` is shared across minors so device fingerprints stay unchanged. A minor that keeps the membership routes (`/membership/6/`) and carrier routes (`/sf/1/*`) keeps `membership.db` (`FORMAT = 8`), `membership.key`, and `carrier.db` (`FORMAT = 1`) untouched on disk.
+### 0.28 to 0.29
+
+Protocol 18 uses fresh rooms and one new device key per versioned home. Keep `letmeknow-v17` and its unversioned signing key intact. Use separate v18 homes for each isolated service. Start with `listen --device` or `listen --detached`, create new rooms from the designated admin, and enroll each other device once with a fresh link. Keep the pre-admission list empty for admin-only rooms. Allocate retained routes with `reserve` or `listen --keep` before updating harness bindings. Verify both directions, restart, resume, and check the member and admin lists. Roll back by switching clients and bindings back to their original homes. Pending work and history stay in their originating protocol.
+
+Membership HTTP routes, carrier routes and server database formats stay unchanged. Back up both SQLite databases and service state before deploying the new binary.
 
 ### `0.27 -> 0.28` server upgrade & client migration
 

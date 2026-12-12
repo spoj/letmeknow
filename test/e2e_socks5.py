@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E test: letmeknow 0.28 over Tor / SOCKS5h (`--proxy socks5h://...`).
+"""E2E test: letmeknow 0.29 over Tor / SOCKS5h (`--proxy socks5h://...`).
 Verifies:
   1. Every SOCKS5 CONNECT uses ATYP=0x03 (remote DNS, zero local DNS leaks).
   2. Credential-less `socks5h://` injects distinct random RFC 1929 usernames (`lmk-p1-*` and

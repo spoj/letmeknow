@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E test: letmeknow 0.28 works end-to-end through a strict corporate HTTP CONNECT proxy
+"""E2E test: letmeknow 0.29 works end-to-end through a strict corporate HTTP CONNECT proxy
 that explicitly rejects WebSocket upgrades (403), proving both Plane 1 and Plane 2 run over
 standard HTTPS tunnels with zero WebSockets."""
 import hashlib, os, socket
