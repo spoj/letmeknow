@@ -61,8 +61,29 @@ def test_routes(h):
         check(sum(json.loads(line).get("id") == local["id"] for line in f) == 1, "one copy in shared history")
 
 
+def test_bridge(h):
+    bridge = h.listen("bridge")
+    group = bridge.run("invite")["group"]
+    agent = h.terminal("bridge", keep=True)
+    other = h.terminal("bridge")
+    first = bridge.run("send", "--to", agent.fp, "--group", group, "-", input="one")
+    msg = agent.printed("message")
+    check(msg["from"] == bridge.fp and msg["to"] == [agent.fp], "bare bridge targets only its local agent")
+    agent.run("send", "--to", bridge.fp, "--reply-to", first["id"], "--group", group, "reply")
+    reply = bridge.printed("message")
+    check(reply["from"] == agent.fp and reply["to"] == ["you"] and reply["reply_to"] == first["id"],
+          "local route can reply to the bare bridge")
+    h.stop(agent)
+    sent = bridge.run("send", "--to", agent.fp, "--reply-to", reply["id"], "--group", group, "-", input="paused")
+    agent = h.terminal("bridge", agent.fp)
+    check(agent.printed("message")["id"] == sent["id"], "parked agent receives a bridge reply")
+    time.sleep(0.3)
+    check(all(r.lines.empty() for r in [bridge, agent, other]), "no echo, duplicate reply or unrelated wake")
+
+
 if __name__ == "__main__":
     with Harness("lmk-routes-") as harness:
         harness.serve()
         test_routes(harness)
+        test_bridge(harness)
         harness.finish()
