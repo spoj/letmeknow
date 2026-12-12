@@ -1157,7 +1157,7 @@ fn admin_device_admission_leave_and_settings_governance() {
     let kp2 = key_package_in(&w.m[2].provider, &w.key_package(2)).unwrap();
     w.refused_past_rules(1, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([kp2]), &[0, 4], "neither admitted nor an admin");
     w.settle(0, |s| s.admitted.push(admitted.clone()), &[0, 1, 4]);
-    assert_eq!(w.m[1].g().settings().admitted, [admitted.clone()]);
+    assert_eq!(w.m[1].g().settings().admitted, [admitted]);
     w.add(1, 3, &[0, 1, 4]);
     w.add(0, 5, &[0, 1, 3, 4]);
     w.agree(&[0, 1, 3, 4, 5]);

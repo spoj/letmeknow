@@ -46,6 +46,21 @@ pub struct Intro {
     /// None once the member cleared it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Room-specific terminal return addresses, covered by the member signature.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: Routes,
+}
+
+pub type Routes = std::collections::BTreeMap<String, String>;
+
+pub fn route_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl Intro {
+    pub fn valid_routes(&self) -> bool {
+        self.routes.len() <= 32 && self.routes.iter().all(|(id, text)| route_id(id) && text.len() <= MAX_INTRO)
+    }
 }
 
 /// The epoch a member was in as it signed its intro, and the capability of that epoch's log.

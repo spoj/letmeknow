@@ -206,6 +206,7 @@ impl Session {
             held_seq,
             running: JoinSet::new(),
         };
+        session.retire_routes()?;
         session.deliver();
         session.forget_old()?;
         if let Err(error) = session.write_groups() {
@@ -311,6 +312,22 @@ impl Session {
             self.warn(format!("forgetting old messages: {error:#}"));
         }
         self.deliver();
+    }
+
+    fn retire_routes(&mut self) -> Result<()> {
+        let routes: HashSet<String> = routing::routes(&self.config.dir)?.into_iter().map(|(id, _, _)| id).collect();
+        for gid in self.node.groups() {
+            self.node.edit_routes(&gid.0, |listed| listed.retain(|id, _| routes.contains(id)))?;
+        }
+        let mut stmt = self.db.prepare("SELECT DISTINCT route FROM held WHERE route != ''")?;
+        let queued = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for route in queued {
+            if !routes.contains(&route) {
+                self.db.execute("DELETE FROM held WHERE route=?", [&route])?;
+            }
+        }
+        self.readers.retain(|_, slot| slot.alive.strong_count() > 0);
+        Ok(())
     }
 
     fn log_path(&self) -> PathBuf {
@@ -567,10 +584,23 @@ impl Session {
         let answer = match request {
             Request::Members { group, all } => self.resolve(group).and_then(|gid| listed_members(&node, &gid, all)),
             Request::Groups { group } => self.list_groups(group),
+            Request::Routes { group } => self.resolve(group).and_then(|gid| {
+                let routes = node.routes(&gid.0)?.into_iter().flat_map(|(key, entries)| {
+                    entries.into_iter().map(move |(id, intro)| json!({"fp": routing::address(&fp(&key.0), &id), "intro": intro}))
+                }).collect::<Vec<_>>();
+                Ok(json!({"group": gid, "routes": routes}))
+            }),
             Request::Intro { group, text } => self.resolve(group).and_then(|gid| {
                 let intro = text.filter(|text| !text.is_empty());
                 ensure!(intro.as_ref().is_none_or(|text| text.len() <= MAX_INTRO), "an intro is at most {MAX_INTRO} bytes");
-                node.set_intro(&gid.0, intro.clone())?;
+                if route.is_empty() {
+                    node.set_intro(&gid.0, intro.clone())?;
+                } else {
+                    node.edit_routes(&gid.0, |routes| {
+                        if let Some(text) = &intro { routes.insert(route, text.clone()); }
+                        else { routes.remove(&route); }
+                    })?;
+                }
                 Ok(json!({ "group": b64(&gid.0), "intro": intro }))
             }),
             Request::Send { group, to, only, reply_to, urgent, attach, attach_name, text } => {
@@ -620,6 +650,12 @@ impl Session {
                             admitted: vec![],
                         })?,
                     };
+                    if !node.admin(&gid.0, &node.key().0)? {
+                        ensure!(!node.settings(&gid.0)?.admitted.is_empty(), "only an admin can invite new devices to this group");
+                    }
+                    if !route.is_empty() {
+                        node.edit_routes(&gid.0, |routes| { routes.entry(route).or_default(); })?;
+                    }
                     let valid = valid.saturating_mul(60_000);
                     let expires = short::iso(lmk_proto::clock::corrected().saturating_add(valid));
                     let invite = node.invite(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
@@ -630,7 +666,7 @@ impl Session {
             }
             Request::Join { link } => {
                 let (joining, leaves) = (self.joining.clone(), self.leaves.clone());
-                _ = self.running.spawn_local(async move { Answered::Request(join(&node, &joining, &leaves, &link).await, reply) });
+                _ = self.running.spawn_local(async move { Answered::Request(join(&node, &joining, &leaves, &link, route).await, reply) });
                 return;
             }
             Request::Remove { group, device, members } => {
@@ -1191,7 +1227,7 @@ impl Session {
 
 /// Joins a group through an invite link, unless a join by the same link is under way: the node shares one KeyPackage
 /// per invite. It brings its latest leave of the group in the machine's `leaves`, kept as it left the group by itself.
-async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, link: &str) -> Result<Value> {
+async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, link: &str, route: String) -> Result<Value> {
     let invite = Invite::parse(link.trim())?;
     let key = invite.secret.to_vec();
     ensure!(joining.borrow_mut().insert(key.clone()), "this session is joining that already: wait for that join to end");
@@ -1205,7 +1241,12 @@ async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, l
         .max_by_key(|leave| leave.joined);
     let joined = node.join(&invite, leave.map(|leave| leave.sig)).await;
     joining.borrow_mut().remove(&key);
-    listed_members(node, &joined?, false)
+    let gid = joined?;
+    if !route.is_empty() {
+        // Enrollment succeeded even if the public directory is already full.
+        let _ = node.edit_routes(&gid.0, |routes| { routes.entry(route).or_default(); });
+    }
+    listed_members(node, &gid, false)
 }
 
 struct Prepared {
@@ -1366,12 +1407,18 @@ fn listed_members(node: &Node, gid: &Bytes, all: bool) -> Result<Value> {
     let (me, now) = (node.key(), lmk_node::now());
     let (mut members, mut offline) = (Vec::new(), 0);
     let intros = node.intros(&gid.0)?;
+    let mut directory = node.routes(&gid.0)?;
     for (member, seen) in node.presence(&gid.0)? {
         let mut item = describe(&me, &member);
         if let Some(intro) = intros.get(&member.key) {
             item["intro"] = json!(intro);
         }
         item["device"] = json!({ "fp": fp(&member.key.0) });
+        if let Some(routes) = directory.remove(&member.key) && !routes.is_empty() {
+            item["routes"] = json!(routes.into_iter().map(|(id, intro)| json!({
+                "fp": routing::address(&fp(&member.key.0), &id), "intro": intro,
+            })).collect::<Vec<_>>());
+        }
         if node.admin(&gid.0, &member.key.0)? {
             item["admin"] = json!(true);
         }
@@ -1418,6 +1465,7 @@ pub async fn run(
     let ready = session.ready()?;
     let mut shutdown = std::pin::pin!(shutdown);
     let mut stopped = Ok(());
+    let mut cleanup = tokio::time::interval(Duration::from_secs(3));
     if print(short::line(&ready)).is_ok() {
         loop {
             session.publish();
@@ -1457,6 +1505,12 @@ pub async fn run(
                     }
                 }
                 Some(event) = events.recv() => session.event(event),
+                _ = cleanup.tick() => {
+                    if session.readers.values().any(|r| r.alive.strong_count() == 0)
+                        && let Err(error) = session.retire_routes() {
+                        session.warn(format!("retiring terminal routes: {error:#}"));
+                    }
+                }
                 _ = tokio::time::sleep_until(session.forget_at) => session.tick(),
                 _ = &mut shutdown => break,
             }

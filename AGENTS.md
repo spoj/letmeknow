@@ -8,6 +8,7 @@ Before pushing, run CI's Linux checks:
     python3 -u test/deploy.py
     python3 -u test/pins.py
     python3 -u test/e2e.py
+    python3 -u test/e2e_routes.py
     python3 -u test/e2e_proxy.py
     python3 -u test/e2e_socks5.py
     python3 -u test/e2e_ssrf.py

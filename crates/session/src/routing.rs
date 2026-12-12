@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-pub fn valid(id: &str) -> bool {
-    id.len() == 16 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
+pub use lmk_proto::peer::route_id as valid;
 
 pub fn split(address: &str) -> Result<(&str, &str)> {
     match address.split_once('/') {

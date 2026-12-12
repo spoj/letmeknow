@@ -355,7 +355,7 @@ async fn intro_cooldown_shutdown_guards_quota_pruning_and_wakeup() {
     };
     let make_intro = |ver: u64, ok: bool| {
         let st = bob.inner.lock();
-        let body = serde_json::to_vec(&Intro { group: gid.clone(), member: bob_key.clone(), joined: bj, version: ver, shown: Shown { epoch: ep, capability: cap }, text: Some(format!("v{ver}")) }).unwrap();
+        let body = serde_json::to_vec(&Intro { group: gid.clone(), member: bob_key.clone(), joined: bj, version: ver, shown: Shown { epoch: ep, capability: cap }, text: Some(format!("v{ver}")), routes: Default::default() }).unwrap();
         let sig = if ok { st.session.sign(&[INTRO, &body].concat()) } else { vec![0xBB; 64] };
         Signed { body: Bytes(body), sig: Bytes(sig) }
     };

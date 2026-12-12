@@ -46,8 +46,8 @@ pub(crate) use uplink::{CarrierOp, OutboxLane, UploadCompletion, UploadScope};
 
 // ── Constants ───────────────────────────────────────────────────────────────────────────────────────────────
 
-/// Largest signed Intro accepted (`4 KiB`).
-pub(super) const SIGNED_INTRO: usize = 4096;
+/// Largest signed Intro accepted (`16 KiB`).
+pub(super) const SIGNED_INTRO: usize = 16 * 1024;
 /// Maximum raw `Signed` JSON envelope for `SF_KIND_INTRO`.
 pub(super) const MAX_INTRO_SIGNED_JSON: usize = (SIGNED_INTRO * 4 / 3) + 1024;
 /// Maximum raw JSON envelope for `SF_KIND_EPOCH_MOVED`.

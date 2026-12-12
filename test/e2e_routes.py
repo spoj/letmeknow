@@ -1,7 +1,7 @@
 """Route isolation, sender identity, local delivery and recovery on the real CLI and relay."""
 import json
 import time
-from common import Harness, check
+from common import Harness, check, until
 
 
 def test_routes(h):
@@ -12,6 +12,10 @@ def test_routes(h):
     members = sibling.run("members", "--all")["members"]
     check(len(members) == 2 and a.ready["device"] != b.ready["device"] == sibling.ready["device"], "three terminals use two memberships")
     check(b.fp != sibling.fp and b.ready["log"] == sibling.ready["log"], "independent addresses share history")
+    check("only an admin" in b.run("invite", "--group", group["group"], ok=False), "no invitations from ordinary devices without pre-admissions")
+    sibling.run("intro", "build worker")
+    matches = until(lambda: a.run("routes")["routes"], lambda entries: any(r["fp"] == sibling.fp for r in entries))
+    check({r["fp"]: r["intro"] for r in matches} == {a.fp: "", b.fp: "", sibling.fp: "build worker"}, "signed member directory covers both routes")
     sent = a.run("send", "--to", sibling.fp, "review")
     msg = sibling.printed("message")
     check(msg["id"] == sent["id"] and msg["from"] == a.fp and msg["to"] == [sibling.fp], "routed wake preserves addresses")
@@ -38,6 +42,8 @@ def test_routes(h):
     old = b.fp
     h.stop(b)
     b = h.terminal("pc")
+    entries = until(lambda: a.run("routes")["routes"], lambda entries: all(r["fp"] != old for r in entries))
+    check(not any(r["fp"] == old for r in entries), "expired introduction withdrawn on takeover")
     a.run("send", "--to", old, "retired")
     a.run("send", "--to", b.fp, "new")
     check(b.printed("message")["content"] == "new", "retired address never wakes replacement")

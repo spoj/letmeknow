@@ -322,6 +322,7 @@ impl State {
         let me = self.me().to_vec();
         let g = self.group_mut(gid)?;
         if intro.group.0 != gid
+            || !intro.valid_routes()
             || intro.text.as_ref().is_some_and(|text| text.len() > MAX_INTRO)
             || g.mls.joined(&intro.member.0) != Some(intro.joined)
         {
@@ -356,7 +357,7 @@ impl State {
         if own.as_ref().is_some_and(|intro| intro.shown.epoch == current) {
             return Ok(());
         }
-        self.introduce(gid, own.and_then(|intro| intro.text))
+        self.introduce(gid, own.as_ref().and_then(|intro| intro.text.clone()), own.map(|i| i.routes).unwrap_or_default())
     }
 
     /// Whether this group's current epoch is verified at log head and safe to seal & upload our signed `Intro`.
@@ -371,15 +372,17 @@ impl State {
 
     /// Signs what this session says of itself to the group and emits a one-shot `Upload` to the current epoch's tag
     /// when verified at log head (skipping upload while fenced so removed members cannot read new text).
-    pub(crate) fn introduce(&mut self, gid: &[u8], text: Option<String>) -> Result<()> {
+    pub(crate) fn introduce(&mut self, gid: &[u8], text: Option<String>, routes: lmk_proto::peer::Routes) -> Result<()> {
         ensure!(text.as_ref().is_none_or(|text| text.len() <= MAX_INTRO), "an intro is at most {MAX_INTRO} bytes");
         let (me, wall_now) = (self.me().to_vec(), now());
         let g = self.group(gid)?;
         let last = g.intros().find(|(intro, _)| intro.member.0 == me).map_or(0, |(intro, _)| intro.version);
         let joined = g.mls.joined(&me).context("a member of its group")?;
         let shown = Shown { epoch: g.mls.epoch(), capability: g.mls.capability(&self.provider)? };
-        let intro = Intro { group: Bytes(gid.to_vec()), member: Bytes(me), joined, version: (last + 1).max(wall_now), shown, text };
+        let intro = Intro { group: Bytes(gid.to_vec()), member: Bytes(me), joined, version: (last + 1).max(wall_now), shown, text, routes };
+        ensure!(intro.valid_routes(), "an intro can list up to 32 valid routes, each up to {MAX_INTRO} bytes");
         let body = serde_json::to_vec(&intro)?;
+        ensure!(body.len() + 64 <= super::SIGNED_INTRO, "encoded route directory too large");
         let sig = self.session.sign(&[INTRO, &body].concat());
         let signed = Signed { body: Bytes(body), sig: Bytes(sig) };
         self.group_mut(gid)?.keep_intro(&intro, signed);

@@ -213,7 +213,25 @@ impl Node {
 
     /// Sets what this session says of itself to the group, signed, and uploads it to the group's current carrier tag.
     pub fn set_intro(&self, gid: &[u8], text: Option<String>) -> Result<()> {
-        self.inner.lock().introduce(gid, text)
+        let mut st = self.inner.lock();
+        let routes = st.group(gid)?.intros().find(|(i, _)| i.member.0 == st.me()).map(|(i, _)| i.routes).unwrap_or_default();
+        st.introduce(gid, text, routes)
+    }
+
+    /// Change only this member's routes. Keep the device intro and bump its signed version.
+    pub fn edit_routes(&self, gid: &[u8], edit: impl FnOnce(&mut lmk_proto::peer::Routes)) -> Result<()> {
+        let mut st = self.inner.lock();
+        let intro = st.group(gid)?.intros().find(|(i, _)| i.member.0 == st.me()).map(|(i, _)| i);
+        let mut routes = intro.as_ref().map(|i| i.routes.clone()).unwrap_or_default();
+        let before = routes.clone();
+        edit(&mut routes);
+        if before == routes { return Ok(()); }
+        st.introduce(gid, intro.and_then(|i| i.text), routes)
+    }
+
+    pub fn routes(&self, gid: &[u8]) -> Result<BTreeMap<Bytes, lmk_proto::peer::Routes>> {
+        let st = self.inner.read_state();
+        Ok(st.group(gid)?.intros().map(|(intro, _)| (intro.member, intro.routes)).collect())
     }
 
     /// Each member's intro of the group, by session key.

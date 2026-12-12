@@ -234,6 +234,11 @@ pub enum Request {
         #[serde(default)]
         all: bool,
     },
+    /// List terminal addresses advertised to this group
+    Routes {
+        #[arg(long)]
+        group: Option<String>,
+    },
     /// This session's groups: each one's size, the members seen in the last two hours (recent), and sends still waiting for carrier upload (only_here)
     #[command(display_order = 15)]
     Groups {
@@ -649,7 +654,7 @@ pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Va
             std::io::stdin().read_to_string(text)?;
         }
     }
-    let full = matches!(request, Request::Members { .. } | Request::Join { .. } | Request::Admins { .. } | Request::Admitted { .. });
+    let full = matches!(request, Request::Routes { .. } | Request::Members { .. } | Request::Join { .. } | Request::Admins { .. } | Request::Admitted { .. });
     let (device, route) = routing::split(session)?;
     let channel = connect(&session_dir(home, device)?.join("endpoint"))
         .await
