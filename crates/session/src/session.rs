@@ -39,6 +39,7 @@ pub struct Config {
     pub dir: PathBuf,
     /// The domain of the membership service for groups this session creates.
     pub membership: String,
+    pub transport: String,
     /// Whether it runs without a reader of its own: what concerns the agent goes to the reader attached, or waits for one.
     pub detached: bool,
 }
@@ -79,7 +80,7 @@ struct ReaderSlot {
 pub enum Inbound {
     Request(String, Request, oneshot::Sender<Value>),
     /// A reader attaches; receives its handle or an error explaining why attachment was refused.
-    Attach(String, oneshot::Sender<Result<AttachedReader, String>>),
+    Attach(String, Option<String>, oneshot::Sender<Result<AttachedReader, String>>),
     /// Fetch the lowest-`seq` held line from SQLite, one at a time.
     NextHeld(String, oneshot::Sender<Option<(i64, String)>>),
     /// The held line of this seq was printed by a reader.
@@ -553,7 +554,11 @@ impl Session {
     pub fn handle(&mut self, inbound: Inbound) {
         let (route, request, reply) = match inbound {
             Inbound::Request(route, request, reply) => (route, request, reply),
-            Inbound::Attach(route, reader) => {
+            Inbound::Attach(route, transport, reader) => {
+                if transport.is_some_and(|id| id != self.config.transport) {
+                    let _ = reader.send(Err("device is running with different proxy, egress or trust settings; use a separate --home".into()));
+                    return;
+                }
                 if let Err(error) = self.attach(route, reader) {
                     self.warn(format!("attaching a reader: {error:#}"));
                 }

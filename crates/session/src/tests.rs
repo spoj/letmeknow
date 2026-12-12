@@ -63,6 +63,7 @@ impl World {
         Config {
             dir: session_dir(&self.root.path().join(home), name).unwrap(),
             membership: self.domain.clone(),
+            transport: String::new(),
             detached: false,
         }
     }
@@ -971,7 +972,7 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
         {
             let (mut s, mut evs) = world.open_session(detached()).await;
             let (tx, rx) = oneshot::channel();
-            s.handle(crate::session::Inbound::Attach(String::new(), tx));
+            s.handle(crate::session::Inbound::Attach(String::new(), None, tx));
             let reader = rx.await.unwrap().unwrap();
             let mut seqs = Vec::new();
             for text in ["old-seq", "new-seq"] {

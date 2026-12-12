@@ -37,7 +37,19 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } else {
                 lmk_carrier::EgressPolicy::from_env()
             };
-            let network = Network::from_env(&home, cli.proxy.as_deref(), egress)?;
+            use sha2::{Digest, Sha256};
+            let proxy = lmk_carrier::resolve_proxy_from_env(cli.proxy.as_deref())?;
+            let network = Network::with_roots(&home, letmeknow::roots()?, egress, proxy.as_ref())?;
+            // Compare actual transport settings over authenticated local IPC. Never log
+            // the URL (it can contain credentials) or persist this fingerprint.
+            let mut hash = Sha256::new();
+            hash.update(format!("{egress:?}\0"));
+            if let Some(proxy) = proxy { hash.update(proxy.as_str()); }
+            hash.update([0]);
+            if let Some(file) = std::env::var_os("LETMEKNOW_CA") {
+                hash.update(std::fs::read(file)?);
+            }
+            let transport = hex::encode(hash.finalize());
             let fp = lmk_node::fp(&letmeknow::device(&home)?.0);
             let dir = session_dir(&home, &fp)?;
             let selected = cli.session.map(|name| session_named(&home, name)).transpose()?;
@@ -56,7 +68,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 letmeknow::cli::private_dir(&primary)?;
                 Some(letmeknow::lock::SessionLock::try_acquire(&primary)?)
             } else { None };
-            let config = Config { dir, membership, detached: true };
+            let config = Config { dir, membership, transport, detached: true };
             let print = |line: String| {
                 use std::io::Write;
                 writeln!(std::io::stdout(), "{line}")

@@ -377,7 +377,7 @@ struct Call {
 #[serde(rename_all = "snake_case")]
 enum Ask {
     Request(Request),
-    Attach {},
+    Attach { transport: Option<String> },
 }
 
 /// The most bytes of a call: a message of the 16 MiB members take, as a 12 MiB attachment is in base64, and the call's
@@ -568,9 +568,9 @@ async fn answer(
             let _ = inbound.send(Inbound::Request(route, request, reply));
             answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
         }
-        Ok(Call { route, ask: Ask::Attach {}, .. }) => {
+        Ok(Call { route, ask: Ask::Attach { transport }, .. }) => {
             let (reply, attached) = oneshot::channel();
-            if inbound.send(Inbound::Attach(route.clone(), reply)).is_err() {
+            if inbound.send(Inbound::Attach(route.clone(), transport, reply)).is_err() {
                 return;
             }
             let mut reader = match attached.await {
@@ -581,6 +581,9 @@ async fn answer(
                 }
                 Err(_) => return,
             };
+            // A long-lived, authenticated reader has its own exclusive slot. Release
+            // the command permit so many terminals cannot starve sends or admin requests.
+            drop(_permit);
             // A line goes out once the reader has printed the one before it, and says so with an empty line. Anything else
             // from the reader, or its end closing, ends the attachment.
             async fn send_and_ack(
@@ -698,11 +701,11 @@ pub async fn attach(home: &Path, session: &str, mut print: impl FnMut(String) ->
 
 /// Returns true if the device stopped and the caller should reconnect.
 pub(crate) async fn read_once(
-    (stream, token): (TcpStream, String), route: &str, membership: Option<&str>,
+    (stream, token): (TcpStream, String), route: &str, config: Option<&crate::session::Config>,
     print: &mut impl FnMut(String) -> std::io::Result<()>,
 ) -> Result<bool> {
     let (read, mut write) = stream.into_split();
-    let call = Call { token, route: route.to_owned(), ask: Ask::Attach {} };
+    let call = Call { token, route: route.to_owned(), ask: Ask::Attach { transport: config.map(|c| c.transport.clone()) } };
     write.write_all(format!("{}\n", serde_json::to_string(&call)?).as_bytes()).await?;
     let mut lines = BufReader::new(read).lines();
     let mut first = true;
@@ -711,8 +714,8 @@ pub(crate) async fn read_once(
             let ready: Value = serde_json::from_str(&line)?;
             if let Some(error) = ready.get("error").and_then(Value::as_str) { bail!("{error}"); }
             ensure!(ready["type"] == "ready", "expected ready from device");
-            if let Some(domain) = membership {
-                ensure!(ready["membership"] == domain, "running device uses another membership service");
+            if let Some(config) = config {
+                ensure!(ready["membership"] == config.membership, "running device uses another membership service");
             }
             first = false;
         }

@@ -173,6 +173,8 @@ fn terminal_election_persistent_device_and_expiry() {
     let (mut a, first) = open(&[]);
     let device: Value = serde_json::from_slice(&letmeknow(&home, &["device"]).stdout).unwrap();
     assert_eq!(first["device"], device["fp"]);
+    let other = letmeknow(&home, &["--proxy", "socks5h://localhost:9000", "listen", "--membership", "localhost:1"]);
+    assert!(!other.status.success() && String::from_utf8_lossy(&other.stderr).contains("different proxy"));
     let parked: Value = serde_json::from_slice(&letmeknow(&home, &["reserve"]).stdout).unwrap();
     let address = parked["fp"].as_str().unwrap();
     let (mut b, second) = open(&["--session", address]);

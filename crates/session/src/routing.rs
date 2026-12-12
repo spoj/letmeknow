@@ -114,7 +114,7 @@ pub async fn listen(
                             }
                             print(line)
                         };
-                        return cli::read_once(channel, id, Some(&config.membership), &mut output).await;
+                        return cli::read_once(channel, id, Some(&config), &mut output).await;
                     }
                     Err(_) if !crate::lock::locked(dir) => return Ok(true),
                     Err(e) if retries > 600 => return Err(e).context("device listener did not become ready"),
