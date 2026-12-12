@@ -126,7 +126,7 @@ def main():
         alice, bob = h.listen("alice", extra_args=proxy_args), h.listen("bob", extra_args=proxy_args)
 
         invite = h.run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#17."), "alice creates #17. invite over socks5h://")
+        check(invite["link"].startswith("https://letmeknow.dev/i#18."), "alice creates #18. invite over socks5h://")
         joined = h.run("bob", "join", invite["link"])
         check(joined["group"] == invite["group"], "bob joins over socks5h://")
         alice.expect("joined", lambda e: e["member"] == bob.fp)

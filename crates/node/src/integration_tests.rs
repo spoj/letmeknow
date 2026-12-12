@@ -163,7 +163,7 @@ async fn inviter_only_invite_rules_leaves_intros_and_forget_scrub() {
     let daves_inv = dave.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     assert!(format!("{:#}", erin.join(&daves_inv, None).await.unwrap_err()).contains("neither admitted nor an admin"));
 
-    admit_dev(&alice, &gid.0, 3).await;
+    alice.change_settings(&gid.0, |s| s.admitted.push(erin.key())).await.unwrap();
     dave.caught_up(&gid.0).await.unwrap();
     assert_eq!(erin.join(&dave.invite(&gid.0, INVITE_VALID, None).await.unwrap(), None).await.unwrap(), gid);
 

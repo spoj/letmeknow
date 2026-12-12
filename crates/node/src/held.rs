@@ -452,7 +452,7 @@ pub(crate) fn store_in(provider: &SqliteProvider, gid: &[u8], record: &Record) -
 
 pub(crate) fn member_by_key_in(g: &G, key: &[u8]) -> Member {
     let found = g.mls.members().into_iter().find(|m| m.key == key);
-    found.map_or_else(|| Member { key: Bytes(key.to_vec()), device: None }, |m| Member::from(&m))
+    found.map_or_else(|| Member { key: Bytes(key.to_vec()) }, |m| Member::from(&m))
 }
 
 pub(crate) fn show_in(provider: &SqliteProvider, me: &[u8], g: &mut G, gid: &[u8], record: &Record) -> Result<()> {
@@ -638,7 +638,7 @@ impl State {
     pub(crate) fn member_by_key(&self, gid: &[u8], key: &[u8]) -> Member {
         self.groups
             .get(gid)
-            .map_or_else(|| Member { key: Bytes(key.to_vec()), device: None }, |g| member_by_key_in(g, key))
+            .map_or_else(|| Member { key: Bytes(key.to_vec()) }, |g| member_by_key_in(g, key))
     }
 
     /// The deps of a message this session sends now: its frontier, of messages it still holds.

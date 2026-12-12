@@ -1,17 +1,15 @@
 //! What a group's MLS state carries for us, and the plaintext of its application messages.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{Bytes, directory};
 
-pub const PROTOCOL: u32 = 17;
+pub const PROTOCOL: u32 = 18;
 /// Minimum and maximum values for `Settings.carry` (days, bounded by the 7-day carrier TTL).
 pub const MIN_CARRY: u32 = 1;
 pub const MAX_CARRY: u32 = 7;
-/// What a device's certificate of a session covers, before the session's key.
-pub const DEVICE: &[u8] = b"letmeknow device v1\0";
 /// What a member's leave covers, before the group's id and the epoch its membership began in.
 pub const LEAVE: &[u8] = b"letmeknow leave v1\0";
 /// The private-use extension types: settings in the group context, and leaf data.
@@ -66,59 +64,26 @@ pub struct Settings {
     pub membership: Service,
     /// Where this group's Store-and-Forward envelopes travel.
     pub carrier: Carrier,
-    /// Session keys and device keys: a member is an admin by its own, or by the device that certified it.
+    /// Exact MLS signing keys of administrators.
     pub admins: Vec<Bytes>,
-    /// Device keys whose sessions any member may add.
+    /// Additional exact device keys any member may add.
     pub admitted: Vec<Bytes>,
 }
 
-/// The leaf node extension `LEAF_EXTENSION`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Leaf {
-    /// The certificate of the session by the device it runs on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<Device>,
-}
-
-/// A device's certificate that a session runs on it: its signature over `DEVICE ‖ session key`, by `algorithm`:
-/// `ed25519`, or `p256`, ECDSA on P-256 with SHA-256, whose key is SEC1-encoded, compressed, and whose signature is
-/// r ‖ s.
+/// Protocol marker in the MLS leaf. The MLS signature key is the sole device identity.
+/// In particular a peer cannot delegate admission or administration through a certificate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Device {
-    pub algorithm: String,
-    pub key: Bytes,
-    pub sig: Bytes,
+#[serde(deny_unknown_fields)]
+pub struct Leaf {
+    pub protocol: u32,
 }
 
-impl Device {
-    /// An Ed25519 device key's certificate of the session with key `session`.
-    pub fn sign(key: &SigningKey, session: &[u8]) -> Self {
-        let sig = key.sign(&[DEVICE, session].concat());
-        Device { algorithm: "ed25519".into(), key: key.verifying_key().to_bytes().into(), sig: sig.to_bytes().into() }
-    }
-
-    /// Whether it certifies the session with key `session`.
-    pub fn verify(&self, session: &[u8]) -> bool {
-        let signed = [DEVICE, session].concat();
-        match self.algorithm.as_str() {
-            "ed25519" => {
-                let (Ok(key), Ok(sig)) = (<[u8; 32]>::try_from(self.key.0.as_slice()), Signature::from_slice(&self.sig.0)) else { return false };
-                VerifyingKey::from_bytes(&key).is_ok_and(|key| key.verify_strict(&signed, &sig).is_ok())
-            }
-            "p256" => {
-                use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-                let (Ok(key), Ok(sig)) = (VerifyingKey::from_sec1_bytes(&self.key.0), Signature::from_slice(&self.sig.0)) else { return false };
-                self.key.0.len() == 33 && key.verify(&signed, &sig).is_ok()
-            }
-            _ => false,
-        }
-    }
+impl Default for Leaf {
+    fn default() -> Self { Self { protocol: PROTOCOL } }
 }
 
-/// Whether `key` is a key in the one form a session's or a device's has: Ed25519's 32 bytes, or P-256's 33, compressed.
 pub fn is_key(key: &[u8]) -> bool {
     <[u8; 32]>::try_from(key).is_ok_and(|key| VerifyingKey::from_bytes(&key).is_ok())
-        || key.len() == 33 && p256::ecdsa::VerifyingKey::from_sec1_bytes(key).is_ok()
 }
 
 /// The core's own payloads. The plaintext of an MLS application message is JSON with a `type`; every type but these
@@ -193,43 +158,28 @@ mod tests {
         assert!(matches!(unknown_c, Carrier::Newer(_)) && serde_json::to_string(&unknown_c).unwrap() == r#"{"s3":{"bucket":"b"}}"#);
         assert!(matches!(serde_json::from_str::<Carrier>(r#""nostr""#).unwrap(), Carrier::Newer(_)));
 
-        let text = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"url":"https://sf.example","future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
+        let text = r#"{"protocol":18,"carry":7,"update":86400,"membership":{"serve":{"key":"Ag","domain":"h.example","future":"t"}},"carrier":{"mailbox":{"url":"https://sf.example","future":1}},"admins":["AQ"],"admitted":[],"color":"red"}"#;
         let settings: Settings = serde_json::from_str(text).unwrap();
         let Service::Serve { rest, .. } = &settings.membership else { panic!("serve") };
         let Carrier::Mailbox { url, rest: c_rest } = &settings.carrier else { panic!("mailbox") };
         assert_eq!((&rest["future"], &settings.admins[..], url.as_str(), &c_rest["future"]), (&serde_json::json!("t"), &[Bytes(vec![1])][..], "https://sf.example", &serde_json::json!(1)));
-        let leaf: Leaf = serde_json::from_str(r#"{"device":null,"later":1}"#).unwrap();
-        assert_eq!((leaf, serde_json::to_string(&Leaf { device: None }).unwrap()), (Leaf { device: None }, "{}".into()));
+        assert!(serde_json::from_str::<Leaf>(r#"{"device":null}"#).is_err());
+        assert!(serde_json::from_str::<Leaf>(r#"{"protocol":18,"device":null}"#).is_err());
+        assert_eq!(serde_json::to_string(&Leaf::default()).unwrap(), r#"{"protocol":18}"#);
     }
 
     #[test]
-    fn a_device_certifies_one_session_by_ed25519_or_p256_and_key_forms() {
-        let (session, other) = ([1; 32], [2; 32]);
-        let sk_ed = SigningKey::from_bytes(&[7; 32]);
-        let device = Device::sign(&sk_ed, &session);
-        assert!(device.verify(&session) && !device.verify(&other));
-        assert!(!Device { algorithm: "p256".into(), ..device.clone() }.verify(&session));
-        assert!(!Device { algorithm: "rsa".into(), ..device }.verify(&session));
-
-        use p256::ecdsa::signature::Signer as _;
-        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-        let sig: p256::ecdsa::Signature = key.sign(&[DEVICE, &session].concat());
-        let (compressed, uncompressed) = (key.verifying_key().to_encoded_point(true), key.verifying_key().to_encoded_point(false));
-        let device = Device { algorithm: "p256".into(), key: Bytes::from(compressed.as_bytes()), sig: sig.to_bytes().as_slice().into() };
-        assert!(device.sig.0.len() == 64 && device.verify(&session) && !device.verify(&other));
-        assert!(!Device { key: Bytes::from(uncompressed.as_bytes()), ..device.clone() }.verify(&session));
-        assert!(!Device { algorithm: "ed25519".into(), ..device }.verify(&session));
-
-        assert!(is_key(&sk_ed.verifying_key().to_bytes()) && is_key(compressed.as_bytes()));
-        assert!(!is_key(uncompressed.as_bytes()) && !is_key(&[2; 32]) && !is_key(&[4; 33]));
+    fn only_device_signing_keys_are_accepted() {
+        assert!(is_key(&ed25519_dalek::SigningKey::from_bytes(&[7;32]).verifying_key().to_bytes()));
+        assert!(!is_key(&[2; 32]) && !is_key(&[4; 33]));
     }
 
-    /// Golden-bytes test proving `Settings` JSON wire serialization matches `0.28.5` (`PROTOCOL = 17`) byte-for-byte
+    /// Golden-bytes test proving `Settings` JSON wire serialization matches `0.29.0` (`PROTOCOL = 18`) byte-for-byte
     /// for both `Carrier::Directory` and `Carrier::Mailbox` after removing `Subgroup` and making `carrier` non-optional.
     #[test]
-    fn settings_v0285_json_wire_compatibility_golden() {
-        const GOLDEN_DIR_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
-        const GOLDEN_MB_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+    fn settings_v0290_json_wire_compatibility_golden() {
+        const GOLDEN_DIR_JSON: &str = r#"{"protocol":18,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+        const GOLDEN_MB_JSON: &str = r#"{"protocol":18,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
 
         let dir = Settings {
             protocol: PROTOCOL,

@@ -112,7 +112,7 @@ impl Node {
         Ok(Bytes(gid))
     }
 
-    /// Whether the member with key `key` is an admin of the group: by its key, or by the device that certified it.
+    /// Whether the member with key `key` is an admin of the group: by its device key.
     pub fn admin(&self, gid: &[u8], key: &[u8]) -> Result<bool> {
         Ok(self.inner.read_state().group(gid)?.mls.admin(key))
     }

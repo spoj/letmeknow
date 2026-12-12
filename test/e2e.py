@@ -17,9 +17,9 @@ def main():
         alice, bob, carol = (h.listen(s) for s in ("alice", "bob", "carol"))
         check(os.path.samefile(alice.ready["bin"], h.bin), "ready names the session's program, which runs the other commands")
 
-        # An invite (#17., no legacy iroh `via` field), and chat.
+        # An invite (#18., no legacy iroh `via` field), and chat.
         invite = h.run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#17."), "invite gives a #17. link to a new chat")
+        check(invite["link"].startswith("https://letmeknow.dev/i#18."), "invite gives a #18. link to a new chat")
         check("via" not in invite, "invite output has no legacy iroh `via` field")
         group = invite["group"]
         alice_group = h.run("alice", "groups")["groups"][0]
@@ -107,7 +107,7 @@ def main():
         alice.expect("left", lambda e: e["member"] == carol.fp)
         check(h.run("carol", "groups") == {}, "carol is in no group after removal and forget/scrub")
 
-        # Durable async inviter-only (#17.) admission + offline catch-up:
+        # Durable async inviter-only (#18.) admission + offline catch-up:
         # Only Bob (the sole holder of invite_sk) can admit Erin. Bob stops before Erin starts joining;
         # Erin posts her PendingJoin to the dropbox and waits while Alice sends a message. When Bob
         # restarts, he catches up on Alice's message AND automatically admits Erin's waiting join.

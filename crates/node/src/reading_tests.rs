@@ -285,7 +285,7 @@ async fn apply_savepoint_rollback_and_caught_up_recovery() {
 
     // 1. Welcome write (`node/commit/`) and `node/log/` roll back cleanly.
     let joiner_prov = SqliteProvider::open(":memory:".as_ref()).unwrap();
-    let joiner_sess = Session::create(&joiner_prov, |_| Leaf { device: None }).unwrap();
+    let joiner_sess = Session::create(&joiner_prov, |_| Leaf::default()).unwrap();
     let kp = joiner_sess.key_package(&joiner_prov).unwrap();
     let (entry, log_b, pos_b, ep_b) = {
         let mut st = alice.inner.lock();

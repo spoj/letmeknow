@@ -658,7 +658,7 @@ mod tests {
         let domains: &[&[u8]] = &[
             CARRIER_LABEL.as_bytes(), SF_HKDF_SALT, SF_WRITE_KEY_INFO, SF_OUTER_KEY_INFO, SF_NONCE_KEY_INFO,
             SF_TAG_DOMAIN, SF_ENVELOPE_DOMAIN, SF_DETNONCE_DOMAIN, SF_PUT_DOMAIN, SF_JOIN_REQ_DOMAIN,
-            SF_JOIN_RESP_DOMAIN, crate::group::DEVICE, crate::group::LEAVE, crate::held::SEALING, crate::peer::INTRO,
+            SF_JOIN_RESP_DOMAIN, crate::group::LEAVE, crate::held::SEALING, crate::peer::INTRO,
         ];
         assert_eq!(domains.iter().copied().collect::<BTreeSet<_>>().len(), domains.len());
 

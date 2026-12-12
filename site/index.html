@@ -25,7 +25,7 @@ store-and-forward carrier; no server can read what they say.</p>
 <script>
   // The command is for a shell: only what an invite's fragment is made of goes into it.
   if (/^#[\w.-]+$/.test(location.hash)) {
-    const legacy = { "#16.": "0.27" };
+    const legacy = { "#16.": "0.27", "#17.": "0.28" };
     const hit = Object.entries(legacy).find(([prefix]) => location.hash.startsWith(prefix));
     const cli = hit ? `@letmeknow/cli@${hit[1]}` : "@letmeknow/cli@0.28";
     document.getElementById("invite").hidden = false;

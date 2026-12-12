@@ -15,7 +15,7 @@ pub const DOMAIN: &str = "relay.letmeknow.dev";
 /// letmeknow.dev's membership service key, hex. Its routes are at `DOMAIN`.
 pub const MEMBERSHIP_KEY: &str = "4b0be3befd0c240033aa446df4d24b69ff758fa93593123e525c98f7c46ae046";
 
-/// `https://letmeknow.dev/i#17.<secret>.<domain>.<key>.<group>.<by>.<joined>.<invite_pk>[.<carrier_url>]`, every
+/// `https://letmeknow.dev/i#18.<secret>.<domain>.<key>.<group>.<by>.<joined>.<invite_pk>[.<carrier_url>]`, every
 /// field after the version in unpadded base64url: the domain and key are the group's membership service's; the group is
 /// the one it admits to; `by` is the session key of the member that made it and `joined` the epoch that member's
 /// membership began in (8 bytes big-endian); `invite_pk` is the 32-byte ephemeral X25519 public key for encrypting
@@ -52,7 +52,7 @@ impl Invite {
             &joined,
             &self.invite_pk,
         ];
-        let mut link = format!("{INVITE_PREFIX}17.{}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
+        let mut link = format!("{INVITE_PREFIX}18.{}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
         if let Some(url) = &self.carrier {
             link.push('.');
             link.push_str(&URL_SAFE_NO_PAD.encode(url.as_bytes()));
@@ -85,7 +85,7 @@ impl Invite {
         };
         let fragment = link.split_once('#').context("an invite link has a part after #")?.1;
         let mut fields = fragment.split('.');
-        ensure!(fields.next() == Some("17"), "this invite link is from another version of letmeknow");
+        ensure!(fields.next() == Some("18"), "this invite link is from another version of letmeknow");
         let secret = URL_SAFE_NO_PAD.decode(fields.next().context("no secret")?)?.try_into().ok().context("a secret is 16 bytes")?;
         let domain = String::from_utf8(URL_SAFE_NO_PAD.decode(fields.next().context("no domain")?)?)?;
         directory::check_domain(&domain)?;
@@ -156,15 +156,15 @@ mod tests {
         assert!(Invite::parse(&bad_carrier).is_err());
         let two_carriers = format!("{explicit_link}.{}", URL_SAFE_NO_PAD.encode(b"https://sf2.example"));
         assert!(Invite::parse(&two_carriers).unwrap_err().to_string().contains("more than one carrier"));
-        assert!(Invite::parse("https://letmeknow.dev/i#17.AA.AA").is_err());
+        assert!(Invite::parse("https://letmeknow.dev/i#18.AA.AA").is_err());
         assert!(Invite::parse(link.rsplit_once('.').unwrap().0).unwrap_err().to_string().contains("no invite public key"));
-        assert!(Invite::parse(&link.replacen("#17.", "#16.", 1)).unwrap_err().to_string().contains("another version"));
-        assert!(Invite::parse(&link.replacen("#17.", "#18.", 1)).unwrap_err().to_string().contains("another version"));
+        assert!(Invite::parse(&link.replacen("#18.", "#16.", 1)).unwrap_err().to_string().contains("another version"));
+        assert!(Invite::parse(&link.replacen("#18.", "#17.", 1)).unwrap_err().to_string().contains("another version"));
 
         // Mail gateway URL Defense v3 unwrapping.
         let wrapped_inv = Invite { carrier: Some("https://sf.example".into()), ..sample_invite("relay.example") };
         let wlink = wrapped_inv.link();
-        for (rewritten, replaced) in [(wlink.replace('#', "*"), "#"), (wlink.replace("#17", "**B"), "#17"), (wlink.replace("i#", "**A"), "i#")] {
+        for (rewritten, replaced) in [(wlink.replace('#', "*"), "#"), (wlink.replace("#18", "**B"), "#18"), (wlink.replace("i#", "**A"), "i#")] {
             let wrapped = format!("https://urldefense.com/v3/__{rewritten}__;{}!!recipient!signature$", URL_SAFE_NO_PAD.encode(replaced));
             assert_eq!(Invite::parse(&wrapped).unwrap(), wrapped_inv, "{wrapped}");
         }

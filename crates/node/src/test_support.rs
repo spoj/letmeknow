@@ -319,13 +319,12 @@ impl TestNet {
         mock_factory(self.carriers.clone())
     }
 
-    pub fn config(&self, device_seed: u8) -> Config {
+    pub fn config(&self, _device_seed: u8) -> Config {
         Config {
             home: self.domain.clone(),
             post: self.post(),
             resolve: self.resolve(),
             carriers: self.carrier_factory(),
-            device: SigningKey::from_bytes(&[device_seed; 32]),
         }
     }
 

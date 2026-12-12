@@ -336,25 +336,19 @@ fn leaf_of(extensions: &Extensions<LeafNode>) -> Option<Leaf> {
     serde_json::from_slice(&extensions.unknown(LEAF_EXTENSION)?.0).ok()
 }
 
-/// A leaf node's data, which must hold of its session: the certificate of the device it names, if any.
+/// Only the MLS credential and signature key identify a device.
 fn proven(leaf: &LeafNode) -> Result<Leaf> {
-    let key = leaf.signature_key().as_slice();
     let data = leaf_of(leaf.extensions()).context("a leaf without its data")?;
-    ensure!(data.device.as_ref().is_none_or(|device| device.verify(key)), "a leaf its device did not certify");
+    ensure!(data.protocol == PROTOCOL, "wrong leaf protocol");
     Ok(data)
 }
 
-/// Whether a session, by its key and its leaf data, is one of the settings' admins: by its key, or by the device that
-/// certified it.
-fn admin(settings: &Settings, key: &[u8], leaf: Option<&Leaf>) -> bool {
-    let device = leaf.and_then(|leaf| leaf.device.as_ref());
-    settings.admins.iter().any(|admin| admin.0 == key) || device.is_some_and(|device| settings.admins.contains(&device.key))
+fn admin(settings: &Settings, key: &[u8]) -> bool {
+    settings.admins.iter().any(|admin| admin.0 == key)
 }
 
-/// Whether the settings let any member add a session, by its leaf data: the device that certified it is admitted, or an
-/// admin.
-fn admits(settings: &Settings, leaf: &Leaf) -> bool {
-    leaf.device.as_ref().is_some_and(|device| settings.admitted.contains(&device.key) || settings.admins.contains(&device.key))
+fn admits(settings: &Settings, key: &[u8]) -> bool {
+    settings.admitted.iter().any(|k| k.0 == key) || admin(settings, key)
 }
 
 /// Whether `sig` is the leave of the member with key `key` of the group `group`, whose memberships `memberships` name it.
@@ -595,7 +589,7 @@ fn check_group_carrier(settings: &Settings) -> Result<()> {
 }
 
 impl Group {
-    /// A new group, of this session alone, whose admins are this session and the device that certified it, whatever
+    /// A new group, of this session alone, whose admins are the founding device, whatever
     /// `settings` name, starting on the validated `initial_carrier` URL.
     pub fn create(
         provider: &SqliteProvider,
@@ -616,14 +610,10 @@ impl Group {
         }
         ensure!(
             settings.admitted.iter().all(|key| is_key(&key.0)),
-            "settings hold an admitted key that is neither Ed25519 nor compressed P-256"
+            "settings hold an admitted key that is not an Ed25519 device key"
         );
-        ensure!(
-            session.leaf.device.as_ref().is_none_or(|device| device.verify(session.key())),
-            "a creator leaf whose device did not certify its session"
-        );
-        let device = session.leaf.device.as_ref().map(|device| device.key.clone());
-        let admins: Vec<Bytes> = [Bytes(session.key().to_vec())].into_iter().chain(device).collect();
+        ensure!(session.leaf.protocol == PROTOCOL, "wrong leaf protocol");
+        let admins: Vec<Bytes> = vec![Bytes(session.key().to_vec())];
         let settings = Settings { admins, ..settings.clone() };
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(CIPHERSUITE)
@@ -703,7 +693,7 @@ impl Group {
             ensure!(!settings.admins.is_empty(), "a group whose settings name no admin");
             ensure!(
                 settings.admins.iter().chain(&settings.admitted).all(|key| is_key(&key.0)),
-                "a group whose settings hold a key that is neither Ed25519 nor compressed P-256"
+                "a group whose settings hold a key that is not an Ed25519 device key"
             );
             ensure!(staged.group_context().group_id().as_slice() == gid, "a Welcome into another group than the link names");
             ensure!(
@@ -897,15 +887,13 @@ impl Group {
         settings_of(self.mls.extensions()).expect("every epoch's settings were checked")
     }
 
-    /// Whether the member with key `key` is an admin: by its key, or by the device its leaf names.
+    /// Administrative authority belongs to the exact member key.
     pub fn admin(&self, key: &[u8]) -> bool {
-        let leaf = self.members().into_iter().find(|m| m.key == key).map(|m| m.leaf);
-        admin(&self.settings(), key, leaf.as_ref())
+        admin(&self.settings(), key)
     }
 
-    /// Whether any member may add the session with leaf data `leaf`: its device is admitted, or an admin.
-    pub fn admits(&self, leaf: &Leaf) -> bool {
-        admits(&self.settings(), leaf)
+    pub fn admits(&self, key: &[u8]) -> bool {
+        admits(&self.settings(), key)
     }
 
     /// This session's leave of its membership, for its `leave` to carry: a commit that removes it may carry the leave in
@@ -1504,7 +1492,7 @@ fn rules(
 ) -> Result<()> {
     let settings = settings_of(group.extensions())?;
     let committer = Member::of(group, by).context("not a member")?;
-    let admin = admin(&settings, &committer.key, Some(&committer.leaf));
+    let admin = admin(&settings, &committer.key);
     let removed: Vec<Vec<u8>> = staged
         .remove_proposals()
         .filter_map(|r| group.member_at(r.remove_proposal().removed()))
@@ -1526,8 +1514,8 @@ fn rules(
                 let key = leaf.signature_key().as_slice();
                 ensure!(names_its_key(leaf.credential(), key), "a credential that names another key");
                 ensure!(!removed.iter().any(|removed| removed == key), "a commit that adds a key it removes");
-                let leaf = proven(leaf)?;
-                ensure!(admin || admits(&settings, &leaf), "an Add by a member that is no admin, of a session whose device is neither admitted nor an admin");
+                proven(leaf)?;
+                ensure!(admin || admits(&settings, key), "an Add by a member that is no admin, of a session whose device is neither admitted nor an admin");
                 ensure!(session_keys.insert(key.to_vec()), "a commit after which two members share one session key");
             }
             Proposal::Remove(remove) => {
@@ -1543,7 +1531,7 @@ fn rules(
                 ensure!(fixed(&new) == fixed(&settings), "a settings change of more than the admins, admitted devices, and carrier");
                 check_group_carrier(&new)?;
                 ensure!(!new.admins.is_empty(), "a settings change that leaves the group no admin");
-                ensure!(new.admins.iter().chain(&new.admitted).all(|key| is_key(&key.0)), "a settings change with a key that is neither Ed25519 nor compressed P-256");
+                ensure!(new.admins.iter().chain(&new.admitted).all(|key| is_key(&key.0)), "a settings change with a key that is not an Ed25519 device key");
             }
             Proposal::PreSharedKey(psk) => {
                 let psk_id: PreSharedKeyId = parse(&tls_codec::Serialize::tls_serialize_detached(psk.as_ref())?)?;

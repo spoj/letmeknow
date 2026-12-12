@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::SigningKey;
 use lmk_carrier::{EgressPolicy, HttpTransport};
 use lmk_core::provider::SqliteProvider;
 use lmk_node::{Config, Event, INVITE_VALID, Node, http_carriers};
@@ -32,12 +31,11 @@ async fn split_host_directory_full_node_lifecycle() {
     let carrier = TestBackend::start_carrier_only().await;
     let hub = TestBackend::start_membership_only(Some(carrier.carrier_url().to_owned())).await;
     let transport = HttpTransport::new(tls_config_trusting(&[&hub, &carrier]), EgressPolicy::AllowLoopback, None).unwrap();
-    let cfg = |seed: u8| Config {
+    let cfg = |_seed: u8| Config {
         home: hub.domain().to_owned(),
         post: post_trusting(&[&hub, &carrier]),
         resolve: testing_resolve(),
         carriers: http_carriers(transport.clone()),
-        device: SigningKey::from_bytes(&[seed; 32]),
     };
     let settings = Settings {
         protocol: PROTOCOL,

@@ -71,7 +71,7 @@ enum AdmitRefusal {
     MemberAlready,
     #[error("this invite is for another member")]
     ForAnother,
-    #[error("the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)")]
+    #[error("the joining device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)")]
     NotAdmitted,
 }
 
@@ -313,7 +313,7 @@ impl Node {
 }
 
 /// Whether `g`, as it stands, admits a joiner by its key and leaf data, by an invite, as the inviter `me`.
-fn admits(g: &G, me: &[u8], (joiner, leaf): &(Vec<u8>, Leaf), rule: &Rule) -> std::result::Result<(), AdmitRefusal> {
+fn admits(g: &G, me: &[u8], (joiner, _leaf): &(Vec<u8>, Leaf), rule: &Rule) -> std::result::Result<(), AdmitRefusal> {
     let members = g.mls.members();
     if corrected() >= rule.expires || g.mls.used(&rule.hash.0) {
         return Err(AdmitRefusal::Unknown);
@@ -327,7 +327,7 @@ fn admits(g: &G, me: &[u8], (joiner, leaf): &(Vec<u8>, Leaf), rule: &Rule) -> st
     if !members.iter().all(|member| member.key != *joiner) {
         return Err(AdmitRefusal::MemberAlready);
     }
-    if !(g.mls.admits(leaf) || (g.mls.admin(me) && g.mls.admin(&rule.by.0))) {
+    if !(g.mls.admits(joiner) || (g.mls.admin(me) && g.mls.admin(&rule.by.0))) {
         return Err(AdmitRefusal::NotAdmitted);
     }
     Ok(())
@@ -1032,7 +1032,7 @@ mod tests {
             (AdmitRefusal::InviterLeft, "its inviter left the group"),
             (AdmitRefusal::MemberAlready, "this session is a member already"),
             (AdmitRefusal::ForAnother, "this invite is for another member"),
-            (AdmitRefusal::NotAdmitted, "the joining session's device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"),
+            (AdmitRefusal::NotAdmitted, "the joining device is neither admitted nor an admin, so only an admin admits it, by an admin's invite: an admin invites it, or admits its device (`admitted add`)"),
         ] {
             assert_eq!(r.to_string(), want);
         }

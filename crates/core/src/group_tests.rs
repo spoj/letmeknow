@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::provider::SqliteProvider;
-use lmk_proto::group::{ChatMessage, Device, Service};
+use lmk_proto::group::{ChatMessage, Service};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -31,7 +31,7 @@ pub(crate) fn settings() -> Settings {
     }
 }
 
-pub(crate) fn leaf() -> Leaf { Leaf { device: None } }
+pub(crate) fn leaf() -> Leaf { Leaf::default() }
 
 pub(crate) fn device(seed: u8) -> ed25519_dalek::SigningKey { ed25519_dalek::SigningKey::from_bytes(&[seed; 32]) }
 
@@ -57,14 +57,7 @@ pub(crate) struct Member {
 impl Member {
     pub fn new(provider: SqliteProvider) -> Self {
         let session = Session::create(&provider, |_| leaf()).unwrap();
-        let mut member = Member { provider, session, group: None, pos: 0, sent: Vec::new() };
-        member.on(Some(&device(0)));
-        member
-    }
-
-    pub fn on(&mut self, device: Option<&ed25519_dalek::SigningKey>) {
-        let leaf = Leaf { device: device.map(|d| Device::sign(d, self.session.key())) };
-        self.session.set_leaf(&self.provider, leaf).unwrap();
+        Member { provider, session, group: None, pos: 0, sent: Vec::new() }
     }
 
     pub fn g(&mut self) -> &mut Group { self.group.as_mut().unwrap() }
@@ -423,6 +416,8 @@ fn applied(read: &Read) -> &Applied { read.1.as_ref().expect("a commit") }
 fn commit_race() {
     let mut w = World::n(4);
     w.found(0, &[1, 2]);
+    let admin = w.m[1].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1, 2]);
     let e = w.m[0].g().epoch();
     let a = w.m[0].commit_update();
     let kp_d = w.key_package(3);
@@ -458,6 +453,8 @@ fn commit_race() {
 fn junk_is_skipped() {
     let mut w = World::n(5);
     w.found(0, &[1, 2, 3]);
+    let admin = w.m[2].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1, 2, 3]);
     let old = w.m[1].commit_update().entry;
     let p_old = w.post(old);
     w.read(&[0, 1, 2, 3]);
@@ -495,6 +492,8 @@ fn junk_is_skipped() {
 fn commit_entry_requires_signature_and_never_opens_as_message() {
     let mut w = World::n(4);
     w.found(0, &[1, 2]);
+    let admin = w.m[1].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1, 2]);
     let kp = w.key_package(3);
     let commit = w.m[1].commit_add(vec![kp]);
     let inner = w.m[0].open_inner(&commit.entry);
@@ -639,14 +638,14 @@ fn settings_leaf_data_and_key_packages() {
     }
 
     // Settings survive Welcome.
-    w.add(2, 3, &[0, 1, 2]);
-    assert_eq!(w.m[3].g().settings(), Settings { admins: vec![w.m[0].key_bytes(), key_of(&device(0))], ..settings() });
+    w.add(0, 3, &[0, 1, 2]);
+    assert_eq!(w.m[3].g().settings(), Settings { admins: vec![w.m[0].key_bytes()], ..settings() });
     w.agree(&[0, 1, 2, 3]);
 
     // Leaf data updates propagate and survive a subsequent key update.
     assert_eq!(w.m[0].g().members().into_iter().map(|m| m.leaf).collect::<Vec<_>>(), [0, 1, 2, 3].map(|i| w.m[i].session.leaf.clone()));
     let b = w.m[2].index_of_key(w.m[1].session.key());
-    let moved = Leaf { device: Some(Device::sign(&device(2), w.m[1].session.key())) };
+    let moved = Leaf::default();
     w.step(1, |c| c.leaf = Some(moved.clone()), &[0, 1, 2, 3]);
     for m in &mut w.m { assert_eq!(m.g().members()[b as usize].leaf, moved); }
     w.step_update(1, &[0, 1, 2, 3]);
@@ -659,6 +658,8 @@ fn settings_leaf_data_and_key_packages() {
 fn rules_bind_everyone() {
     let mut w = World::n(4);
     w.found(0, &[1, 2]);
+    let admin = w.m[1].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1, 2]);
     let mut changed = w.m[1].g().settings();
     changed.protocol = PROTOCOL + 1;
     let wire = unruled(&mut w.m[1], Aad { carrier: DEFAULT_CARRIER.into(), ..Aad::default() }, |b| {
@@ -808,7 +809,6 @@ fn held_seal_limits_claims_headers_and_publish_once() {
 #[test]
 fn aad_carrier_and_final_seqs_rules_and_removal_verdicts() {
     let mut w = World::n(5);
-    for m in &mut w.m[1..] { m.on(None); }
     w.found(0, &[1, 2, 3, 4]);
     let (b_key, c_key, d_key, e_key) = (w.m[1].key_bytes(), w.m[2].key_bytes(), w.m[3].key_bytes(), w.m[4].key_bytes());
     let (b_idx, c_idx, d_idx, e_idx) = (w.m[0].index_of_key(&b_key.0), w.m[0].index_of_key(&c_key.0), w.m[0].index_of_key(&d_key.0), w.m[0].index_of_key(&e_key.0));
@@ -938,6 +938,8 @@ fn add_binds_memberships_and_carrier_for_members_and_joiners() {
 fn invite_and_add_rules() {
     let mut w = World::n(4);
     w.found(0, &[1]);
+    let admin = w.m[1].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1]);
     // Removed key cannot be re-added in the same commit; Add and invite must be paired.
     let (kp_b, kp_c, b_idx) = (w.key_package(1), w.key_package(2), w.m[0].index_of_key(w.m[1].session.key()));
     assert!(w.m[0].refused_with(|c| { c.add = vec![kp_b]; c.invite = Some(invite()); c.remove = vec![b_idx]; }).contains("adds a key it removes"));
@@ -975,25 +977,25 @@ fn unproven_leaves_mismatched_credentials_and_duplicate_keys_are_refused() {
     w.found(0, &[1, 2]);
     let carrier = w.m[1].carrier();
     // 1. Unproven device leaf in self-update or Add, and duplicate session keys.
-    let bad_device = Leaf { device: Some(Device::sign(&device(0), w.m[2].session.key())) };
-    assert!(w.m[1].refused_with(|c| c.leaf = Some(bad_device.clone())).contains("device did not certify"));
+    let bad_device = Leaf { protocol: 17 };
+    assert!(w.m[1].refused_with(|c| c.leaf = Some(bad_device.clone())).contains("wrong leaf protocol"));
     let update = LeafNodeParameters::builder().with_extensions(leaf_extensions(&bad_device).unwrap()).build();
-    w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.leaf_node_parameters(update), &[0, 2], "device did not certify");
+    w.refused_past_rules(1, Aad { carrier: carrier.clone(), ..Aad::default() }, |b| b.leaf_node_parameters(update), &[0, 2], "wrong leaf protocol");
     w.read(&[1]);
 
     let d = &mut w.m[3];
     d.session.set_leaf(&d.provider, bad_device).unwrap();
     let package = w.key_package(3);
-    assert!(key_package_leaf(&w.m[0].provider, &package).unwrap_err().to_string().contains("device did not certify"));
-    assert!(w.m[0].refused_with(|c| { c.add = vec![package.clone()]; c.invite = Some(invite()); }).contains("device did not certify"));
+    assert!(key_package_leaf(&w.m[0].provider, &package).unwrap_err().to_string().contains("wrong leaf protocol"));
+    assert!(w.m[0].refused_with(|c| { c.add = vec![package.clone()]; c.invite = Some(invite()); }).contains("wrong leaf protocol"));
     let add = key_package_in(&w.m[0].provider, &package).unwrap();
-    w.refused_past_rules(0, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([add]), &[1, 2], "device did not certify");
+    w.refused_past_rules(0, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([add]), &[1, 2], "wrong leaf protocol");
     w.read(&[0]);
 
     let dup_kp = w.key_package(2);
     let err = w.m[0].refused_with(|c| { c.add = vec![dup_kp]; c.invite = Some(invite()); });
     assert!(err.to_lowercase().contains("duplicate") || err.contains("share one session key"), "{err}");
-    w.m[3].on(Some(&device(0)));
+    { let d = &mut w.m[3]; d.session.set_leaf(&d.provider, leaf()).unwrap(); }
     let (d1, d2) = (w.key_package(3), w.key_package(3));
     let err = w.m[0].refused_with(|c| { c.add = vec![d1, d2]; c.invite = Some(invite()); });
     assert!(err.to_lowercase().contains("duplicate") || err.contains("share one session key"), "{err}");
@@ -1024,30 +1026,23 @@ fn unproven_leaves_mismatched_credentials_and_duplicate_keys_are_refused() {
 #[test]
 fn create_join_and_load_validate_leaves_admins_settings_and_protocol() {
     let mut w = World::n(2);
-    // 1. Group::create rejects invalid keys in `settings.admitted` and uncertified/invalid `leaf.device`.
+    // 1. Group::create rejects invalid keys in `settings.admitted` and incompatible leaves.
     for bad_key in [Bytes(vec![1; 10]), Bytes(vec![4; 65]), Bytes(vec![0; 33])] {
-        assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { admitted: vec![bad_key], ..settings() }, DEFAULT_CARRIER).err().unwrap().to_string().contains("neither Ed25519 nor compressed P-256"));
+        assert!(Group::create(&w.m[0].provider, &w.m[0].session, &Settings { admitted: vec![bad_key], ..settings() }, DEFAULT_CARRIER).err().unwrap().to_string().contains("not an Ed25519 device key"));
     }
-    let b_key = w.m[1].session.key().to_vec();
-    for bad_dev in [
-        Device::sign(&device(0), &b_key),
-        Device { algorithm: "ed25519".into(), key: key_of(&device(0)), sig: Bytes(vec![0; 64]) },
-        Device { algorithm: "rsa".into(), key: Bytes(vec![1; 32]), sig: Bytes(vec![2; 64]) },
-    ] {
-        let a = &mut w.m[0];
-        a.session.set_leaf(&a.provider, Leaf { device: Some(bad_dev) }).unwrap();
-        assert!(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).err().unwrap().to_string().contains("device did not certify"));
-    }
+    let bad_leaf = Leaf { protocol: PROTOCOL - 1 };
+    let a = &mut w.m[0];
+    a.session.set_leaf(&a.provider, bad_leaf.clone()).unwrap();
+    assert!(Group::create(&a.provider, &a.session, &settings(), DEFAULT_CARRIER).err().unwrap().to_string().contains("wrong leaf protocol"));
 
-    // 2. Malicious creator bypassing Group::create with bad leaf, empty admins, or wrong protocol is refused by joiner/load.
-    let bad_leaf = Leaf { device: Some(Device::sign(&device(0), &b_key)) };
+    // 2. A malicious creator bypassing Group::create cannot admit a member with an incompatible leaf.
     let s = Settings { admins: vec![Bytes(w.m[0].session.key().to_vec())], ..settings() };
     raw_group(&mut w.m[0], &s, &bad_leaf);
     let package = w.key_package(1);
     let commit = w.m[0].commit(Change { carrier: DEFAULT_CARRIER.into(), add: vec![package.clone()], invite: Some(invite()), ..Change::default() });
-    assert!(join_error(&w.m[1], &w.m[0].open_inner(&commit.entry), &commit.admission.unwrap(), &package).contains("device did not certify"));
+    assert!(join_error(&w.m[1], &w.m[0].open_inner(&commit.entry), &commit.admission.unwrap(), &package).contains("wrong leaf protocol"));
 
-    w.m[0].on(Some(&device(0)));
+    { let a = &mut w.m[0]; a.session.set_leaf(&a.provider, leaf()).unwrap(); }
     let a_leaf = w.m[0].session.leaf.clone();
     raw_group(&mut w.m[0], &Settings { admins: vec![], ..settings() }, &a_leaf);
     let (entry, adm, pkg) = w.stage_add(1, |b| b);
@@ -1089,6 +1084,11 @@ fn sqlite_restart_pending_state_and_forget_erases_epoch_keys() {
     let mut c = Member::new(memory());
     let c_package = c.session.key_package(&c.provider).unwrap();
     let c_ref = key_package_reference(&c.provider, &c_package).unwrap();
+    let mut settings = a.g().settings();
+    settings.admins.push(b.key_bytes());
+    log.push(a.commit_with(|ch| ch.settings = Some(settings)).entry);
+    a.read(&log);
+    b.read(&log);
     let pending = b.commit_add(vec![c_package.clone()]);
     let pending_admission = pending.admission.clone().unwrap();
     let inner = a.open_inner(&pending.entry);
@@ -1100,7 +1100,7 @@ fn sqlite_restart_pending_state_and_forget_erases_epoch_keys() {
     let provider = SqliteProvider::open(&pb).unwrap();
     let (session, group) = (Session::load(&provider).unwrap(), Group::load(&provider, &id).unwrap());
     assert_eq!((group.posted().unwrap(), &group.state.scratch.pending.as_ref().unwrap().posted.add_refs), (pending.entry.as_slice(), &vec![c_ref]));
-    let mut b = Member { provider, session, group: Some(group), pos: 1, sent: Vec::new() };
+    let mut b = Member { provider, session, group: Some(group), pos: 2, sent: Vec::new() };
     assert!(applied(&b.read(&log)[0]).own);
     a.read(&log);
     assert_eq!(a.g().epoch_authenticator(), b.g().epoch_authenticator());
@@ -1116,7 +1116,7 @@ fn sqlite_restart_pending_state_and_forget_erases_epoch_keys() {
         b.read(&log);
     }
     let keys = |p: &Path| -> i64 { rusqlite::Connection::open(p).unwrap().query_row("SELECT COUNT(*) FROM openmls_epoch_keys_pairs", [], |r| r.get(0)).unwrap() };
-    assert!(a.g().epoch() == 4 && keys(&path) > 0 && keys(&pb) > 0);
+    assert!(a.g().epoch() == 5 && keys(&path) > 0 && keys(&pb) > 0);
     let (remove, b_key) = (a.index_of_key(b.session.key()), b.key_bytes());
     log.push(a.commit_with(|ch| { ch.remove = vec![remove]; ch.final_seqs = vec![(b_key, 0)]; }).entry);
     a.read(&log);
@@ -1132,26 +1132,22 @@ mod epoch;
 
 #[test]
 fn admin_device_admission_leave_and_settings_governance() {
-    // 1. Founder + device start as admins.
+    // The founding MLS key is the sole initial administrator.
     let mut w = World::n(3);
-    w.m[2].on(None);
     w.found(0, &[1, 2]);
     let [a, b, c] = [0, 1, 2].map(|i| w.m[i].session.key().to_vec());
-    assert_eq!(w.m[2].g().settings().admins, [Bytes(a), key_of(&device(0))]);
-    assert!(w.m[2].g().admin(&b) && !w.m[0].g().admin(&c));
+    assert_eq!(w.m[2].g().settings().admins, [Bytes(a)]);
+    assert!(!w.m[2].g().admin(&b) && !w.m[0].g().admin(&c));
     let mut x = Member::new(memory());
-    x.on(None);
     x.group = Some(Group::create(&x.provider, &x.session, &Settings { admins: vec![Bytes(vec![9; 32])], ..settings() }, DEFAULT_CARRIER).unwrap());
     assert_eq!(x.g().settings().admins, [Bytes(x.session.key().to_vec())]);
 
-    // 2. Non-admin adds only admitted devices or admin-certified sessions; admin adds any and admits devices.
-    let (admins, admitted) = (device(1), device(4));
+    // 2. Non-admin adds are bound to exact preapproved keys.
     let mut w = World::n(6);
-    for (i, d) in [(0, &admins), (1, &device(2)), (2, &device(3)), (3, &admitted), (4, &admins)] {
-        w.m[i].on(Some(d));
-    }
-    w.m[5].on(None);
     w.found(0, &[1]);
+    let admin = w.m[4].key_bytes();
+    let admitted = w.m[3].key_bytes();
+    w.settle(0, |s| s.admins.push(admin.clone()), &[0, 1]);
     w.add(1, 4, &[0, 1]);
     let carrier = w.m[1].carrier();
     for joiner in [2, 3, 5] {
@@ -1160,16 +1156,15 @@ fn admin_device_admission_leave_and_settings_governance() {
     }
     let kp2 = key_package_in(&w.m[2].provider, &w.key_package(2)).unwrap();
     w.refused_past_rules(1, Aad { invite: Some(invite()), carrier, ..Aad::default() }, |b| b.propose_adds([kp2]), &[0, 4], "neither admitted nor an admin");
-    w.settle(0, |s| s.admitted.push(key_of(&admitted)), &[0, 1, 4]);
-    assert_eq!(w.m[1].g().settings().admitted, [key_of(&admitted)]);
+    w.settle(0, |s| s.admitted.push(admitted.clone()), &[0, 1, 4]);
+    assert_eq!(w.m[1].g().settings().admitted, [admitted.clone()]);
     w.add(1, 3, &[0, 1, 4]);
     w.add(0, 5, &[0, 1, 3, 4]);
     w.agree(&[0, 1, 3, 4, 5]);
-    assert!(!w.m[3].gr().admits(&w.m[2].session.leaf));
+    assert!(!w.m[3].gr().admits(w.m[2].session.key()));
 
     // 3. Non-admin removes only members who signed Leave for current membership; admin removes any.
     let mut w = World::n(4);
-    for m in &mut w.m[1..] { m.on(None); }
     w.found(0, &[1, 2, 3]);
     let (c, d) = (w.m[0].index_of_key(w.m[2].session.key()), w.m[0].index_of_key(w.m[3].session.key()));
     let [leave, other] = [2, 3].map(|i| w.m[i].group.as_ref().unwrap().leave(&w.m[i].session).unwrap());
@@ -1192,7 +1187,6 @@ fn admin_device_admission_leave_and_settings_governance() {
 #[test]
 fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
     let mut w = World::n(3);
-    for (i, m) in w.m.iter_mut().enumerate().skip(1) { m.on(Some(&device(i as u8))); }
     w.found(0, &[1, 2]);
     let (b, c) = (w.m[1].key_bytes(), w.m[2].key_bytes());
     let mut changed = w.m[1].g().settings();
@@ -1203,7 +1197,7 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
     w.settle(0, |s| s.admins = vec![b.clone()], &[0, 1, 2]);
     let a_key = w.m[0].session.key().to_vec();
     assert!(w.m[2].g().admin(&b.0) && !w.m[2].g().admin(&a_key));
-    w.settle(1, |s| s.admins.push(key_of(&device(2))), &[0, 1, 2]);
+    w.settle(1, |s| s.admins.push(c.clone()), &[0, 1, 2]);
     assert!(w.m[0].g().admin(&c.0));
     let fixed: [fn(&mut Settings); 4] = [|s| s.carry += 1, |s| s.update += 1, |s| s.protocol += 1, |s| s.membership = service("other.example")];
     for change in fixed {
@@ -1225,8 +1219,8 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
     for edit in edits {
         let mut s = w.m[1].g().settings();
         edit(&mut s, uncompressed.clone());
-        assert!(w.m[1].refused_with(|ch| ch.settings = Some(s.clone())).contains("neither Ed25519 nor compressed P-256"));
-        w.refused_settings(1, &s, &[0, 2], "neither Ed25519 nor compressed P-256");
+        assert!(w.m[1].refused_with(|ch| ch.settings = Some(s.clone())).contains("not an Ed25519 device key"));
+        w.refused_settings(1, &s, &[0, 2], "not an Ed25519 device key");
     }
     w.read(&[1]);
     assert!(w.step_update(0, &[0, 1, 2]).iter().all(|r| applied(r.last().unwrap()).updated));
@@ -1238,7 +1232,7 @@ fn only_an_admin_changes_settings_and_keys_must_be_canonical() {
     raw_group(&mut w2.m[0], &bad_s, &a_leaf);
     let pkg = w2.key_package(1);
     let commit = w2.m[0].commit_add(vec![pkg.clone()]);
-    assert!(join_error(&w2.m[1], &w2.m[0].open_inner(&commit.entry), &commit.admission.unwrap(), &pkg).contains("neither Ed25519 nor compressed P-256"));
+    assert!(join_error(&w2.m[1], &w2.m[0].open_inner(&commit.entry), &commit.admission.unwrap(), &pkg).contains("not an Ed25519 device key"));
 }
 
 #[test]
@@ -1262,7 +1256,6 @@ fn settings_carrier_and_carry_bounds_are_enforced() {
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &mailbox_cfg, "https://sf1.example:8443").is_ok());
     assert!(Group::create(&w.m[0].provider, &w.m[0].session, &settings(), "https://box.local").is_err());
 
-    w.m[1].on(Some(&device(1)));
     w.found(0, &[1]);
     // Non-admin cannot move carrier on Directory; admin can.
     let (evil, next_dir) = ("https://evil.example".to_owned(), "https://sf2.example".to_owned());
@@ -1511,14 +1504,13 @@ fn multi_add_with_surviving_keypackage_leaf_classifies_joined_epochs_and_rejects
     }
 }
 
-/// Mandatory `0.28.5` (`PROTOCOL = 17`) wire-compatibility test: `Settings` JSON (`SETTINGS_EXTENSION`) and CBOR
-/// (`ciborium`) bytes are byte-for-byte identical to `0.28.5` for both `Carrier::Directory` and `Carrier::Mailbox`.
+/// Protocol 18 group settings for both carrier variants.
 #[test]
-fn settings_v0285_json_and_cbor_wire_compat_golden() {
-    const GOLDEN_DIR_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
-    const GOLDEN_DIR_CBOR_HEX: &str = "a76870726f746f636f6c1165636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572696469726563746f72796661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
-    const GOLDEN_MB_JSON: &str = r#"{"protocol":17,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
-    const GOLDEN_MB_CBOR_HEX: &str = "a76870726f746f636f6c1165636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572a1676d61696c626f78bf6375726c7268747470733a2f2f73662e6578616d706c65ff6661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
+fn settings_v18_json_and_cbor_wire_compat_golden() {
+    const GOLDEN_DIR_JSON: &str = r#"{"protocol":18,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":"directory","admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+    const GOLDEN_DIR_CBOR_HEX: &str = "a76870726f746f636f6c1265636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572696469726563746f72796661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
+    const GOLDEN_MB_JSON: &str = r#"{"protocol":18,"carry":7,"update":86400,"membership":{"serve":{"key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","domain":"relay.example.com"}},"carrier":{"mailbox":{"url":"https://sf.example"}},"admins":["AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"],"admitted":["AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"]}"#;
+    const GOLDEN_MB_CBOR_HEX: &str = "a76870726f746f636f6c1265636172727907667570646174651a000151806a6d656d62657273686970a1657365727665bf636b6579782b4151454241514542415145424151454241514542415145424151454241514542415145424151454241514566646f6d61696e7172656c61792e6578616d706c652e636f6dff6763617272696572a1676d61696c626f78bf6375726c7268747470733a2f2f73662e6578616d706c65ff6661646d696e7381782b416749434167494341674943416749434167494341674943416749434167494341674943416749434167496861646d697474656481782b41774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d4441774d";
 
     let dir = Settings {
         protocol: PROTOCOL,
@@ -1541,11 +1533,11 @@ fn settings_v0285_json_and_cbor_wire_compat_golden() {
         (&dir, GOLDEN_DIR_JSON, GOLDEN_DIR_CBOR_HEX),
         (&mb, GOLDEN_MB_JSON, GOLDEN_MB_CBOR_HEX),
     ] {
-        // Exact MLS `SETTINGS_EXTENSION` JSON bytes match 0.28.5.
+        // Exact MLS `SETTINGS_EXTENSION` JSON bytes match the fixture.
         let ext = context_extensions(s).unwrap();
         assert_eq!(ext.unknown(SETTINGS_EXTENSION).unwrap().0, exp_json.as_bytes());
         assert_eq!(settings_of(&ext).unwrap(), *s);
-        // Exact CBOR bytes match 0.28.5 and round-trip cleanly.
+        // Exact CBOR bytes match the fixture and round-trip cleanly.
         let mut cbor = Vec::new();
         ciborium::into_writer(s, &mut cbor).unwrap();
         let hex: String = cbor.iter().map(|b| format!("{b:02x}")).collect();

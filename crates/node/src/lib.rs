@@ -35,7 +35,6 @@ use lmk_core::group::{self as core, Group, Session};
 use lmk_core::provider::{ReleaseError, Savepoint, SqliteProvider};
 use lmk_membership::client::{Post, Resolve};
 use lmk_proto::Bytes;
-use lmk_proto::group::Device;
 use lmk_proto::peer::{Seqs, Signed};
 use lmk_proto::ranges::Ranges;
 use serde::de::DeserializeOwned;
@@ -72,8 +71,6 @@ pub struct Config {
     pub resolve: Resolve,
     /// Builds an `EnvelopeCarrier` handle for a canonical carrier base URL.
     pub carriers: CarrierFactory,
-    /// The key of the device it runs on: its leaf carries the device's certificate of it.
-    pub device: ed25519_dalek::SigningKey,
 }
 
 /// When a member was last passively seen, in milliseconds since the epoch.
@@ -86,17 +83,14 @@ pub struct Seen {
 /// A group member, from its leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
-    /// The session key: the MLS signature key.
+    /// The device identity is its MLS signature key.
     pub key: Bytes,
-    /// The device that certified it, as its leaf names it.
-    pub device: Option<Device>,
 }
 
 impl From<&core::Member> for Member {
     fn from(member: &core::Member) -> Self {
         Member {
             key: Bytes(member.key.clone()),
-            device: member.leaf.device.clone(),
         }
     }
 }

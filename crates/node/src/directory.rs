@@ -380,6 +380,7 @@ mod tests {
         //    yet adopts a genuine post-join Live(C) observation cleanly.
         let s2_reply = Arc::new(Mutex::new(ResolvedDirectory::offline_fallback(Directory { key: svc1_key, carriers: vec![url_a.clone()] })));
         let s2 = net1.start_cfg(resolving_cfg(&net1, 1, &s2_reply)).await.0;
+        alice.change_settings(&gid_boot.0, |settings| settings.admins.push(s2.key())).await.unwrap();
         s2.note_directory(&net1.domain, &ResolvedDirectory::live(Directory { key: svc1_key, carriers: vec![url_a.clone()] }));
         s2.join(&alice.invite(&gid_boot.0, crate::INVITE_VALID, None).await.unwrap(), None).await.unwrap();
         alice.caught_up(&gid_boot.0).await.unwrap();

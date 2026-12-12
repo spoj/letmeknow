@@ -103,7 +103,7 @@ def main():
         alice, bob = h.listen("alice"), h.listen("bob")
 
         invite = h.run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#17."), "alice creates #17. invite via HTTP CONNECT proxy")
+        check(invite["link"].startswith("https://letmeknow.dev/i#18."), "alice creates #18. invite via HTTP CONNECT proxy")
         joined = h.run("bob", "join", invite["link"])
         check(joined["group"] == invite["group"], "bob joins through HTTP CONNECT proxy")
         alice.expect("joined", lambda e: e["member"] == bob.fp)

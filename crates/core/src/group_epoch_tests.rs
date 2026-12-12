@@ -61,7 +61,7 @@ fn epoch_zero_and_every_accepted_commit_rotate_once() {
         for m in &mut w.m[..i] { assert_eq!(m.g().added().last().unwrap().key_package_ref, reference); }
     }
     assert_ne!(exports(&w.m[0]).0, zero.0);
-    for leaf_upd in [None, Some(Leaf { device: Some(Device::sign(&device(2), w.m[0].session.key())) })] {
+    for leaf_upd in [None, Some(Leaf::default())] {
         let (before, epoch) = (exports(&w.m[0]), w.m[0].g().epoch());
         let commit = w.m[0].commit_with(|c| c.leaf = leaf_upd);
         assert_eq!(exports(&w.m[0]), before);

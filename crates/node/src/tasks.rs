@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use lmk_core::group::{Group, Session};
 use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
-use lmk_proto::group::{Device, Leaf};
+use lmk_proto::group::Leaf;
 use tokio::sync::mpsc;
 
 use crate::admission::{MAX_JOIN_REFUSALS_PER_MIN, MAX_JOIN_REQUESTS_PER_MIN};
@@ -29,7 +29,7 @@ impl Node {
         let started_at = now();
         let mono = MonoClock::new();
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let (state, preloaded_store_epochs) = State::open(provider, &config.device, mono.clone())?;
+        let (state, preloaded_store_epochs) = State::open(provider, mono.clone())?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
@@ -75,7 +75,7 @@ impl Node {
 
 /// Makes a new session in `provider`, which `Node::start` opens: answers its MLS session key.
 pub fn create(provider: &SqliteProvider) -> Result<Bytes> {
-    let leaf = |_: &[u8]| Leaf { device: None };
+    let leaf = |_: &[u8]| Leaf::default();
     Ok(Bytes(Session::create(provider, leaf)?.key().to_vec()))
 }
 
@@ -164,22 +164,17 @@ pub fn has_pending_outbox(provider: &SqliteProvider) -> Result<bool> {
 }
 
 impl State {
-    /// The session in `provider`, created on first use, with its leaf certified by `device`; its logs, groups,
+    /// The session in `provider`, created on first use, using its own device credential; its logs, groups,
     /// persisted `dir_carrier` URLs, epoch carrier keys, unopened queue metadata, durable outbox workers, invite
     /// secrets, and pending joins.
     fn open(
         provider: SqliteProvider,
-        device: &ed25519_dalek::SigningKey,
         mono: MonoClock,
     ) -> Result<(Self, HashMap<[u8; 32], String>)> {
         if provider.get(b"session")?.is_none() {
             create(&provider)?;
         }
-        let mut session = Session::load(&provider)?;
-        let leaf = Leaf { device: Some(Device::sign(device, session.key())) };
-        if session.leaf != leaf {
-            session.set_leaf(&provider, leaf)?;
-        }
+        let session = Session::load(&provider)?;
         let logs = State::load_logs(&provider)?;
         let mut groups = BTreeMap::new();
         for gid in get::<Vec<Bytes>>(&provider, b"node/groups")?.unwrap_or_default() {
