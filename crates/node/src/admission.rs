@@ -1,9 +1,9 @@
-//! `#17.` inviter-only admission over a single rendezvous blind S&F carrier URL.
+//! `#18.` inviter-only admission over a single rendezvous blind S&F carrier URL.
 //!
 //! - ONLY the inviter (`by`) persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>`
 //!   (with machine-local TTL aligned with `JOIN_PENDING_TTL_MS`), watches `join_req_tag`, commits the `Add` (persisting
 //!   `commit_key(gid, epoch)` inside `reading.rs::apply()`), and emits a one-shot `SfJoinResponse::Admitted`.
-//! - The inviter encodes `carrier: Some(url)` into the `#17.` invite link whenever `url != https://<domain>` (and
+//! - The inviter encodes `carrier: Some(url)` into the `#18.` invite link whenever `url != https://<domain>` (and
 //!   always for `Carrier::Mailbox { url }`), so inviter and joiner are structurally bound to the exact same rendezvous
 //!   carrier URL (`link.carrier_url()`).
 //! - The joiner persists `PendingJoin` in `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`, retries
@@ -185,7 +185,7 @@ impl Drop for PendingJoin {
 }
 
 impl Node {
-    /// Creates an inviter-only `#17.` invite valid for `valid` milliseconds.
+    /// Creates an inviter-only `#18.` invite valid for `valid` milliseconds.
     ///
     /// Persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>` with local TTL aligned
     /// with `JOIN_PENDING_TTL_MS`, watches `join_req_tag`, and records `Control::Invite { hash, expires }` on the wire
@@ -299,7 +299,7 @@ impl Node {
         })
     }
 
-    /// Joins through a `#17.` invite link over the link's single rendezvous S&F carrier.
+    /// Joins through a `#18.` invite link over the link's single rendezvous S&F carrier.
     pub async fn join(&self, link: &Invite, leave: Option<Bytes>) -> Result<Bytes> {
         self.inner.join_link(link, leave, JOIN_WAIT_LIMIT).await
     }

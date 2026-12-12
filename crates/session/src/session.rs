@@ -91,7 +91,6 @@ pub enum Inbound {
 enum Answered {
     Request(Result<Value>, oneshot::Sender<Value>),
     Sent(Result<(Value, Bytes)>, Bytes, oneshot::Sender<Value>),
-    Background(Result<Value>),
 }
 
 /// Queued session output: JSON line, whether it wakes an attached reader, and optional `(event_id, ack_allowed)`
@@ -422,7 +421,9 @@ impl Session {
     fn attach(&mut self, route: String, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
         let device = fp(&self.node.key().0);
         let address = routing::address(&device, &route);
-        self.readers.retain(|_, reader| reader.alive.strong_count() > 0);
+        if self.readers.values().any(|r| r.alive.strong_count() == 0) {
+            self.retire_routes()?;
+        }
         let refused = if !route.is_empty() && !routing::live(&self.config.dir, &route) {
             Some("unknown or inactive terminal".into())
         } else if route.is_empty() && !self.config.detached {
@@ -811,11 +812,6 @@ impl Session {
         // Before the answer, so that `sessions` shows what the request changed.
         self.publish();
         let _ = reply.send(answer.unwrap_or_else(|e| json!({ "error": format!("{e:#}") })));
-    }
-
-    /// Runs work of the session's own, as requests run: what it warns of prints.
-    pub fn start(&mut self, work: impl Future<Output = Result<Vec<String>>> + 'static) {
-        self.running.spawn_local(async move { Answered::Background(work.await.map(|warnings| json!(warnings))) });
     }
 
     /// Takes an event of the node.
@@ -1492,15 +1488,6 @@ pub async fn run(
                                 answer
                             });
                             session.answer(answer, reply);
-                        }
-                        Answered::Background(warnings) => {
-                            session.publish();
-                            session.deliver();
-                            match warnings {
-                                Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), Wake::All, None))),
-                                Ok(_) => {}
-                                Err(error) => session.warn(format!("{error:#}")),
-                            }
                         }
                     }
                 }

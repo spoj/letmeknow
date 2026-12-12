@@ -67,17 +67,6 @@ impl SessionLock {
         result
     }
 
-    /// Renames `from` to `to`, dropping the lock before the rename on Windows and after the
-    /// rename on Unix.
-    #[cfg(test)]
-    pub(crate) fn rename_dir(self, from: &Path, to: &Path) -> Result<()> {
-        #[cfg(windows)]
-        drop(self);
-        let result = std::fs::rename(from, to).map_err(Into::into);
-        #[cfg(not(windows))]
-        drop(self);
-        result
-    }
 }
 
 /// Whether `session_dir` appears to have a live running session: its `endpoint` file exists and
@@ -123,19 +112,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_dir_and_rename_dir_consume_lock() {
+    fn remove_dir_consumes_lock() {
         let root = tempfile::tempdir().unwrap();
         let a = root.path().join("a");
-        let b = root.path().join("b");
         std::fs::create_dir(&a).unwrap();
 
         let lock = SessionLock::try_acquire(&a).unwrap();
-        lock.rename_dir(&a, &b).unwrap();
-        assert!(!a.exists() && b.exists());
-
-        let lock = SessionLock::try_acquire(&b).unwrap();
-        lock.remove_dir(&b).unwrap();
-        assert!(!b.exists());
+        lock.remove_dir(&a).unwrap();
+        assert!(!a.exists());
 
         // Removing a missing directory succeeds.
         let lock = SessionLock::try_acquire(root.path()).unwrap();

@@ -1829,10 +1829,10 @@ async fn serve_config_wiring_and_role_validation() {
     }
 }
 
-// 18. Live `0.28.5` upgrade compatibility: existing `session.db` carrying `acked_notify` & `pending_forget` tables
+// 18. Compatibility with extra tables in a current database and an older directory cache
 // (with rows) + `<home>/directories/<domain>.json` carrying `fetched_at_ms` open, chat, prune, and GC cleanly.
 #[test]
-fn v0285_existing_session_db_and_directory_cache_upgrade() {
+fn extra_tables_and_older_directory_cache() {
     local(async {
         let world = world("v0285-upgrade").await;
         let (mut alice, mut bob, group) = pair(&world).await;

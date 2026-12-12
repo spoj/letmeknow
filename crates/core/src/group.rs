@@ -505,7 +505,7 @@ struct CancelledRecord {
     staged: Bytes,
 }
 
-/// Persisted JSON representation of [`State`] (protocol v17).
+/// Persisted JSON representation of [`State`] (protocol v18).
 #[derive(Serialize, Deserialize)]
 struct StateRecord {
     posted: Option<Posted>,

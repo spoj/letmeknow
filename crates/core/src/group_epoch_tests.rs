@@ -414,7 +414,7 @@ fn sqlite_welcome_rollback_keeps_both_packages_across_restart() {
 }
 
 #[test]
-fn state_record_json_round_trips_v17_schema() {
+fn state_record_json_round_trips_v18_schema() {
     let pending = PendingOwn {
         posted: Posted { inner: Bytes(vec![1, 2]), wire: Bytes(vec![3, 4]), add_refs: vec![[7; 32]], admission: None },
         aad: Aad { invite: Some(invite()), left: vec![Bytes(vec![9])], carrier: DEFAULT_CARRIER.into(), final_seqs: vec![(Bytes(vec![2; 32]), 42)], added: vec![Bytes(vec![3; 32])] },

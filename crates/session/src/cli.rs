@@ -409,24 +409,21 @@ fn hyphens(command: clap::Command) -> clap::Command {
     command.mut_args(|arg| if hyphenated(&arg) { arg.allow_hyphen_values(true) } else { arg }).mut_subcommands(hyphens)
 }
 
-/// Where this machine's device key is kept: outside the versioned home, so that the sessions of a new minor run on the same
-/// device; in a home given, in that home, so that each such home is a device of its own.
-pub fn device_dir(home: Option<&Path>) -> Result<PathBuf> {
-    match home {
-        Some(home) => Ok(home.to_owned()),
-        None => {
-            let dir = dirs::data_local_dir().context("no local data directory")?.join("letmeknow");
-            ensure!(!dir.join("format").exists(), "{} holds the state of an earlier letmeknow, which this one cannot read: move it away, or use another --home", dir.display());
-            Ok(dir)
-        }
-    }
-}
-
+/// Each protocol generation has its own device. Never contact the endpoint of
+/// an older client, including for a read-only command with an explicit --home.
 pub fn home_dir(home: Option<PathBuf>) -> Result<PathBuf> {
-    match home {
-        Some(home) => Ok(home),
-        None => Ok(dirs::data_local_dir().context("no local data directory")?.join(format!("letmeknow-v{}", lmk_proto::group::PROTOCOL))),
+    let home = match home {
+        Some(home) => home,
+        None => {
+            let data = dirs::data_local_dir().context("no local data directory")?;
+            ensure!(!data.join("letmeknow/format").try_exists()?, "found the state of an earlier letmeknow; specify --home");
+            data.join(format!("letmeknow-v{}", lmk_proto::group::PROTOCOL))
+        }
+    };
+    if home.join("format").try_exists()? {
+        crate::own_format(&home)?;
     }
+    Ok(home)
 }
 
 pub fn session_dir(home: &Path, session: &str) -> Result<PathBuf> {
@@ -478,7 +475,15 @@ pub async fn running(home: &Path) -> Vec<String> {
 pub async fn running_session(home: &Path) -> Result<String> {
     let running = running(home).await;
     match running.as_slice() {
-        [session] => Ok(session.clone()),
+        [device] => {
+            let dir = session_dir(home, device)?;
+            let routes = routing::routes(&dir)?.into_iter().filter(|(_, active, _)| *active).collect::<Vec<_>>();
+            match routes.as_slice() {
+                [] => Ok(device.clone()),
+                [(id, _, _)] if !crate::lock::locked(&dir.join("primary")) => Ok(routing::address(device, id)),
+                _ => bail!("several listeners are running; pass --session with the address from ready"),
+            }
+        }
         [] => bail!("no session is running; start one with `letmeknow listen`"),
         _ => bail!("several sessions are running ({}); pass --session", running.join(", ")),
     }

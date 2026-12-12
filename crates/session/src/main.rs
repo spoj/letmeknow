@@ -1,4 +1,4 @@
-use letmeknow::cli::{Cli, Command, call, device_dir, home_dir, running_session, session_dir, session_named};
+use letmeknow::cli::{Cli, Command, call, home_dir, running_session, session_dir, session_named};
 use letmeknow::session::Config;
 use letmeknow::{Network, routing};
 use std::process::ExitCode;
@@ -29,7 +29,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(serve) => return letmeknow::serve(*serve).await,
         _ => {}
     }
-    device_dir(cli.home.as_deref())?;
     let home = home_dir(cli.home)?;
     match cli.command {
         Command::Listen { membership, detached, allow_private, device, keep } => {
@@ -52,6 +51,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 None => None,
             };
             anyhow::ensure!(!(resume == Some("") && keep), "the device is always persistent");
+            let _primary = if resume == Some("") {
+                let primary = dir.join("primary");
+                letmeknow::cli::private_dir(&primary)?;
+                Some(letmeknow::lock::SessionLock::try_acquire(&primary)?)
+            } else { None };
             let config = Config { dir, membership, detached: true };
             let print = |line: String| {
                 use std::io::Write;

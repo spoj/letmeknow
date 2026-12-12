@@ -400,6 +400,8 @@ fn own_format(home: &Path) -> Result<()> {
         ),
         _ => bail!("{} holds the state of an earlier letmeknow, which this one cannot read: move it away, or use another --home", home.display()),
     }
+    ensure!(!home.join("device.json").try_exists()? && !home.join("sessions").try_exists()? || format.try_exists()?,
+        "refusing to initialize an unversioned home with existing device state");
     cli::private_dir(home)?;
     cli::private_file(&format, format!("{current}\n").as_bytes())
 }
