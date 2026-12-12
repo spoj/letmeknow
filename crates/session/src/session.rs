@@ -315,14 +315,14 @@ impl Session {
     }
 
     fn retire_routes(&mut self) -> Result<()> {
-        let routes: HashSet<String> = routing::routes(&self.config.dir)?.into_iter().map(|(id, _, _)| id).collect();
+        let routes: HashMap<String, bool> = routing::routes(&self.config.dir)?.into_iter().map(|(id, active, _)| (id, active)).collect();
         for gid in self.node.groups() {
-            self.node.edit_routes(&gid.0, |listed| listed.retain(|id, _| routes.contains(id)))?;
+            self.node.edit_routes(&gid.0, |listed| listed.retain(|id, _| routes.get(id) == Some(&true)))?;
         }
         let mut stmt = self.db.prepare("SELECT DISTINCT route FROM held WHERE route != ''")?;
         let queued = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for route in queued {
-            if !routes.contains(&route) {
+            if !routes.contains_key(&route) {
                 self.db.execute("DELETE FROM held WHERE route=?", [&route])?;
             }
         }
@@ -368,10 +368,14 @@ impl Session {
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
         let mut lines = Vec::new();
-        let routes: BTreeSet<String> = routing::routes(&self.config.dir)?.into_iter()
-            .map(|(id, _, _)| id).chain(std::iter::once(String::new())).collect();
+        let mut active = BTreeSet::from([String::new()]);
+        let mut routes = active.clone();
+        for (id, live, _) in routing::routes(&self.config.dir)? {
+            if live { active.insert(id.clone()); }
+            routes.insert(id);
+        }
         for ((full, wake, _), mut item) in out.iter().zip(items) {
-            let targets = match wake { Wake::All => &routes, Wake::Targets(set) => set };
+            let targets = match wake { Wake::All => &active, Wake::Targets(set) => set };
             short::cut(&mut item);
             let line = short::line(&item);
             // The dispatch marker and all applicable inbox inserts commit together. The
@@ -1012,7 +1016,7 @@ impl Session {
             if key == me { targets.insert(route); }
         }
         if item["urgent"] == true {
-            targets.extend(routing::routes(&self.config.dir)?.into_iter().map(|(id, _, _)| id));
+            targets.extend(routing::routes(&self.config.dir)?.into_iter().filter_map(|(id, live, _)| live.then_some(id)));
         }
         if let Some(parent) = &message.reply_to {
             // Resolve the parent against our own persisted record in the same room.

@@ -2,6 +2,7 @@
 //! listener can take over the device lock. Listener leases outlive a change of driver.
 use crate::{Network, cli, lock::SessionLock, session::Config};
 use anyhow::{Result, ensure, Context};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -98,6 +99,9 @@ pub async fn listen(
     let shutdown = crate::shutdown();
     tokio::pin!(shutdown);
     let mut ready = false;
+    // The driver sends only one unacknowledged line at a time. If it dies after
+    // stdout succeeds but before Printed commits, acknowledge the replay silently.
+    let mut last_message: Option<[u8; 32]> = None;
     loop {
         // Election happens before publishing the endpoint. Never send to a stale endpoint
         // while the new driver is opening its database.
@@ -107,12 +111,20 @@ pub async fn listen(
             loop {
                 match cli::connect(&dir.join("endpoint")).await {
                     Ok(channel) => {
+                        let mut reconnecting = ready;
                         let mut output = |line: String| {
-                            if serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["type"] == "ready") {
+                            let item: serde_json::Value = serde_json::from_str(&line)?;
+                            if item["type"] == "ready" {
                                 if ready { return Ok(()); }
                                 ready = true;
+                                return print(line);
                             }
-                            print(line)
+                            let digest = (item["type"] == "message").then(|| Sha256::digest(line.as_bytes()).into());
+                            let replay = reconnecting && digest.is_some() && digest == last_message;
+                            reconnecting = false;
+                            if !replay { print(line)?; }
+                            last_message = digest;
+                            Ok(())
                         };
                         return cli::read_once(channel, id, Some(&config), &mut output).await;
                     }

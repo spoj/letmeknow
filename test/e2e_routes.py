@@ -35,12 +35,17 @@ def test_routes(h):
     a = h.terminal("linux", saved)
     check(a.printed("message")["from"] == sibling.fp, "reply returns to retained inbox after device restart")
     h.stop(sibling)
+    a.run("send", "--urgent", "active only")
+    check(b.printed("message")["content"] == "active only", "urgent reaches active terminal")
     a.run("send", "--to", sibling.fp, "queued")
     b.expect("message", lambda e: e["content"] == "queued")
     sibling = h.terminal("pc", sibling.fp)
     check(sibling.printed("message")["content"] == "queued", "parked inbox catches up")
     old = b.fp
-    h.stop(b)
+    # Kill the device during the sibling's print/ack window as on Windows.
+    b.kill()
+    b.wait()
+    h.listeners.remove(b)
     b = h.terminal("pc")
     entries = until(lambda: a.run("routes")["routes"], lambda entries: all(r["fp"] != old for r in entries))
     check(not any(r["fp"] == old for r in entries), "expired introduction withdrawn on takeover")
@@ -48,7 +53,8 @@ def test_routes(h):
     a.run("send", "--to", b.fp, "new")
     check(b.printed("message")["content"] == "new", "retired address never wakes replacement")
     a.run("send", "--urgent", "urgent")
-    check(all(r.printed("message")["content"] == "urgent" for r in [b, sibling]), "urgent wakes both siblings")
+    received = [r.printed("message")["content"] for r in [b, sibling]]
+    check(received == ["urgent", "urgent"], f"urgent wakes both siblings once {received}")
     time.sleep(0.3)
     check(all(r.lines.empty() for r in [a, b, sibling]), "no extra wakes")
     with open(b.ready["log"], encoding="utf-8") as f:
