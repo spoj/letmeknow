@@ -25,6 +25,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 /// Returns whether `db_path` has any unprinted rows in `held` waiting for a detached reader.
 /// Returns `Ok(false)` when the `held` table has not been created yet, while propagating genuine
 /// SQLite errors so teardown/GC fail closed instead of deleting unverified session state.
+#[cfg(test)]
 pub(crate) fn has_held_lines(db_path: &Path) -> Result<bool> {
     use rusqlite::{OpenFlags, OptionalExtension};
     let db = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

@@ -43,6 +43,7 @@ impl SessionLock {
 
     /// Creates (if needed) and tries to acquire the exclusive lock on `dir/session.lock`,
     /// returning `Ok(None)` if the lock cannot be acquired right now.
+    #[cfg(test)]
     pub(crate) fn try_acquire_if_unlocked(dir: &Path) -> Result<Option<Self>> {
         let file = open_create(&dir.join(LOCK_FILE))?;
         if file.try_lock().is_err() {
@@ -53,6 +54,7 @@ impl SessionLock {
 
     /// Removes `dir`, dropping the lock before removal on Windows and after removal on Unix.
     /// Ignores `ErrorKind::NotFound` if `dir` is already gone.
+    #[cfg(test)]
     pub(crate) fn remove_dir(self, dir: &Path) -> Result<()> {
         #[cfg(windows)]
         drop(self);
@@ -68,6 +70,7 @@ impl SessionLock {
 
     /// Renames `from` to `to`, dropping the lock before the rename on Windows and after the
     /// rename on Unix.
+    #[cfg(test)]
     pub(crate) fn rename_dir(self, from: &Path, to: &Path) -> Result<()> {
         #[cfg(windows)]
         drop(self);

@@ -1,5 +1,4 @@
 pub mod cli;
-mod gc;
 pub mod lock;
 pub mod policy;
 pub mod session;
@@ -8,10 +7,8 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use gc::{delete_stopped, last_ran};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ed25519_dalek::SigningKey;
 use lmk_carrier::{
     EgressPolicy, HttpTransport, ProxyConfig, build_tls_config_from_roots, check_carrier_url_egress,
     https_post_bounded, parse_proxy_url, read_bounded_reply, resolve_proxy_from_env,
@@ -25,7 +22,6 @@ use lmk_proto::directory::{Directory, MAX_BYTES, carrier_url, check_domain};
 use lmk_proto::group::Service;
 use lmk_proto::links::{DOMAIN, MEMBERSHIP_KEY};
 use n0_future::boxed::BoxFuture;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -305,8 +301,7 @@ async fn own_directory(home: &Path, network: &Network, domain: &str) -> Result<R
     Ok(resolved)
 }
 
-/// Runs a session process until `shutdown`: opens its command channel and its node. A session that stops in no group is
-/// deleted.
+/// Runs the device until shutdown. Its membership, keys and queues survive the last reader.
 pub async fn listen(
     config: session::Config,
     home: &Path,
@@ -316,7 +311,6 @@ pub async fn listen(
 ) -> Result<()> {
     own_format(home)?;
     cli::private_dir(&config.dir)?;
-    let device = device(&config.device)?;
     let resolved_dir = own_directory(home, &network, &config.membership).await?;
     let membership = Service::Serve { key: Bytes(resolved_dir.dir.key.to_vec()), domain: config.membership.clone(), rest: Default::default() };
     // One process runs a session, even when two start at once.
@@ -325,85 +319,56 @@ pub async fn listen(
     let channel = cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
     let db = store::open(&config.dir.join("session.db"))?;
     let provider = SqliteProvider::open(&config.dir.join("session.db"))?;
+    if home.join("device.json").try_exists()? {
+        let expected = device(home)?;
+        ensure!(lmk_core::group::Session::load(&provider)?.key() == expected.0, "device key does not match its index");
+    }
     let node_config = lmk_node::Config {
         home: config.membership.clone(),
         post: network.post.clone(),
         resolve: network.resolve.clone(),
         carriers: network.carriers.clone(),
-        device,
     };
     let (node, events) = Node::start(provider, node_config).await?;
     node.note_directory(&config.membership, &resolved_dir);
-    let dir = config.dir.clone();
     let mut session = session::Session::open(config, db, node, Arc::clone(&held), membership).await?;
     session.set_channel(channel);
-    session.start(delete_stopped(home.to_owned(), dir.clone()));
-    session::run(session, queue, events, print, shutdown).await?;
-    // A session that stops in no group leaves nothing behind; keep `session.lock` held across the
-    // empty-group check and directory removal.
-    remove_empty_session(&dir, held)
+    session::run(session, queue, events, print, shutdown).await
 }
 
-pub(crate) fn remove_empty_session(dir: &Path, held: Arc<lock::SessionLock>) -> Result<()> {
-    let lock = Arc::try_unwrap(held).expect("Session dropped before teardown");
-    let db_path = dir.join("session.db");
-    let empty = match SqliteProvider::open(&db_path) {
-        Ok(provider) => {
-            lmk_node::groups(&provider)?.is_empty()
-                && !lmk_node::has_pending_outbox(&provider)?
-                && !lmk_node::has_pending_notifications(&provider)?
-                && !lmk_node::has_pending_joins(&provider)?
-                // Query `held` before `provider` drops so the RW connection's final close cleans up `-wal`/`-shm`.
-                && !store::has_held_lines(&db_path)?
-        }
-        Err(_) if !dir.exists() => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if empty {
-        lock.remove_dir(dir)?;
-    }
-    Ok(())
-}
-
-/// This machine's device key, kept in `dir` (`cli::device_dir`), made on first use.
-pub fn device(dir: &Path) -> Result<SigningKey> {
-    #[derive(Serialize, Deserialize)]
-    struct Kept {
-        /// An Ed25519 key's seed.
-        secret: Bytes,
-    }
-    cli::private_dir(dir)?;
-    let lock_path = dir.join("device.lock");
-    let mut lock_opts = std::fs::OpenOptions::new();
-    lock_opts.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut lock_opts, 0o600);
-    let held = lock_opts.open(&lock_path)?;
-    // Sessions that start at once make one key between them.
+/// The device is the single durable MLS member in this home. The index holds only its public key.
+/// Serialize discovery and creation. A crash after rename can recover the key from the database.
+pub fn device(home: &Path) -> Result<Bytes> {
+    own_format(home)?;
+    let held = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(home.join("device.lock"))?;
     held.lock()?;
-
-    let path = dir.join("device.json");
-    let existing = match std::fs::read(&path) {
-        Ok(bytes) if !bytes.is_empty() => Some(bytes),
-        Ok(_) => {
-            #[cfg(windows)]
-            let _ = std::fs::remove_file(&path);
-            None
+    let index = home.join("device.json");
+    let sessions = home.join("sessions");
+    cli::private_dir(&sessions)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&sessions)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.') {
+            entries.push(entry.path());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).with_context(|| format!("reading the device key {}", path.display())),
+    }
+    ensure!(entries.len() <= 1, "more than one device database in {}", sessions.display());
+    if index.try_exists()? {
+        let key: Bytes = serde_json::from_slice(&std::fs::read(&index)?).context("reading device index")?;
+        let dir = sessions.join(lmk_node::fp(&key.0));
+        ensure!(key.0.len() == 32 && entries.first() == Some(&dir) && dir.join("session.db").is_file(), "missing or mismatched device database");
+        return Ok(key);
+    }
+    let dir = match entries.pop() {
+        Some(dir) => dir,
+        None => new_session(home)?,
     };
-    let kept = match existing {
-        Some(bytes) => bytes,
-        None => {
-            let bytes = serde_json::to_vec(&Kept { secret: Bytes(lmk_core::random::<32>().to_vec()) })?;
-            cli::private_file(&path, &bytes)?;
-            bytes
-        }
-    };
-    drop(held);
-    let Kept { secret } = serde_json::from_slice(&kept).with_context(|| format!("reading the device key {}", path.display()))?;
-    Ok(SigningKey::from_bytes(secret.0.as_slice().try_into().context("a device key is 32 bytes")?))
+    let db = dir.join("session.db");
+    ensure!(db.is_file(), "missing device database");
+    let key = Bytes(lmk_core::group::Session::load(&SqliteProvider::open(&db)?)?.key().to_vec());
+    ensure!(dir == sessions.join(lmk_node::fp(&key.0)), "mismatched device fingerprint");
+    cli::private_file(&index, &serde_json::to_vec(&key)?)?;
+    Ok(key)
 }
 
 /// Refuses a home that another format of letmeknow's state is in, and marks it as this one's.
@@ -426,7 +391,7 @@ fn own_format(home: &Path) -> Result<()> {
 }
 
 /// Makes a new session in `home`, in a directory named by its fingerprint.
-pub fn new_session(home: &Path) -> Result<PathBuf> {
+fn new_session(home: &Path) -> Result<PathBuf> {
     own_format(home)?;
     let sessions = home.join("sessions");
     cli::private_dir(&sessions)?;
@@ -435,6 +400,7 @@ pub fn new_session(home: &Path) -> Result<PathBuf> {
     let key = lmk_node::create(&SqliteProvider::open(&new.join("session.db"))?)?;
     let dir = sessions.join(lmk_node::fp(&key.0));
     std::fs::rename(&new, &dir)?;
+    cli::sync_parent_dir(&dir)?;
     Ok(dir)
 }
 
@@ -462,7 +428,7 @@ pub async fn sessions(home: &Path) -> Result<Value> {
         }
         let groups: Vec<String> = std::fs::read(dir.join("groups.json")).ok().and_then(|groups| serde_json::from_slice(&groups).ok()).unwrap_or_default();
         let mut session = json!({ "fp": fp });
-        if let Some(at) = last_ran(&dir) {
+        if let Ok(at) = std::fs::metadata(dir.join("groups.json")).or_else(|_| std::fs::metadata(&dir)).and_then(|m| m.modified()) {
             session["last_ran"] = json!(short::iso(at.duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64));
         }
         if !groups.is_empty() {

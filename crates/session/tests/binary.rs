@@ -35,7 +35,7 @@ fn binary_cli_errors_format_guards_and_device_reuse() {
     assert!(!letmeknow(&home, &["invite", "--no-such-flag"]).status.success());
 
     // Earlier formats (v4 and v16) are refused without touching state.
-    for (label, fmt) in [("v4", "4\n"), ("v16", "16\n")] {
+    for (label, fmt) in [("v4", "4\n"), ("v16", "16\n"), ("v17", "17\n")] {
         let old = dir.path().join(label);
         let sess = old.join("sessions/abcd1234abcd1234");
         if label == "v16" {
@@ -56,9 +56,9 @@ fn binary_cli_errors_format_guards_and_device_reuse() {
     }
 
     // Explicit current home reuses its device key.
-    let cur = dir.path().join("v17");
+    let cur = dir.path().join("v18");
     std::fs::create_dir_all(&cur).unwrap();
-    std::fs::write(cur.join("format"), "17\n").unwrap();
+    std::fs::write(cur.join("format"), "18\n").unwrap();
     let first = letmeknow(&cur, &["device"]);
     let again = letmeknow(&cur, &["device"]);
     assert!(first.status.success() && again.status.success() && first.stdout == again.stdout);
@@ -89,7 +89,7 @@ fn binary_cli_errors_format_guards_and_device_reuse() {
         let serve = run_xdg(&["serve", "--initialize", "--domain", "relay.example", "--state", state.to_str().unwrap()]);
         assert!(serve.status.success() && String::from_utf8(serve.stdout).unwrap().starts_with("membership: relay.example\nkey: "));
         assert_eq!(std::fs::read_to_string(old_default.join("device.json")).unwrap(), r#"{"name":"old"}"#);
-        assert!(!xdg.join("letmeknow-v17").exists());
+        assert!(!xdg.join("letmeknow-v18").exists());
     }
 }
 

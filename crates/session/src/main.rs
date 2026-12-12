@@ -29,7 +29,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(serve) => return letmeknow::serve(*serve).await,
         _ => {}
     }
-    let device = device_dir(cli.home.as_deref())?;
+    device_dir(cli.home.as_deref())?;
     let home = home_dir(cli.home)?;
     match cli.command {
         Command::Listen { membership, detached, allow_private } => {
@@ -41,9 +41,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let network = Network::from_env(&home, cli.proxy.as_deref(), egress)?;
             let dir = match cli.session {
                 Some(session) => session_dir(&home, &session_named(&home, session)?)?,
-                None => letmeknow::new_session(&home)?,
+                None => session_dir(&home, &lmk_node::fp(&letmeknow::device(&home)?.0))?,
             };
-            let config = Config { dir, device, membership, detached };
+            let config = Config { dir, membership, detached };
             let print = |line: String| {
                 use std::io::Write;
                 writeln!(std::io::stdout(), "{line}")
@@ -68,7 +68,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Device => {
-            let key = letmeknow::device(&device)?.verifying_key().to_bytes();
+            let key = letmeknow::device(&home)?.0;
             println!("{}", serde_json::json!({ "fp": lmk_node::fp(&key), "key": hex::encode(key) }));
             Ok(())
         }

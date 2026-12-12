@@ -59,15 +59,9 @@ impl World {
         self.start_in(home, &dir.file_name().unwrap().to_string_lossy()).await
     }
 
-    fn device(&self, home: &str) -> Value {
-        let key = crate::device(&self.root.path().join(home)).unwrap();
-        json!({ "fp": lmk_node::fp(key.verifying_key().as_bytes()) })
-    }
-
     fn config(&self, home: &str, name: &str) -> Config {
         Config {
             dir: session_dir(&self.root.path().join(home), name).unwrap(),
-            device: self.root.path().join(home),
             membership: self.domain.clone(),
             detached: false,
         }
@@ -93,7 +87,6 @@ impl World {
             post: self.network.post.clone(),
             resolve: self.network.resolve.clone(),
             carriers,
-            device: crate::device(&config.device).unwrap(),
         };
         let (node, events) = lmk_node::Node::start(provider, node_config).await.unwrap();
         let held = Arc::new(crate::lock::SessionLock::try_acquire(&config.dir).unwrap());
@@ -292,7 +285,7 @@ async fn pair(world: &World) -> (Agent, Agent, String) {
     let invite = alice.cmd(&["invite"]).await.unwrap();
     assert_eq!(keys(&invite), keys(&json!({ "link": 0, "group": 0, "expires": 0 })));
     let link = invite["link"].as_str().unwrap();
-    assert!(link.starts_with("https://letmeknow.dev/i#17."));
+    assert!(link.starts_with("https://letmeknow.dev/i#18."));
     let joined = bob.cmd(&["join", link]).await.unwrap();
     assert_eq!(joined["group"], invite["group"]);
     assert_eq!(joined["members"].as_array().unwrap().len() + joined["offline"].as_u64().unwrap_or(0) as usize, 2);
@@ -489,7 +482,6 @@ fn messaging_wakeups_attachments_truncation_and_scrubbing() {
             lmk_node::Config {
                 home: world.domain.clone(), post: world.network.post.clone(),
                 resolve: world.network.resolve.clone(), carriers: world.network.carriers.clone(),
-                device: ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
             },
         ).await.unwrap();
         let mgid = mallory.join(&lmk_proto::links::Invite::parse(&mallory_link).unwrap(), None).await.unwrap();
@@ -546,7 +538,7 @@ fn membership_admins_devices_intro_invite_for_and_send_only() {
         let world = world("membership-all").await;
         let (mut alice, mut bob, group) = pair(&world).await;
 
-        let (alices, bobs) = (world.device("alice"), world.device("bob"));
+        let (alices, bobs) = (json!({"fp": alice.fp}), json!({"fp": bob.fp}));
         assert_ne!(alices["fp"], bobs["fp"]);
 
         // `groups` filtering, unknown group error, and `intro` validation/propagation/clear.
@@ -565,24 +557,26 @@ fn membership_admins_devices_intro_invite_for_and_send_only() {
         assert_eq!(marked, [&json!(alice.fp)]);
 
         // `admins` / `admitted` lists and non-admin refusals.
-        assert_eq!(alice.cmd(&["admins"]).await.unwrap(), json!({ "group": group, "admins": [{ "fp": alice.fp, "you": true }, alices], "admitted": [] }));
-        assert_eq!(bob.cmd(&["groups"]).await.unwrap()["groups"][0]["admins"], json!([alice.fp, alices["fp"]]));
+        assert_eq!(alice.cmd(&["admins"]).await.unwrap(), json!({ "group": group, "admins": [{ "fp": alice.fp, "you": true }], "admitted": [] }));
+        assert_eq!(bob.cmd(&["groups"]).await.unwrap()["groups"][0]["admins"], json!([alice.fp]));
         let bobs_fp = bobs["fp"].as_str().unwrap().to_owned();
         for refused in [bob.cmd(&["remove", &alice.fp]).await, bob.cmd(&["leave", "--end"]).await, bob.cmd(&["admitted", "add", &bobs_fp[..8]]).await] {
             assert!(refused.unwrap_err().to_string().contains("no admin"));
         }
 
-        // Admitted device allows non-admin Bob to admit his own device's session while refusing Carol.
-        let carols_hex = hex::encode(crate::device(&world.root.path().join("carol")).unwrap().verifying_key().to_bytes());
-        assert_eq!(alice.cmd(&["admitted", "add", &bobs_fp[..8]]).await.unwrap()["admitted"], json!([bobs]));
-        until(|| async { bob.cmd(&["admins"]).await.unwrap() }, |v| v["admitted"] == json!([bobs])).await;
+        // A non-admin can add only the exact pre-admitted device.
+        let mut desk = world.start("desk").await;
+        let mut carol = world.start("carol").await;
+        let hex_key = |agent: &Agent| hex::encode(lmk_core::group::Session::load(&agent.provider()).unwrap().key());
+        let carols_hex = hex_key(&carol);
+        let admitted = json!([{"fp": desk.fp}]);
+        assert_eq!(alice.cmd(&["admitted", "add", &hex_key(&desk)]).await.unwrap()["admitted"], admitted);
+        until(|| async { bob.cmd(&["admins"]).await.unwrap() }, |v| v["admitted"] == admitted).await;
         alice.stop().await;
         let bob_inv = bob.cmd(&["invite", "--group", &group, "--valid", "60"]).await.unwrap();
         assert!(bob_inv["expires"].as_str().unwrap() > crate::short::iso(lmk_proto::clock::now() + 50 * 60_000).as_str());
         let link = bob_inv["link"].as_str().unwrap();
-        let mut carol = world.start("carol").await;
         assert!(carol.cmd(&["join", link]).await.unwrap_err().to_string().contains("neither admitted nor an admin"));
-        let mut desk = world.start_in("bob", "desk").await;
         desk.cmd(&["join", link]).await.unwrap();
         assert_eq!(bob.told(&["joined"]).await["by"], "you");
         // Stopped admin Alice catches up, new joiner sees her intro, then clearing intro clears it.
@@ -594,9 +588,9 @@ fn membership_admins_devices_intro_invite_for_and_send_only() {
         assert_eq!(intro_of(&cleared, &alice.fp), Some(Value::Null));
 
         alice.cmd(&["admitted", "add", &carols_hex]).await.unwrap();
-        assert_eq!(alice.cmd(&["admins", "add", &bob.fp[..8]]).await.unwrap()["admins"], json!([{ "fp": alice.fp, "you": true }, alices, { "fp": bob.fp }]));
+        assert_eq!(alice.cmd(&["admins", "add", &bob.fp[..8]]).await.unwrap()["admins"], json!([{ "fp": alice.fp, "you": true }, { "fp": bob.fp }]));
         until(|| async { bob.cmd(&["admins"]).await.unwrap() }, |v| v["admins"].as_array().unwrap().contains(&json!({ "fp": bob.fp, "you": true }))).await;
-        assert!(bob.cmd(&["admins", "remove", &alice.fp, alices["fp"].as_str().unwrap(), &bob.fp]).await.unwrap_err().to_string().contains("no admin"));
+        assert!(bob.cmd(&["admins", "remove", &alice.fp, &bob.fp]).await.unwrap_err().to_string().contains("no admin"));
         assert!(alice.cmd(&["admitted", "remove", "ffff"]).await.unwrap_err().to_string().contains("no key this can take"));
 
         // Invite Carol into `group`, then verify `send --only` fails when omitting members and succeeds with all.
@@ -619,13 +613,14 @@ fn membership_admins_devices_intro_invite_for_and_send_only() {
         let joined_b = alice.wait_log(|e| e["type"] == "joined" && e["group"] == breakout["group"] && e["member"] == bob.fp).await;
         assert!(joined_b.iter().any(|e| e["type"] == "joined" && e["group"] == breakout["group"] && e["member"] == bob.fp));
 
-        // Stopped admin catches up before `remove --device` (removing both bob & desk in one commit) and `remove <carol>`.
+        // Stopped admin catches up before `remove --device` and `remove <carol>`.
         alice.stop().await;
         let alice = world.start("alice").await;
-        assert!(alice.cmd(&["remove", "--group", &group, "--device", alices["fp"].as_str().unwrap()]).await.unwrap_err().to_string().contains("no other member"));
+        assert!(alice.cmd(&["remove", "--group", &group, "--device", alices["fp"].as_str().unwrap()]).await.unwrap_err().to_string().contains("to leave a group"));
         let rem_dev = alice.cmd(&["remove", "--group", &group, "--device", &bobs_fp[..8]]).await.unwrap();
         let rem_set: BTreeSet<&str> = rem_dev["removed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        assert_eq!(rem_set, BTreeSet::from([bob.fp.as_str(), desk.fp.as_str()]));
+        assert_eq!(rem_set, BTreeSet::from([bob.fp.as_str()]));
+        assert_eq!(alice.cmd(&["remove", "--group", &group, &desk.fp]).await.unwrap()["removed"], json!([desk.fp]));
         assert_eq!((bob.told(&["removed"]).await["by"].as_str(), desk.told(&["removed"]).await["by"].as_str()), (Some(alice.fp.as_str()), Some(alice.fp.as_str())));
         assert_eq!(alice.cmd(&["remove", "--group", &group, &carol.fp[..8]]).await.unwrap()["removed"], json!([carol.fp]));
         assert_eq!(carol.told(&["removed"]).await["by"], alice.fp);
@@ -738,13 +733,13 @@ fn only_here_and_send_failed_lifecycle() {
 fn catchup_before_invite_send_to_and_admin_ops() {
     local(async {
         let mut world = world("catchup-ops").await;
-        let home = world.root.path().join("h");
         let mut alice = world.start_in("h", "alice").await;
         let group = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
         let mut bob = world.start_in("h", "bob").await;
         alice.invite_join(&bob, &group).await;
         let mut carol = world.start("carol").await;
         alice.invite_join(&carol, &group).await;
+        alice.cmd(&["admins", "add", &bob.fp]).await.unwrap();
         alice.stop().await;
         bob.cmd(&["remove", &carol.fp]).await.unwrap();
         carol.stop().await;
@@ -772,11 +767,7 @@ fn catchup_before_invite_send_to_and_admin_ops() {
         alice.invite_join(&dave, &group).await;
         assert!(stall_until.get().is_some(), "expected /membership/6/read stall to engage");
         assert_eq!(dave.cmd(&["members", "--all"]).await.unwrap()["members"].as_array().unwrap().len(), 3);
-        if !cfg!(windows) {
-            let stale_dir = session_dir(&home, "stale").unwrap();
-            until(|| async { json!(!stale_dir.exists()) }, |v| *v == json!(true)).await;
-            assert!(!stale_dir.exists());
-        }
+        assert!(stale.dir().exists());
 
         // Watch-muted Bob misses carrier EpochMoved hints: `send --to`, `invite --for`, and `admins add` each catch up.
         alice.cmd(&["admins", "add", &bob.fp]).await.unwrap();
@@ -1009,11 +1000,6 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
         wait_notify_empty(&db_path).await;
         alice.stop().await;
         assert!(alice_dir.exists() && crate::store::has_held_lines(&db_path).unwrap());
-        let other_dir = alice.home.join("sessions/other");
-        std::fs::create_dir_all(&other_dir).unwrap();
-        assert!(crate::delete_stopped(alice.home.clone(), other_dir).await.unwrap().is_empty());
-        assert!(alice_dir.exists(), "GC must preserve 0-group session with unprinted held lines");
-
         let mut alice = world.launch(detached(), usize::MAX).await;
         let (mut printed, reading) = attached(&alice);
         assert_eq!(read(&mut printed).await["type"], "ready");
@@ -1021,7 +1007,7 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
         until(|| async { json!(crate::store::has_held_lines(&db_path).unwrap()) }, |v| *v == json!(false)).await;
         reading.abort();
         alice.stop().await;
-        assert!(!alice_dir.exists(), "once held drained, stopping in 0 groups removes session dir");
+        assert!(alice_dir.exists(), "an empty device survives its last reader");
     });
 }
 
@@ -1118,36 +1104,9 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
         assert!(hit_rx.try_recv().is_err() && !reading.is_finished());
         reading.abort();
 
-        // Clean exit of empty `copied_agent`: lock held continuously across `remove_dir_all`.
-        #[cfg(unix)]
-        let (stop_mon, mon) = {
-            let probe = std::fs::OpenOptions::new().write(true).open(copied.join("session.lock")).unwrap();
-            assert!(matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (flag, dc) = (stop.clone(), copied.clone());
-            let mon = std::thread::spawn(move || {
-                let mut raced = false;
-                while !flag.load(Ordering::Relaxed) {
-                    if probe.try_lock().is_ok() {
-                        let exists = dc.exists();
-                        let _ = probe.unlock();
-                        if exists { raced = true; break; }
-                    }
-                    std::thread::yield_now();
-                }
-                raced
-            });
-            (stop, mon)
-        };
         copied_agent.stop().await;
-        #[cfg(unix)]
-        {
-            stop_mon.store(true, Ordering::Relaxed);
-            assert!(!mon.join().unwrap(), "session.lock released before remove_dir_all completed");
-        }
-        assert!(!copied.exists());
-        let tmp = tempfile::tempdir().unwrap();
-        crate::remove_empty_session(&tmp.path().join("gone"), Arc::new(crate::lock::SessionLock::try_acquire(tmp.path()).unwrap())).unwrap();
+        assert!(copied.exists());
+        assert!(!crate::lock::is_running(&copied));
     });
 }
 
@@ -1211,17 +1170,17 @@ fn home_format_membership_pinning_device_and_concurrency() {
     crate::own_format(&home).unwrap();
     assert_eq!(std::fs::metadata(home.join("format")).unwrap().modified().unwrap(), earlier);
 
-    // `device()`: concurrent init agrees on one 0600 key, replaces 0-byte file, preserves corrupt file.
+    // `device()`: concurrent init agrees on one 0600 key, refuses damaged indexes.
     let dev_dir = dir.path().join("dev");
-    let keys: Vec<[u8; 32]> = (0..4)
-        .map(|_| { let p = dev_dir.clone(); std::thread::spawn(move || crate::device(&p).unwrap().to_bytes()) })
+    let keys: Vec<Vec<u8>> = (0..4)
+        .map(|_| { let p = dev_dir.clone(); std::thread::spawn(move || crate::device(&p).unwrap().0) })
         .collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
     assert!(keys.windows(2).all(|w| w[0] == w[1]));
     assert_mode(&dev_dir.join("device.json"), 0o600);
     let zero_dir = dir.path().join("zero");
     std::fs::create_dir_all(&zero_dir).unwrap();
     write_file(&zero_dir, "device.json", b"");
-    assert_eq!(crate::device(&zero_dir).unwrap().to_bytes(), crate::device(&zero_dir).unwrap().to_bytes());
+    assert!(crate::device(&zero_dir).is_err());
     let corrupt_dir = dir.path().join("corrupt");
     std::fs::create_dir_all(&corrupt_dir).unwrap();
     write_file(&corrupt_dir, "device.json", br#"{"secret":"#);
@@ -1396,17 +1355,15 @@ fn carrier_switch_offline_fallback_non_revert_and_split_host() {
     });
 }
 
-// 13. `sessions` listing, stale `groups.json` vs live `session.db`, GC behind/last-cover/tie-break/corrupt/unopened/WAL,
-// and end-to-end 7d-behind leave rescue + removal + ended-leave cleanup.
+// 13. Device persists regardless of its last reader or group.
 #[test]
-fn sessions_listing_and_gc_lifecycle() {
+fn sessions_listing_and_persistence() {
     local(async {
         let world = world("sessions-gc").await;
         let mut alice = world.start("alice").await;
         let mut bob = world.start_new("bob").await;
         let group = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
         alice.invite_join(&bob, &group).await;
-        world.start_new("bob").await.stop().await; // empty stopped session removed
         let mut desk = world.start_new("bob").await;
         alice.invite_join(&desk, &group).await;
         let (bob_fp, desk_fp) = (bob.fp.clone(), desk.fp.clone());
@@ -1433,99 +1390,8 @@ fn sessions_listing_and_gc_lifecycle() {
         write_file(&alice_dir, "groups.json", "[]");
         alice.stop().await;
         assert!(alice_dir.exists());
-        crate::delete_stopped(alice.home.clone(), session_dir(&alice.home, "next").unwrap()).await.unwrap();
-        assert!(alice_dir.exists());
         bob.stop().await;
-
-        // End-to-end 7d-behind GC rescues signed leave, sibling removes it, joiner deletes ended leave.
-        #[cfg(not(windows))]
-        {
-            let home = world.root.path().join("h");
-            let mut a = world.start_in("h", "a").await;
-            let gid = a.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
-            let (mut b, mut c) = (world.start_in("h", "b").await, world.start_in("h", "c").await);
-            a.invite_join(&b, &gid).await;
-            a.invite_join(&c, &gid).await;
-            b.stop().await;
-            c.stop().await;
-            let b_dir = b.dir();
-            set_mtime(&b_dir.join("groups.json"), SystemTime::now() - Duration::from_secs(8 * 24 * 3600));
-            let leaves = || std::fs::read_dir(home.join("leaves")).map_or(0, |d| d.count());
-            let d = world.start_in("h", "d").await;
-            until(|| async { json!(leaves()) }, |n| *n == json!(1)).await;
-            assert!(!b_dir.exists() && leaves() == 1);
-            let c = world.start_in("h", "c").await;
-            let left = a.told(&["left"]).await;
-            assert_eq!((&left["member"], &left["by"]), (&json!(b.fp), &json!(c.fp)));
-            a.invite_join(&d, &gid).await;
-            assert_eq!(leaves(), 0);
-        }
-
-        // Filesystem GC checks not covered by `gc::tests::is_eligible_matrix`: real-MLS cover, locked running,
-        // active WAL mtime preservation, and unopened `new_session` / `.new-*`.
-        let home = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let at_offset = |days_behind: u64| (now + Duration::from_secs(10 * 24 * 3600)) - Duration::from_secs(days_behind * 24 * 3600);
-        let mk = |name: &str, days_behind: u64, g_json: &str, real_mls: bool| -> (PathBuf, String) {
-            let d = home.path().join("sessions").join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            let p = SqliteProvider::open(&d.join("session.db")).unwrap();
-            lmk_node::create(&p).unwrap();
-            let (gid_b64, gs) = if real_mls {
-                let sess = lmk_core::group::Session::load(&p).unwrap();
-                let settings = lmk_proto::group::Settings { protocol: lmk_proto::group::PROTOCOL, carry: 7, update: lmk_proto::group::UPDATE, membership: crate::letmeknow_dev(), carrier: lmk_proto::group::Carrier::Directory, admins: vec![], admitted: vec![] };
-                let mls = lmk_core::group::Group::create(&p, &sess, &settings, "https://relay.letmeknow.dev").unwrap();
-                let gb = serde_json::to_value(lmk_proto::Bytes(mls.id().to_vec())).unwrap().as_str().unwrap().to_owned();
-                let gs = json!([&gb]).to_string();
-                (gb, gs)
-            } else {
-                (String::new(), g_json.to_owned())
-            };
-            p.put(b"node/groups", gs.as_bytes()).unwrap();
-            drop(p);
-            write_file(&d, "session.lock", "");
-            write_file(&d, "groups.json", &gs);
-            for e in std::fs::read_dir(&d).unwrap().flatten() { set_mtime(&e.path(), at_offset(days_behind)); }
-            (d, gid_b64)
-        };
-
-        let (covered_old, gid_a) = mk("covered-old", 10, "", true);
-        let ga_json = json!([&gid_a]).to_string();
-        let newest = mk("newest", 0, &ga_json, false).0;
-        let running_dir = mk("running", 20, &ga_json, false).0;
-        let held_running = std::fs::File::options().write(true).open(running_dir.join("session.lock")).unwrap();
-        held_running.try_lock().unwrap();
-        let scratch = tempfile::tempdir().unwrap();
-        let killed = home.path().join("sessions/killed");
-        std::fs::create_dir_all(&killed).unwrap();
-        let kdb = SqliteProvider::open(&scratch.path().join("session.db")).unwrap();
-        lmk_node::create(&kdb).unwrap();
-        kdb.put(b"node/groups", br#"["EEEE"]"#).unwrap();
-        for f in ["session.db", "session.db-wal"] { std::fs::copy(scratch.path().join(f), killed.join(f)).unwrap(); }
-        drop(kdb);
-        write_file(&killed, "groups.json", r#"["EEEE"]"#);
-        set_mtime(&killed.join("groups.json"), at_offset(3));
-
-        assert_eq!(crate::delete_stopped(home.path().to_owned(), session_dir(home.path(), "own").unwrap()).await.unwrap(), Vec::<String>::new());
-        drop(held_running);
-        assert!(newest.exists() && running_dir.exists() && killed.exists() && !covered_old.exists());
-        assert!(crate::last_ran(&killed).is_some_and(|r| r < at_offset(2)));
-
-        // Unopened `new_session` and `.new-*` dirs kept `<7d` (no `session.lock`) and deleted `>=7d`.
-        let h2 = tempfile::tempdir().unwrap();
-        let anchor = crate::new_session(h2.path()).unwrap();
-        SqliteProvider::open(&anchor.join("session.db")).unwrap().put(b"node/groups", br#"["AAAA"]"#).unwrap();
-        let starting = crate::new_session(h2.path()).unwrap();
-        let making = h2.path().join("sessions/.new-00000001");
-        std::fs::create_dir_all(&making).unwrap();
-        write_file(&making, "session.db", "");
-        write_file(&anchor, "groups.json", r#"["AAAA"]"#);
-        set_mtime(&anchor.join("groups.json"), now + Duration::from_secs(6 * 24 * 3600));
-        assert!(crate::delete_stopped(h2.path().to_owned(), session_dir(h2.path(), "own").unwrap()).await.unwrap().is_empty());
-        assert!(starting.exists() && !starting.join("session.lock").exists() && making.exists());
-        set_mtime(&anchor.join("groups.json"), now + Duration::from_secs(8 * 24 * 3600));
-        assert!(crate::delete_stopped(h2.path().to_owned(), session_dir(h2.path(), "own").unwrap()).await.unwrap().is_empty());
-        assert!(!starting.exists() && !making.exists() && anchor.exists());
+        assert!(bob.dir().exists());
     });
 }
 
@@ -1608,8 +1474,8 @@ fn prune_batching_missing_log_malformed_and_compact_lost() {
         let real_gid = session.node_for_test().groups()[0].clone();
         session.event(lmk_node::Event::Lost(lmk_node::Lost {
             group: real_gid,
-            member: lmk_node::Member { key: session.node_for_test().key(), device: None },
-            messages: vec![lmk_node::LostOf { from: lmk_node::Member { key: lmk_proto::Bytes(vec![0xEF; 32]), device: None }, joined: 1, seqs: lmk_proto::ranges::Ranges::range(2, 999_999_999), ids: vec![] }],
+            member: lmk_node::Member { key: session.node_for_test().key() },
+            messages: vec![lmk_node::LostOf { from: lmk_node::Member { key: lmk_proto::Bytes(vec![0xEF; 32]) }, joined: 1, seqs: lmk_proto::ranges::Ranges::range(2, 999_999_999), ids: vec![] }],
         }));
         session.emit(&mut |_| Ok(())).unwrap();
         let lost_line = bob.log_values().into_iter().find(|v| v["type"] == "lost").unwrap();
@@ -1991,7 +1857,7 @@ fn v0285_existing_session_db_and_directory_cache_upgrade() {
         alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
         bob.told(&["removed"]).await;
         bob.stop().await;
-        assert!(!bob_dir.exists(), "upgraded 0.28.5 session cleans up on empty exit");
+        assert!(bob_dir.exists());
         alice.stop().await;
     });
 }

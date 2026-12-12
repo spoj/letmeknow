@@ -36,8 +36,6 @@ const CATCHUP: Duration = Duration::from_secs(30);
 
 pub struct Config {
     pub dir: PathBuf,
-    /// Where the key of the device it runs on is kept (`cli::device_dir`).
-    pub device: PathBuf,
     /// The domain of the membership service for groups this session creates.
     pub membership: String,
     /// Whether it runs without a reader of its own: what concerns the agent goes to the reader attached, or waits for one.
@@ -199,6 +197,7 @@ impl Session {
             held_seq,
             running: JoinSet::new(),
         };
+        session.deliver();
         session.forget_old()?;
         if let Err(error) = session.write_groups() {
             session.warn(format!("writing this session's groups: {error:#}"));
@@ -614,7 +613,7 @@ impl Session {
                     let gid = gid?;
                     node.caught_up(&gid.0).await?;
                     let keys = match device {
-                        Some(device) => on_device(&node, &gid, &device)?,
+                        Some(device) => vec![member_by_fp(&node, &gid, &device)?.key],
                         None => members.iter().map(|m| Ok(member_by_fp(&node, &gid, m)?.key)).collect::<Result<Vec<_>>>()?,
                     };
                     ensure!(!keys.contains(&node.key()), "to leave a group, use `leave`");
@@ -682,10 +681,8 @@ impl Session {
             if let Some(action) = action {
                 node.caught_up(&gid.0).await?;
                 let (settings, members) = (node.settings(&gid.0)?, node.members(&gid.0)?);
-                let devices = members.iter().filter_map(|m| Some(m.device.as_ref()?.key.clone()));
                 let known: Vec<Bytes> = match (action, admitted) {
-                    (Action::Add, false) => members.iter().map(|m| m.key.clone()).chain(devices).collect(),
-                    (Action::Add, true) => devices.collect(),
+                    (Action::Add, _) => members.iter().map(|m| m.key.clone()).collect(),
                     (Action::Remove, false) => settings.admins,
                     (Action::Remove, true) => settings.admitted,
                 };
@@ -1197,18 +1194,6 @@ fn member_by_fp(node: &Node, gid: &Bytes, prefix: &str) -> Result<Member> {
     member_by_fp_in(gid, &node.members(&gid.0)?, prefix)
 }
 
-/// The members of a group, but this session, whose leaves name the device whose fingerprint begins with `fp`.
-fn on_device(node: &Node, gid: &Bytes, fp: &str) -> Result<Vec<Bytes>> {
-    let members = node.members(&gid.0)?;
-    let devices = || members.iter().filter_map(|m| Some((&m.key, m.device.as_ref()?)));
-    let named: BTreeSet<&Bytes> = devices().map(|(_, device)| &device.key).filter(|key| !fp.is_empty() && lmk_node::fp(&key.0).starts_with(fp)).collect();
-    ensure!(named.len() < 2, "several devices have fingerprints that begin {fp}; give more of it");
-    let me = node.key();
-    let on: Vec<Bytes> = devices().filter(|(key, device)| **key != me && named.contains(&device.key)).map(|(key, _)| key.clone()).collect();
-    ensure!(!on.is_empty(), "no other member of {} runs on a device whose fingerprint begins {fp}", b64(&gid.0));
-    Ok(on)
-}
-
 /// The keys `args` name: each a whole key in hex, or a unique beginning of the fingerprint of one of `known`.
 fn keys_named(args: &[String], known: &[Bytes]) -> Result<Vec<Bytes>> {
     args.iter()
@@ -1296,9 +1281,7 @@ fn listed_members(node: &Node, gid: &Bytes, all: bool) -> Result<Value> {
         if let Some(intro) = intros.get(&member.key) {
             item["intro"] = json!(intro);
         }
-        if let Some(device) = &member.device {
-            item["device"] = json!({ "fp": fp(&device.key.0) });
-        }
+        item["device"] = json!({ "fp": fp(&member.key.0) });
         if node.admin(&gid.0, &member.key.0)? {
             item["admin"] = json!(true);
         }
@@ -1363,7 +1346,6 @@ pub async fn run(
                         Answered(answer, Some(reply)) => session.answer(answer, reply),
                         Answered(warnings, None) => {
                             session.publish();
-                            // As it starts, once `delete_stopped` kept the leaves of the sessions it deleted.
                             session.deliver();
                             match warnings {
                                 Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), true, None))),
@@ -1393,7 +1375,7 @@ mod tests {
 
     #[test]
     fn a_member_shows_by_its_fingerprint() {
-        let member = |key: u8| Member { key: Bytes(vec![key]), device: None };
+        let member = |key: u8| Member { key: Bytes(vec![key]) };
         let me = Bytes(vec![1]);
         assert_eq!(describe(&me, &member(1)), json!({ "fp": fp(&[1]), "you": true }));
         assert_eq!(describe(&me, &member(2)), json!({ "fp": fp(&[2]) }));

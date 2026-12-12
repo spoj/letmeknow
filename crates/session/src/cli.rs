@@ -809,7 +809,7 @@ mod tests {
             let Command::Request(Request::Carrier { group, target }) = parse(args).unwrap().command else { panic!("not carrier") };
             assert_eq!((group.as_deref(), target.as_deref()), (exp_g, exp_t));
         }
-        assert_eq!(super::home_dir(None).unwrap().file_name().unwrap().to_str().unwrap(), "letmeknow-v17");
+        assert_eq!(super::home_dir(None).unwrap().file_name().unwrap().to_str().unwrap(), "letmeknow-v18");
 
         // Table of invalid CLI invocations.
         for bad in [
