@@ -1,0 +1,56 @@
+"""Route isolation, sender identity, local delivery and recovery on the real CLI and relay."""
+import json
+import time
+from common import Harness, check
+
+
+def test_routes(h):
+    a, b = h.terminal("linux", keep=True), h.terminal("pc")
+    sibling = h.terminal("pc", keep=True)
+    group = a.run("invite")
+    b.run("join", group["link"])
+    members = sibling.run("members", "--all")["members"]
+    check(len(members) == 2 and a.ready["device"] != b.ready["device"] == sibling.ready["device"], "three terminals use two memberships")
+    check(b.fp != sibling.fp and b.ready["log"] == sibling.ready["log"], "independent addresses share history")
+    sent = a.run("send", "--to", sibling.fp, "review")
+    msg = sibling.printed("message")
+    check(msg["id"] == sent["id"] and msg["from"] == a.fp and msg["to"] == [sibling.fp], "routed wake preserves addresses")
+    check("cannot restrict" in a.run("send", "--to", sibling.fp, "--only", "secret", ok=False), "route cannot claim recipient privacy")
+    check("invalid terminal" in a.run("send", "--to", b.fp + "/extra", "wrong", ok=False), "malformed address rejected")
+    content = "same-device file"
+    upload = h.write("artifact.txt", content)
+    local = sibling.run("send", "--to", b.fp, "--attach", upload, "local")
+    got = b.printed("message")
+    with open(got["attachment"]["path"], encoding="utf-8") as f:
+        check(got["id"] == local["id"] and got["from"] == sibling.fp and f.read() == content, "local peer wakes once and reads the saved file")
+    b.run("send", "--reply-to", local["id"], "local reply")
+    check(sibling.printed("message")["content"] == "local reply", "reply resolves own device parent")
+    saved = a.fp
+    h.stop(a)
+    sibling.run("send", "--reply-to", msg["id"], "return")
+    a = h.terminal("linux", saved)
+    check(a.printed("message")["from"] == sibling.fp, "reply returns to retained inbox after device restart")
+    h.stop(sibling)
+    a.run("send", "--to", sibling.fp, "queued")
+    b.expect("message", lambda e: e["content"] == "queued")
+    sibling = h.terminal("pc", sibling.fp)
+    check(sibling.printed("message")["content"] == "queued", "parked inbox catches up")
+    old = b.fp
+    h.stop(b)
+    b = h.terminal("pc")
+    a.run("send", "--to", old, "retired")
+    a.run("send", "--to", b.fp, "new")
+    check(b.printed("message")["content"] == "new", "retired address never wakes replacement")
+    a.run("send", "--urgent", "urgent")
+    check(all(r.printed("message")["content"] == "urgent" for r in [b, sibling]), "urgent wakes both siblings")
+    time.sleep(0.3)
+    check(all(r.lines.empty() for r in [a, b, sibling]), "no extra wakes")
+    with open(b.ready["log"], encoding="utf-8") as f:
+        check(sum(json.loads(line).get("id") == local["id"] for line in f) == 1, "one copy in shared history")
+
+
+if __name__ == "__main__":
+    with Harness("lmk-routes-") as harness:
+        harness.serve()
+        test_routes(harness)
+        harness.finish()

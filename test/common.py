@@ -203,12 +203,12 @@ def serve(tmp, bin_path, env=None):
 class Listener:
     """A session process, in a home of its own."""
 
-    def __init__(self, session, tmp, env, bin_path, fps=None, extra_args=(), expect_timeout=30):
+    def __init__(self, session, tmp, env, bin_path, fps=None, extra_args=(), expect_timeout=30, listen_args=("--device",)):
         self.session, self.bin, self.default_expect_timeout = session, bin_path, expect_timeout
         self.env = {**env, "LETMEKNOW_HOME": os.path.join(tmp, session)}
         self.lines, self.told = queue.Queue(), set()
         self.stderr = open(os.path.join(tmp, f"{session}.log"), "a", encoding="utf-8")
-        args = [bin_path, *extra_args, *(["--session", fps[session]] if fps and session in fps else []), "listen", "--device"]
+        args = [bin_path, *extra_args, *(["--session", fps[session]] if fps and session in fps else []), "listen", *listen_args]
         self.proc = subprocess.Popen(
             args, env=self.env, stdout=subprocess.PIPE, stderr=self.stderr, text=True, encoding="utf-8",
         )
@@ -333,6 +333,13 @@ class Harness:
         )
         self.listeners.append(listener)
         return listener.wait_ready(self.fps)
+
+    def terminal(self, session, resume=None, keep=False):
+        listener = Listener(session, self.tmp, self.env, self.bin,
+                            extra_args=["--session", resume] if resume else [],
+                            listen_args=["--keep"] if keep else [])
+        self.listeners.append(listener)
+        return listener.wait_ready()
 
     def run(self, session, *args, ok=True, input=None, timeout=120):
         env = {**self.env, "LETMEKNOW_HOME": self.home(session)}

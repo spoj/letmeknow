@@ -88,11 +88,19 @@ pub enum Inbound {
 
 /// What work the session loop started gave: a request's answer, and where it goes; or, with no request, warnings to
 /// print.
-pub struct Answered(Result<Value>, Option<oneshot::Sender<Value>>);
+enum Answered {
+    Request(Result<Value>, oneshot::Sender<Value>),
+    Sent(Result<(Value, Bytes)>, Bytes, oneshot::Sender<Value>),
+    Background(Result<Value>),
+}
 
 /// Queued session output: JSON line, whether it wakes an attached reader, and optional `(event_id, ack_allowed)`
 /// for durable node notifications (`ack_allowed == false` keeps `node/notify/*` durable when `keep_leave` failed).
-type PendingOut = (Value, bool, Option<(u64, bool)>);
+type PendingOut = (Value, Wake, Option<(u64, bool)>);
+enum Wake {
+    All,
+    Targets(BTreeSet<String>),
+}
 
 pub struct Session {
     db: Connection,
@@ -214,7 +222,11 @@ impl Session {
                 Err(err) => return Err(err),
             };
             for message in messages {
-                if message.payload["type"] == "message" && message.sender.key != me {
+                if message.payload["type"] == "message" {
+                    if message.sender.key == me {
+                        if !session.dispatched(&message.id.0)? { session.received(&message)?; }
+                        continue;
+                    }
                     let shown = match session.node.shown(&gid.0, &message.id.0) {
                         Ok(shown) => shown,
                         Err(_) if !session.node.groups().contains(&gid) => break,
@@ -338,15 +350,32 @@ impl Session {
             })
             .collect();
         append(&self.log_path(), items.iter().map(|item| format!("{}\n", short::line(item))).collect::<String>().as_bytes()).context("writing the log")?;
-        let mut lines: Vec<String> = out.iter().zip(items).filter(|((_, wake, _), _)| *wake).map(|(_, mut item)| {
+        let mut lines = Vec::new();
+        let routes: BTreeSet<String> = routing::routes(&self.config.dir)?.into_iter()
+            .map(|(id, _, _)| id).chain(std::iter::once(String::new())).collect();
+        for ((full, wake, _), mut item) in out.iter().zip(items) {
+            let targets = match wake { Wake::All => &routes, Wake::Targets(set) => set };
             short::cut(&mut item);
-            short::line(&item)
-        }).collect();
-        // A line is held before its message is marked shown or durable notification ACKed: a session that stops in
-        // between recovers cleanly without losing detached reader delivery.
-        if self.config.detached {
-            for line in lines.drain(..) {
-                self.hand("", &line).context("holding a line for a reader")?;
+            let line = short::line(&item);
+            // The dispatch marker and all applicable inbox inserts commit together. The
+            // node's shown bit may lag this transaction across a process crash.
+            let id = if full["type"] == "message" { Some(message_id(full["id"].as_str().unwrap())?) } else { None };
+            let tx = self.db.unchecked_transaction()?;
+            if let Some(id) = id
+                && tx.execute("UPDATE taken SET dispatched=1 WHERE id=? AND dispatched=0", [id])? == 0 {
+                continue;
+            }
+            for route in targets.intersection(&routes) {
+                if route.is_empty() && !self.config.detached {
+                    lines.push(line.clone());
+                } else {
+                    self.held_seq += 1;
+                    tx.execute("INSERT INTO held (seq, line, route) VALUES (?, ?, ?)", params![self.held_seq, line, route])?;
+                }
+            }
+            tx.commit()?;
+            for route in targets.intersection(&routes) {
+                if let Some(reader) = self.readers.get(route) { reader.wake.notify_one(); }
             }
         }
         for (item, _, event_id) in &out {
@@ -371,16 +400,6 @@ impl Session {
             }
         }
         Ok(true)
-    }
-
-    /// Holds a line that wakes the agent in SQLite until a reader prints it, and wakes the attached reader if any.
-    fn hand(&mut self, route: &str, line: &str) -> Result<()> {
-        self.held_seq += 1;
-        self.db.execute("INSERT INTO held (seq, line, route) VALUES (?, ?, ?)", params![self.held_seq, line, route])?;
-        if let Some(reader) = self.readers.get(route) {
-            reader.wake.notify_one();
-        }
-        Ok(())
     }
 
     fn attach(&mut self, route: String, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
@@ -557,7 +576,8 @@ impl Session {
             Request::Send { group, to, only, reply_to, urgent, attach, attach_name, text } => {
                 match self.prepare_send(group, to, only, reply_to, urgent, attach.map(|data| (data, attach_name)), text) {
                     Ok(prepared) => {
-                        _ = self.running.spawn_local(async move { Answered(send(&node, prepared).await, Some(reply)) });
+                        let gid = prepared.gid.clone();
+                        _ = self.running.spawn_local(async move { Answered::Sent(send(&node, prepared, route).await, gid, reply) });
                         return;
                     }
                     Err(error) => Err(error),
@@ -605,12 +625,12 @@ impl Session {
                     let invite = node.invite(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
                     Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": expires, "for": target.map(|m| fp(&m.key.0)) }))
                 };
-                _ = self.running.spawn_local(async move { Answered(invite.await, Some(reply)) });
+                _ = self.running.spawn_local(async move { Answered::Request(invite.await, reply) });
                 return;
             }
             Request::Join { link } => {
                 let (joining, leaves) = (self.joining.clone(), self.leaves.clone());
-                _ = self.running.spawn_local(async move { Answered(join(&node, &joining, &leaves, &link).await, Some(reply)) });
+                _ = self.running.spawn_local(async move { Answered::Request(join(&node, &joining, &leaves, &link).await, reply) });
                 return;
             }
             Request::Remove { group, device, members } => {
@@ -626,7 +646,7 @@ impl Session {
                     node.remove(&gid.0, &keys).await?;
                     Ok(json!({ "group": b64(&gid.0), "removed": keys.iter().map(|key| fp(&key.0)).collect::<Vec<_>>() }))
                 };
-                _ = self.running.spawn_local(async move { Answered(remove.await, Some(reply)) });
+                _ = self.running.spawn_local(async move { Answered::Request(remove.await, reply) });
                 return;
             }
             Request::Admins { group, action, keys } => return self.lists(group, false, action, keys, reply),
@@ -651,7 +671,7 @@ impl Session {
                     };
                     Ok(json!({ "group": b64(&gid.0), "carrier": node.carrier(&gid.0)?, "mode": mode }))
                 };
-                _ = self.running.spawn_local(async move { Answered(carrier_req.await, Some(reply)) });
+                _ = self.running.spawn_local(async move { Answered::Request(carrier_req.await, reply) });
                 return;
             }
             Request::Leave { group, end } => {
@@ -670,7 +690,7 @@ impl Session {
                     }
                     Ok(answer)
                 };
-                _ = self.running.spawn_local(async move { Answered(leave.await, Some(reply)) });
+                _ = self.running.spawn_local(async move { Answered::Request(leave.await, reply) });
                 return;
             }
         };
@@ -702,7 +722,7 @@ impl Session {
             }
             listed_lists(&node, &gid)
         };
-        _ = self.running.spawn_local(async move { Answered(lists.await, Some(reply)) });
+        _ = self.running.spawn_local(async move { Answered::Request(lists.await, reply) });
     }
 
     /// This session's groups, or only `group`: each one's settings, active carrier URL, size, the members seen in the
@@ -759,7 +779,7 @@ impl Session {
 
     /// Runs work of the session's own, as requests run: what it warns of prints.
     pub fn start(&mut self, work: impl Future<Output = Result<Vec<String>>> + 'static) {
-        self.running.spawn_local(async move { Answered(work.await.map(|warnings| json!(warnings)), None) });
+        self.running.spawn_local(async move { Answered::Background(work.await.map(|warnings| json!(warnings))) });
     }
 
     /// Takes an event of the node.
@@ -773,7 +793,7 @@ impl Session {
             return;
         }
         if let Err(error) = self.on(&event) {
-            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), true, None));
+            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), Wake::All, None));
         }
     }
 
@@ -855,7 +875,15 @@ impl Session {
             }
             Event::Warning { group, text } => json!({ "type": "warning", "group": group, "text": text }),
         };
-        let wake = wakes(&item, |id| self.mine(id));
+        let wake = if let Event::SendFailed { group, id, .. } = event
+            && let Some(route) = self.source(group, id)?
+        {
+            Wake::Targets(BTreeSet::from([route]))
+        } else if wakes(&item, |_| false) {
+            Wake::All
+        } else {
+            Wake::Targets(BTreeSet::new())
+        };
         self.out.push((item, wake, durable_event_id));
         Ok(())
     }
@@ -908,6 +936,17 @@ impl Session {
     }
 
     /// Takes in a chat message, in delivery order: printed, with its attachment saved into a file only this user can read.
+    fn local_send(&mut self, gid: &Bytes, id: &Bytes) -> Result<()> {
+        if let Some(message) = self.node.message(&gid.0, &id.0)? && !self.dispatched(&id.0)? {
+            self.received(&message)?;
+        }
+        Ok(())
+    }
+
+    fn dispatched(&self, id: &[u8]) -> Result<bool> {
+        Ok(self.db.query_row("SELECT dispatched FROM taken WHERE id=?", [id], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
     fn received(&mut self, message: &Message) -> Result<()> {
         self.received_with_reply_to_me(message, false)
     }
@@ -915,7 +954,8 @@ impl Session {
     fn received_with_reply_to_me(&mut self, message: &Message, reply_to_me: bool) -> Result<()> {
         // A payload is its sender's: an attachment that is not shaped as one shows as none.
         let attachment: Option<Attachment> = message.payload.get("attachment").and_then(|a| serde_json::from_value(a.clone()).ok());
-        let item = self.message_item(message, attachment.as_ref().map(|attachment| attachment.name.as_str()));
+        let header = routing::Header::read(message);
+        let item = self.message_item(message, &header, attachment.as_ref().map(|attachment| attachment.name.as_str()));
         let gid: Bytes = serde_json::from_value(item["group"].clone())?;
         let id = message_id(item["id"].as_str().context("a message has an id")?)?;
         let path = item["attachment"]["path"].as_str();
@@ -925,10 +965,36 @@ impl Session {
             std::fs::create_dir_all(self.attachments_dir(&gid))?;
             private_file(Path::new(path), &attachment.data.0)?;
         }
-        self.db.execute("INSERT OR IGNORE INTO taken (id, gid, at, attachment) VALUES (?, ?, ?, ?)", params![id, gid.0, lmk_proto::clock::now(), path])?;
-        let wakes = wakes(&item, |id| reply_to_me || self.mine(id));
-        self.out.push((item, wakes, None));
+        let me = self.node.key();
+        let own = message.sender.key == me;
+        self.db.execute("INSERT OR IGNORE INTO taken (id, gid, at, attachment, source) VALUES (?, ?, ?, ?, ?)",
+            params![id, gid.0, lmk_proto::clock::now(), path, own.then_some(&header.src)])?;
+        let mut targets = BTreeSet::new();
+        if wakes(&item, |_| false) { targets.insert(String::new()); }
+        for (key, route) in header.dst {
+            if key == me { targets.insert(route); }
+        }
+        if item["urgent"] == true {
+            targets.extend(routing::routes(&self.config.dir)?.into_iter().map(|(id, _, _)| id));
+        }
+        if let Some(parent) = &message.reply_to {
+            // Resolve the parent against our own persisted record in the same room.
+            if let Some(route) = self.source(&gid, parent)? {
+                targets.insert(route);
+            } else if reply_to_me {
+                targets.insert(String::new());
+            }
+        }
+        if own { targets.remove(&header.src); }
+        self.out.push((item, Wake::Targets(targets), None));
         Ok(())
+    }
+
+    fn source(&self, gid: &Bytes, id: &Bytes) -> Result<Option<String>> {
+        let stored = self.db.query_row("SELECT source FROM taken WHERE gid=? AND id=? AND source IS NOT NULL",
+            params![gid.0, id.0], |r| r.get::<_, String>(0)).optional()?;
+        if stored.is_some() { return Ok(stored); }
+        Ok(self.node.message(&gid.0, &id.0)?.filter(|m| m.sender.key == self.node.key()).map(|m| routing::Header::read(&m).src))
     }
 
     /// Forgets the messages taken in more than the group's H ago (or `KEEP` days for departed groups), with the copies
@@ -997,20 +1063,17 @@ impl Session {
         Ok(self.db.query_row("SELECT 1 FROM taken WHERE id = ?", [id], |_| Ok(())).optional()?.is_some())
     }
 
-    /// Whether a message of this session's, in any of its groups, has this id.
-    fn mine(&self, id: &str) -> bool {
-        let node = &self.node;
-        message_id(id).is_ok_and(|id| node.groups().iter().any(|gid| node.message(&gid.0, &id).ok().flatten().is_some_and(|m| m.sender.key == node.key())))
-    }
-
     /// A chat message as the agent reads it: in delivery order, with what it needed and this session gave up on
     /// (`missing`), and whether messages that needed those were delivered without them (`late`).
-    fn message_item(&self, message: &Message, attachment: Option<&str>) -> Value {
+    fn message_item(&self, message: &Message, header: &routing::Header, attachment: Option<&str>) -> Value {
         let (gid, payload, me) = (&message.group, &message.payload, self.node.key());
         let members = self.node.members(&gid.0).unwrap_or_default();
         let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs })).collect();
         let id = hex::encode(&message.id.0);
         let mut item = json!({ "type": "message", "group": gid, "id": id, "from": describe(&me, &message.sender), "seq": message.seq });
+        if !header.src.is_empty() || message.sender.key == me {
+            item["from"] = json!({"fp": routing::address(&fp(&message.sender.key.0), &header.src)});
+        }
         if !missing.is_empty() {
             item["missing"] = json!(missing);
         }
@@ -1042,6 +1105,10 @@ impl Session {
                         })
                 })
                 .collect();
+        }
+        for (key, route) in &header.dst {
+            if item["to"].is_null() { item["to"] = json!([]); }
+            item["to"].as_array_mut().unwrap().push(json!({"fp": routing::address(&fp(&key.0), route)}));
         }
         if payload["urgent"] == true {
             item["urgent"] = json!(true);
@@ -1099,7 +1166,7 @@ impl Session {
     }
 
     fn warn(&mut self, text: String) {
-        self.out.push((json!({ "type": "warning", "text": text }), true, None));
+        self.out.push((json!({ "type": "warning", "text": text }), Wake::All, None));
     }
 
     /// Registers the command-channel accept task so [`Session::shutdown`] aborts it.
@@ -1180,19 +1247,36 @@ async fn members_by_fp(node: &Node, gid: &Bytes, fps: &[String]) -> Result<Vec<M
 
 /// Resolves recipients (catching up on the group's membership log once if a `--to` fingerprint is not
 /// yet in local state) and sends a chat message, stamped with the time it is sent.
-async fn send(node: &Node, prepared: Prepared) -> Result<Value> {
+async fn send(node: &Node, prepared: Prepared, src: String) -> Result<(Value, Bytes)> {
     let Prepared { gid, to, only, reply_to, urgent, attachment, text } = prepared;
-    let addressed = members_by_fp(node, &gid, &to).await?;
+    let targets = to.iter().map(|t| routing::split(t)).collect::<Result<Vec<_>>>()?;
+    ensure!(!only || targets.iter().all(|(_, r)| r.is_empty()), "--only checks device membership and cannot restrict terminal routes");
+    let prefixes = targets.iter().map(|(p, _)| (*p).to_owned()).collect::<Vec<_>>();
+    let addressed = members_by_fp(node, &gid, &prefixes).await?;
     let pinned: Option<Vec<Bytes>> = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
-    let to_hashes: Vec<Bytes> = addressed.iter().map(|m| Bytes(Sha256::digest(&m.key.0)[..8].to_vec())).collect();
-    let to_hex: Vec<String> = to_hashes.iter().map(|to| hex::encode(&to.0)).collect();
+    let mut header = routing::Header { v: 1, src, dst: Vec::new() };
+    let mut to_hashes = Vec::new();
+    let mut to_hex = Vec::new();
+    for (prefix, route) in targets {
+        let member = member_by_fp_in(&gid, &addressed, prefix)?;
+        let address = routing::address(&fp(&member.key.0), route);
+        if to_hex.contains(&address) { continue; }
+        to_hex.push(address);
+        if route.is_empty() {
+            to_hashes.push(Bytes(Sha256::digest(&member.key.0)[..8].to_vec()));
+        } else {
+            header.dst.push((member.key, route.to_owned()));
+        }
+    }
     let payload = ChatMessage { content: text, to: to_hashes, urgent, attachment, sent_at: Some(lmk_proto::clock::corrected()) };
-    let id = node.send_pinned(&gid.0, &serde_json::to_value(payload)?, reply_to.as_ref().map(|id| &id.0[..]), pinned.as_deref()).await?;
+    let mut payload = serde_json::to_value(payload)?;
+    payload["route"] = serde_json::to_value(header)?;
+    let id = node.send_pinned(&gid.0, &payload, reply_to.as_ref().map(|id| &id.0[..]), pinned.as_deref()).await?;
     let mut answer = json!({ "id": hex::encode(&id.0) });
     if !to_hex.is_empty() {
         answer["to"] = json!(to_hex);
     }
-    Ok(answer)
+    Ok((answer, id))
 }
 
 /// The member of a group whose fingerprint begins with `prefix`.
@@ -1349,12 +1433,23 @@ pub async fn run(
                 Some(item) = inbound.recv() => session.handle(item),
                 Some(done) = session.running.join_next() => {
                     match done.expect("work in flight runs until shutdown") {
-                        Answered(answer, Some(reply)) => session.answer(answer, reply),
-                        Answered(warnings, None) => {
+                        Answered::Request(answer, reply) => session.answer(answer, reply),
+                        Answered::Sent(result, gid, reply) => {
+                            let answer = result.map(|(answer, id)| {
+                                // Own sends are durable in the node before it answers. They do not generate
+                                // an incoming event. Feed this copy through the same delivery path once.
+                                if let Err(error) = session.local_send(&gid, &id) {
+                                    session.warn(format!("delivering a local copy: {error:#}"));
+                                }
+                                answer
+                            });
+                            session.answer(answer, reply);
+                        }
+                        Answered::Background(warnings) => {
                             session.publish();
                             session.deliver();
                             match warnings {
-                                Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), true, None))),
+                                Ok(Value::Array(warnings)) => warnings.into_iter().for_each(|text| session.out.push((json!({ "type": "warning", "text": text }), Wake::All, None))),
                                 Ok(_) => {}
                                 Err(error) => session.warn(format!("{error:#}")),
                             }

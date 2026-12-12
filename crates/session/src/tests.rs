@@ -444,6 +444,8 @@ fn messaging_wakeups_attachments_truncation_and_scrubbing() {
         assert_eq!(bob.expect("message").await["content"], "deploying");
         assert!(alice.printed().await.iter().all(|e| e["type"] != "message"));
 
+        assert_eq!(alice.told(&["message"]).await["content"], "on it");
+        assert_eq!(alice.told(&["message"]).await["content"], "deploying");
         // Long message prints cut with `truncated: true`, logged whole.
         let long_text = "中".repeat(crate::short::CONTENT);
         bob.cmd(&["send", "--to", &alice.fp, &long_text]).await.unwrap();

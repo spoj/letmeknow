@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native 0.28 sessions use the local dual-plane HTTPS membership authority and store-and-forward carrier.
+"""Native 0.29 devices use the local dual-plane HTTPS membership authority and store-and-forward carrier.
 LMK_E2E_BIN tests an already-built native artifact."""
 import hashlib, os, threading, time
 import common
@@ -50,7 +50,7 @@ def main():
         got = bob.expect("message")
         check(got["content"] == "hello bob" and got["from"] == alice.fp, "bob receives it from alice")
         reply = h.run("bob", "send", "--reply-to", got["id"], "hi alice")["id"]
-        answer = alice.expect("message")
+        answer = alice.expect("message", lambda e: e["from"] == bob.fp)
         check(answer["reply_to"] == got["id"] and "direct" not in answer, "a reply names what it answers")
         check(alice.printed("message")["id"] == reply, "a reply wakes its addressee: it prints")
 
