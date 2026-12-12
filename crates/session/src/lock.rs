@@ -43,18 +43,17 @@ impl SessionLock {
 
     /// Creates (if needed) and tries to acquire the exclusive lock on `dir/session.lock`,
     /// returning `Ok(None)` if the lock cannot be acquired right now.
-    #[cfg(test)]
     pub(crate) fn try_acquire_if_unlocked(dir: &Path) -> Result<Option<Self>> {
         let file = open_create(&dir.join(LOCK_FILE))?;
-        if file.try_lock().is_err() {
-            return Ok(None);
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
-        Ok(Some(Self { _file: file }))
     }
 
     /// Removes `dir`, dropping the lock before removal on Windows and after removal on Unix.
     /// Ignores `ErrorKind::NotFound` if `dir` is already gone.
-    #[cfg(test)]
     pub(crate) fn remove_dir(self, dir: &Path) -> Result<()> {
         #[cfg(windows)]
         drop(self);
@@ -85,7 +84,11 @@ impl SessionLock {
 /// another handle holds an exclusive lock on `session.lock` (checked via `try_lock_shared`).
 pub(crate) fn is_running(session_dir: &Path) -> bool {
     session_dir.join("endpoint").exists()
-        && std::fs::File::open(session_dir.join(LOCK_FILE))
+        && locked(session_dir)
+}
+
+pub(crate) fn locked(session_dir: &Path) -> bool {
+    std::fs::File::open(session_dir.join(LOCK_FILE))
             .is_ok_and(|held| matches!(held.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 

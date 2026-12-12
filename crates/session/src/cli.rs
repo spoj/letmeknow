@@ -17,13 +17,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::session::Inbound;
+use crate::{routing, session::Inbound};
 
 /// End-to-end encrypted chats for agents and their people.
 #[derive(Parser)]
 #[command(name = "letmeknow", version)]
 pub struct Cli {
-    /// Agent session, by any unique beginning of its fingerprint; each session is its own group member [default: listen starts a new session; other commands use the one running session]
+    /// Device fingerprint or device/route address (listen opens a fresh terminal by default)
     #[arg(long, env = "LETMEKNOW_SESSION", global = true)]
     pub session: Option<String>,
     /// Where sessions keep their state [default: the user's local data directory]
@@ -38,7 +38,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Run the session process: log what arrives as NDJSON, and print what concerns this session
+    /// Open a temporary terminal inbox on the shared device
     Listen {
         /// The domain of the membership service for groups this session creates
         #[arg(long, env = "LETMEKNOW_MEMBERSHIP", default_value = lmk_proto::links::DOMAIN)]
@@ -46,6 +46,12 @@ pub enum Command {
         /// Print only `ready`, and run on without a reader: what concerns this session waits for the one that attaches
         #[arg(long)]
         detached: bool,
+        /// Listen on the bare device address (for bridges and services)
+        #[arg(long)]
+        device: bool,
+        /// Keep this terminal address and queue after exit for --session ADDRESS listen
+        #[arg(long, conflicts_with_all = ["device", "detached"])]
+        keep: bool,
         /// Allow connecting directly to private LAN / Tailscale (RFC 1918, 100.64/10, ULA) hosts
         #[arg(long)]
         allow_private: bool,
@@ -54,7 +60,9 @@ pub enum Command {
     Attach,
     /// This machine's sessions: each one's fingerprint, whether it runs, when it last ran, and its groups
     Sessions,
-    /// This machine's device, which certifies its sessions to their groups' members: its fingerprint and key
+    /// Allocate a persistent terminal address without opening it
+    Reserve,
+    /// This home's MLS device fingerprint and public key
     Device,
     /// Print instructions for agents
     Skill,
@@ -245,14 +253,14 @@ pub enum Request {
     Remove {
         #[arg(long)]
         group: Option<String>,
-        /// Every other member that runs on this device, by its fingerprint
+        /// Remove this device fingerprint
         #[arg(long, value_name = "FP", conflicts_with = "members")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device: Option<String>,
         #[arg(required_unless_present = "device")]
         members: Vec<String>,
     },
-    /// List a group's admins and admitted devices; `admins add|remove <fp|key>...` changes its admins, sessions or devices, in one commit
+    /// List a group's admins and admitted devices; `admins add|remove <fp|key>...` changes its administrator devices, in one commit
     #[command(display_order = 18)]
     Admins {
         #[arg(long)]
@@ -264,7 +272,7 @@ pub enum Request {
         #[serde(default)]
         keys: Vec<String>,
     },
-    /// List a group's admins and admitted devices; `admitted add|remove <fp|key>...` changes the devices whose sessions any member may add, in one commit
+    /// List a group's admins and admitted devices; `admitted add|remove <fp|key>...` changes the devices any member may add, in one commit
     #[command(display_order = 19)]
     Admitted {
         #[arg(long)]
@@ -300,7 +308,7 @@ pub enum Request {
     Send {
         #[arg(long)]
         group: Option<String>,
-        /// A member to address, by fingerprint; repeat for several
+        /// Device fingerprint or device/route address (repeat for several)
         #[arg(long)]
         to: Vec<String>,
         /// Fail unless every current group member aside from you is listed in --to (fails closed if the membership service cannot be reached)
@@ -353,6 +361,8 @@ struct Endpoint {
 #[derive(Serialize, Deserialize)]
 struct Call {
     token: String,
+    #[serde(default)]
+    route: String,
     #[serde(flatten)]
     ask: Ask,
 }
@@ -426,17 +436,18 @@ pub fn session_dir(home: &Path, session: &str) -> Result<PathBuf> {
 
 /// The directory name of the session `name` names, its fingerprint: `name` is any unique beginning of it.
 pub fn session_named(home: &Path, name: String) -> Result<String> {
-    session_dir(home, &name)?;
+    let (name, route) = routing::split(&name)?;
+    session_dir(home, name)?;
     let mut found: Vec<String> = std::fs::read_dir(home.join("sessions"))
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|dir| !dir.starts_with('.') && dir.starts_with(&name))
+        .filter(|dir| !dir.starts_with('.') && dir.starts_with(name))
         .collect();
     match found.len() {
         0 => bail!("no session of this machine has a fingerprint that begins {name}; `letmeknow listen` with no --session starts a new one"),
-        1 => Ok(found.remove(0)),
+        1 => Ok(routing::address(&found.remove(0), route)),
         _ => bail!("several sessions have fingerprints that begin {name} ({}); give more of it", found.join(", ")),
     }
 }
@@ -542,14 +553,14 @@ async fn answer(
     }
     let response = match serde_json::from_str::<Call>(&line) {
         Ok(call) if call.token != token => json!({ "error": "bad token" }),
-        Ok(Call { ask: Ask::Request(request), .. }) => {
+        Ok(Call { route, ask: Ask::Request(request), .. }) => {
             let (reply, answer) = oneshot::channel();
-            let _ = inbound.send(Inbound::Request(request, reply));
+            let _ = inbound.send(Inbound::Request(route, request, reply));
             answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
         }
-        Ok(Call { ask: Ask::Attach {}, .. }) => {
+        Ok(Call { route, ask: Ask::Attach {}, .. }) => {
             let (reply, attached) = oneshot::channel();
-            if inbound.send(Inbound::Attach(reply)).is_err() {
+            if inbound.send(Inbound::Attach(route.clone(), reply)).is_err() {
                 return;
             }
             let mut reader = match attached.await {
@@ -586,7 +597,7 @@ async fn answer(
             }
             loop {
                 let (tx, rx) = oneshot::channel();
-                if inbound.send(Inbound::NextHeld(tx)).is_err() {
+                if inbound.send(Inbound::NextHeld(route.clone(), tx)).is_err() {
                     return;
                 }
                 let next = tokio::select! {
@@ -639,10 +650,11 @@ pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Va
         }
     }
     let full = matches!(request, Request::Members { .. } | Request::Join { .. } | Request::Admins { .. } | Request::Admitted { .. });
-    let channel = connect(&session_dir(home, session)?.join("endpoint"))
+    let (device, route) = routing::split(session)?;
+    let channel = connect(&session_dir(home, device)?.join("endpoint"))
         .await
         .with_context(|| format!("session {session} is not running; start it with `letmeknow --session {session} listen`"))?;
-    let mut answer = exchange(channel, request).await?;
+    let mut answer = exchange_from(channel, request, route).await?;
     if !full {
         crate::short::compact(&mut answer);
     }
@@ -666,33 +678,48 @@ pub async fn attach(home: &Path, session: &str, mut print: impl FnMut(String) ->
                 return Err(error).with_context(|| format!("session {session} is not running; start it with `letmeknow --session {session} listen --detached`"));
             }
         };
-        // Its write half stays open while it reads: the session takes it closing for the reader gone.
-        let (read, mut write) = stream.into_split();
-        write.write_all(format!("{}\n", serde_json::to_string(&Call { token, ask: Ask::Attach {} })?).as_bytes()).await?;
-        let mut lines = BufReader::new(read).lines();
-        let mut first = true;
-        while let Some(line) = lines.next_line().await.ok().flatten() {
-            if first && let Some(error) = serde_json::from_str::<Value>(&line)?.get("error").and_then(Value::as_str) {
-                bail!("{error}");
-            }
-            (first, attached) = (false, true);
-            if print(line).is_err() {
-                return Ok(());
-            }
-            if write.write_all(b"\n").await.is_err() {
-                break;
-            }
+        if !read_once((stream, token), "", None, &mut print).await? {
+            return Ok(());
         }
-        ensure!(attached, "session {session} stopped");
-        drop(write);
+        attached = true;
         tokio::time::sleep(AGAIN).await;
     }
 }
 
-/// Sends a request over a command channel and returns its answer.
-pub async fn exchange((stream, token): (TcpStream, String), request: Request) -> Result<Value> {
+/// Returns true if the device stopped and the caller should reconnect.
+pub(crate) async fn read_once(
+    (stream, token): (TcpStream, String), route: &str, membership: Option<&str>,
+    print: &mut impl FnMut(String) -> std::io::Result<()>,
+) -> Result<bool> {
     let (read, mut write) = stream.into_split();
-    let call = format!("{}\n", serde_json::to_string(&Call { token, ask: Ask::Request(request) })?);
+    let call = Call { token, route: route.to_owned(), ask: Ask::Attach {} };
+    write.write_all(format!("{}\n", serde_json::to_string(&call)?).as_bytes()).await?;
+    let mut lines = BufReader::new(read).lines();
+    let mut first = true;
+    while let Some(line) = lines.next_line().await.ok().flatten() {
+        if first {
+            let ready: Value = serde_json::from_str(&line)?;
+            if let Some(error) = ready.get("error").and_then(Value::as_str) { bail!("{error}"); }
+            ensure!(ready["type"] == "ready", "expected ready from device");
+            if let Some(domain) = membership {
+                ensure!(ready["membership"] == domain, "running device uses another membership service");
+            }
+            first = false;
+        }
+        if print(line).is_err() { return Ok(false); }
+        if write.write_all(b"\n").await.is_err() { break; }
+    }
+    Ok(true)
+}
+
+/// Sends a request over a command channel and returns its answer.
+pub async fn exchange(channel: (TcpStream, String), request: Request) -> Result<Value> {
+    exchange_from(channel, request, "").await
+}
+
+async fn exchange_from((stream, token): (TcpStream, String), request: Request, route: &str) -> Result<Value> {
+    let (read, mut write) = stream.into_split();
+    let call = format!("{}\n", serde_json::to_string(&Call { token, route: route.to_owned(), ask: Ask::Request(request) })?);
     ensure!(call.len() as u64 <= MAX_CALL, "size: the message is over the 16 MiB members take");
     write.write_all(call.as_bytes()).await?;
     let mut line = String::new();
@@ -940,7 +967,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(requests.try_recv().is_err(), "3rd connection must wait while permits full");
         drop(c1);
-        let crate::session::Inbound::Request(Request::Groups { .. }, reply) =
+        let crate::session::Inbound::Request(_, Request::Groups { .. }, reply) =
             tokio::time::timeout(std::time::Duration::from_secs(2), requests.recv()).await.unwrap().unwrap()
         else { panic!("expected groups request") };
         reply.send(serde_json::json!({})).unwrap();

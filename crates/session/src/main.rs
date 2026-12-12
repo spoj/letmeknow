@@ -1,6 +1,6 @@
 use letmeknow::cli::{Cli, Command, call, device_dir, home_dir, running_session, session_dir, session_named};
 use letmeknow::session::Config;
-use letmeknow::Network;
+use letmeknow::{Network, routing};
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -32,25 +32,39 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     device_dir(cli.home.as_deref())?;
     let home = home_dir(cli.home)?;
     match cli.command {
-        Command::Listen { membership, detached, allow_private } => {
+        Command::Listen { membership, detached, allow_private, device, keep } => {
             let egress = if allow_private {
                 lmk_carrier::EgressPolicy::AllowPrivate
             } else {
                 lmk_carrier::EgressPolicy::from_env()
             };
             let network = Network::from_env(&home, cli.proxy.as_deref(), egress)?;
-            let dir = match cli.session {
-                Some(session) => session_dir(&home, &session_named(&home, session)?)?,
-                None => session_dir(&home, &lmk_node::fp(&letmeknow::device(&home)?.0))?,
+            let fp = lmk_node::fp(&letmeknow::device(&home)?.0);
+            let dir = session_dir(&home, &fp)?;
+            let selected = cli.session.map(|name| session_named(&home, name)).transpose()?;
+            let resume = match selected.as_deref() {
+                Some(name) => {
+                    let (member, route) = routing::split(name)?;
+                    anyhow::ensure!(member == fp && (route.is_empty() || !(detached || device)), "expected this home's bare device");
+                    Some(route)
+                }
+                None if detached || device => Some(""),
+                None => None,
             };
-            let config = Config { dir, membership, detached };
+            anyhow::ensure!(!(resume == Some("") && keep), "the device is always persistent");
+            let config = Config { dir, membership, detached: true };
             let print = |line: String| {
                 use std::io::Write;
                 writeln!(std::io::stdout(), "{line}")
             };
             // Work in flight runs on the loop's thread, a step at a time.
-            let listen = letmeknow::listen(config, &home, network, print, letmeknow::shutdown());
-            tokio::task::LocalSet::new().run_until(listen).await
+            tokio::task::LocalSet::new().run_until(async {
+                if detached {
+                    letmeknow::listen(config, &home, network, print, letmeknow::shutdown()).await
+                } else {
+                    routing::listen(&home, config, network, resume, keep, print).await
+                }
+            }).await
         }
         Command::Attach => {
             let session = match cli.session {
@@ -65,6 +79,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Sessions => {
             println!("{}", letmeknow::sessions(&home).await?);
+            Ok(())
+        }
+        Command::Reserve => {
+            let fp = lmk_node::fp(&letmeknow::device(&home)?.0);
+            let route = routing::reserve(&session_dir(&home, &fp)?)?;
+            println!("{}", serde_json::json!({"fp": routing::address(&fp, &route), "device": fp}));
             Ok(())
         }
         Command::Device => {

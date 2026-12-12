@@ -208,7 +208,7 @@ class Listener:
         self.env = {**env, "LETMEKNOW_HOME": os.path.join(tmp, session)}
         self.lines, self.told = queue.Queue(), set()
         self.stderr = open(os.path.join(tmp, f"{session}.log"), "a", encoding="utf-8")
-        args = [bin_path, *extra_args, *(["--session", fps[session]] if fps and session in fps else []), "listen"]
+        args = [bin_path, *extra_args, *(["--session", fps[session]] if fps and session in fps else []), "listen", "--device"]
         self.proc = subprocess.Popen(
             args, env=self.env, stdout=subprocess.PIPE, stderr=self.stderr, text=True, encoding="utf-8",
         )

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
 use crate::lock::SessionLock;
 use crate::policy::wakes;
-use crate::{message_id, short};
+use crate::{message_id, routing, short};
 
 /// How often a session forgets the messages it took in more than H ago, and hands its node the machine's leaves.
 const FORGET: Duration = Duration::from_secs(3600);
@@ -34,6 +34,7 @@ const KEEP: u64 = 7;
 /// Upper bound on catching up a group's membership log when a command names a member not yet in local state.
 const CATCHUP: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 pub struct Config {
     pub dir: PathBuf,
     /// The domain of the membership service for groups this session creates.
@@ -76,11 +77,11 @@ struct ReaderSlot {
 /// What arrives on a command channel: a request, and where its answer goes; or a reader attaching, fetching the next
 /// held line, or acknowledging one it printed.
 pub enum Inbound {
-    Request(Request, oneshot::Sender<Value>),
+    Request(String, Request, oneshot::Sender<Value>),
     /// A reader attaches; receives its handle or an error explaining why attachment was refused.
-    Attach(oneshot::Sender<Result<AttachedReader, String>>),
+    Attach(String, oneshot::Sender<Result<AttachedReader, String>>),
     /// Fetch the lowest-`seq` held line from SQLite, one at a time.
-    NextHeld(oneshot::Sender<Option<(i64, String)>>),
+    NextHeld(String, oneshot::Sender<Option<(i64, String)>>),
     /// The held line of this seq was printed by a reader.
     Printed(i64),
 }
@@ -114,7 +115,7 @@ pub struct Session {
     config: Config,
     out: Vec<PendingOut>,
     /// The reader attached to this detached session, while one is.
-    reader: Option<ReaderSlot>,
+    readers: HashMap<String, ReaderSlot>,
     /// Signals attached readers that the session is shutting down.
     closed: watch::Sender<bool>,
     /// The last held line's seq, never one again while this process runs: SQLite gives a deleted last row's again, and a
@@ -192,7 +193,7 @@ impl Session {
             forget_at: Instant::now() + FORGET,
             config,
             out: Vec::new(),
-            reader: None,
+            readers: HashMap::new(),
             closed,
             held_seq,
             running: JoinSet::new(),
@@ -345,7 +346,7 @@ impl Session {
         // between recovers cleanly without losing detached reader delivery.
         if self.config.detached {
             for line in lines.drain(..) {
-                self.hand(line).context("holding a line for a reader")?;
+                self.hand("", &line).context("holding a line for a reader")?;
             }
         }
         for (item, _, event_id) in &out {
@@ -373,26 +374,25 @@ impl Session {
     }
 
     /// Holds a line that wakes the agent in SQLite until a reader prints it, and wakes the attached reader if any.
-    fn hand(&mut self, line: String) -> Result<()> {
+    fn hand(&mut self, route: &str, line: &str) -> Result<()> {
         self.held_seq += 1;
-        self.db.execute("INSERT INTO held (seq, line) VALUES (?, ?)", params![self.held_seq, line])?;
-        if let Some(reader) = &self.reader {
-            if reader.alive.strong_count() == 0 {
-                self.reader = None;
-            } else {
-                reader.wake.notify_one();
-            }
+        self.db.execute("INSERT INTO held (seq, line, route) VALUES (?, ?, ?)", params![self.held_seq, line, route])?;
+        if let Some(reader) = self.readers.get(route) {
+            reader.wake.notify_one();
         }
         Ok(())
     }
 
-    /// Makes a new reader the reader of this detached session, unless it already has an active one.
-    fn attach(&mut self, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
-        let fp = fp(&self.node.key().0);
-        let refused = if !self.config.detached {
-            Some(format!("session {fp} prints to the program that started it; one started with `listen --detached` takes a reader"))
-        } else if self.reader.as_ref().is_some_and(|reader| reader.alive.strong_count() > 0) {
-            Some(format!("session {fp} has a reader attached already"))
+    fn attach(&mut self, route: String, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
+        let device = fp(&self.node.key().0);
+        let address = routing::address(&device, &route);
+        self.readers.retain(|_, reader| reader.alive.strong_count() > 0);
+        let refused = if !route.is_empty() && !routing::live(&self.config.dir, &route) {
+            Some("unknown or inactive terminal".into())
+        } else if route.is_empty() && !self.config.detached {
+            Some(format!("session {address} prints to the program that started it; one started with `listen --detached` takes a reader"))
+        } else if self.readers.contains_key(&route) {
+            Some(format!("session {address} has a reader attached already"))
         } else {
             None
         };
@@ -400,19 +400,22 @@ impl Session {
             let _ = reply.send(Err(error));
             return Ok(());
         }
-        let ready = short::line(&self.ready()?);
+        let mut ready = self.ready()?;
+        if !route.is_empty() {
+            ready["device"] = json!(device);
+            ready["fp"] = json!(address);
+        }
         let wake = Arc::new(Notify::new());
         let alive = Arc::new(());
         let slot = ReaderSlot { alive: Arc::downgrade(&alive), wake: Arc::clone(&wake) };
-        let handle = AttachedReader { ready, wake, closed: self.closed.subscribe(), _alive: alive };
-        self.reader = Some(slot);
+        let handle = AttachedReader { ready: short::line(&ready), wake, closed: self.closed.subscribe(), _alive: alive };
+        self.readers.insert(route, slot);
         let _ = reply.send(Ok(handle));
         Ok(())
     }
 
-    /// Fetches the single lowest-`seq` held line waiting for a detached reader.
-    fn next_held(&self) -> Result<Option<(i64, String)>> {
-        Ok(self.db.query_row("SELECT seq, line FROM held ORDER BY seq LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+    fn next_held(&self, route: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.db.query_row("SELECT seq, line FROM held WHERE route=? ORDER BY seq LIMIT 1", [route], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
 
     /// Rewrites the log without the lines of `gone` (except `send_failed`), and those older than their
@@ -511,16 +514,16 @@ impl Session {
 
     /// Takes a reader attaching, or a request: what may wait on the network goes on in `running`, and is answered once done.
     pub fn handle(&mut self, inbound: Inbound) {
-        let (request, reply) = match inbound {
-            Inbound::Request(request, reply) => (request, reply),
-            Inbound::Attach(reader) => {
-                if let Err(error) = self.attach(reader) {
+        let (route, request, reply) = match inbound {
+            Inbound::Request(route, request, reply) => (route, request, reply),
+            Inbound::Attach(route, reader) => {
+                if let Err(error) = self.attach(route, reader) {
                     self.warn(format!("attaching a reader: {error:#}"));
                 }
                 return;
             }
-            Inbound::NextHeld(reply) => {
-                match self.next_held() {
+            Inbound::NextHeld(route, reply) => {
+                match self.next_held(&route) {
                     Ok(item) => {
                         let _ = reply.send(item);
                     }
@@ -539,6 +542,9 @@ impl Session {
             }
         };
         let node = self.node.clone();
+        if !route.is_empty() && !routing::live(&self.config.dir, &route) {
+            return self.answer(Err(anyhow::anyhow!("unknown or inactive terminal")), reply);
+        }
         let answer = match request {
             Request::Members { group, all } => self.resolve(group).and_then(|gid| listed_members(&node, &gid, all)),
             Request::Groups { group } => self.list_groups(group),

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod lock;
 pub mod policy;
+pub mod routing;
 pub mod session;
 pub mod short;
 mod store;
@@ -311,10 +312,23 @@ pub async fn listen(
 ) -> Result<()> {
     own_format(home)?;
     cli::private_dir(&config.dir)?;
+    let lock = lock::SessionLock::try_acquire(&config.dir)?;
+    listen_locked(config, home, network, print, shutdown, lock).await
+}
+
+async fn listen_locked(
+    config: session::Config,
+    home: &Path,
+    network: Network,
+    print: impl FnMut(String) -> std::io::Result<()>,
+    shutdown: impl std::future::Future<Output = ()>,
+    lock: lock::SessionLock,
+) -> Result<()> {
+    let held = Arc::new(lock);
+    let endpoint = config.dir.join("endpoint");
+    if endpoint.try_exists()? { std::fs::remove_file(&endpoint)?; }
     let resolved_dir = own_directory(home, &network, &config.membership).await?;
     let membership = Service::Serve { key: Bytes(resolved_dir.dir.key.to_vec()), domain: config.membership.clone(), rest: Default::default() };
-    // One process runs a session, even when two start at once.
-    let held = Arc::new(lock::SessionLock::try_acquire(&config.dir)?);
     let (inbound, queue) = tokio::sync::mpsc::unbounded_channel();
     let channel = cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
     let db = store::open(&config.dir.join("session.db"))?;
@@ -436,6 +450,14 @@ pub async fn sessions(home: &Path) -> Result<Value> {
         }
         if running.contains(&fp) {
             session["running"] = json!(true);
+        }
+        for (id, active, keep) in routing::routes(&dir)? {
+            let mut terminal = session.clone();
+            terminal["fp"] = json!(routing::address(&fp, &id));
+            terminal["device"] = json!(fp);
+            terminal["running"] = json!(active);
+            terminal["keep"] = json!(keep);
+            sessions.push(terminal);
         }
         sessions.push(session);
     }

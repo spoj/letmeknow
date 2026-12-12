@@ -12,7 +12,8 @@ PRAGMA secure_delete = ON;
 -- in: kept for the group's H.
 CREATE TABLE IF NOT EXISTS taken (id BLOB PRIMARY KEY, gid BLOB NOT NULL, at INTEGER NOT NULL, attachment TEXT);
 -- The lines that wake the agent of a detached session, in order, until its reader prints it.
-CREATE TABLE IF NOT EXISTS held (seq INTEGER PRIMARY KEY, line TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS held (seq INTEGER PRIMARY KEY, line TEXT NOT NULL, route TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS by_route ON held(route,seq);
 ";
 
 pub fn open(path: &Path) -> Result<Connection> {

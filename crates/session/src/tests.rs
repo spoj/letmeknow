@@ -784,7 +784,7 @@ fn catchup_before_invite_send_to_and_admin_ops() {
             let tx = inbound_tx.clone();
             async move {
                 let (rtx, rrx) = oneshot::channel();
-                tx.send(crate::session::Inbound::Request(req, rtx)).unwrap();
+                tx.send(crate::session::Inbound::Request(String::new(), req, rtx)).unwrap();
                 tokio::time::timeout(WAIT, rrx).await.unwrap().unwrap()
             }
         };
@@ -969,7 +969,7 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
         {
             let (mut s, mut evs) = world.open_session(detached()).await;
             let (tx, rx) = oneshot::channel();
-            s.handle(crate::session::Inbound::Attach(tx));
+            s.handle(crate::session::Inbound::Attach(String::new(), tx));
             let reader = rx.await.unwrap().unwrap();
             let mut seqs = Vec::new();
             for text in ["old-seq", "new-seq"] {
@@ -977,7 +977,7 @@ fn detached_attach_backlog_ack_prune_and_zero_group_hold() {
                 drive_msg_event(&mut s, &mut evs).await;
                 s.emit(&mut |_| Ok(())).unwrap();
                 let (ntx, nrx) = oneshot::channel();
-                s.handle(crate::session::Inbound::NextHeld(ntx));
+                s.handle(crate::session::Inbound::NextHeld(String::new(), ntx));
                 let (seq, line) = nrx.await.unwrap().unwrap();
                 assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["content"], text);
                 seqs.push(seq);
@@ -1038,7 +1038,7 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
             // 12 MiB attachment accepted, 13 MiB rejected with `size: `.
             let att12 = B64.encode(vec![0; 12 << 20]);
             let call = tokio::spawn(crate::cli::exchange(crate::cli::connect(&ep).await.unwrap(), send_req(None, vec![], "hi", Some((att12.clone(), "a.bin")))));
-            let crate::session::Inbound::Request(Request::Send { attach: got, .. }, reply) = tokio::time::timeout(WAIT, rx.recv()).await.unwrap().unwrap() else { panic!() };
+            let crate::session::Inbound::Request(_, Request::Send { attach: got, .. }, reply) = tokio::time::timeout(WAIT, rx.recv()).await.unwrap().unwrap() else { panic!() };
             assert_eq!(got.as_deref(), Some(att12.as_str()));
             reply.send(json!({ "id": "sent" })).unwrap();
             assert_eq!(call.await.unwrap().unwrap(), json!({ "id": "sent" }));

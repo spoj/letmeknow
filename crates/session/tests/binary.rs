@@ -133,7 +133,7 @@ fn command_channel_recovers_after_fd_exhaustion() {
     let dir = tempfile::tempdir().unwrap();
     let home = seeded_home(dir.path());
     let mut listen = Command::new("sh")
-        .args(["-c", "ulimit -n 128 && exec \"$1\" --home \"$2\" listen --membership localhost:1", "sh", env!("CARGO_BIN_EXE_letmeknow"), home.to_str().unwrap()])
+        .args(["-c", "ulimit -n 128 && exec \"$1\" --home \"$2\" listen --device --membership localhost:1", "sh", env!("CARGO_BIN_EXE_letmeknow"), home.to_str().unwrap()])
         .env_remove("LETMEKNOW_SESSION").stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().unwrap();
     let mut ready = String::new();
@@ -155,4 +155,45 @@ fn command_channel_recovers_after_fd_exhaustion() {
     listen.kill().unwrap();
     listen.wait().unwrap();
     assert!(groups.status.success(), "{}", String::from_utf8_lossy(&groups.stderr));
+}
+
+#[test]
+fn terminal_election_persistent_device_and_expiry() {
+    use serde_json::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let home = seeded_home(dir.path());
+    let open = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_letmeknow"))
+            .arg("--home").arg(&home).args(args).args(["listen", "--membership", "localhost:1"])
+            .env_remove("LETMEKNOW_SESSION").stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        (child, serde_json::from_str::<Value>(&line).unwrap())
+    };
+    let (mut a, first) = open(&[]);
+    let device: Value = serde_json::from_slice(&letmeknow(&home, &["device"]).stdout).unwrap();
+    assert_eq!(first["device"], device["fp"]);
+    let parked: Value = serde_json::from_slice(&letmeknow(&home, &["reserve"]).stdout).unwrap();
+    let address = parked["fp"].as_str().unwrap();
+    let (mut b, second) = open(&["--session", address]);
+    assert_eq!(second["device"], first["device"]);
+    assert_ne!(second["fp"], first["fp"]);
+    assert_eq!(second["log"], first["log"]);
+    assert!(!letmeknow(&home, &["--session", address, "listen", "--membership", "localhost:1"]).status.success());
+    a.kill().unwrap();
+    a.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !letmeknow(&home, &["--session", address, "groups"]).status.success() {
+        assert!(std::time::Instant::now() < deadline && b.try_wait().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let expired = first["fp"].as_str().unwrap();
+    assert!(!letmeknow(&home, &["--session", expired, "groups"]).status.success());
+    assert!(!letmeknow(&home, &["--session", expired, "listen", "--membership", "localhost:1"]).status.success());
+    b.kill().unwrap();
+    b.wait().unwrap();
+    let (mut resumed, third) = open(&["--session", address]);
+    assert_eq!(third["fp"], second["fp"]);
+    resumed.kill().unwrap();
+    resumed.wait().unwrap();
 }
