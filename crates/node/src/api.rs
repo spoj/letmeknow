@@ -378,6 +378,11 @@ impl Node {
         Ok(())
     }
 
+    /// Whether the consumer must still be able to replay this durable event.
+    pub fn notification_pending(&self, event_id: u64) -> Result<bool> {
+        Ok(self.inner.read_state().provider.get(&crate::carrier::notify_key(event_id))?.is_some())
+    }
+
     /// Deletes a durable group-independent notification (`Event::SendFailed` or `Event::Removed`, together with
     /// any per-message `node/notify_msg/<event_id_be>/*` rows) once the consumer has durably persisted it (e.g.
     /// synced to `log.jsonl` and `held`), so it is not replayed on restart.
