@@ -110,6 +110,37 @@ pub fn type_of(payload: &serde_json::Value) -> &str {
     payload["type"].as_str().unwrap_or_default()
 }
 
+/// Raw device fingerprint used for bare chat destinations and hex display.
+pub fn fingerprint(key: &[u8]) -> [u8; 8] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key)[..8].try_into().unwrap()
+}
+
+/// Terminal addresses in an encrypted chat payload. The device key comes from the
+/// authenticated author, never from the return address.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHeader {
+    pub v: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub src: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dst: Vec<(Bytes, String)>,
+}
+
+impl RouteHeader {
+    /// Ignore an unknown or malformed optional header without losing the chat.
+    pub fn decode(value: &Value) -> Option<Self> {
+        let mut header = Self::deserialize(value).ok()?;
+        if header.v != 1 || (!header.src.is_empty() && !crate::peer::route_id(&header.src)) { return None; }
+        header.dst.retain(|(key, route)| key.0.len() == 32 && crate::peer::route_id(route));
+        Some(header)
+    }
+
+    fn optional<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Ok(Self::decode(&Value::deserialize(d)?))
+    }
+}
+
 /// A chat message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "message")]
@@ -125,6 +156,8 @@ pub struct ChatMessage {
     /// When the sender sent it, by its clock: milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "RouteHeader::optional")]
+    pub route: Option<RouteHeader>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,10 +171,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_addresses_round_trip_and_bad_headers_leave_chat_intact() {
+        let mut chat = serde_json::json!({
+            "type":"message", "content":"hi",
+            "route":{"v":1,"src":"0011223344556677","dst":[[Bytes(vec![1;32]),"aaaabbbbccccdddd"]]}
+        });
+        let decoded: ChatMessage = serde_json::from_value(chat.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), chat);
+        chat["route"]["dst"].as_array_mut().unwrap().push(serde_json::json!(["AQ","bad"]));
+        let decoded: ChatMessage = serde_json::from_value(chat.clone()).unwrap();
+        assert_eq!(decoded.route.unwrap().dst.len(), 1);
+        for invalid in [serde_json::json!({"v":2}), serde_json::json!({"v":1,"src":"bad"}), Value::Null] {
+            chat["route"] = invalid;
+            let decoded: ChatMessage = serde_json::from_value(chat.clone()).unwrap();
+            assert!(decoded.route.is_none());
+            assert_eq!(decoded.content, "hi");
+        }
+    }
+
+    #[test]
     fn wire_shapes_catch_all_and_forward_compat() {
         assert_eq!(serde_json::to_string(&Control::Leave { sig: Bytes(vec![1]) }).unwrap(), r#"{"type":"leave","sig":"AQ"}"#);
         assert_eq!(serde_json::to_string(&Control::Invite { hash: Bytes(vec![1]), expires: 42 }).unwrap(), r#"{"type":"invite","hash":"AQ","expires":42}"#);
-        let message = ChatMessage { content: "hi".into(), to: vec![], urgent: false, attachment: None, sent_at: Some(5) };
+        let message = ChatMessage { content: "hi".into(), to: vec![], urgent: false, attachment: None, sent_at: Some(5), route: None };
         assert_eq!(serde_json::to_string(&message).unwrap(), r#"{"type":"message","content":"hi","sent_at":5}"#);
         let service = Service::Serve { key: Bytes(vec![1]), domain: "localhost:8443".into(), rest: Default::default() };
         assert_eq!(serde_json::to_string(&service).unwrap(), r#"{"serve":{"key":"AQ","domain":"localhost:8443"}}"#);

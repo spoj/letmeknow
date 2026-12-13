@@ -160,7 +160,7 @@ impl Member {
 pub(crate) fn memory() -> SqliteProvider { SqliteProvider::open(Path::new(":memory:")).unwrap() }
 
 pub(crate) fn message(text: &str) -> serde_json::Value {
-    serde_json::to_value(ChatMessage { content: text.into(), to: vec![], urgent: false, attachment: None, sent_at: None }).unwrap()
+    serde_json::to_value(ChatMessage { content: text.into(), to: vec![], urgent: false, attachment: None, sent_at: None, route: None }).unwrap()
 }
 
 fn text(opened: &Opened) -> &str { opened.header.payload["content"].as_str().expect("a message") }

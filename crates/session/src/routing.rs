@@ -166,27 +166,6 @@ pub async fn listen(
     }
 }
 
-/// Inside the encrypted application payload. The sender's member key always comes
-/// from MLS. A route is a return address, never an authorization credential.
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-pub(crate) struct Header {
-    pub v: u8,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub src: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst: Vec<(lmk_proto::Bytes, String)>,
-}
-
-impl Header {
-    pub fn read(message: &lmk_node::Message) -> Self {
-        let Some(value) = message.payload.get("route") else { return Self::default() };
-        let Ok(mut header) = <Self as serde::Deserialize>::deserialize(value) else { return Self::default() };
-        if header.v != 1 || (!header.src.is_empty() && !valid(&header.src)) { return Self::default(); }
-        header.dst.retain(|(key, route)| key.0.len() == 32 && valid(route));
-        header
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn direct_lookup_matches_enumeration_across_lease_changes() {

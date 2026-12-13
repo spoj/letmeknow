@@ -5,12 +5,11 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use lmk_node::{Event, Member, Message, Node, RECENT, Seen, fp};
 use lmk_proto::Bytes;
-use lmk_proto::group::{Attachment, Carrier, ChatMessage, PROTOCOL, Service, Settings, UPDATE};
+use lmk_proto::group::{Attachment, Carrier, ChatMessage, PROTOCOL, RouteHeader, Service, Settings, UPDATE, fingerprint};
 use lmk_proto::links::Invite;
 use lmk_proto::peer::MAX_INTRO;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -1017,7 +1016,7 @@ impl Session {
     fn received_with_reply(&mut self, message: &Message, final_reply: Option<String>) -> Result<()> {
         // A payload is its sender's: an attachment that is not shaped as one shows as none.
         let attachment: Option<Attachment> = message.payload.get("attachment").and_then(|a| serde_json::from_value(a.clone()).ok());
-        let header = routing::Header::read(message);
+        let header = RouteHeader::decode(&message.payload["route"]).unwrap_or_default();
         let item = self.message_item(message, &header, attachment.as_ref().map(|attachment| attachment.name.as_str()));
         let gid: Bytes = serde_json::from_value(item["group"].clone())?;
         let id = message_id(item["id"].as_str().context("a message has an id")?)?;
@@ -1055,7 +1054,7 @@ impl Session {
         let stored = self.db.query_row("SELECT source FROM taken WHERE gid=? AND id=? AND source IS NOT NULL",
             params![gid.0, id.0], |r| r.get::<_, String>(0)).optional()?;
         if stored.is_some() { return Ok(stored); }
-        Ok(self.node.message(&gid.0, &id.0)?.filter(|m| m.sender.key == self.node.key()).map(|m| routing::Header::read(&m).src))
+        Ok(self.node.message(&gid.0, &id.0)?.filter(|m| m.sender.key == self.node.key()).map(|m| RouteHeader::decode(&m.payload["route"]).unwrap_or_default().src))
     }
 
     /// Forgets the messages taken in more than the group's H ago (or `KEEP` days for departed groups), with the copies
@@ -1126,7 +1125,7 @@ impl Session {
 
     /// A chat message as the agent reads it: in delivery order, with what it needed and this session gave up on
     /// (`missing`), and whether messages that needed those were delivered without them (`late`).
-    fn message_item(&self, message: &Message, header: &routing::Header, attachment: Option<&str>) -> Value {
+    fn message_item(&self, message: &Message, header: &RouteHeader, attachment: Option<&str>) -> Value {
         let (gid, payload, me) = (&message.group, &message.payload, self.node.key());
         let members = self.node.members(&gid.0).unwrap_or_default();
         let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs })).collect();
@@ -1323,7 +1322,7 @@ async fn send(node: &Node, prepared: Prepared, src: String) -> Result<(Value, By
     let prefixes = targets.iter().map(|(p, _)| (*p).to_owned()).collect::<Vec<_>>();
     let addressed = members_by_fp(node, &gid, &prefixes).await?;
     let pinned: Option<Vec<Bytes>> = only.then(|| addressed.iter().map(|m| m.key.clone()).collect());
-    let mut header = routing::Header { v: 1, src, dst: Vec::new() };
+    let mut header = RouteHeader { v: 1, src, dst: Vec::new() };
     let mut to_hashes = Vec::new();
     let mut to_hex = Vec::new();
     for (prefix, route) in targets {
@@ -1332,14 +1331,14 @@ async fn send(node: &Node, prepared: Prepared, src: String) -> Result<(Value, By
         if to_hex.contains(&address) { continue; }
         to_hex.push(address);
         if route.is_empty() {
-            to_hashes.push(Bytes(Sha256::digest(&member.key.0)[..8].to_vec()));
+            to_hashes.push(Bytes::from(fingerprint(&member.key.0)));
         } else {
             header.dst.push((member.key, route.to_owned()));
         }
     }
-    let payload = ChatMessage { content: text, to: to_hashes, urgent, attachment, sent_at: Some(lmk_proto::clock::corrected()) };
-    let mut payload = serde_json::to_value(payload)?;
-    payload["route"] = serde_json::to_value(header)?;
+    let payload = serde_json::to_value(ChatMessage {
+        content: text, to: to_hashes, urgent, attachment, sent_at: Some(lmk_proto::clock::corrected()), route: Some(header),
+    })?;
     let id = node.send_pinned(&gid.0, &payload, reply_to.as_ref().map(|id| &id.0[..]), pinned.as_deref()).await?;
     let mut answer = json!({ "id": hex::encode(&id.0) });
     if !to_hex.is_empty() {

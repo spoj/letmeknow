@@ -40,7 +40,6 @@ use lmk_proto::ranges::Ranges;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -911,7 +910,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 /// A member's fingerprint: the first 8 bytes of SHA-256 of its session key, hex.
 pub fn fp(key: &[u8]) -> String {
-    hex(&Sha256::digest(key)[..8])
+    hex(&lmk_proto::group::fingerprint(key))
 }
 
 #[cfg(test)]
