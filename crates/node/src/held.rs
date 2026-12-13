@@ -619,6 +619,23 @@ impl State {
         Ok(())
     }
 
+    /// Seek directly in the message records so unrelated attachments stay on disk.
+    pub(crate) fn message_ids_by_prefix(&self, gid: &[u8], prefix: &[u8], kind: &str) -> Result<Vec<Bytes>> {
+        let rec = &self.group(gid)?.rec;
+        let delivered = rec.first.max(1)..=rec.index;
+        let mut ids = Vec::new();
+        self.provider.for_each_prefix(&record_key(gid, prefix), |_, raw| {
+            let record: Record = serde_json::from_slice(&raw)?;
+            if record.delivered.is_some_and(|d| delivered.contains(&d.index))
+                && type_of(&record.header.payload) == kind
+            {
+                ids.push(record.id);
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
     /// The group's delivered messages this session holds, in delivery order.
     pub(crate) fn messages(&self, gid: &[u8]) -> Result<Vec<Message>> {
         let rec = &self.group(gid)?.rec;
