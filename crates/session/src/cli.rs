@@ -709,7 +709,8 @@ pub(crate) async fn read_once(
     write.write_all(format!("{}\n", serde_json::to_string(&call)?).as_bytes()).await?;
     let mut lines = BufReader::new(read).lines();
     let mut first = true;
-    while let Some(line) = lines.next_line().await.ok().flatten() {
+    let mut full_log = None;
+    while let Some(mut line) = lines.next_line().await.ok().flatten() {
         if first {
             let ready: Value = serde_json::from_str(&line)?;
             if let Some(error) = ready.get("error").and_then(Value::as_str) { bail!("{error}"); }
@@ -717,7 +718,12 @@ pub(crate) async fn read_once(
             if let Some(config) = config {
                 ensure!(ready["membership"] == config.membership, "running device uses another membership service");
             }
+            if std::env::var("LETMEKNOW_FULL_CONTENT").as_deref() == Ok("1") {
+                full_log = ready["log"].as_str().map(PathBuf::from);
+            }
             first = false;
+        } else if let Some(log) = &full_log {
+            line = crate::content::complete(log, line)?;
         }
         if print(line).is_err() { return Ok(false); }
         if write.write_all(b"\n").await.is_err() { break; }

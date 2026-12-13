@@ -1,4 +1,5 @@
 pub mod cli;
+mod content;
 pub mod lock;
 pub mod policy;
 pub mod routing;
