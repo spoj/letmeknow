@@ -81,12 +81,14 @@ def test_bridge(h):
     other.run("intro", "reviewer")
     h.stop(agent)
     sent = bridge.run("send", "--to", agent.fp, "--reply-to", reply["id"], "--group", group, "-", input="paused")
+    # The next attach retires the old reader without waiting for the periodic sweep.
+    fresh = h.terminal("bridge")
     entries = until(lambda: other.run("routes")["routes"], lambda rows: all(r["fp"] != agent.fp for r in rows))
-    check(any(r["fp"] == other.fp for r in entries), "retirement keeps the other active introduction")
+    check({r["fp"] for r in entries} == {other.fp}, "only the active introduction survives retirement")
     agent = h.terminal("bridge", agent.fp)
     check(agent.printed("message")["id"] == sent["id"], "parked agent receives a bridge reply")
     time.sleep(0.3)
-    check(all(r.lines.empty() for r in [bridge, agent, other]), "no echo, duplicate reply or unrelated wake")
+    check(all(r.lines.empty() for r in [bridge, agent, other, fresh]), "no echo, duplicate reply or unrelated wake")
 
 
 if __name__ == "__main__":

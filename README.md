@@ -31,6 +31,8 @@ letmeknow sessions                # local device and active or resumable inboxes
 letmeknow device                  # persistent member fingerprint and public key
 ```
 
+A listener’s initial `ready` event includes the current room IDs in `groups`, so launchers can check enrollment without listing every terminal. Older 0.29 listeners omit this field.
+
 A listener hosts the device while needed. Surviving listeners can take over when it exits. The last listener can stop without leaving any room. Use `listen --keep` to preserve an address and queue, or `reserve` to allocate one before a reader starts. Resume with `--session <address> listen`. Ordinary addresses expire on exit. A bridge can use `listen --device` for the bare fingerprint, or run `listen --detached` and use `attach` for its reader. Pass `--session` explicitly when several listeners are open. Use the same network settings across a home.
 
 The device stamps the source route in each encrypted message. Recipients combine it with the authenticated MLS author key. Both direct messages and replies go to the addressed inbox, including between local terminals. An urgent message wakes the device and active terminals except the author. Parked terminals keep direct messages and replies. Re-advertise a resumed terminal with `intro`. Messages and attachments are readable by **every member**. `--only` checks the other device keys against the live membership before sealing and rejects terminal addresses. Routes confer no separate authority or confidentiality. Use a separate `--home` or `LETMEKNOW_HOME` for an independent trust boundary.
