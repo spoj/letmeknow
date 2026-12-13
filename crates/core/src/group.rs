@@ -164,10 +164,16 @@ impl Session {
     }
 
     pub fn load(provider: &SqliteProvider) -> Result<Self> {
-        let record: SessionRecord = serde_json::from_slice(&provider.get(b"session")?.context("no session here")?)?;
+        Self::load_if_present(provider)?.context("no session here")
+    }
+
+    /// Absence alone permits creation. A damaged record or missing signing key is an error.
+    pub fn load_if_present(provider: &SqliteProvider) -> Result<Option<Self>> {
+        let Some(stored) = provider.get(b"session")? else { return Ok(None) };
+        let record: SessionRecord = serde_json::from_slice(&stored)?;
         let signer = SignatureKeyPair::read(provider.storage(), &record.public.0, SignatureScheme::ED25519)
             .context("the session's key is missing")?;
-        Ok(Session { signer, leaf: record.leaf })
+        Ok(Some(Session { signer, leaf: record.leaf }))
     }
 
     fn save(&self, provider: &SqliteProvider) -> Result<()> {

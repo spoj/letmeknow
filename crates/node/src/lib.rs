@@ -53,7 +53,7 @@ pub use lmk_core;
 pub use lmk_proto::clock::now;
 pub use tasks::{
     create, groups, has_pending_joins, has_pending_notifications, has_pending_outbox,
-    leaves, pending_notify_leaves,
+    identity, leaves, pending_notify_leaves,
 };
 
 /// How long after a member was last seen it counts as recent (2 hours, in milliseconds).

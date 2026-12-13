@@ -26,10 +26,18 @@ impl Node {
     /// Opens the session in `provider`, creating it on first use, synchronously seeds persisted directory carriers and
     /// durable outbox workers, and starts its S&F carrier tasks.
     pub async fn start(provider: SqliteProvider, config: Config) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        Self::start_checked(provider, config, None).await
+    }
+
+    /// An indexed home must already have the expected signer before any workers start.
+    pub async fn start_checked(
+        provider: SqliteProvider, config: Config, expected: Option<&Bytes>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let session = open_identity(&provider, expected)?;
         let started_at = now();
         let mono = MonoClock::new();
         let clients = logs::Clients::new(config.post.clone(), config.home.clone());
-        let (state, preloaded_store_epochs) = State::open(provider, mono.clone())?;
+        let (state, preloaded_store_epochs) = State::open(provider, session, mono.clone())?;
         let (events, events_rx) = mpsc::unbounded_channel();
         let (work, work_rx) = mpsc::unbounded_channel();
         let (outbox, outbox_rx) = mpsc::unbounded_channel();
@@ -77,6 +85,35 @@ impl Node {
 pub fn create(provider: &SqliteProvider) -> Result<Bytes> {
     let leaf = |_: &[u8]| Leaf::default();
     Ok(Bytes(Session::create(provider, leaf)?.key().to_vec()))
+}
+
+/// Recover an existing public identity without creating a replacement.
+pub fn identity(provider: &SqliteProvider) -> Result<Bytes> {
+    Ok(Bytes(Session::load(provider)?.key().to_vec()))
+}
+
+fn open_identity(provider: &SqliteProvider, expected: Option<&Bytes>) -> Result<Session> {
+    if let Some(key) = expected {
+        let session = Session::load(provider)?;
+        anyhow::ensure!(session.key() == key.0, "device key does not match its index");
+        return Ok(session);
+    }
+    match Session::load_if_present(provider)? {
+        Some(session) => Ok(session),
+        None => Session::create(provider, |_| Leaf::default()),
+    }
+}
+
+#[test]
+fn indexed_startup_never_replaces_a_missing_or_mismatched_identity() {
+    let db = SqliteProvider::open(":memory:".as_ref()).unwrap();
+    let other = Bytes(vec![9; 32]);
+    assert!(open_identity(&db, Some(&other)).is_err());
+    assert!(Session::load_if_present(&db).unwrap().is_none());
+    let key = create(&db).unwrap();
+    assert!(open_identity(&db, Some(&other)).is_err());
+    assert_eq!(identity(&db).unwrap(), key);
+    assert_eq!(open_identity(&db, Some(&key)).unwrap().key(), key.0);
 }
 
 /// The groups the session in `provider` is in, as its node saved them.
@@ -169,12 +206,9 @@ impl State {
     /// secrets, and pending joins.
     fn open(
         provider: SqliteProvider,
+        session: Session,
         mono: MonoClock,
     ) -> Result<(Self, HashMap<[u8; 32], String>)> {
-        if provider.get(b"session")?.is_none() {
-            create(&provider)?;
-        }
-        let session = Session::load(&provider)?;
         let logs = State::load_logs(&provider)?;
         let mut groups = BTreeMap::new();
         for gid in get::<Vec<Bytes>>(&provider, b"node/groups")?.unwrap_or_default() {

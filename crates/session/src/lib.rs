@@ -333,17 +333,14 @@ async fn listen_locked(
     let channel = cli::open_channel(&config.dir.join("endpoint"), inbound).await?;
     let db = store::open(&config.dir.join("session.db"))?;
     let provider = SqliteProvider::open(&config.dir.join("session.db"))?;
-    if home.join("device.json").try_exists()? {
-        let expected = device(home)?;
-        ensure!(lmk_core::group::Session::load(&provider)?.key() == expected.0, "device key does not match its index");
-    }
+    let expected = home.join("device.json").try_exists()?.then(|| device(home)).transpose()?;
     let node_config = lmk_node::Config {
         home: config.membership.clone(),
         post: network.post.clone(),
         resolve: network.resolve.clone(),
         carriers: network.carriers.clone(),
     };
-    let (node, events) = Node::start(provider, node_config).await?;
+    let (node, events) = Node::start_checked(provider, node_config, expected.as_ref()).await?;
     node.note_directory(&config.membership, &resolved_dir);
     let mut session = session::Session::open(config, db, node, Arc::clone(&held), membership).await?;
     session.set_channel(channel);
@@ -379,7 +376,7 @@ pub fn device(home: &Path) -> Result<Bytes> {
     };
     let db = dir.join("session.db");
     ensure!(db.is_file(), "missing device database");
-    let key = Bytes(lmk_core::group::Session::load(&SqliteProvider::open(&db)?)?.key().to_vec());
+    let key = lmk_node::identity(&SqliteProvider::open(&db)?)?;
     ensure!(dir == sessions.join(lmk_node::fp(&key.0)), "mismatched device fingerprint");
     cli::private_file(&index, &serde_json::to_vec(&key)?)?;
     Ok(key)
