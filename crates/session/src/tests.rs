@@ -1564,6 +1564,49 @@ fn prune_batching_missing_log_malformed_and_compact_lost() {
     });
 }
 
+#[test]
+fn parked_reply_survives_forget_before_removal_ack() {
+    local(async {
+        let world = world("final-route").await;
+        let (mut alice, mut bob, group) = pair(&world).await;
+        let route = crate::routing::reserve(&bob.dir()).unwrap();
+        let lock = crate::lock::SessionLock::try_acquire(&bob.dir().join("routes").join(&route)).unwrap();
+        let sent = crate::cli::call(&bob.home, &format!("bob/{route}"), send_req(None, vec![], "from terminal", None)).await.unwrap();
+        alice.wait_log_str("from terminal").await;
+        drop(lock);
+        bob.stop().await;
+        alice.cmd(&["send", "--reply-to", sent["id"].as_str().unwrap(), "last reply"]).await.unwrap();
+        alice.cmd(&["remove", "--group", &group, &bob.fp]).await.unwrap();
+
+        // Drop the session after it forgets the group but before emit or acknowledgement.
+        let config = world.detached_config("bob", "bob");
+        let (mut session, mut events) = world.open_session(config.clone()).await;
+        let removal = recv_removed(&mut events).await;
+        session.event(removal);
+        assert_eq!(crate::store::saved_removals(&bob.db()).unwrap().len(), 1);
+        let sources: u64 = bob.db().query_row("SELECT count(*) FROM taken WHERE source IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(sources, 0);
+        session.shutdown().await;
+        drop(session);
+
+        let mut restarted = world.launch(config.clone(), usize::MAX).await;
+        wait_notify_empty(&bob.db_path()).await;
+        restarted.stop().await;
+        let db = bob.db();
+        let destinations = db.prepare("SELECT route FROM held WHERE line LIKE '%last reply%'").unwrap()
+            .query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(destinations, [route]);
+        assert!(crate::store::saved_removals(&db).unwrap().is_empty());
+
+        // Simulate interruption between the node's durable ack and local cleanup.
+        db.execute("INSERT INTO final_routes VALUES (?, ?, 'orphan')", rusqlite::params![1u64.to_be_bytes(), [0u8; 32]]).unwrap();
+        let mut restarted = world.launch(config, usize::MAX).await;
+        assert!(crate::store::saved_removals(&db).unwrap().is_empty());
+        restarted.stop().await;
+        alice.stop().await;
+    });
+}
+
 // 15. Crash-replay & `Event::Removed` ordering: post-forget crash delivers `[final_messages, removed]` once
 // (waking attached & detached with `to: ["you"]` & `reply_to`), wipes pre-removal attachments while retaining
 // final attachments until `KEEP`, and idempotently deduplicates mid-emit crash & torn final newline!

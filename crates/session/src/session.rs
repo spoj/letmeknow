@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
 use crate::lock::SessionLock;
 use crate::policy::wakes;
-use crate::{message_id, routing, short};
+use crate::{message_id, routing, short, store};
 
 /// How often a session forgets the messages it took in more than H ago, and hands its node the machine's leaves.
 const FORGET: Duration = Duration::from_secs(3600);
@@ -206,6 +206,10 @@ impl Session {
             held_seq,
             running: JoinSet::new(),
         };
+        // A crash after the node's acknowledgement can leave a local snapshot behind.
+        for event in store::saved_removals(&session.db)? {
+            if !session.node.notification_pending(event)? { session.release_final_routes(event)?; }
+        }
         session.retire_routes()?;
         session.deliver();
         session.forget_old()?;
@@ -422,7 +426,7 @@ impl Session {
                 }
             }
             if let Some((eid, true)) = *event_id
-                && let Err(error) = self.node.ack_notification(eid)
+                && let Err(error) = self.node.ack_notification(eid).and_then(|_| self.release_final_routes(eid))
             {
                 self.warn(format!("acknowledging notification: {error:#}"));
             }
@@ -433,6 +437,11 @@ impl Session {
             }
         }
         Ok(true)
+    }
+
+    fn release_final_routes(&self, event: u64) -> Result<()> {
+        if store::clear_final_routes(&self.db, event)? { self.node.scrub()?; }
+        Ok(())
     }
 
     fn attach(&mut self, route: String, reply: oneshot::Sender<Result<AttachedReader, String>>) -> Result<()> {
@@ -858,6 +867,7 @@ impl Session {
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Removed { event_id, group, by, not_kept, leave, final_messages, final_reply_to_me, .. } => {
                 let event_id = *event_id;
+                let mut replies = store::final_routes(&self.db, event_id, group, final_messages)?;
                 // Mandatory ordering: complete_forget(gid) -> write_groups() -> keep_leave ->
                 // emit final_messages + "removed" -> only then node.ack_notification(event_id).
                 if !self.node.groups().contains(group) {
@@ -878,8 +888,9 @@ impl Session {
                     if message.payload["type"] != "message" || message.sender.key == me {
                         continue;
                     }
-                    let reply_is_mine = reply_to_me_ids.contains(message.id.0.as_slice());
-                    if let Err(err) = self.received_with_reply_to_me(message, reply_is_mine) {
+                    let reply = replies.remove(&message.id)
+                        .or_else(|| reply_to_me_ids.contains(message.id.0.as_slice()).then(String::new));
+                    if let Err(err) = self.received_with_reply(message, reply) {
                         self.out.truncate(out_before_finals);
                         return Err(err);
                     }
@@ -1000,10 +1011,10 @@ impl Session {
     }
 
     fn received(&mut self, message: &Message) -> Result<()> {
-        self.received_with_reply_to_me(message, false)
+        self.received_with_reply(message, None)
     }
 
-    fn received_with_reply_to_me(&mut self, message: &Message, reply_to_me: bool) -> Result<()> {
+    fn received_with_reply(&mut self, message: &Message, final_reply: Option<String>) -> Result<()> {
         // A payload is its sender's: an attachment that is not shaped as one shows as none.
         let attachment: Option<Attachment> = message.payload.get("attachment").and_then(|a| serde_json::from_value(a.clone()).ok());
         let header = routing::Header::read(message);
@@ -1031,10 +1042,8 @@ impl Session {
         }
         if let Some(parent) = &message.reply_to {
             // Resolve the parent against our own persisted record in the same room.
-            if let Some(route) = self.source(&gid, parent)? {
+            if let Some(route) = self.source(&gid, parent)?.or(final_reply) {
                 targets.insert(route);
-            } else if reply_to_me {
-                targets.insert(String::new());
             }
         }
         if own { targets.remove(&header.src); }
