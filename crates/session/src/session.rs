@@ -9,6 +9,7 @@ use lmk_proto::group::{Attachment, Carrier, ChatMessage, PROTOCOL, RouteHeader, 
 use lmk_proto::links::Invite;
 use lmk_proto::peer::MAX_INTRO;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -23,8 +24,7 @@ use tokio::time::Instant;
 
 use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
 use crate::lock::SessionLock;
-use crate::policy::wakes;
-use crate::{message_id, routing, short, store};
+use crate::{policy, routing, short, store};
 
 /// How often a session forgets the messages it took in more than H ago, and hands its node the machine's leaves.
 const FORGET: Duration = Duration::from_secs(3600);
@@ -93,9 +93,13 @@ enum Answered {
     Sent(Result<(Value, Bytes)>, Bytes, oneshot::Sender<Value>),
 }
 
-/// Queued session output: JSON line, whether it wakes an attached reader, and optional `(event_id, ack_allowed)`
-/// for durable node notifications (`ack_allowed == false` keeps `node/notify/*` durable when `keep_leave` failed).
-type PendingOut = (Value, Wake, Option<(u64, bool)>);
+/// Output format is independent of the durable work to finish after logging.
+type PendingOut = (Value, Wake, Receipt);
+enum Receipt {
+    None,
+    Message { group: Bytes, id: Bytes },
+    Notification { event_id: u64, ack_allowed: bool },
+}
 enum Wake {
     All,
     Targets(BTreeSet<String>),
@@ -361,13 +365,11 @@ impl Session {
         let at = short::iso(lmk_proto::clock::now());
         let items: Vec<Value> = out
             .iter()
-            .map(|(item, _, event_id)| {
+            .map(|(item, _, receipt)| {
                 let mut item = item.clone();
                 item["at"] = json!(at);
-                if let Some((eid, _)) = event_id
-                    && item["type"] != "message"
-                {
-                    item["event_id"] = json!(eid);
+                if let Receipt::Notification { event_id, .. } = receipt {
+                    item["event_id"] = json!(event_id);
                 }
                 short::compact(&mut item);
                 item
@@ -389,16 +391,15 @@ impl Session {
                 routes.insert(id);
             }
         }
-        for ((full, wake, _), mut item) in out.iter().zip(items) {
+        for ((_, wake, receipt), mut item) in out.iter().zip(items) {
             let targets = match wake { Wake::All => &active, Wake::Targets(set) => set };
             short::cut(&mut item);
             let line = short::line(&item);
             // The dispatch marker and all applicable inbox inserts commit together. The
             // node's shown bit may lag this transaction across a process crash.
-            let id = if full["type"] == "message" { Some(message_id(full["id"].as_str().unwrap())?) } else { None };
             let tx = self.db.unchecked_transaction()?;
-            if let Some(id) = id
-                && tx.execute("UPDATE taken SET dispatched=1 WHERE id=? AND dispatched=0", [id])? == 0 {
+            if let Receipt::Message { id, .. } = receipt
+                && tx.execute("UPDATE taken SET dispatched=1 WHERE id=? AND dispatched=0", [&id.0])? == 0 {
                 continue;
             }
             for route in targets.intersection(&routes) {
@@ -414,18 +415,12 @@ impl Session {
                 if let Some(reader) = self.readers.get(route) { reader.wake.notify_one(); }
             }
         }
-        for (item, _, event_id) in &out {
-            if item["type"] == "message" {
-                let shown = || -> Result<()> {
-                    let gid: Bytes = serde_json::from_value(item["group"].clone())?;
-                    self.show(&gid, &message_id(item["id"].as_str().context("a message has an id")?)?)
-                };
-                if let Err(error) = shown() {
-                    self.warn(format!("marking a message shown: {error:#}"));
-                }
+        for (_, _, receipt) in &out {
+            if let Receipt::Message { group, id } = receipt && let Err(error) = self.show(group, &id.0) {
+                self.warn(format!("marking a message shown: {error:#}"));
             }
-            if let Some((eid, true)) = *event_id
-                && let Err(error) = self.node.ack_notification(eid).and_then(|_| self.release_final_routes(eid))
+            if let Receipt::Notification { event_id, ack_allowed: true } = *receipt
+                && let Err(error) = self.node.ack_notification(event_id).and_then(|_| self.release_final_routes(event_id))
             {
                 self.warn(format!("acknowledging notification: {error:#}"));
             }
@@ -853,14 +848,14 @@ impl Session {
             return;
         }
         if let Err(error) = self.on(&event) {
-            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), Wake::All, None));
+            self.out.push((json!({ "type": "warning", "group": group, "text": format!("{error:#}") }), Wake::All, Receipt::None));
         }
     }
 
     fn on(&mut self, event: &Event) -> Result<()> {
         let node = self.node.clone();
         let me = node.key();
-        let mut durable_event_id: Option<(u64, bool)> = None;
+        let mut receipt = Receipt::None;
         let item = match event {
             Event::Joined { group, member, by } => json!({ "type": "joined", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
             Event::Left { group, member, by } => json!({ "type": "left", "group": group, "member": describe(&me, member), "by": describe(&me, by) }),
@@ -895,7 +890,7 @@ impl Session {
                     }
                 }
                 if event_id > 0 {
-                    durable_event_id = Some((event_id, ack_allowed));
+                    receipt = Receipt::Notification { event_id, ack_allowed };
                 }
                 let not_kept: Vec<String> = not_kept.iter().map(|id| hex::encode(&id.0)).collect();
                 json!({ "type": "removed", "group": group, "by": by.as_ref().map(|by| describe(&me, by)), "not_kept": not_kept })
@@ -911,7 +906,7 @@ impl Session {
             Event::Lost(lost) => {
                 let members = node.members(&lost.group.0).unwrap_or_default();
                 let member = describe_key(&me, &members, &lost.member.key);
-                if member["you"] == true {
+                if lost.member.key == me {
                     let messages: Vec<Value> = lost.messages.iter().map(|of| json!({ "from": describe(&me, &of.from), "seqs": of.seqs })).collect();
                     json!({ "type": "lost", "group": lost.group, "member": member, "messages": messages })
                 } else {
@@ -926,7 +921,7 @@ impl Session {
             Event::SendFailed { event_id, group, id, reason } => {
                 let event_id = *event_id;
                 if event_id > 0 {
-                    durable_event_id = Some((event_id, true));
+                    receipt = Receipt::Notification { event_id, ack_allowed: true };
                 }
                 json!({
                     "type": "send_failed",
@@ -941,12 +936,12 @@ impl Session {
             && let Some(route) = self.source(group, id)?
         {
             Wake::Targets(BTreeSet::from([route]))
-        } else if wakes(&item, |_| false) {
+        } else if policy::wakes_all(event, &me) {
             Wake::All
         } else {
             Wake::Targets(BTreeSet::new())
         };
-        self.out.push((item, wake, durable_event_id));
+        self.out.push((item, wake, receipt));
         Ok(())
     }
 
@@ -1014,39 +1009,38 @@ impl Session {
     }
 
     fn received_with_reply(&mut self, message: &Message, final_reply: Option<String>) -> Result<()> {
-        // A payload is its sender's: an attachment that is not shaped as one shows as none.
-        let attachment: Option<Attachment> = message.payload.get("attachment").and_then(|a| serde_json::from_value(a.clone()).ok());
-        let header = RouteHeader::decode(&message.payload["route"]).unwrap_or_default();
-        let item = self.message_item(message, &header, attachment.as_ref().map(|attachment| attachment.name.as_str()));
-        let gid: Bytes = serde_json::from_value(item["group"].clone())?;
-        let id = message_id(item["id"].as_str().context("a message has an id")?)?;
-        let path = item["attachment"]["path"].as_str();
-        // Its file is saved before the message counts as taken in: one whose file could not be saved is taken in again
-        // as the session next starts.
-        if let (Some(attachment), Some(path)) = (attachment, path) {
-            std::fs::create_dir_all(self.attachments_dir(&gid))?;
-            private_file(Path::new(path), &attachment.data.0)?;
-        }
+        let (gid, id, payload) = (&message.group, &message.id, &message.payload);
+        ensure!(id.0.len() == 32, "invalid message id");
         let me = self.node.key();
+        let header = RouteHeader::decode(&payload["route"]).unwrap_or_default();
+        let to: Vec<Bytes> = payload.get("to").and_then(|v| serde::Deserialize::deserialize(v).ok()).unwrap_or_default();
+        let urgent = payload["urgent"] == true;
+        let active = if urgent { routing::routes(&self.config.dir)? } else { Vec::new() };
+        let reply = match &message.reply_to {
+            Some(parent) => self.source(gid, parent)?.or(final_reply),
+            None => None,
+        };
+        let targets = policy::targets(&me, &message.sender.key, &to, &header, reply, urgent,
+            active.into_iter().filter_map(|(id, live, _)| live.then_some(id)));
+
+        // A malformed optional attachment leaves the text readable. Save valid files
+        // before marking the message taken, including files sent between local terminals.
+        let attachment = payload.get("attachment").and_then(|v| Attachment::deserialize(v).ok());
+        let saved = if let Some(attachment) = attachment {
+            let name = attachment.name.replace(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c), "-");
+            let file = format!("{}-{}", hex::encode(&id.0[..8]), &name[name.len().saturating_sub(200)..]);
+            let dir = self.attachments_dir(gid);
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(file);
+            private_file(&path, &attachment.data.0)?;
+            Some((attachment.name, path))
+        } else { None };
+        let path = saved.as_ref().map(|(_, path)| path.to_str().context("invalid attachment path")).transpose()?;
         let own = message.sender.key == me;
         self.db.execute("INSERT OR IGNORE INTO taken (id, gid, at, attachment, source) VALUES (?, ?, ?, ?, ?)",
-            params![id, gid.0, lmk_proto::clock::now(), path, own.then_some(&header.src)])?;
-        let mut targets = BTreeSet::new();
-        if wakes(&item, |_| false) { targets.insert(String::new()); }
-        for (key, route) in header.dst {
-            if key == me { targets.insert(route); }
-        }
-        if item["urgent"] == true {
-            targets.extend(routing::routes(&self.config.dir)?.into_iter().filter_map(|(id, live, _)| live.then_some(id)));
-        }
-        if let Some(parent) = &message.reply_to {
-            // Resolve the parent against our own persisted record in the same room.
-            if let Some(route) = self.source(&gid, parent)?.or(final_reply) {
-                targets.insert(route);
-            }
-        }
-        if own { targets.remove(&header.src); }
-        self.out.push((item, Wake::Targets(targets), None));
+            params![id.0, gid.0, lmk_proto::clock::now(), path, own.then_some(&header.src)])?;
+        let item = self.message_item(message, &header, &to, saved);
+        self.out.push((item, Wake::Targets(targets), Receipt::Message { group: gid.clone(), id: id.clone() }));
         Ok(())
     }
 
@@ -1125,7 +1119,7 @@ impl Session {
 
     /// A chat message as the agent reads it: in delivery order, with what it needed and this session gave up on
     /// (`missing`), and whether messages that needed those were delivered without them (`late`).
-    fn message_item(&self, message: &Message, header: &RouteHeader, attachment: Option<&str>) -> Value {
+    fn message_item(&self, message: &Message, header: &RouteHeader, to: &[Bytes], attachment: Option<(String, PathBuf)>) -> Value {
         let (gid, payload, me) = (&message.group, &message.payload, self.node.key());
         let members = self.node.members(&gid.0).unwrap_or_default();
         let missing: Vec<Value> = message.missing.iter().map(|seqs| json!({ "from": describe_key(&me, &members, &seqs.key), "seqs": seqs.seqs })).collect();
@@ -1143,7 +1137,6 @@ impl Session {
         if let Some(reply_to) = &message.reply_to {
             item["reply_to"] = json!(hex::encode(&reply_to.0));
         }
-        let to: Vec<Bytes> = payload.get("to").and_then(|to| serde_json::from_value(to.clone()).ok()).unwrap_or_default();
         let to: Vec<String> = to.iter().map(|fp| hex::encode(&fp.0)).collect();
         item["content"] = json!(payload["content"].as_str());
         if !to.is_empty() {
@@ -1176,15 +1169,8 @@ impl Session {
         if let Some(sent_at) = payload["sent_at"].as_u64() {
             item["sent_at"] = json!(short::iso(sent_at));
         }
-        // An attachment shows as the file another member's attached is saved in, named by the end of its name: a file's
-        // name is at most 255 bytes on most file systems.
-        if let Some(name) = attachment {
-            item["attachment"] = json!({ "name": name });
-            if item["from"]["you"] != true {
-                let name = name.replace(|c: char| !c.is_ascii_alphanumeric() && !"._-".contains(c), "-");
-                let file = format!("{}-{}", &id[..16], &name[name.len().saturating_sub(200)..]);
-                item["attachment"]["path"] = json!(self.attachments_dir(gid).join(file));
-            }
+        if let Some((name, path)) = attachment {
+            item["attachment"] = json!({ "name": name, "path": path });
         }
         item
     }
@@ -1229,7 +1215,7 @@ impl Session {
     }
 
     fn warn(&mut self, text: String) {
-        self.out.push((json!({ "type": "warning", "text": text }), Wake::All, None));
+        self.out.push((json!({ "type": "warning", "text": text }), Wake::All, Receipt::None));
     }
 
     /// Registers the command-channel accept task so [`Session::shutdown`] aborts it.
