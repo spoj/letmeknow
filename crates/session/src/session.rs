@@ -676,12 +676,11 @@ impl Session {
                         ensure!(!node.settings(&gid.0)?.admitted.is_empty(), "only an admin can invite new devices to this group");
                     }
                     if !route.is_empty() {
-                        node.edit_routes(&gid.0, |routes| { routes.entry(route).or_default(); })?;
+                        node.advertise_route(&gid.0, route)?;
                     }
                     let valid = valid.saturating_mul(60_000);
-                    let expires = short::iso(lmk_proto::clock::corrected().saturating_add(valid));
-                    let invite = node.invite(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
-                    Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": expires, "for": target.map(|m| fp(&m.key.0)) }))
+                    let (invite, expires) = node.invite_with_expiry(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
+                    Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": short::iso(expires), "for": target.map(|m| fp(&m.key.0)) }))
                 };
                 _ = self.running.spawn_local(async move { Answered::Request(invite.await, reply) });
                 return;
@@ -1263,8 +1262,8 @@ async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, l
     joining.borrow_mut().remove(&key);
     let gid = joined?;
     if !route.is_empty() {
-        // Enrollment succeeded even if the public directory is already full.
-        let _ = node.edit_routes(&gid.0, |routes| { routes.entry(route).or_default(); });
+        // Enrollment has already succeeded. A directory failure cannot undo the membership.
+        let _ = node.advertise_route(&gid.0, route);
     }
     listed_members(node, &gid, false)
 }

@@ -10,7 +10,7 @@ use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::Carrier;
 use lmk_proto::head::Head;
-use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Shown, Signed};
+use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, MAX_ROUTES, Shown, Signed};
 use lmk_proto::sf::{self, CarrierKeys, EpochMoved};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +30,10 @@ use crate::{G, Node, State, now, put};
 /// `present()` + immediate `intro` set/clear bursts while bounding flood traffic.
 pub(crate) const INTRO_WINDOW_MS: u64 = 60_000;
 pub(crate) const MAX_INTROS_PER_WINDOW: usize = 6;
+
+#[derive(Debug, thiserror::Error)]
+#[error("encoded route directory too large")]
+struct DirectoryTooLarge;
 
 /// Per-key sliding-window rate limiter over millisecond timestamps (used for inbound join requests & refusals).
 #[derive(Clone, Debug)]
@@ -380,9 +384,9 @@ impl State {
         let joined = g.mls.joined(&me).context("a member of its group")?;
         let shown = Shown { epoch: g.mls.epoch(), capability: g.mls.capability(&self.provider)? };
         let intro = Intro { group: Bytes(gid.to_vec()), member: Bytes(me), joined, version: (last + 1).max(wall_now), shown, text, routes };
-        ensure!(intro.valid_routes(), "an intro can list up to 32 valid routes, each up to {MAX_INTRO} bytes");
+        ensure!(intro.valid_routes(), "an intro can list up to {MAX_ROUTES} valid routes, each up to {MAX_INTRO} bytes");
         let body = serde_json::to_vec(&intro)?;
-        ensure!(body.len() + 64 <= super::SIGNED_INTRO, "encoded route directory too large");
+        ensure!(body.len() + 64 <= super::SIGNED_INTRO, DirectoryTooLarge);
         let sig = self.session.sign(&[INTRO, &body].concat());
         let signed = Signed { body: Bytes(body), sig: Bytes(sig) };
         self.group_mut(gid)?.keep_intro(&intro, signed);
@@ -451,6 +455,18 @@ pub(crate) fn unhear_in(g: &mut G, key: &[u8]) {
 // ── Node public helpers ─────────────────────────────────────────────────────────────────────────────────────
 
 impl Node {
+    /// Advertise a return address on enrollment when the signed directory has room.
+    /// An explicit `intro` still reports both capacity errors.
+    pub fn advertise_route(&self, gid: &[u8], route: String) -> Result<()> {
+        let result = self.edit_routes(gid, |routes| {
+            if routes.len() < MAX_ROUTES { routes.entry(route).or_default(); }
+        });
+        match result {
+            Err(err) if err.is::<DirectoryTooLarge>() => Ok(()),
+            other => other,
+        }
+    }
+
     /// This session's non-control chat messages still waiting in the durable SQLite outbox (not yet confirmed on the
     /// carrier). Reads lightweight `outbox_meta` only (never loads wire blobs). Returns `(id, {"type": what})`.
     pub fn only_here(&self, gid: &[u8]) -> Result<Vec<(Bytes, serde_json::Value)>> {

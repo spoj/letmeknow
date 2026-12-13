@@ -402,6 +402,35 @@ fn watch_muted_carriers(inner: lmk_node::CarrierFactory) -> lmk_node::CarrierFac
 }
 
 #[test]
+fn an_invite_needs_no_free_intro_slot() {
+    local(async {
+        let world = world("intro-full").await;
+        let mut alice = world.start("alice").await;
+        let group = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
+        let mut leases = Vec::new();
+        for n in 0..=lmk_proto::peer::MAX_ROUTES {
+            let route = crate::routing::reserve(&alice.dir()).unwrap();
+            leases.push(crate::lock::SessionLock::try_acquire(&alice.dir().join("routes").join(&route)).unwrap());
+            let address = format!("{}/{route}", alice.name);
+            let intro = Request::Intro { group: None, text: Some("active".into()) };
+            let result = crate::cli::call(&alice.home, &address, intro).await;
+            if n < lmk_proto::peer::MAX_ROUTES {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("an intro can list"));
+                let invite = Request::Invite { group: Some(group.clone()), for_member: None, carry: 7, valid: 5, carrier: None };
+                let answer = crate::cli::call(&alice.home, &address, invite).await.unwrap();
+                let mut bob = world.start("bob").await;
+                let joined = bob.cmd(&["join", answer["link"].as_str().unwrap()]).await.unwrap();
+                assert_eq!(joined["group"], group);
+                bob.stop().await;
+            }
+        }
+        alice.stop().await;
+    });
+}
+
+#[test]
 fn reply_prefix_matches_only_a_unique_chat_across_all_groups() {
     local(async {
         let world = world("reply-prefix").await;

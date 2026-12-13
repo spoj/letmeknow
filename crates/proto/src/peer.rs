@@ -33,6 +33,8 @@ impl From<Seqs> for (Bytes, u64, Ranges) {
 
 /// The longest intro, in bytes.
 pub const MAX_INTRO: usize = 280;
+/// Maximum advertised terminal addresses in one signed intro.
+pub const MAX_ROUTES: usize = 32;
 
 /// What a member says of itself to a group, as it signs it: the highest version wins.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +61,7 @@ pub fn route_id(id: &str) -> bool {
 
 impl Intro {
     pub fn valid_routes(&self) -> bool {
-        self.routes.len() <= 32 && self.routes.iter().all(|(id, text)| route_id(id) && text.len() <= MAX_INTRO)
+        self.routes.len() <= MAX_ROUTES && self.routes.iter().all(|(id, text)| route_id(id) && text.len() <= MAX_INTRO)
     }
 }
 

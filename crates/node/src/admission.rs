@@ -191,6 +191,11 @@ impl Node {
     /// with `JOIN_PENDING_TTL_MS`, watches `join_req_tag`, and records `Control::Invite { hash, expires }` on the wire
     /// using the membership service clock.
     pub async fn invite(&self, gid: &[u8], valid: u64, to: Option<&[u8]>) -> Result<Invite> {
+        Ok(self.invite_with_expiry(gid, valid, to).await?.0)
+    }
+
+    /// Return the exact expiration recorded by the inviter, after any directory refresh.
+    pub async fn invite_with_expiry(&self, gid: &[u8], valid: u64, to: Option<&[u8]>) -> Result<(Invite, u64)> {
         let dir_target = {
             let st = self.inner.read_state();
             let g = st.group(gid)?;
@@ -287,7 +292,7 @@ impl Node {
         let Service::Serve { domain, key, .. } = g.mls.settings().membership else {
             bail!("unsupported membership service");
         };
-        Ok(Invite {
+        let invite = Invite {
             secret,
             domain,
             key: key.0.as_slice().try_into()?,
@@ -296,7 +301,8 @@ impl Node {
             joined,
             invite_pk,
             carrier: link_carrier,
-        })
+        };
+        Ok((invite, expires))
     }
 
     /// Joins through a `#18.` invite link over the link's single rendezvous S&F carrier.
