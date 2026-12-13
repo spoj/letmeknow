@@ -69,6 +69,11 @@ pub(crate) fn live(dir: &Path, route: &str) -> bool {
     valid(route) && crate::lock::locked(&dir.join("routes").join(route))
 }
 
+/// A parked inbox still accepts direct deliveries. An abandoned ephemeral directory does not.
+pub(crate) fn addressable(dir: &Path, route: &str) -> Result<bool> {
+    Ok(valid(route) && (live(dir, route) || dir.join("routes").join(route).join("keep").try_exists()?))
+}
+
 pub(crate) fn routes(dir: &Path) -> Result<Vec<(String, bool, bool)>> {
     let mut result = Vec::new();
     let root = dir.join("routes");
@@ -180,4 +185,24 @@ impl Header {
         header.dst.retain(|(key, route)| key.0.len() == 32 && valid(route));
         header
     }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_lookup_matches_enumeration_across_lease_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let parked = reserve(dir).unwrap();
+    let mut ephemeral = Lease::open(dir, None, false).unwrap();
+    let check = |route: &str| {
+        let listed = routes(dir).unwrap().iter().any(|(id, _, _)| id == route);
+        assert_eq!(addressable(dir, route).unwrap(), listed);
+    };
+    check(&parked);
+    check(&ephemeral.id);
+    drop(ephemeral.lock.take()); // The directory outlives a killed process.
+    check(&ephemeral.id);
+    check("0000000000000000");
+    std::fs::write(dir.join("keep"), b"").unwrap();
+    check("..");
 }

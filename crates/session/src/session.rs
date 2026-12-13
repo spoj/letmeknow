@@ -370,9 +370,17 @@ impl Session {
         let mut lines = Vec::new();
         let mut active = BTreeSet::from([String::new()]);
         let mut routes = active.clone();
-        for (id, live, _) in routing::routes(&self.config.dir)? {
-            if live { active.insert(id.clone()); }
-            routes.insert(id);
+        // Most events have zero or one local target. Probe just that inbox. Enumerate
+        // once for batches and fan-out so peer-supplied lists cannot force unbounded probes.
+        if let [(_, Wake::Targets(targets), _)] = out.as_slice() && targets.len() <= 1 {
+            if let Some(id) = targets.first() && routing::addressable(&self.config.dir, id)? {
+                routes.insert(id.clone());
+            }
+        } else {
+            for (id, live, _) in routing::routes(&self.config.dir)? {
+                if live { active.insert(id.clone()); }
+                routes.insert(id);
+            }
         }
         for ((full, wake, _), mut item) in out.iter().zip(items) {
             let targets = match wake { Wake::All => &active, Wake::Targets(set) => set };
