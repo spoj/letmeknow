@@ -91,9 +91,50 @@ def test_bridge(h):
     check(all(r.lines.empty() for r in [bridge, agent, other, fresh]), "no echo, duplicate reply or unrelated wake")
 
 
+def test_final_reply(h):
+    admin, bare = h.listen("manager"), h.listen("departing")
+    invite = admin.run("invite")
+    bare.run("join", invite["link"])
+    agent = h.terminal("departing", keep=True)
+    parent = agent.run("send", "--to", admin.fp, "before removal")["id"]
+    admin.printed("message", lambda msg: msg["id"] == parent)
+    h.stop(agent)
+    h.stop(bare)
+    final = admin.run("send", "--reply-to", parent, "last reply")["id"]
+    group = until(lambda: admin.run("groups")["groups"][0], lambda g: not g.get("only_here"))
+    check(not group.get("only_here"), "last reply was uploaded before removal")
+    admin.run("remove", bare.fp)
+    bare = h.listen("departing")
+    check(bare.lines.get(timeout=20)["type"] == "removed", "bare device receives removal without a misplaced reply")
+    resumed = h.terminal("departing", agent.fp)
+    check(resumed.printed("message")["id"] == final, "final reply reaches the parked terminal after removal")
+    time.sleep(0.3)
+    check(bare.lines.empty() and resumed.lines.empty(), "no extra wake after removal")
+
+
+def test_machine_reader(h):
+    service = h.listen("service", env={**h.env, "LETMEKNOW_FULL_CONTENT": "1", "LETMEKNOW_JSON_ERRORS": "1"})
+    service.run("invite")
+    terminal = h.terminal("service")
+    text = "long response 🐈" * 22000
+    terminal.run("send", "--to", service.fp, "-", input=text)
+    event = service.printed("message")
+    check(event.get("content") == text and not event.get("truncated"), "machine reader receives the complete message")
+    service.run("send", "--to", terminal.fp, "-", input=text)
+    check(terminal.printed("message").get("truncated"), "the same driver still shortens ordinary terminal output")
+    errors = [("--reply-to", "abcdef", "invalid_reply_reference"), ("--to", "missing", "unknown_member")]
+    for flag, arg, code in errors:
+        result = json.loads(service.run("send", flag, arg, "check", ok=False))
+        check(result.get("code") == code and result.get("error"), "preflight rejection reports " + code)
+    check("no message has an id" in terminal.run("send", "--reply-to", "abcdef", "check", ok=False),
+          "human CLI diagnostics remain readable")
+
+
 if __name__ == "__main__":
     with Harness("lmk-routes-") as harness:
         harness.serve()
         test_routes(harness)
         test_bridge(harness)
+        test_final_reply(harness)
+        test_machine_reader(harness)
         harness.finish()
