@@ -1370,7 +1370,8 @@ fn heads_with_conn(conn: &Connection, tags: &[[u8; 32]]) -> Result<Vec<([u8; 32]
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("SELECT tag, head_seq FROM tag_meta WHERE tag IN ({placeholders})");
-    let mut stmt = conn.prepare(&sql)?;
+    // The statement shape depends only on the bounded number of watched tags.
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
         .query_map(params_from_iter(tags.iter().map(|t| t.as_slice())), |r| {
             Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?.max(0) as u64))

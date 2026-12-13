@@ -81,16 +81,16 @@ impl SqliteProvider {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.db.query_row("SELECT value FROM lmk WHERE key = ?1", [key], |row| row.get(0)).optional()?)
+        Ok(self.db.prepare_cached("SELECT value FROM lmk WHERE key = ?1")?.query_row([key], |row| row.get(0)).optional()?)
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO lmk (key, value) VALUES (?1, ?2)", (key, value))?;
+        self.db.prepare_cached("INSERT OR REPLACE INTO lmk (key, value) VALUES (?1, ?2)")?.execute((key, value))?;
         Ok(())
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<()> {
-        self.db.execute("DELETE FROM lmk WHERE key = ?1", [key])?;
+        self.db.prepare_cached("DELETE FROM lmk WHERE key = ?1")?.execute([key])?;
         Ok(())
     }
 
@@ -114,7 +114,7 @@ impl SqliteProvider {
         F: FnMut(Vec<u8>, Vec<u8>) -> Result<()>,
     {
         let mut run = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<()> {
-            let mut stmt = self.db.prepare(sql)?;
+            let mut stmt = self.db.prepare_cached(sql)?;
             let rows = stmt.query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))?;
             for row in rows {
                 let (k, v) = row?;
@@ -149,7 +149,7 @@ impl SqliteProvider {
             return Ok(Vec::new());
         }
         let sql_limit = limit.min(i64::MAX as usize) as i64;
-        let mut stmt = self.db.prepare("SELECT key, value FROM lmk WHERE key >= ?1 AND key <= ?2 ORDER BY key ASC LIMIT ?3")?;
+        let mut stmt = self.db.prepare_cached("SELECT key, value FROM lmk WHERE key >= ?1 AND key <= ?2 ORDER BY key ASC LIMIT ?3")?;
         let rows = stmt.query_map(rusqlite::params![start, end, sql_limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
