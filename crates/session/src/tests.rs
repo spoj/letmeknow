@@ -401,6 +401,41 @@ fn watch_muted_carriers(inner: lmk_node::CarrierFactory) -> lmk_node::CarrierFac
     Arc::new(move |url: &str| Ok(Arc::new(HookCarrier { inner: inner(url)?, mute_watch: true, paused: None, reject: None }) as Arc<dyn lmk_carrier::EnvelopeCarrier>))
 }
 
+#[test]
+fn reply_prefix_matches_only_a_unique_chat_across_all_groups() {
+    local(async {
+        let world = world("reply-prefix").await;
+        let mut alice = world.start("alice").await;
+        let group = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
+        let first = alice.cmd(&["send", "first"]).await.unwrap();
+        let id: Vec<u8> = alice.db().query_row("SELECT id FROM taken", [], |r| r.get(0)).unwrap();
+        let full = hex::encode(id);
+        assert_eq!(first["id"], full[..crate::short::ID]);
+        for prefix in [&full[..11], &full] {
+            alice.cmd(&["send", "--reply-to", prefix, "reply"]).await.unwrap();
+        }
+        for bad in ["", "xx", "中", &format!("{full}0")] {
+            assert!(alice.cmd(&["send", "--reply-to", bad, "no"]).await.unwrap_err().to_string().contains("no message"));
+        }
+        let other = alice.cmd(&["invite"]).await.unwrap()["group"].as_str().unwrap().to_owned();
+        let wrong = alice.cmd(&["send", "--group", &other, "--reply-to", &full, "no"]).await.unwrap_err();
+        assert!(wrong.to_string().contains("another group"));
+
+        // Seventeen messages guarantee a collision on the first hex digit.
+        let mut seen = BTreeSet::new();
+        for _ in 0..17 {
+            let sent = alice.cmd(&["send", "--group", &group, "one more"]).await.unwrap();
+            let digit = &sent["id"].as_str().unwrap()[..1];
+            if !seen.insert(digit.to_owned()) {
+                let error = alice.cmd(&["send", "--group", &other, "--reply-to", digit, "no"]).await.unwrap_err();
+                assert!(error.to_string().contains("several messages"));
+                break;
+            }
+        }
+        alice.stop().await;
+    });
+}
+
 // 1. Core messaging: wakeups, log ordering, truncation, 16 MiB cap, reply_to control filtering,
 // private/long-name attachments, redaction/scrubbing, malformed peer payloads, and offline causal catch-up.
 #[test]

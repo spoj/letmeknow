@@ -960,9 +960,9 @@ impl Session {
         let gid = self.resolve(group)?;
         let reply_to = match reply_to {
             Some(id) => {
-                let target = self.find(&id)?;
-                ensure!(target.group == gid, "{id} is a message of another group");
-                Some(target.id)
+                let (group, target) = self.find(&id)?;
+                ensure!(group == gid, "{id} is a message of another group");
+                Some(target)
             }
             None => None,
         };
@@ -1187,17 +1187,20 @@ impl Session {
     }
 
     /// The chat message of this session's groups whose id begins with `id`.
-    fn find(&self, id: &str) -> Result<Message> {
-        let node = &self.node;
-        let mut found = Vec::new();
-        for gid in node.groups() {
-            found.extend(node.messages(&gid.0)?.into_iter().filter(|m| m.payload["type"] == "message" && !id.is_empty() && hex::encode(&m.id.0).starts_with(id)));
+    fn find(&self, id: &str) -> Result<(Bytes, Bytes)> {
+        ensure!(!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()), "no message has an id that begins {id}");
+        // Seek by whole bytes. Check the exact spelling, including a possible final half-byte.
+        let prefix = hex::decode(&id[..id.len() / 2 * 2])?;
+        let mut found = None;
+        for gid in self.node.groups() {
+            for candidate in self.node.message_ids_by_prefix(&gid.0, &prefix, "message")? {
+                if hex::encode(&candidate.0).starts_with(id) {
+                    ensure!(found.is_none(), "several messages have ids that begin {id}; give more of it");
+                    found = Some((gid.clone(), candidate));
+                }
+            }
         }
-        match found.len() {
-            1 => Ok(found.remove(0)),
-            0 => bail!("no message has an id that begins {id}"),
-            _ => bail!("several messages have ids that begin {id}; give more of it"),
-        }
+        found.with_context(|| format!("no message has an id that begins {id}"))
     }
 
     // Files.

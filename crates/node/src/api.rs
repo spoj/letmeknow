@@ -343,6 +343,25 @@ impl Node {
         self.inner.read_state().messages(gid)
     }
 
+    /// Delivered IDs of the given payload type under a binary ID prefix, in key order.
+    /// Seek directly in the message records so unrelated attachments stay on disk.
+    pub fn message_ids_by_prefix(&self, gid: &[u8], prefix: &[u8], kind: &str) -> Result<Vec<Bytes>> {
+        let st = self.inner.read_state();
+        let rec = &st.group(gid)?.rec;
+        let delivered = rec.first.max(1)..=rec.index;
+        let mut ids = Vec::new();
+        st.provider.for_each_prefix(&crate::held::record_key(gid, prefix), |_, raw| {
+            let record: crate::held::Record = serde_json::from_slice(&raw)?;
+            if record.delivered.is_some_and(|d| delivered.contains(&d.index))
+                && lmk_proto::group::type_of(&record.header.payload) == kind
+            {
+                ids.push(record.id);
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
     /// Replaces a held message's payload, as when its text is forgotten.
     pub fn redact(&self, gid: &[u8], id: &[u8], payload: Value) -> Result<()> {
         let mut st = self.inner.lock();
