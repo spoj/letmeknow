@@ -7,6 +7,7 @@ from common import Harness, check, until
 def test_routes(h):
     a, b = h.terminal("linux", keep=True), h.terminal("pc")
     sibling = h.terminal("pc", keep=True)
+    check(a.ready["groups"] == b.ready["groups"] == sibling.ready["groups"] == [], "fresh listeners report empty memberships")
     group = a.run("invite")
     b.run("join", group["link"])
     members = sibling.run("members", "--all")["members"]
@@ -33,6 +34,7 @@ def test_routes(h):
     h.stop(a)
     sibling.run("send", "--reply-to", msg["id"], "return")
     a = h.terminal("linux", saved)
+    check(a.ready["groups"] == [group["group"]], "restarted driver reports its persisted memberships")
     check(a.printed("message")["from"] == sibling.fp, "reply returns to retained inbox after device restart")
     h.stop(sibling)
     a.run("send", "--urgent", "active only")
@@ -66,6 +68,8 @@ def test_bridge(h):
     group = bridge.run("invite")["group"]
     agent = h.terminal("bridge", keep=True)
     other = h.terminal("bridge")
+    check(bridge.ready["groups"] == [] and agent.ready["groups"] == other.ready["groups"] == [group],
+          "listeners joining an existing driver report its current memberships")
     first = bridge.run("send", "--to", agent.fp, "--group", group, "-", input="one")
     msg = agent.printed("message")
     check(msg["from"] == bridge.fp and msg["to"] == [agent.fp], "bare bridge targets only its local agent")

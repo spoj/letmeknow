@@ -334,13 +334,15 @@ impl Session {
         self.config.dir.join("log.jsonl")
     }
 
-    /// `ready`: the session's fingerprint, its program, which runs the agent's other commands, the domain of its membership
-    /// service, and its log.
+    /// Include current group IDs on each attach so launchers need not enumerate other terminals.
     fn ready(&self) -> Result<Value> {
         // Termux may run a program through Android's linker, which /proc/self/exe then names; it names the program in
         // TERMUX_EXEC__PROC_SELF_EXE.
         let bin = std::env::var_os("TERMUX_EXEC__PROC_SELF_EXE").map_or_else(std::env::current_exe, |exe| Ok(exe.into()))?;
-        Ok(json!({ "type": "ready", "fp": fp(&self.node.key().0), "bin": bin, "membership": self.config.membership, "log": self.log_path() }))
+        Ok(json!({
+            "type": "ready", "fp": fp(&self.node.key().0), "bin": bin, "membership": self.config.membership,
+            "log": self.log_path(), "groups": self.node.groups()
+        }))
     }
 
     /// Logs what is waiting, made short and stamped with when, and prints what wakes the agent, a message's content cut
