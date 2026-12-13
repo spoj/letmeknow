@@ -77,8 +77,12 @@ def test_bridge(h):
     reply = bridge.printed("message")
     check(reply["from"] == agent.fp and reply["to"] == ["you"] and reply["reply_to"] == first["id"],
           "local route can reply to the bare bridge")
+    agent.run("intro", "worker")
+    other.run("intro", "reviewer")
     h.stop(agent)
     sent = bridge.run("send", "--to", agent.fp, "--reply-to", reply["id"], "--group", group, "-", input="paused")
+    entries = until(lambda: other.run("routes")["routes"], lambda rows: all(r["fp"] != agent.fp for r in rows))
+    check(any(r["fp"] == other.fp for r in entries), "retirement keeps the other active introduction")
     agent = h.terminal("bridge", agent.fp)
     check(agent.printed("message")["id"] == sent["id"], "parked agent receives a bridge reply")
     time.sleep(0.3)

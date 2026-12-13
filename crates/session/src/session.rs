@@ -315,14 +315,16 @@ impl Session {
     }
 
     fn retire_routes(&mut self) -> Result<()> {
-        let routes: HashMap<String, bool> = routing::routes(&self.config.dir)?.into_iter().map(|(id, active, _)| (id, active)).collect();
+        // Only advertised or queued addresses have state to retire. Empty parked
+        // inboxes need no filesystem probes when an unrelated reader exits.
+        let dir = &self.config.dir;
         for gid in self.node.groups() {
-            self.node.edit_routes(&gid.0, |listed| listed.retain(|id, _| routes.get(id) == Some(&true)))?;
+            self.node.edit_routes(&gid.0, |listed| listed.retain(|id, _| routing::live(dir, id)))?;
         }
         let mut stmt = self.db.prepare("SELECT DISTINCT route FROM held WHERE route != ''")?;
         let queued = stmt.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for route in queued {
-            if !routes.contains_key(&route) {
+            if !routing::addressable(dir, &route)? {
                 self.db.execute("DELETE FROM held WHERE route=?", [&route])?;
             }
         }
