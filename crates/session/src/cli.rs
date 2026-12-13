@@ -356,6 +356,31 @@ fn valid() -> u64 {
     VALID
 }
 
+/// Definitive pre-submission rejections. Other failures may follow a committed send.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "code", content = "error", rename_all = "snake_case")]
+pub(crate) enum Rejection {
+    UnknownMember(String),
+    InvalidReplyReference(String),
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownMember(text) | Self::InvalidReplyReference(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for Rejection {}
+
+pub fn error_response(error: &anyhow::Error) -> Value {
+    match error.downcast_ref::<Rejection>() {
+        Some(rejection) => json!(rejection),
+        None => json!({ "error": format!("{error:#}") }),
+    }
+}
+
 /// Where a running session process accepts requests: a localhost port guarded by a token.
 #[derive(Serialize, Deserialize)]
 struct Endpoint {
@@ -745,6 +770,9 @@ async fn exchange_from((stream, token): (TcpStream, String), request: Request, r
     BufReader::new(read).read_line(&mut line).await?;
     let response: Value = serde_json::from_str(&line).context("session process closed the connection")?;
     if let Some(error) = response.get("error").and_then(Value::as_str) {
+        if let Ok(rejected) = Rejection::deserialize(&response) {
+            bail!(rejected);
+        }
         bail!("{error}");
     }
     Ok(response)

@@ -38,10 +38,6 @@ const RETRY: Duration = Duration::from_secs(60);
 /// The skill text for agents.
 pub const SKILL: &str = include_str!("../../../SKILL.md");
 
-pub fn message_id(hex_id: &str) -> Result<[u8; 32]> {
-    hex::decode(hex_id).ok().and_then(|id| id.try_into().ok()).with_context(|| format!("{hex_id} is not a message id"))
-}
-
 /// letmeknow.dev's membership service.
 pub fn letmeknow_dev() -> Service {
     let key = hex::decode(MEMBERSHIP_KEY).unwrap();

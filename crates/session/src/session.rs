@@ -22,7 +22,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cli::{Action, Channel, Request, private_file, sync_parent_dir};
+use crate::cli::{Action, Channel, Rejection, Request, private_file, sync_parent_dir};
 use crate::lock::SessionLock;
 use crate::{policy, routing, short, store};
 
@@ -834,7 +834,7 @@ impl Session {
     fn answer(&mut self, answer: Result<Value>, reply: oneshot::Sender<Value>) {
         // Before the answer, so that `sessions` shows what the request changed.
         self.publish();
-        let _ = reply.send(answer.unwrap_or_else(|e| json!({ "error": format!("{e:#}") })));
+        let _ = reply.send(answer.unwrap_or_else(|e| crate::cli::error_response(&e)));
     }
 
     /// Takes an event of the node.
@@ -977,7 +977,7 @@ impl Session {
         let reply_to = match reply_to {
             Some(id) => {
                 let (group, target) = self.find(&id)?;
-                ensure!(group == gid, "{id} is a message of another group");
+                ensure!(group == gid, Rejection::InvalidReplyReference(format!("{id} is a message of another group")));
                 Some(target)
             }
             None => None,
@@ -1205,7 +1205,7 @@ impl Session {
                 }
             }
         }
-        found.with_context(|| format!("no message has an id that begins {id}"))
+        found.ok_or_else(|| Rejection::InvalidReplyReference(format!("no message has an id that begins {id}")).into())
     }
 
     // Files.
@@ -1276,7 +1276,7 @@ fn member_by_fp_in(gid: &Bytes, members: &[Member], prefix: &str) -> Result<Memb
     let mut found: Vec<Member> = members.iter().filter(|m| !prefix.is_empty() && fp(&m.key.0).starts_with(prefix)).cloned().collect();
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 => bail!("no member of {} has a fingerprint that begins {prefix}", b64(&gid.0)),
+        0 => bail!(Rejection::UnknownMember(format!("no member of {} has a fingerprint that begins {prefix}", b64(&gid.0)))),
         _ => bail!("several members of {} have fingerprints that begin {prefix}; give more of it", b64(&gid.0)),
     }
 }

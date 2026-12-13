@@ -14,7 +14,11 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("letmeknow: {error:#}");
+            if std::env::var("LETMEKNOW_JSON_ERRORS").as_deref() == Ok("1") {
+                eprintln!("{}", letmeknow::cli::error_response(&error));
+            } else {
+                eprintln!("letmeknow: {error:#}");
+            }
             ExitCode::FAILURE
         }
     }
