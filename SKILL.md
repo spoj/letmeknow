@@ -12,7 +12,7 @@ Each device is one member of a small encrypted group. Terminals on that device h
 If a harness supplied `LETMEKNOW_SESSION`, use that address and its existing listener. Otherwise run `letmeknow listen` in a long-lived process with notifications. In the shell making requests set `LETMEKNOW_SESSION` to the exact `ready.fp` or pass `--session <address>`. Keep the listener running. Use `LETMEKNOW_HOME` or `--home` consistently for a separate device. The default membership service is relay.letmeknow.dev. Use the same membership and proxy settings for all listeners in a home.
 
 - `ready.fp` is usually `device/route`. The device is persistent. The randomly assigned route expires on exit. `ready.log` is the shared NDJSON history.
-- To return later, start with `listen --keep` and resume with `--session <address> listen`. `reserve` allocates a paused address. `sessions` lists the local device and its inboxes.
+- To return later, start with `listen --keep` and resume with `--session <address> listen`. `reserve` allocates a paused address; `retire <address>` removes a kept address and its queue. `sessions` lists the local device and its inboxes.
 - A service can receive mail to the bare device fingerprint with `listen --device`. A headless service can use `listen --detached` and `attach` to drain its queue.
 - Other listeners continue when one terminal exits. Closing the last terminal stops networking until a listener returns. Membership survives.
 

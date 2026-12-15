@@ -62,6 +62,11 @@ pub enum Command {
     Sessions,
     /// Allocate a persistent terminal address without opening it
     Reserve,
+    /// Retire a kept terminal address so its inbox is removed
+    Retire {
+        /// Terminal address (`device/route`); defaults to --session
+        address: Option<String>,
+    },
     /// This home's MLS device fingerprint and public key
     Device,
     /// Print instructions for agents
@@ -403,6 +408,7 @@ struct Call {
 enum Ask {
     Request(Request),
     Attach { transport: Option<String> },
+    Retire {},
 }
 
 /// The most bytes of a call: a message of the 16 MiB members take, as a 12 MiB attachment is in base64, and the call's
@@ -593,6 +599,11 @@ async fn answer(
             let _ = inbound.send(Inbound::Request(route, request, reply));
             answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
         }
+        Ok(Call { route, ask: Ask::Retire {}, .. }) => {
+            let (reply, answer) = oneshot::channel();
+            let _ = inbound.send(Inbound::Retire(route, reply));
+            answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
+        }
         Ok(Call { route, ask: Ask::Attach { transport }, .. }) => {
             let (reply, attached) = oneshot::channel();
             if inbound.send(Inbound::Attach(route.clone(), transport, reply)).is_err() {
@@ -759,6 +770,20 @@ pub(crate) async fn read_once(
 /// Sends a request over a command channel and returns its answer.
 pub async fn exchange(channel: (TcpStream, String), request: Request) -> Result<Value> {
     exchange_from(channel, request, "").await
+}
+
+/// Ask a running device driver to drop held wakes and any dead intro for a retired route.
+pub async fn retire_on_driver((stream, token): (TcpStream, String), route: &str) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let call = format!("{}\n", serde_json::to_string(&Call { token, route: route.to_owned(), ask: Ask::Retire {} })?);
+    write.write_all(call.as_bytes()).await?;
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await?;
+    let response: Value = serde_json::from_str(&line).context("session process closed the connection")?;
+    if let Some(error) = response.get("error").and_then(Value::as_str) {
+        bail!("{error}");
+    }
+    Ok(())
 }
 
 async fn exchange_from((stream, token): (TcpStream, String), request: Request, route: &str) -> Result<Value> {

@@ -29,7 +29,6 @@ struct Lease {
     id: String,
     path: PathBuf,
     lock: Option<SessionLock>,
-    keep: bool,
 }
 
 impl Lease {
@@ -48,13 +47,14 @@ impl Lease {
         if keep && resume.is_none() {
             cli::private_file(&path.join("keep"), b"")?;
         }
-        Ok(Self { id, path, lock: Some(lock), keep: keep || resume.is_some() })
+        Ok(Self { id, path, lock: Some(lock) })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.keep && let Some(lock) = self.lock.take() {
+        // Re-check the `keep` marker at exit so retiring a live kept route removes it on close.
+        if !self.path.join("keep").exists() && let Some(lock) = self.lock.take() {
             let _ = lock.remove_dir(&self.path);
         }
     }
@@ -63,6 +63,61 @@ impl Drop for Lease {
 /// Allocate a parked, resumable inbox without starting another node.
 pub fn reserve(dir: &Path) -> Result<String> {
     Ok(Lease::open(dir, None, true)?.id.clone())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RetireOutcome {
+    pub retired: bool,
+    pub active: bool,
+}
+
+/// Retire a kept terminal address. Removes its `keep` marker immediately and deletes its
+/// directory once unlocked (or immediately if already parked). Idempotent if already gone.
+pub fn retire(dir: &Path, route: &str) -> Result<RetireOutcome> {
+    ensure!(valid(route), "invalid route {route}");
+    let path = dir.join("routes").join(route);
+    if !path.try_exists()? {
+        return Ok(RetireOutcome { retired: false, active: false });
+    }
+    match std::fs::remove_file(path.join("keep")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    match SessionLock::try_acquire_if_unlocked(&path)? {
+        Some(lock) => {
+            lock.remove_dir(&path)?;
+            Ok(RetireOutcome { retired: true, active: false })
+        }
+        None => Ok(RetireOutcome { retired: true, active: true }),
+    }
+}
+
+/// Remove unlocked non-`keep` route directories left behind by killed or crashed terminals.
+pub(crate) fn prune_abandoned(dir: &Path) -> Result<()> {
+    let root = dir.join("routes");
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    let now = std::time::SystemTime::now();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !valid(&id) { continue; }
+        let path = entry.path();
+        if path.join("keep").try_exists()? { continue; }
+        // Only reap dirs that either already initialized `session.lock` or are older than 60s,
+        // avoiding any race with a concurrent `Lease::open` between `create_dir` and `try_acquire`.
+        let stale = path.join("session.lock").try_exists()?
+            || entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= Duration::from_secs(60));
+        if !stale { continue; }
+        if let Some(lock) = SessionLock::try_acquire_if_unlocked(&path)? {
+            if !path.join("keep").try_exists()? {
+                let _ = lock.remove_dir(&path);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn live(dir: &Path, route: &str) -> bool {
@@ -184,4 +239,40 @@ fn direct_lookup_matches_enumeration_across_lease_changes() {
     check("0000000000000000");
     std::fs::write(dir.join("keep"), b"").unwrap();
     check("..");
+}
+
+#[cfg(test)]
+#[test]
+fn retire_and_prune_abandoned_clean_up_route_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+
+    // 1. Parked kept route is deleted immediately on retire and idempotent on repeat.
+    let parked = reserve(dir).unwrap();
+    assert!(addressable(dir, &parked).unwrap());
+    assert_eq!(retire(dir, &parked).unwrap(), RetireOutcome { retired: true, active: false });
+    assert!(!dir.join("routes").join(&parked).exists());
+    assert!(!addressable(dir, &parked).unwrap());
+    assert_eq!(retire(dir, &parked).unwrap(), RetireOutcome { retired: false, active: false });
+
+    // 2. Retiring a live kept route drops `keep` and deletes the directory when the lease exits.
+    let live_kept = Lease::open(dir, None, true).unwrap();
+    let live_id = live_kept.id.clone();
+    assert_eq!(retire(dir, &live_id).unwrap(), RetireOutcome { retired: true, active: true });
+    assert!(!dir.join("routes").join(&live_id).join("keep").exists());
+    assert!(live(dir, &live_id));
+    drop(live_kept);
+    assert!(!dir.join("routes").join(&live_id).exists());
+
+    // 3. `prune_abandoned` reaps crash-abandoned ephemeral dirs while keeping live and kept routes.
+    let kept2 = reserve(dir).unwrap();
+    let live_eph = Lease::open(dir, None, false).unwrap();
+    let mut crashed = Lease::open(dir, None, false).unwrap();
+    let crashed_id = crashed.id.clone();
+    drop(crashed.lock.take()); // Simulate SIGKILL leaving directory + lock file behind.
+    assert!(dir.join("routes").join(&crashed_id).exists());
+    prune_abandoned(dir).unwrap();
+    assert!(!dir.join("routes").join(&crashed_id).exists(), "abandoned ephemeral dir pruned");
+    assert!(dir.join("routes").join(&kept2).exists(), "kept dir preserved");
+    assert!(dir.join("routes").join(&live_eph.id).exists(), "live ephemeral dir preserved");
 }

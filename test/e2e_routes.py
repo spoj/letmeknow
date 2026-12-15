@@ -62,6 +62,16 @@ def test_routes(h):
     with open(b.ready["log"], encoding="utf-8") as f:
         check(sum(json.loads(line).get("id") == local["id"] for line in f) == 1, "one copy in shared history")
 
+    # Retiring a kept route removes its inbox and queued messages and prevents future resume.
+    h.stop(sibling)
+    a.run("send", "--to", sibling.fp, "before retire")
+    b.expect("message", lambda e: e["content"] == "before retire")
+    retired = b.run("retire", sibling.fp)
+    check(retired["retired"] is True and retired["active"] is False, "retire removes parked kept route")
+    check(b.run("retire", sibling.fp)["retired"] is False, "retire is idempotent")
+    check(not any(s["fp"] == sibling.fp for s in b.run("sessions")["sessions"]), "retired route disappears from sessions")
+    check("cannot retire the bare device" in b.run("retire", b.ready["device"], ok=False), "bare device cannot be retired")
+
 
 def test_bridge(h):
     bridge = h.listen("bridge")

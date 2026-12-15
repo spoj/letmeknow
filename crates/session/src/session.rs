@@ -84,6 +84,8 @@ pub enum Inbound {
     NextHeld(String, oneshot::Sender<Option<(i64, String)>>),
     /// The held line of this seq was printed by a reader.
     Printed(i64),
+    /// A route was retired on disk; clear its queued wakes and withdraw its intro if inactive.
+    Retire(String, oneshot::Sender<Value>),
 }
 
 /// What work the session loop started gave: a request's answer, and where it goes; or, with no request, warnings to
@@ -213,6 +215,7 @@ impl Session {
         for event in store::saved_removals(&session.db)? {
             if !session.node.notification_pending(event)? { session.release_final_routes(event)?; }
         }
+        routing::prune_abandoned(&session.config.dir)?;
         session.retire_routes()?;
         session.deliver();
         session.forget_old()?;
@@ -324,7 +327,29 @@ impl Session {
         if let Err(error) = self.forget_old() {
             self.warn(format!("forgetting old messages: {error:#}"));
         }
+        if let Err(error) = routing::prune_abandoned(&self.config.dir) {
+            self.warn(format!("pruning abandoned terminal routes: {error:#}"));
+        }
         self.deliver();
+    }
+
+    fn retire_route(&mut self, route: &str) -> Result<()> {
+        if route.is_empty() {
+            return Ok(());
+        }
+        let dir = &self.config.dir;
+        if !routing::live(dir, route) {
+            for gid in self.node.groups() {
+                self.node.edit_routes(&gid.0, |listed| { listed.remove(route); })?;
+            }
+        }
+        if !routing::addressable(dir, route)?
+            && self.db.execute("DELETE FROM held WHERE route=?", [route])? > 0
+        {
+            self.node.scrub()?;
+        }
+        self.readers.retain(|_, slot| slot.alive.strong_count() > 0);
+        Ok(())
     }
 
     fn retire_routes(&mut self) -> Result<()> {
@@ -605,6 +630,11 @@ impl Session {
                 if let Err(error) = let_go {
                     self.warn(format!("letting go a line its reader printed: {error:#}"));
                 }
+                return;
+            }
+            Inbound::Retire(route, reply) => {
+                let result = self.retire_route(&route).map(|()| json!({ "ok": true }));
+                self.answer(result, reply);
                 return;
             }
         };

@@ -107,6 +107,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"fp": routing::address(&fp, &route), "device": fp}));
             Ok(())
         }
+        Command::Retire { address } => {
+            let target = match address.or(cli.session) {
+                Some(session) => session_named(&home, session)?,
+                None => anyhow::bail!("pass a terminal address (`device/route`) or --session"),
+            };
+            let (device, route) = routing::split(&target)?;
+            anyhow::ensure!(!route.is_empty(), "cannot retire the bare device {device}; pass a terminal address (`device/route`)");
+            let dir = session_dir(&home, device)?;
+            let outcome = routing::retire(&dir, route)?;
+            if let Ok(channel) = letmeknow::cli::connect(&dir.join("endpoint")).await {
+                let _ = letmeknow::cli::retire_on_driver(channel, route).await;
+            }
+            println!("{}", serde_json::json!({ "fp": target, "retired": outcome.retired, "active": outcome.active }));
+            Ok(())
+        }
         Command::Device => {
             let key = letmeknow::device(&home)?.0;
             println!("{}", serde_json::json!({ "fp": lmk_node::fp(&key), "key": hex::encode(key) }));
