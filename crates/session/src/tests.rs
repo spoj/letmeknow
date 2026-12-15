@@ -1565,6 +1565,36 @@ fn prune_batching_missing_log_malformed_and_compact_lost() {
 }
 
 #[test]
+fn expired_own_message_is_not_redelivered_on_restart() {
+    local(async {
+        let world = world("expired-own").await;
+        let (mut alice, mut bob, _group) = pair(&world).await;
+        let route = crate::routing::reserve(&bob.dir()).unwrap();
+        let target = format!("{}/{route}", bob.fp);
+        bob.cmd(&["send", "--to", &target, "local week-old note"]).await.unwrap();
+        // Verify initial delivery landed in the kept route's inbox and then clear it as if read.
+        let before: i64 = bob.db().query_row("SELECT count(*) FROM held WHERE route=?", [&route], |r| r.get(0)).unwrap();
+        assert_eq!(before, 1);
+        bob.db().execute("DELETE FROM held WHERE route=?", [&route]).unwrap();
+        bob.stop().await;
+
+        // Age `taken` past the 7-day carry window while the node still retains its own message record.
+        let old_ms = lmk_proto::clock::now().saturating_sub(8 * 24 * 3600 * 1000) as i64;
+        bob.db().execute("UPDATE taken SET at = ?1", [old_ms]).unwrap();
+        let config = world.detached_config("bob", "bob");
+        let mut restarted = world.launch(config, usize::MAX).await;
+        let after: i64 = bob.db().query_row("SELECT count(*) FROM held WHERE route=?", [&route], |r| r.get(0)).unwrap();
+        assert_eq!(after, 0, "expired own message must not re-wake local target on restart");
+        let taken_after: i64 = bob.db().query_row("SELECT count(*) FROM taken", [], |r| r.get(0)).unwrap();
+        assert_eq!(taken_after, 0, "expired own message must not be re-inserted into taken");
+        let logged = bob.log_values().into_iter().filter(|v| v["content"] == "local week-old note").count();
+        assert_eq!(logged, 1, "expired own message must not be re-logged on restart");
+        restarted.stop().await;
+        alice.stop().await;
+    });
+}
+
+#[test]
 fn parked_reply_survives_forget_before_removal_ack() {
     local(async {
         let world = world("final-route").await;

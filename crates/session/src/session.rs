@@ -219,7 +219,6 @@ impl Session {
         if let Err(error) = session.write_groups() {
             session.warn(format!("writing this session's groups: {error:#}"));
         }
-        let me = session.node.key();
         for gid in session.node.groups() {
             // What was delivered and not shown, as when the session stopped before logging it or could not save its file.
             // Only skip if the group was concurrently forgotten during startup (its unshown finals are carried in
@@ -231,18 +230,25 @@ impl Session {
             };
             for message in messages {
                 if message.payload["type"] == "message" {
-                    if message.sender.key == me {
-                        if !session.dispatched(&message.id.0)? { session.received(&message)?; }
-                        continue;
-                    }
                     let shown = match session.node.shown(&gid.0, &message.id.0) {
                         Ok(shown) => shown,
                         Err(_) if !session.node.groups().contains(&gid) => break,
                         Err(err) => return Err(err),
                     };
-                    if !shown {
-                        session.received(&message)?;
+                    if shown {
+                        continue;
                     }
+                    // If dispatch already committed to `taken` and `held` before a crash, finish
+                    // marking the node record shown without re-logging or re-waking local inboxes.
+                    if session.dispatched(&message.id.0)? {
+                        match session.show(&gid, &message.id.0) {
+                            Ok(()) => {}
+                            Err(_) if !session.node.groups().contains(&gid) => break,
+                            Err(err) => return Err(err),
+                        }
+                        continue;
+                    }
+                    session.received(&message)?;
                 }
             }
         }
