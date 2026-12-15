@@ -86,6 +86,8 @@ pub enum Inbound {
     Printed(i64),
     /// A route was retired on disk; clear its queued wakes and withdraw its intro if inactive.
     Retire(String, oneshot::Sender<Value>),
+    /// Check transport settings and fetch the driver's `ready` payload without attaching a reader.
+    Probe(Option<String>, oneshot::Sender<Result<String, String>>),
 }
 
 /// What work the session loop started gave: a request's answer, and where it goes; or, with no request, warnings to
@@ -635,6 +637,14 @@ impl Session {
             Inbound::Retire(route, reply) => {
                 let result = self.retire_route(&route).map(|()| json!({ "ok": true }));
                 self.answer(result, reply);
+                return;
+            }
+            Inbound::Probe(transport, reply) => {
+                if transport.is_some_and(|id| id != self.config.transport) {
+                    let _ = reply.send(Err("device is running with different proxy, egress or trust settings; use a separate --home".into()));
+                    return;
+                }
+                let _ = reply.send(self.ready().map(|r| short::line(&r)).map_err(|e| format!("{e:#}")));
                 return;
             }
         };
@@ -1229,14 +1239,20 @@ impl Session {
 
     /// The chat message of this session's groups whose id begins with `id`.
     fn find(&self, id: &str) -> Result<(Bytes, Bytes)> {
-        ensure!(!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()), "no message has an id that begins {id}");
+        ensure!(
+            !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            Rejection::InvalidReplyReference(format!("no message has an id that begins {id}"))
+        );
         // Seek by whole bytes. Check the exact spelling, including a possible final half-byte.
         let prefix = hex::decode(&id[..id.len() / 2 * 2])?;
         let mut found = None;
         for gid in self.node.groups() {
             for candidate in self.node.message_ids_by_prefix(&gid.0, &prefix, "message")? {
                 if hex::encode(&candidate.0).starts_with(id) {
-                    ensure!(found.is_none(), "several messages have ids that begin {id}; give more of it");
+                    ensure!(
+                        found.is_none(),
+                        Rejection::InvalidReplyReference(format!("several messages have ids that begin {id}; give more of it"))
+                    );
                     found = Some((gid.clone(), candidate));
                 }
             }

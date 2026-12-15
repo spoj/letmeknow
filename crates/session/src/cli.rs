@@ -408,6 +408,7 @@ struct Call {
 enum Ask {
     Request(Request),
     Attach { transport: Option<String> },
+    Probe { transport: Option<String> },
     Retire {},
 }
 
@@ -604,6 +605,18 @@ async fn answer(
             let _ = inbound.send(Inbound::Retire(route, reply));
             answer.await.unwrap_or_else(|_| json!({ "error": "session process stopped" }))
         }
+        Ok(Call { ask: Ask::Probe { transport }, .. }) => {
+            let (reply, ready) = oneshot::channel();
+            let _ = inbound.send(Inbound::Probe(transport, reply));
+            match ready.await {
+                Ok(Ok(line)) => {
+                    let _ = write.write_all(format!("{line}\n").as_bytes()).await;
+                    return;
+                }
+                Ok(Err(error)) => json!({ "error": error }),
+                Err(_) => json!({ "error": "session process stopped" }),
+            }
+        }
         Ok(Call { route, ask: Ask::Attach { transport }, .. }) => {
             let (reply, attached) = oneshot::channel();
             if inbound.send(Inbound::Attach(route.clone(), transport, reply)).is_err() {
@@ -714,7 +727,12 @@ pub async fn call(home: &Path, session: &str, mut request: Request) -> Result<Va
 /// since its last reader, and what comes, until a line cannot be printed. Each line is acknowledged once printed, so the
 /// session keeps what was not. Once the session stops, waits for it to run again, and attaches again.
 pub async fn attach(home: &Path, session: &str, mut print: impl FnMut(String) -> std::io::Result<()>) -> Result<()> {
-    let dir = session_dir(home, session)?;
+    let (device, route) = routing::split(session)?;
+    ensure!(
+        route.is_empty(),
+        "cannot attach to terminal {session}; use `--session {device} attach` for the bare device or `--session {session} listen` to resume a kept route"
+    );
+    let dir = session_dir(home, device)?;
     let mut attached = false;
     loop {
         let (stream, token) = match connect(&dir.join("endpoint")).await {
@@ -770,6 +788,28 @@ pub(crate) async fn read_once(
 /// Sends a request over a command channel and returns its answer.
 pub async fn exchange(channel: (TcpStream, String), request: Request) -> Result<Value> {
     exchange_from(channel, request, "").await
+}
+
+/// Verify transport/membership compatibility with an already-running driver and fetch its `ready` line.
+/// Returns `Ok(None)` if the driver closed the connection while shutting down.
+pub(crate) async fn probe((stream, token): (TcpStream, String), config: &crate::session::Config) -> Result<Option<String>> {
+    let (read, mut write) = stream.into_split();
+    let call = Call { token, route: String::new(), ask: Ask::Probe { transport: Some(config.transport.clone()) } };
+    if write.write_all(format!("{}\n", serde_json::to_string(&call)?).as_bytes()).await.is_err() {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    if BufReader::new(read).read_line(&mut line).await? == 0 {
+        return Ok(None);
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let ready: Value = serde_json::from_str(trimmed)?;
+    if let Some(error) = ready.get("error").and_then(Value::as_str) {
+        bail!("{error}");
+    }
+    ensure!(ready["type"] == "ready", "expected ready from device");
+    ensure!(ready["membership"] == config.membership, "running device uses another membership service");
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Ask a running device driver to drop held wakes and any dead intro for a retired route.

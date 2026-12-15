@@ -132,12 +132,30 @@ def test_machine_reader(h):
     check(event.get("content") == text and not event.get("truncated"), "machine reader receives the complete message")
     service.run("send", "--to", terminal.fp, "-", input=text)
     check(terminal.printed("message").get("truncated"), "the same driver still shortens ordinary terminal output")
-    errors = [("--reply-to", "abcdef", "invalid_reply_reference"), ("--to", "missing", "unknown_member")]
+    errors = [("--reply-to", "abcdef", "invalid_reply_reference"), ("--reply-to", "not-hex!", "invalid_reply_reference"), ("--to", "missing", "unknown_member")]
     for flag, arg, code in errors:
         result = json.loads(service.run("send", flag, arg, "check", ok=False))
         check(result.get("code") == code and result.get("error"), "preflight rejection reports " + code)
     check("no message has an id" in terminal.run("send", "--reply-to", "abcdef", "check", ok=False),
           "human CLI diagnostics remain readable")
+    check("cannot attach to terminal" in terminal.run("attach", ok=False),
+          "attach rejects terminal route addresses clearly")
+
+
+def test_detached_takeover(h):
+    # A detached bare-device service can start while a terminal drives the device and take over on exit.
+    term = h.terminal("daemon")
+    group = term.run("invite")["group"]
+    detached = h.listen("daemon", listen_args=("--detached",))
+    check(detached.ready["fp"] == term.ready["device"] and detached.ready["groups"] == [group],
+          "detached listener shares an existing terminal driver")
+    h.stop(term)
+    groups = until(
+        lambda: detached.run("groups", ok=False),
+        lambda res: isinstance(res, dict) and any(g["group"] == group for g in res.get("groups", [])),
+    )
+    check(isinstance(groups, dict) and groups["groups"][0]["group"] == group,
+          "detached listener takes over the device driver when the terminal exits")
 
 
 if __name__ == "__main__":
@@ -147,4 +165,5 @@ if __name__ == "__main__":
         test_bridge(harness)
         test_final_reply(harness)
         test_machine_reader(harness)
+        test_detached_takeover(harness)
         harness.finish()

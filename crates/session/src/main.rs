@@ -80,7 +80,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             // Work in flight runs on the loop's thread, a step at a time.
             tokio::task::LocalSet::new().run_until(async {
                 if detached {
-                    letmeknow::listen(config, &home, network, print, letmeknow::shutdown()).await
+                    routing::listen_detached(&home, config, network, print).await
                 } else {
                     routing::listen(&home, config, network, resume, keep, print).await
                 }

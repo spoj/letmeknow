@@ -326,10 +326,11 @@ class Harness:
             self.env.update(LETMEKNOW_CA=self.server.cert, LETMEKNOW_MEMBERSHIP=self.server.domain)
         return self.server
 
-    def listen(self, session, *, env=None, extra_args=()):
+    def listen(self, session, *, env=None, extra_args=(), listen_args=("--device",)):
         listener = Listener(
             session, self.tmp, self.env if env is None else env, self.bin,
             fps=self.fps, extra_args=extra_args, expect_timeout=self.expect_timeout,
+            listen_args=listen_args,
         )
         self.listeners.append(listener)
         return listener.wait_ready(self.fps)

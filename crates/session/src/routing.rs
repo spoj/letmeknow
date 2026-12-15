@@ -221,6 +221,66 @@ pub async fn listen(
     }
 }
 
+/// Run a detached bare-device service without attaching a reader. If another terminal
+/// currently drives the device, verify compatibility, emit `ready` once, and take over
+/// the driver lock as soon as that terminal exits.
+pub async fn listen_detached(
+    home: &Path, config: Config, network: Network,
+    mut print: impl FnMut(String) -> std::io::Result<()>,
+) -> Result<()> {
+    let dir = &config.dir;
+    let shutdown = crate::shutdown();
+    tokio::pin!(shutdown);
+    let mut printed = false;
+    loop {
+        if let Some(held) = SessionLock::try_acquire_if_unlocked(dir)? {
+            let driver_print = |line: String| {
+                if printed { return Ok(()); }
+                printed = true;
+                print(line)
+            };
+            return crate::listen_locked(config, home, network, driver_print, shutdown, held).await;
+        }
+        let mut retries = 0;
+        let ready_line = loop {
+            match cli::connect(&dir.join("endpoint")).await {
+                Ok(channel) => match cli::probe(channel, &config).await? {
+                    Some(line) => break Some(line),
+                    None => break None,
+                },
+                Err(_) if !crate::lock::locked(dir) => break None,
+                Err(e) if retries > 600 => return Err(e).context("device listener did not become ready"),
+                Err(_) => {
+                    retries += 1;
+                    tokio::select! {
+                        _ = &mut shutdown => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            }
+        };
+        let Some(ready_line) = ready_line else {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            continue;
+        };
+        if !printed {
+            printed = true;
+            if print(ready_line).is_err() {
+                return Ok(());
+            }
+        }
+        while crate::lock::locked(dir) {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn direct_lookup_matches_enumeration_across_lease_changes() {
