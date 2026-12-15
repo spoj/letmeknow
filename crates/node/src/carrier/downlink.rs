@@ -622,7 +622,8 @@ impl CarrierManager {
 
         // Keep only the newest verified Intro per `(gid, epoch, member, joined)` in a pulled page so
         // offline catch-up never burns `intro_limiter` on superseded updates before reaching the latest.
-        let mut newest_intro: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), (u64, usize)> = HashMap::new();
+        type IntroBatchKey = (Vec<u8>, u64, lmk_proto::Bytes, u64);
+        let mut newest_intro: HashMap<IntroBatchKey, (u64, usize)> = HashMap::new();
         for (idx, item) in group_items.iter().enumerate() {
             if let DecodedGroupPayload::Intro { intro, .. } = &item.payload {
                 let key = (item.gid.clone(), item.epoch, intro.member.clone(), intro.joined);

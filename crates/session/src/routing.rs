@@ -111,10 +111,10 @@ pub(crate) fn prune_abandoned(dir: &Path) -> Result<()> {
         let stale = path.join("session.lock").try_exists()?
             || entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= Duration::from_secs(60));
         if !stale { continue; }
-        if let Some(lock) = SessionLock::try_acquire_if_unlocked(&path)? {
-            if !path.join("keep").try_exists()? {
-                let _ = lock.remove_dir(&path);
-            }
+        if let Some(lock) = SessionLock::try_acquire_if_unlocked(&path)?
+            && !path.join("keep").try_exists()?
+        {
+            let _ = lock.remove_dir(&path);
         }
     }
     Ok(())
