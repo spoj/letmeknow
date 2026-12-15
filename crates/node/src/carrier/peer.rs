@@ -26,10 +26,10 @@ use super::SIGNED_INTRO;
 use crate::sending::OutboxMeta;
 use crate::{G, Node, State, now, put};
 
-/// Per-`(member, joined)` sliding window for accepted `Intro` updates (`6 / 60 s`), permitting
-/// `present()` + immediate `intro` set/clear bursts while bounding flood traffic.
+/// Per-`(member, joined)` sliding window for accepted `Intro` updates (`32 / 60 s`), permitting
+/// shared-device route churn alongside `present()` bursts while bounding flood traffic.
 pub(crate) const INTRO_WINDOW_MS: u64 = 60_000;
-pub(crate) const MAX_INTROS_PER_WINDOW: usize = 6;
+pub(crate) const MAX_INTROS_PER_WINDOW: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 #[error("encoded route directory too large")]

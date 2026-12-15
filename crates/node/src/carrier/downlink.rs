@@ -558,6 +558,8 @@ impl CarrierManager {
                                     && signed.body.0.len() + signed.sig.0.len() <= SIGNED_INTRO
                                     && signed.sig.0.len() == 64
                                     && let Ok(intro) = serde_json::from_slice::<Intro>(&signed.body.0)
+                                    && intro.group.0 == *gid
+                                    && intro.valid_routes()
                                     && intro.text.as_ref().is_none_or(|t| t.len() <= MAX_INTRO)
                                     && lmk_core::group::verify(&intro.member.0, INTRO, &signed.body.0, &signed.sig.0)
                                 {
@@ -616,6 +618,35 @@ impl CarrierManager {
                     }
                 }
             }
+        }
+
+        // Keep only the newest verified Intro per `(gid, epoch, member, joined)` in a pulled page so
+        // offline catch-up never burns `intro_limiter` on superseded updates before reaching the latest.
+        let mut newest_intro: HashMap<(Vec<u8>, u64, lmk_proto::Bytes, u64), (u64, usize)> = HashMap::new();
+        for (idx, item) in group_items.iter().enumerate() {
+            if let DecodedGroupPayload::Intro { intro, .. } = &item.payload {
+                let key = (item.gid.clone(), item.epoch, intro.member.clone(), intro.joined);
+                match newest_intro.get(&key) {
+                    Some(&(best_ver, _)) if best_ver >= intro.version => {}
+                    _ => {
+                        newest_intro.insert(key, (intro.version, idx));
+                    }
+                }
+            }
+        }
+        if !newest_intro.is_empty() {
+            let mut idx = 0;
+            group_items.retain(|item| {
+                let keep = match &item.payload {
+                    DecodedGroupPayload::Intro { intro, .. } => {
+                        let key = (item.gid.clone(), item.epoch, intro.member.clone(), intro.joined);
+                        newest_intro.get(&key).is_some_and(|&(_, best_idx)| best_idx == idx)
+                    }
+                    _ => true,
+                };
+                idx += 1;
+                keep
+            });
         }
 
         DecodedPage { group_items, join_reqs, join_resps }

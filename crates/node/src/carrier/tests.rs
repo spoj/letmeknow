@@ -1190,3 +1190,49 @@ async fn leave_reject_backoff_mono_heads_timers_and_epoch_moved_survives_forget(
         shutdown_all([alice, bob]).await;
     }
 }
+
+#[tokio::test]
+async fn pull_page_deduplicates_superseded_intros_beyond_window_limit() {
+    let net = TestNet::new();
+    let url = "https://intro-dedup.example".to_owned();
+    let shared = MemoryCarrier::new();
+    let alice = net.start_cfg(net.config_single_mock(1, &url, MockCarrier::wrap(shared.clone()))).await.0;
+    let bob_db = tempfile::tempdir().unwrap();
+    let bob_path = bob_db.path().join("bob.db");
+    let bob_cfg = || net.config_single_mock(2, &url, MockCarrier::wrap(shared.clone()));
+    let bob = crate::Node::start(lmk_core::provider::SqliteProvider::open(&bob_path).unwrap(), bob_cfg()).await.unwrap().0;
+    let gid = net.open_group(&alice, net.mailbox_settings(&url), &[&bob]).await;
+    eventually("bob healthy", Duration::from_secs(5), || {
+        bob.inner.read_state().group(&gid.0).is_ok_and(|g| g.carrier_healthy && g.initial_head_checked)
+    })
+    .await;
+
+    // Take Bob offline while Alice publishes more than `MAX_INTROS_PER_WINDOW` route updates.
+    bob.shutdown().await.unwrap();
+    let before = shared.item_count();
+    let total = crate::carrier::peer::MAX_INTROS_PER_WINDOW + 5;
+    for i in 0..total {
+        alice
+            .edit_routes(&gid.0, |routes| {
+                routes.clear();
+                routes.insert(format!("{i:016x}"), format!("route-{i}"));
+            })
+            .unwrap();
+    }
+    let latest_id = format!("{:016x}", total - 1);
+    let latest_label = format!("route-{}", total - 1);
+    eventually("all intros uploaded", Duration::from_secs(5), || shared.item_count() >= before + total).await;
+
+    let bob2 = crate::Node::start(lmk_core::provider::SqliteProvider::open(&bob_path).unwrap(), bob_cfg()).await.unwrap().0;
+    let alice_key = alice.key();
+    eventually("bob receives latest deduplicated intro", Duration::from_secs(5), || {
+        bob2.routes(&gid.0)
+            .ok()
+            .and_then(|mut map| map.remove(&alice_key))
+            .and_then(|routes| routes.get(&latest_id).cloned())
+            .as_deref()
+            == Some(latest_label.as_str())
+    })
+    .await;
+    shutdown_all([alice, bob2]).await;
+}
