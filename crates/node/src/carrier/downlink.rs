@@ -11,7 +11,7 @@ use ed25519_dalek::VerifyingKey;
 use lmk_carrier::{CarrierError, Cursor, EnvelopeCarrier, PullPage};
 use lmk_membership::Contradiction;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, Signed};
-use lmk_proto::sf::{self, EpochMoved, SfJoinResponse};
+use lmk_proto::sf::{self, EpochMoved};
 use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroize;
 
@@ -23,7 +23,8 @@ use super::{
     CarrierManager, MAX_EPOCH_MOVED_JSON, MAX_INTRO_SIGNED_JSON, MAX_JOIN_REQUEST_JSON, MAX_JOIN_RESPONSE_JSON,
     PULL_PAGE_LIMIT, SIGNED_INTRO, WAKEUP_COOLDOWN_MS,
 };
-use crate::admission::{InboundJoinRequest, JoinRespAction};
+use crate::admission::{InboundJoinRequest, JoinRespAction, Received, Receiver};
+use super::peer::InviteKeys;
 use crate::logs::authority;
 use crate::{Inner, Step, get, hex, now, put};
 
@@ -46,12 +47,11 @@ pub(super) enum TagRole {
     InviteReq {
         gid: Vec<u8>,
         invite_hash: [u8; 32],
-        invite_sk: [u8; 32],
+        keys: InviteKeys,
     },
     InviteResp {
         secret_hash: [u8; 32],
-        joiner_eph_sk: [u8; 32],
-        invite_pk: [u8; 32],
+        receiver: Receiver,
     },
 }
 
@@ -59,8 +59,8 @@ impl Drop for TagRole {
     fn drop(&mut self) {
         match self {
             TagRole::GroupEpoch { outer_aead_key, .. } => outer_aead_key.zeroize(),
-            TagRole::InviteReq { invite_sk, .. } => invite_sk.zeroize(),
-            TagRole::InviteResp { joiner_eph_sk, .. } => joiner_eph_sk.zeroize(),
+            // The invitation key types scrub themselves.
+            TagRole::InviteReq { .. } | TagRole::InviteResp { .. } => {}
         }
     }
 }
@@ -78,9 +78,7 @@ struct DecodedJoinReq {
     seq: u64,
     gid: Vec<u8>,
     invite_hash: [u8; 32],
-    invite_sk: [u8; 32],
-    joiner_eph_pk: [u8; 32],
-    join: lmk_proto::peer::Join,
+    req: InboundJoinRequest,
 }
 
 enum DecodedGroupPayload {
@@ -114,7 +112,7 @@ struct VerifiedEpochMoved {
 struct DecodedPage {
     group_items: Vec<DecodedGroupItem>,
     join_reqs: Vec<DecodedJoinReq>,
-    join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
+    join_resps: Vec<([u8; 32], Received)>,
 }
 
 pub(super) struct PullResult {
@@ -173,12 +171,11 @@ impl CarrierManager {
                     continue;
                 }
                 let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { continue };
-                let req_ch = sf::join_req_keys(&gid_arr, hash);
                 insert_role(
                     &mut new_subs,
                     sk.carrier_url.clone(),
-                    req_ch.tag,
-                    TagRole::InviteReq { gid: gid.clone(), invite_hash: *hash, invite_sk: sk.sk },
+                    sk.keys.request_tag(&gid_arr, hash),
+                    TagRole::InviteReq { gid: gid.clone(), invite_hash: *hash, keys: sk.keys.clone() },
                 );
             }
             for (secret_hash, pending) in &st.pending_joins {
@@ -191,8 +188,7 @@ impl CarrierManager {
                     pending.join_resp_tag,
                     TagRole::InviteResp {
                         secret_hash: *secret_hash,
-                        joiner_eph_sk: pending.joiner_eph_sk,
-                        invite_pk: pending.invite_pk,
+                        receiver: pending.receiver(),
                     },
                 );
             }
@@ -539,7 +535,7 @@ impl CarrierManager {
     /// Intro Ed25519 signatures so malformed/forged floods never stall `Mutex<State>`.
     fn decode_page(&self, tag: [u8; 32], roles: &[TagRole], page: &PullPage) -> DecodedPage {
         let mut join_reqs: Vec<DecodedJoinReq> = Vec::new();
-        let mut join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)> = Vec::new();
+        let mut join_resps: Vec<([u8; 32], Received)> = Vec::new();
         let mut group_items: Vec<DecodedGroupItem> = Vec::new();
 
         for item in &page.items {
@@ -588,32 +584,19 @@ impl CarrierManager {
                             });
                         }
                     }
-                    TagRole::InviteReq { gid, invite_hash, invite_sk } => {
-                        if let Ok((sf::SF_KIND_JOIN_REQUEST, payload, joiner_eph_pk)) =
-                            sf::open_v2(&tag, invite_sk, &item.wire)
-                            && payload.len() <= MAX_JOIN_REQUEST_JSON
-                            && let Ok(join) = serde_json::from_slice::<lmk_proto::peer::Join>(&payload)
-                        {
+                    TagRole::InviteReq { gid, invite_hash, keys } => {
+                        if let Ok(req) = keys.open_request(gid, invite_hash, &tag, &item.wire, MAX_JOIN_REQUEST_JSON) {
                             join_reqs.push(DecodedJoinReq {
                                 seq: item_cursor,
                                 gid: gid.clone(),
                                 invite_hash: *invite_hash,
-                                invite_sk: *invite_sk,
-                                joiner_eph_pk,
-                                join,
+                                req,
                             });
                         }
                     }
-                    TagRole::InviteResp { secret_hash, joiner_eph_sk, invite_pk } => {
-                        if item.wire.len() >= 33
-                            && item.wire[1..33] == *invite_pk
-                            && let Ok((sf::SF_KIND_JOIN_RESPONSE, payload, sender_eph_pk)) =
-                                sf::open_v2(&tag, joiner_eph_sk, &item.wire)
-                            && sender_eph_pk == *invite_pk
-                            && payload.len() <= MAX_JOIN_RESPONSE_JSON
-                            && let Ok(resp) = serde_json::from_slice::<SfJoinResponse>(&payload)
-                        {
-                            join_resps.push((*secret_hash, sender_eph_pk, resp));
+                    TagRole::InviteResp { secret_hash, receiver } => {
+                        if let Ok(received) = receiver.open(&tag, &item.wire, MAX_JOIN_RESPONSE_JSON) {
+                            join_resps.push((*secret_hash, received));
                         }
                     }
                 }
@@ -842,7 +825,7 @@ impl CarrierManager {
         cursors: &mut WatchCursors,
         committed: CommittedPage,
         join_reqs: Vec<DecodedJoinReq>,
-        join_resps: Vec<([u8; 32], [u8; 32], SfJoinResponse)>,
+        join_resps: Vec<([u8; 32], Received)>,
     ) -> IngestOutcome {
         for (gid, cur_epoch) in committed.verified_wakeups {
             self.trigger_wakeup(inner, gid, cur_epoch);
@@ -850,7 +833,7 @@ impl CarrierManager {
 
         let mut join_backpressure_cursor: Option<u64> = None;
         let mut to_spawn = Vec::new();
-        for DecodedJoinReq { seq, gid, invite_hash, invite_sk, joiner_eph_pk, join } in join_reqs {
+        for DecodedJoinReq { seq, gid, invite_hash, req } in join_reqs {
             let Ok(permit) = self.join_handler_sem.clone().try_acquire_owned() else {
                 tracing::debug!(
                     "deferring concurrent join request at seq {seq} for {} (semaphore full)",
@@ -859,7 +842,6 @@ impl CarrierManager {
                 join_backpressure_cursor = Some(seq.saturating_sub(1));
                 break;
             };
-            let req = InboundJoinRequest { invite_sk, joiner_eph_pk, join };
             let Some(admitted) = inner.try_reserve_join_request_slot(gid.clone(), invite_hash, req, permit) else {
                 tracing::debug!(
                     "deferring rate-limited join request at seq {seq} for {}",
@@ -879,8 +861,8 @@ impl CarrierManager {
         }
 
         let mut join_resp_storage_err = false;
-        for (secret_hash, sender_eph_pk, resp) in join_resps {
-            match inner.handle_join_response_sync(secret_hash, sender_eph_pk, resp) {
+        for (secret_hash, received) in join_resps {
+            match inner.handle_join_response_sync(secret_hash, tag, received) {
                 JoinRespAction::Done => {}
                 JoinRespAction::Joined { gid, uses_directory } => {
                     let inner = inner.clone();

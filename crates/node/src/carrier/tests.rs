@@ -422,19 +422,23 @@ async fn m2_join_request_backpressure_caps_ephemeral_cursor_and_retries() {
     let gid = alice.create(net.settings()).unwrap();
     let invite = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
     let invite_hash: [u8; 32] = lmk_core::group::Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret).hash(&invite.group).0.try_into().unwrap();
-    let req_ch = sf::join_req_keys(&invite.group, &invite_hash);
-    let invite_sk = alice.inner.lock().invite_sks[&(gid.0.clone(), invite_hash)].sk;
+    use lmk_proto::hybrid;
+    let req_ch = hybrid::request_keys(&invite.group, &invite_hash, &invite.invite_pk);
+    let keys = alice.inner.lock().invite_sks[&(gid.0.clone(), invite_hash)].keys.clone();
+    let super::peer::InviteKeys::Hybrid { seed, .. } = &keys else { panic!("expected hybrid") };
+    let public = hybrid::public_key(seed);
     stop_node_tasks(&alice).await;
     alice.inner.carrier.shutdown.store(false, Ordering::SeqCst);
 
     let make_item = |seq: u64| {
         let join = lmk_proto::peer::Join { group: gid.clone(), by: Bytes(invite.by.to_vec()), joined: invite.joined, secret: Bytes(invite.secret.to_vec()), key_package: Bytes(vec![seq as u8; 32]), leave: None };
-        let (wire, _) = sf::seal_v2(&req_ch.tag, &invite.invite_pk, sf::SF_KIND_JOIN_REQUEST, &serde_json::to_vec(&join).unwrap()).unwrap();
+        let (ct, shared) = hybrid::encapsulate(&public).unwrap();
+        let wire = hybrid::seal_request(&req_ch.tag, &invite.invite_pk, &ct, &shared, &serde_json::to_vec(&join).unwrap()).unwrap();
         PulledItem { cursor: Cursor::from_u64(seq), wire }
     };
 
     let held: Vec<_> = (0..(MAX_CONCURRENT_JOIN_HANDLERS - 2)).map(|_| alice.inner.carrier.join_handler_sem.clone().try_acquire_owned().unwrap()).collect();
-    let roles = vec![TagRole::InviteReq { gid: gid.0.clone(), invite_hash, invite_sk }];
+    let roles = vec![TagRole::InviteReq { gid: gid.0.clone(), invite_hash, keys }];
     let mut eph = WatchCursors::default();
     let tok = alice.inner.carrier.store_epoch_gen(&url).token().unwrap();
     let p1 = PullPage { items: (1..=6).map(make_item).collect(), next_cursor: Cursor::from_u64(6), has_more: false, store_epoch: None };
@@ -699,8 +703,8 @@ async fn store_epoch_preload_first_contact_wipe_fence_and_atomic_reset_rollback(
     let g3 = a3.create(net3.settings()).unwrap();
     let inv = a3.invite(&g3.0, INVITE_VALID, None).await.unwrap();
     let ih: [u8; 32] = lmk_core::group::Invited::new(Bytes(inv.by.to_vec()), inv.joined, &inv.secret).hash(&inv.group).0.try_into().unwrap();
-    let rch = sf::join_req_keys(&inv.group, &ih);
-    let (dum, _) = sf::seal_v2(&rch.tag, &inv.invite_pk, 99, b"dummy").unwrap();
+    let rch = lmk_proto::hybrid::request_keys(&inv.group, &ih, &inv.invite_pk);
+    let dum = vec![0; 4096];
     net3.carrier.put(&rch.tag, &rch.write_sk, dum).await.unwrap();
     sleep(Duration::from_millis(120)).await;
     let _ = net3.carrier.wipe();

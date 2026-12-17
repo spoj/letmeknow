@@ -1,17 +1,16 @@
-//! `#18.` inviter-only admission over a single rendezvous blind S&F carrier URL.
+//! Inviter-only admission over a single blind rendezvous carrier.
 //!
-//! - ONLY the inviter (`by`) persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>`
-//!   (with machine-local TTL aligned with `JOIN_PENDING_TTL_MS`), watches `join_req_tag`, commits the `Add` (persisting
-//!   `commit_key(gid, epoch)` inside `reading.rs::apply()`), and emits a one-shot `SfJoinResponse::Admitted`.
-//! - The inviter encodes `carrier: Some(url)` into the `#18.` invite link whenever `url != https://<domain>` (and
-//!   always for `Carrier::Mailbox { url }`), so inviter and joiner are structurally bound to the exact same rendezvous
-//!   carrier URL (`link.carrier_url()`).
-//! - The joiner persists `PendingJoin` in `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`, retries
-//!   periodically (`30s..5m` backoff) with a fresh random 24-byte XChaCha20-Poly1305 nonce (so retries obtain a new
-//!   `sha256` / `seq` past carrier dedup and wake a live inviter's `/sf/1/watch` -> `logged_commit()` ->
-//!   `re_reply_admitted()`), and watches `join_resp_tag` across restarts until a valid `Admitted` passes `Group::join`
-//!   or an inviter-authenticated refusal arrives (`sender_eph_pk == link.invite_pk`).
+//! New #18h. links pin an X-Wing public key published by the inviter. The joiner watches
+//! the publication, persists the encapsulation and only then uploads a request. On restart
+//! either phase can resume. A fresh AEAD nonce on each retry bypasses carrier dedup so a
+//! lost response can be recreated from the stored Add. Old #18. links retain their v2 path.
 
+mod exchange;
+
+use exchange::{HybridState, Reply};
+pub(crate) use exchange::{Exchange, InboundJoinRequest, Received, Receiver};
+use crate::carrier::peer::InviteKeys;
+use lmk_proto::hybrid;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,19 +81,6 @@ enum AdmitError {
     Transient(anyhow::Error),
 }
 
-/// Decoded inbound `SfJoinRequest` awaiting concurrency and per-invite rate-limit admission.
-pub(crate) struct InboundJoinRequest {
-    pub(crate) invite_sk: [u8; 32],
-    pub(crate) joiner_eph_pk: [u8; 32],
-    pub(crate) join: Join,
-}
-
-impl Drop for InboundJoinRequest {
-    fn drop(&mut self) {
-        self.invite_sk.zeroize();
-    }
-}
-
 /// Proof that both a concurrency permit and a per-`(gid, invite_hash)` rate-limit slot were reserved for this
 /// exact inbound join request. Constructible ONLY via [`Inner::try_reserve_join_request_slot`].
 pub(crate) struct AdmittedJoinRequest {
@@ -148,9 +134,10 @@ pub(crate) struct PendingJoin {
     pub carrier_url: String,
     pub key_package: Bytes,
     pub key_package_ref: [u8; 32],
-    pub joiner_eph_sk: [u8; 32],
-    pub joiner_eph_pk: [u8; 32],
+    #[serde(flatten)]
+    pub exchange: Exchange,
     pub join_req_tag: [u8; 32],
+    /// The publication tag until encapsulation, then the per-attempt response tag.
     pub join_resp_tag: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leave: Option<Bytes>,
@@ -180,14 +167,13 @@ impl PendingJoin {
 impl Drop for PendingJoin {
     fn drop(&mut self) {
         self.secret.zeroize();
-        self.joiner_eph_sk.zeroize();
     }
 }
 
 impl Node {
-    /// Creates an inviter-only `#18.` invite valid for `valid` milliseconds.
+    /// Creates an inviter-only `#18h.` invite valid for `valid` milliseconds.
     ///
-    /// Persists `(invite_sk, invite_pk, carrier_url)` locally in `node/invite_sk/<gid>/<hash>` with local TTL aligned
+    /// Persists `(seed, pin, carrier_url)` locally in `node/invite_sk/<gid>/<hash>` with local TTL aligned
     /// with `JOIN_PENDING_TTL_MS`, watches `join_req_tag`, and records `Control::Invite { hash, expires }` on the wire
     /// using the membership service clock.
     pub async fn invite(&self, gid: &[u8], valid: u64, to: Option<&[u8]>) -> Result<Invite> {
@@ -238,7 +224,8 @@ impl Node {
         let expires = corrected().saturating_add(valid);
         let expires_local_ms = now_local.saturating_add(valid).saturating_add(JOIN_PENDING_TTL_MS);
         let to = to.map(|key| Bytes(key.to_vec()));
-        let (invite_sk, invite_pk) = sf::x25519_keypair();
+        let seed = zeroize::Zeroizing::new(lmk_core::random::<32>());
+        let invite_pk = hybrid::commitment(&hybrid::public_key(&seed));
         let (hash, joined, link_carrier) = {
             let mut st = self.inner.lock();
             let g = st.group(gid)?;
@@ -261,8 +248,8 @@ impl Node {
                 None
             };
             let sk_rec = SavedInviteSk {
-                sk: *invite_sk,
-                pk: invite_pk,
+                keys: InviteKeys::Hybrid { seed: *seed, pin: invite_pk },
+                publication: Default::default(),
                 carrier_url: active_url,
                 expires: expires_local_ms,
                 expires_local_ms,
@@ -277,6 +264,7 @@ impl Node {
                 to: to.clone(),
             });
             st.save(gid)?;
+            st.publish_invite_key(gid, hash_arr);
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
             (hash, joined, link_carrier)
         };
@@ -293,6 +281,7 @@ impl Node {
             bail!("unsupported membership service");
         };
         let invite = Invite {
+            hybrid: true,
             secret,
             domain,
             key: key.0.as_slice().try_into()?,
@@ -305,7 +294,7 @@ impl Node {
         Ok((invite, expires))
     }
 
-    /// Joins through a `#18.` invite link over the link's single rendezvous S&F carrier.
+    /// Joins through a hybrid or legacy invite link over the link's single rendezvous S&F carrier.
     pub async fn join(&self, link: &Invite, leave: Option<Bytes>) -> Result<Bytes> {
         self.inner.join_link(link, leave, JOIN_WAIT_LIMIT).await
     }
@@ -412,6 +401,7 @@ impl State {
 
     /// Re-enqueues `Upload` for every unexpired persisted `PendingJoin` on startup `resume()`, and scrubs expired ones.
     pub(crate) fn resume_pending_joins(&mut self) -> Result<()> {
+        self.resume_invite_keys();
         let now_local = now();
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
         for secret_hash in keys {
@@ -436,6 +426,9 @@ impl State {
 
     /// Seals and enqueues `SfJoinRequest` (with fresh random 24-byte nonce) for a persisted `PendingJoin`.
     pub(crate) fn enqueue_join_request(&mut self, secret_hash: [u8; 32], pending: &PendingJoin) -> Result<()> {
+        if pending.awaiting_key() {
+            return Ok(());
+        }
         let op = seal_join_request(secret_hash, pending)?;
         self.joining_retry.entry(secret_hash).or_default().begin();
         self.carrier_out.push(op);
@@ -484,6 +477,7 @@ impl State {
 
     /// Re-enqueues any unexpired `pending_joins` targeting `url` on carrier recovery or store-epoch wipe.
     pub(crate) fn reenqueue_pending_joins_for_url(&mut self, url: &str) -> Result<()> {
+        self.republish_invite_keys(url);
         let now_local = now();
         let join_keys: Vec<[u8; 32]> = self
             .pending_joins
@@ -507,13 +501,13 @@ impl State {
 
     /// The epoch the Add of the joiner with this KeyPackage moved from, if its leaf has not updated since and this
     /// session made that Add, which keeps its answer.
-    fn logged_commit(&self, gid: &[u8], key_package: &[u8]) -> Result<Option<u64>> {
+    fn logged_commit(&self, gid: &[u8], hash: &[u8; 32], key_package: &[u8]) -> Result<Option<u64>> {
         let g = self.group(gid)?;
         if !g.mls.unchanged(&self.provider, key_package)? {
             return Ok(None);
         }
         let reference = key_package_reference(&self.provider, key_package)?;
-        let Some(added) = g.mls.added().iter().rev().find(|added| added.key_package_ref == reference) else {
+        let Some(added) = g.mls.added().iter().rev().find(|added| added.key_package_ref == reference && added.invite.0 == *hash) else {
             return Ok(None);
         };
         let epoch = added.epoch - 1;
@@ -524,9 +518,6 @@ impl State {
 /// Seals `SfJoinRequest` using a fresh random 24-byte XChaCha20-Poly1305 nonce so retries produce a distinct
 /// `sha256` / `seq` past carrier `(tag, sha256)` dedup and wake a live inviter's `/sf/1/watch`.
 fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<CarrierOp> {
-    let invited = Invited::new(Bytes(pending.by.to_vec()), pending.joined, &pending.secret);
-    let hash_arr: [u8; 32] = invited.hash(&pending.group).0.as_slice().try_into()?;
-    let req_ch = sf::join_req_keys(&pending.group, &hash_arr);
     let join = Join {
         group: Bytes(pending.group.to_vec()),
         by: Bytes(pending.by.to_vec()),
@@ -535,14 +526,8 @@ fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<Car
         key_package: pending.key_package.clone(),
         leave: pending.leave.clone(),
     };
-    let inner = serde_json::to_vec(&join)?;
-    let wire = sf::seal_v2_with_key_random_nonce(
-        &req_ch.tag,
-        &pending.invite_pk,
-        &pending.joiner_eph_sk,
-        sf::SF_KIND_JOIN_REQUEST,
-        &inner,
-    )?;
+    let inner = zeroize::Zeroizing::new(serde_json::to_vec(&join)?);
+    let (req_ch, wire) = pending.request(&inner)?;
     Ok(CarrierOp::upload(
         req_ch.tag,
         req_ch.write_sk,
@@ -554,20 +539,12 @@ fn seal_join_request(secret_hash: [u8; 32], pending: &PendingJoin) -> Result<Car
 
 fn seal_join_response(
     gid: Vec<u8>,
-    resp_ch: &sf::InviteChannelKeys,
-    invite_sk: &[u8; 32],
-    joiner_eph_pk: &[u8; 32],
+    reply: &Reply,
     carrier_url: String,
     resp: SfJoinResponse,
 ) -> Result<CarrierOp> {
-    let inner = serde_json::to_vec(&resp)?;
-    let wire = sf::seal_v2_with_key_random_nonce(
-        &resp_ch.tag,
-        joiner_eph_pk,
-        invite_sk,
-        sf::SF_KIND_JOIN_RESPONSE,
-        &inner,
-    )?;
+    let wire = reply.seal(&serde_json::to_vec(&resp)?)?;
+    let resp_ch = &reply.channel;
     Ok(CarrierOp::upload(
         resp_ch.tag,
         resp_ch.write_sk.clone(),
@@ -601,10 +578,10 @@ impl Inner {
             // so invalid/low-order `invite_pk` or storage faults roll back both OpenMLS KeyPackage and SQLite cleanly.
             let (pending, op) = {
                 let sp = st.provider.begin_savepoint()?;
-                let body_res = (|| -> Result<(PendingJoin, CarrierOp)> {
+                let body_res = (|| -> Result<(PendingJoin, Option<CarrierOp>)> {
                     let pending = match reusable {
                         Some(mut existing) => {
-                            existing.carrier_url = carrier_url;
+                            ensure!(existing.matches(link), "this pending join is bound to a different invitation");
                             if leave.is_some() {
                                 existing.leave = leave;
                             }
@@ -613,9 +590,20 @@ impl Inner {
                         None => {
                             let key_package_bytes = st.session.key_package(&st.provider)?;
                             let key_package_ref = key_package_reference(&st.provider, &key_package_bytes)?;
-                            let (joiner_eph_sk, joiner_eph_pk) = sf::x25519_keypair();
-                            let req_ch = sf::join_req_keys(&link.group, &invite_hash);
-                            let resp_ch = sf::join_resp_keys(&link.group, &invite_hash, &joiner_eph_pk);
+                            let (exchange, join_req_tag, join_resp_tag) = if link.hybrid {
+                                (
+                                    Exchange::Hybrid { hybrid: HybridState::Waiting },
+                                    hybrid::request_keys(&link.group, &invite_hash, &link.invite_pk).tag,
+                                    hybrid::key_keys(&link.group, &invite_hash, &link.invite_pk).tag,
+                                )
+                            } else {
+                                let (sk, pk) = sf::x25519_keypair();
+                                (
+                                    Exchange::Legacy { joiner_eph_sk: *sk, joiner_eph_pk: pk },
+                                    sf::join_req_keys(&link.group, &invite_hash).tag,
+                                    sf::join_resp_keys(&link.group, &invite_hash, &pk).tag,
+                                )
+                            };
                             PendingJoin {
                                 secret: link.secret,
                                 domain: link.domain.clone(),
@@ -627,25 +615,26 @@ impl Inner {
                                 carrier_url,
                                 key_package: Bytes(key_package_bytes),
                                 key_package_ref,
-                                joiner_eph_sk: *joiner_eph_sk,
-                                joiner_eph_pk,
-                                join_req_tag: req_ch.tag,
-                                join_resp_tag: resp_ch.tag,
+                                exchange,
+                                join_req_tag,
+                                join_resp_tag,
                                 leave,
                                 expires: now_local.saturating_add(JOIN_PENDING_TTL_MS),
                                 created_local_ms: now_local,
                             }
                         }
                     };
-                    let op = seal_join_request(secret_hash, &pending)?;
+                    let op = (!pending.awaiting_key()).then(|| seal_join_request(secret_hash, &pending)).transpose()?;
                     put(&st.provider, &joining_key(&secret_hash), &pending)?;
                     Ok((pending, op))
                 })();
                 resolve_savepoint(sp, "persisting a pending join", body_res)?
             };
             st.pending_joins.insert(secret_hash, pending);
-            st.joining_retry.entry(secret_hash).or_default().begin_fresh();
-            st.carrier_out.push(op);
+            if let Some(op) = op {
+                st.joining_retry.entry(secret_hash).or_default().begin_fresh();
+                st.carrier_out.push(op);
+            }
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
         }
 
@@ -668,18 +657,48 @@ impl Inner {
         }
     }
 
-    /// Synchronously processes a pulled `SfJoinResponse` inside `downlink::post_commit`:
-    /// commits `Group::join` atomically on `Ok(Admitted)`, signals `StorageError` so the watcher resets
-    /// `WatchCursors[join_resp_tag] = 0` and sleeps 1 s (no `PendingWelcome`), or cancels on authenticated `Refused`.
+    /// A valid publication moves the joiner to its per-attempt mailbox. Commit this
+    /// transition before releasing the request; a write fault must replay the publication.
+    fn accept_public_key(&self, secret_hash: [u8; 32], tag: [u8; 32], public: &[u8]) -> Result<()> {
+        let mut st = self.lock();
+        let Some(mut pending) = st.pending_joins.get(&secret_hash).cloned() else { return Ok(()) };
+        if pending.join_resp_tag != tag || pending.is_expired(now()) || !pending.awaiting_key() {
+            return Ok(());
+        }
+        pending.accept_key(public)?;
+        let op = seal_join_request(secret_hash, &pending)?;
+        put(&st.provider, &joining_key(&secret_hash), &pending)?;
+        st.pending_joins.insert(secret_hash, pending);
+        st.joining_retry.entry(secret_hash).or_default().begin_fresh();
+        st.carrier_out.push(CarrierOp::SyncSubscriptions);
+        st.carrier_out.push(op);
+        Ok(())
+    }
+
+    /// The downloader has authenticated the response. Check the live tag again under lock:
+    /// a stale page must not refuse or consume a replacement attempt for the same secret.
     pub(crate) fn handle_join_response_sync(
         self: &Arc<Self>,
         secret_hash: [u8; 32],
-        sender_eph_pk: [u8; 32],
-        resp: SfJoinResponse,
+        tag: [u8; 32],
+        received: Received,
     ) -> JoinRespAction {
+        let resp = match received {
+            Received::PublicKey(public) => return match self.accept_public_key(secret_hash, tag, &public) {
+                Ok(()) => JoinRespAction::Done,
+                Err(error) => {
+                    tracing::warn!("persisting hybrid invitation attempt: {error:#}");
+                    JoinRespAction::StorageError
+                }
+            },
+            Received::Answer(resp) => *resp,
+        };
         let Some(pending) = self.read_state().pending_joins.get(&secret_hash).cloned() else {
             return JoinRespAction::Done;
         };
+        if pending.join_resp_tag != tag || pending.awaiting_key() || pending.is_expired(now()) {
+            return JoinRespAction::Done;
+        }
         match resp {
             Answer::Ok(admitted) => match self.welcome_commit(admitted, &pending, secret_hash) {
                 Ok((gid, uses_directory)) => JoinRespAction::Joined { gid, uses_directory },
@@ -695,17 +714,14 @@ impl Inner {
                 }
             },
             Answer::Refused { refused } => {
-                // Cryptographic inviter authentication: ONLY honor Refused when sealed by the sole inviter's `invite_sk`.
-                if sender_eph_pk == pending.invite_pk {
-                    let mut st = self.lock();
+                let mut st = self.lock();
+                if st.pending_joins.get(&secret_hash).is_some_and(|p| p.join_resp_tag == tag) {
                     if let Err(error) = st.cancel_pending_join(&secret_hash) {
                         tracing::warn!("cancelling refused pending join failed: {error:#}");
+                        return JoinRespAction::StorageError;
                     }
-                    drop(st);
                     self.join_refusals.lock().unwrap().insert(secret_hash, refused);
                     self.join_notify.notify_waiters();
-                } else {
-                    tracing::debug!("ignoring unauthenticated SfJoinResponse::Refused");
                 }
                 JoinRespAction::Done
             }
@@ -716,6 +732,10 @@ impl Inner {
     /// (enclosing `Group::join()`, epoch keys, first log, `node/groups`, and `node/joining/` deletion).
     fn welcome_commit(&self, admitted: Admitted, pending: &PendingJoin, secret_hash: [u8; 32]) -> Result<(Vec<u8>, bool)> {
         let mut st = self.lock();
+        ensure!(
+            st.pending_joins.get(&secret_hash).is_some_and(|p| p.join_resp_tag == pending.join_resp_tag),
+            "no matching pending join"
+        );
         if st.groups.contains_key(pending.group.as_slice()) {
             st.provider.delete(&joining_key(&secret_hash))?;
             st.pending_joins.remove(&secret_hash);
@@ -794,10 +814,8 @@ impl Inner {
     /// Inviter-only handler for a pulled `SfJoinRequest` on `join_req_tag`.
     pub(crate) async fn handle_join_request(self: &Arc<Self>, admitted: AdmittedJoinRequest) {
         let AdmittedJoinRequest { gid, invite_hash, req, _permit } = admitted;
-        let invite_sk = req.invite_sk;
-        let joiner_eph_pk = req.joiner_eph_pk;
-        let join = req.join.clone();
-        let inflight_key = (gid.clone(), invite_hash, joiner_eph_pk);
+        let InboundJoinRequest { reply, join } = req;
+        let inflight_key = (gid.clone(), invite_hash, reply.attempt);
         if !self.admitting_inflight.lock().unwrap().insert(inflight_key.clone()) {
             return;
         }
@@ -810,7 +828,7 @@ impl Inner {
 
         let mut attempt = 0usize;
         let result = loop {
-            match self.admit_sf_join(&gid, invite_hash, invite_sk, joiner_eph_pk, join.clone()).await {
+            match self.admit_sf_join(&gid, invite_hash, &reply, join.clone()).await {
                 Err(AdmitError::Transient(error)) if attempt < ADMIT_TRANSIENT_RETRY_MS.len() => {
                     let wait_ms = ADMIT_TRANSIENT_RETRY_MS[attempt];
                     attempt += 1;
@@ -855,8 +873,6 @@ impl Inner {
             tracing::debug!("rate-limiting outbound join refusal PUTs for {}", crate::hex(&gid));
             return;
         }
-        let Ok(gid_arr) = <[u8; 16]>::try_from(gid.as_slice()) else { return };
-        let resp_ch = sf::join_resp_keys(&gid_arr, &invite_hash, &joiner_eph_pk);
         let mut st = self.lock();
         if st.groups.get(&gid).is_some_and(|g| g.mls.posted().is_some()) {
             tracing::debug!("suppressing Refused while a commit is staged for {}", crate::hex(&gid));
@@ -872,9 +888,7 @@ impl Inner {
         };
         if let Ok(op) = seal_join_response(
             gid,
-            &resp_ch,
-            &invite_sk,
-            &joiner_eph_pk,
+            &reply,
             carrier_url,
             Answer::Refused { refused },
         ) {
@@ -886,8 +900,7 @@ impl Inner {
         self: &Arc<Self>,
         expected_gid: &[u8],
         expected_hash: [u8; 32],
-        invite_sk: [u8; 32],
-        joiner_eph_pk: [u8; 32],
+        reply: &Reply,
         join: Join,
     ) -> std::result::Result<(), AdmitError> {
         let Join { group, by, joined, secret, key_package, leave } = join;
@@ -895,7 +908,6 @@ impl Inner {
             return Err(AdmitError::Policy(AdmitRefusal::Unknown));
         }
         let gid = group.0;
-        let gid_arr: [u8; 16] = gid.as_slice().try_into().map_err(|_| AdmitError::Policy(AdmitRefusal::Unknown))?;
         let invited = Invited::new(by, joined, &secret.0);
         let hash = invited.hash(&gid);
         if hash.0.as_slice() != expected_hash.as_slice() {
@@ -926,15 +938,13 @@ impl Inner {
             (rule, joiner, carrier_url)
         };
 
-        let resp_ch = sf::join_resp_keys(&gid_arr, &expected_hash, &joiner_eph_pk);
-
-        // Idempotent re-reply if this KeyPackage was already added by us (checked before and after caught_up,
-        // and BEFORE `rule.expires` so joiner `PendingJoin` retries recover across crashes/blips for 24 h).
-        if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+        // A duplicate request can recover a dropped Welcome even after the rule expired.
+        let re_reply = || self.try_re_reply_existing(&gid, &expected_hash, &key_package.0, reply, &carrier_url);
+        if re_reply()? {
             return Ok(());
         }
         self.caught_up(&gid).await.map_err(AdmitError::Transient)?;
-        if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+        if re_reply()? {
             return Ok(());
         }
 
@@ -969,11 +979,11 @@ impl Inner {
 
         match commit_res {
             Ok(Some(epoch)) => self
-                .re_reply_admitted(&gid, epoch, &resp_ch, invite_sk, joiner_eph_pk, carrier_url)
+                .re_reply_admitted(&gid, epoch, reply, carrier_url)
                 .map_err(AdmitError::Transient),
             Ok(None) => Err(AdmitError::Transient(anyhow::anyhow!("an Add has effect"))),
             Err(error) => {
-                if self.try_re_reply_existing(&gid, &key_package.0, &resp_ch, invite_sk, joiner_eph_pk, &carrier_url)? {
+                if re_reply()? {
                     Ok(())
                 } else {
                     Err(classify_admit_commit_error(error))
@@ -985,17 +995,15 @@ impl Inner {
     fn try_re_reply_existing(
         &self,
         gid: &[u8],
+        hash: &[u8; 32],
         key_package: &[u8],
-        resp_ch: &sf::InviteChannelKeys,
-        invite_sk: [u8; 32],
-        joiner_eph_pk: [u8; 32],
+        reply: &Reply,
         carrier_url: &str,
     ) -> std::result::Result<bool, AdmitError> {
-        let Some(epoch) = self.read_state().logged_commit(gid, key_package).map_err(AdmitError::Transient)? else {
+        let Some(epoch) = self.read_state().logged_commit(gid, hash, key_package).map_err(AdmitError::Transient)? else {
             return Ok(false);
         };
-        self.re_reply_admitted(gid, epoch, resp_ch, invite_sk, joiner_eph_pk, carrier_url.to_owned())
-            .map_err(AdmitError::Transient)?;
+        self.re_reply_admitted(gid, epoch, reply, carrier_url.to_owned()).map_err(AdmitError::Transient)?;
         Ok(true)
     }
 
@@ -1003,18 +1011,14 @@ impl Inner {
         &self,
         gid: &[u8],
         epoch: u64,
-        resp_ch: &sf::InviteChannelKeys,
-        invite_sk: [u8; 32],
-        joiner_eph_pk: [u8; 32],
+        reply: &Reply,
         carrier_url: String,
     ) -> Result<()> {
         let mut st = self.lock();
         let admitted = get::<Admitted>(&st.provider, &commit_key(gid, epoch))?.context("an Add's answer is kept")?;
         let op = seal_join_response(
             gid.to_vec(),
-            resp_ch,
-            &invite_sk,
-            &joiner_eph_pk,
+            reply,
             carrier_url,
             Answer::Ok(admitted),
         )?;
@@ -1065,13 +1069,13 @@ mod tests {
     async fn n3_dropped_admitted_put_recovers_on_live_inviter_via_random_nonce_pending_join_retry() {
         let net = TestNet::new();
         let mock = MockCarrier::wrap(net.carrier.clone());
-        let req_tag_slot: Arc<std::sync::Mutex<Option<[u8; 32]>>> = Arc::new(std::sync::Mutex::new(None));
+        let tag_slot = Arc::new(std::sync::Mutex::new(None));
         let drop_first_resp = Arc::new(AtomicBool::new(true));
         {
-            let (tag_slot, drop_flag) = (req_tag_slot.clone(), drop_first_resp.clone());
+            let (tag_slot, drop_flag) = (tag_slot.clone(), drop_first_resp.clone());
             mock.set_put_hook(Some(Arc::new(move |tag, wire| {
-                let req_tag = (*tag_slot.lock().unwrap())?;
-                (wire.first() == Some(&2) && *tag != req_tag && drop_flag.swap(false, Ordering::SeqCst))
+                let (req_tag, key_tag) = (*tag_slot.lock().unwrap())?;
+                (wire.first() == Some(&3) && *tag != req_tag && *tag != key_tag && drop_flag.swap(false, Ordering::SeqCst))
                     .then(|| CarrierError::Transport("simulated dropped one-shot Admitted PUT".into()))
             })));
         }
@@ -1080,7 +1084,8 @@ mod tests {
         let gid = alice.create(net.settings()).unwrap();
         let invite = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
         let invite_hash: [u8; 32] = Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret).hash(&invite.group).0.as_slice().try_into().unwrap();
-        *req_tag_slot.lock().unwrap() = Some(sf::join_req_keys(&invite.group, &invite_hash).tag);
+        let req_tag = hybrid::request_keys(&invite.group, &invite_hash, &invite.invite_pk).tag;
+        *tag_slot.lock().unwrap() = Some((req_tag, hybrid::key_keys(&invite.group, &invite_hash, &invite.invite_pk).tag));
 
         // Verify inviter `SavedInviteSk` local TTL is aligned with `JOIN_PENDING_TTL_MS`.
         let sk_exp = alice.inner.read_state().invite_sks[&(gid.0.clone(), invite_hash)].expires_local_ms;
@@ -1100,7 +1105,6 @@ mod tests {
         assert_eq!(timeout(Duration::from_secs(10), bob_join).await.unwrap().unwrap().unwrap(), gid);
         assert!(bob.groups().contains(&gid));
 
-        let req_tag = req_tag_slot.lock().unwrap().unwrap();
         let page = net.carrier.pull(&req_tag, &Cursor::from_u64(0), 16).await.unwrap();
         let seqs: Vec<u64> = page.items.iter().filter_map(|it| it.cursor.as_u64().ok()).collect();
         assert!(seqs.len() >= 2 && seqs[1] > seqs[0], "expected seqs to advance past dedup, got {seqs:?}");

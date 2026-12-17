@@ -16,7 +16,7 @@ use lmk_proto::clock::corrected;
 use lmk_proto::links::Invite;
 use lmk_proto::membership::{Answer as MembershipAnswer, Refusal, refusal_message};
 use lmk_proto::peer::MAX_INTRO;
-use lmk_proto::{Answer, Bytes, sf};
+use lmk_proto::{Answer, Bytes, hybrid};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -293,22 +293,23 @@ async fn crash_safe_async_admission_forged_refusal_and_rule_expiry_recovery() {
     let alice = net.start_db(&alice_db, 1).await.0;
     let gid = alice.create(net.settings()).unwrap();
     let invite = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
+    let invite_hash: [u8; 32] = Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret)
+        .hash(&invite.group).0.try_into().unwrap();
+    let key_ch = hybrid::key_keys(&invite.group, &invite_hash, &invite.invite_pk);
+    eventually("Alice published invite key", || net.carrier.tag_item_count(&key_ch.tag) == 1).await;
     alice.shutdown().await.unwrap();
 
     let bob = net.start_db(&bob_db, 2).await.0;
     let (bob_cl, inv_cl) = (bob.clone(), invite.clone());
     let join_task = tokio::spawn(async move { bob_cl.join(&inv_cl, None).await });
-    let invite_hash: [u8; 32] = Invited::new(Bytes(invite.by.to_vec()), invite.joined, &invite.secret)
-        .hash(&invite.group).0.try_into().unwrap();
-    let req_ch = sf::join_req_keys(&invite.group, &invite_hash);
+    let req_ch = hybrid::request_keys(&invite.group, &invite_hash, &invite.invite_pk);
     eventually("Bob uploaded SfJoinRequest", || net.carrier.tag_item_count(&req_ch.tag) >= 1).await;
 
     let page = net.carrier.pull(&req_ch.tag, &Cursor::empty(), 10).await.unwrap();
-    let joiner_eph_pk: [u8; 32] = page.items[0].wire[1..33].try_into().unwrap();
-    let resp_ch = sf::join_resp_keys(&invite.group, &invite_hash, &joiner_eph_pk);
-    let (attacker_sk, _) = sf::x25519_keypair();
+    let attempt = hybrid::id(&page.items[0].wire[1..1121]);
+    let resp_ch = hybrid::response_keys(&invite.group, &invite_hash, &invite.invite_pk, &attempt);
     let forged = serde_json::to_vec(&Answer::<lmk_proto::peer::Admitted>::Refused { refused: "forged".into() }).unwrap();
-    let wire = sf::seal_v2_with_key(&resp_ch.tag, &joiner_eph_pk, &attacker_sk, sf::SF_KIND_JOIN_RESPONSE, &forged).unwrap();
+    let wire = hybrid::seal_response(&resp_ch.tag, &invite.invite_pk, &attempt, &[9; 32], &forged).unwrap();
     net.carrier.put(&resp_ch.tag, &resp_ch.write_sk, wire).await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -376,7 +377,7 @@ async fn low_order_invite_and_expired_pending_join_recovery() {
     let gid = alice.create(net.settings()).unwrap();
     let good_invite = alice.invite(&gid.0, INVITE_VALID, None).await.unwrap();
 
-    let mut bad = good_invite.clone();
+    let mut bad = Invite { hybrid: false, ..good_invite.clone() };
     (bad.invite_pk, bad.secret) = ([0u8; 32], [0xAA; 16]);
     let bob = net.start_db(&bob_db, 1).await.0;
     assert!(bob.join(&bad, None).await.is_err());
@@ -397,6 +398,7 @@ async fn low_order_invite_and_expired_pending_join_recovery() {
     }
 
     let dummy = Invite {
+        hybrid: true,
         secret: [0xBB; 16], domain: net.domain.clone(), key: net.public, group: [0xCC; 16],
         by: good_invite.by, joined: 0, invite_pk: good_invite.invite_pk, carrier: Some(net.default_url()),
     };
