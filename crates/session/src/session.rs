@@ -729,6 +729,7 @@ impl Session {
                     }
                     let valid = valid.saturating_mul(60_000);
                     let (invite, expires) = node.invite_with_expiry(&gid.0, valid, target.as_ref().map(|m| &m.key.0[..])).await?;
+                    ensure!(invite.hybrid, "invite creation did not produce a hybrid link");
                     Ok(json!({ "group": b64(&gid.0), "link": invite.link(), "expires": short::iso(expires), "for": target.map(|m| fp(&m.key.0)) }))
                 };
                 _ = self.running.spawn_local(async move { Answered::Request(invite.await, reply) });
@@ -1311,7 +1312,11 @@ async fn join(node: &Node, joining: &RefCell<HashSet<Vec<u8>>>, leaves: &Path, l
         // Enrollment has already succeeded. A directory failure cannot undo the membership.
         let _ = node.advertise_route(&gid.0, route);
     }
-    listed_members(node, &gid, false)
+    let mut answer = listed_members(node, &gid, false)?;
+    if !invite.hybrid {
+        answer["classical"] = json!(true);
+    }
+    Ok(answer)
 }
 
 struct Prepared {

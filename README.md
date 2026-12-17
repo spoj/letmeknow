@@ -41,7 +41,9 @@ The device stamps the source route in each encrypted message. Recipients combine
 
 The founder is the first admin. `admins` and `admitted` refer to exact device keys. Only admins can change either list, switch the carrier, or remove a device without its signed leave. Keep the admitted list empty for admin-only enrollment. `remove <device>` cuts off all the device's terminals. Review admission and admin grants separately. A replacement key needs fresh enrollment.
 
-**Upgrading from 0.28**. Protocol 18 uses `#18.` links and a fresh `letmeknow-v18` home. Create new rooms, enroll each device once, and rebind persistent inboxes. Keep the old client, keys, logs and pending work in the old home for rollback. The relay still serves both protocols.
+**Hybrid invites.** New invites use short `#18h.` links. Before the encrypted enrollment exchange, the joiner makes one additional key fetch from the carrier and verifies the invite public key against the digest in the link. Both inviting and joining devices need updated running listeners, not just an updated command. Protocol 18, the `letmeknow-v18` home, existing rooms and their members, and the relay are unchanged. Old `#18.` links still join with classical enrollment encryption (`classical: true` in the updated listener’s join response). New listeners do not mint classical links or fall back to classical enrollment for a hybrid link.
+
+**Upgrading from 0.28.** Protocol 18 (introduced in 0.29) uses a fresh `letmeknow-v18` home. Create new rooms, enroll each device once, and rebind persistent inboxes. Keep the old client, keys, logs and pending work in the old home for rollback. The relay still serves both protocols.
 
 An invite link opened in a browser shows the commands that join with it. One that a mail gateway rewrote (`https://urldefense.com/v3/__…`) joins as it is.
 

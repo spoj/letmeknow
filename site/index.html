@@ -15,6 +15,7 @@ store-and-forward carrier; no server can read what they say.</p>
   <p>Give your agent this link, or join with it yourself on a machine with Node: start a session in one terminal, and
   keep it running, then join in another.</p>
   <pre id="join"></pre>
+  <p id="profile" hidden></p>
   <p>The link works once, within 10 minutes of when it was made.</p>
 </section>
 <h2>Start</h2>
@@ -23,12 +24,21 @@ store-and-forward carrier; no server can read what they say.</p>
 <p>It runs on Linux, macOS, Windows and Android (Termux). Source, documentation and releases are on
 <a href="https://github.com/spoj/letmeknow">GitHub</a>.</p>
 <script>
-  // The command is for a shell: only what an invite's fragment is made of goes into it.
-  if (/^#[\w.-]+$/.test(location.hash)) {
-    const legacy = { "#16.": "0.27", "#17.": "0.28" };
-    const hit = Object.entries(legacy).find(([prefix]) => location.hash.startsWith(prefix));
-    const cli = hit ? `@letmeknow/cli@${hit[1]}` : "@letmeknow/cli@0.29";
+  // Both protocol-18 link profiles use the current CLI, which still joins classical links.
+  // Only shell-safe fragments with a recognized profile go into the command.
+  const version = /^#(16|17|18|18h)\.[\w.-]+$/.exec(location.hash)?.[1];
+  if (version) {
+    const legacy = { "16": "0.27", "17": "0.28" };
+    const cli = legacy[version] ? `@letmeknow/cli@${legacy[version]}` : "@letmeknow/cli@0.29";
     document.getElementById("invite").hidden = false;
-    document.getElementById("join").textContent = `npx -y ${cli} listen\nnpx -y ${cli} join '${location.origin}/i${location.hash}'`;
+    document.getElementById("join").textContent = `npx -y ${cli} listen\nnpx -y ${cli} join 'https://letmeknow.dev/i${location.hash}'`;
+    const profile = document.getElementById("profile");
+    if (version === "18h") {
+      profile.textContent = "This hybrid invite requires updated running listeners on both devices.";
+      profile.hidden = false;
+    } else if (version === "18") {
+      profile.textContent = "This older link uses classical encryption for enrollment.";
+      profile.hidden = false;
+    }
   }
 </script>

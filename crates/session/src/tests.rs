@@ -286,9 +286,10 @@ async fn pair(world: &World) -> (Agent, Agent, String) {
     let invite = alice.cmd(&["invite"]).await.unwrap();
     assert_eq!(keys(&invite), keys(&json!({ "link": 0, "group": 0, "expires": 0 })));
     let link = invite["link"].as_str().unwrap();
-    assert!(link.starts_with("https://letmeknow.dev/i#18."));
+    assert!(link.starts_with("https://letmeknow.dev/i#18h."));
     let joined = bob.cmd(&["join", link]).await.unwrap();
     assert_eq!(joined["group"], invite["group"]);
+    assert!(joined.get("classical").is_none());
     assert_eq!(joined["members"].as_array().unwrap().len() + joined["offline"].as_u64().unwrap_or(0) as usize, 2);
     let event = alice.told(&["joined"]).await;
     assert_eq!((&event["member"], &event["by"]), (&json!(bob.fp), &json!("you")));
@@ -1138,11 +1139,12 @@ fn command_channel_ipc_locks_and_stale_endpoints() {
         let mut copied_agent = world.start_in("alice", "copied").await;
         assert_eq!(copied_agent.cmd(&["groups"]).await.unwrap(), json!({}));
 
-        // Pending join never blocks other commands or incoming messages.
-        let mut inv = lmk_proto::links::Invite::parse(world.start("carol").await.cmd(&["invite"]).await.unwrap()["link"].as_str().unwrap()).unwrap();
-        inv.secret[0] ^= 1;
+        // Pending join to an offline inviter never blocks other commands or incoming messages.
+        let mut carol = world.start("carol").await;
+        let link = carol.cmd(&["invite"]).await.unwrap()["link"].as_str().unwrap().to_owned();
+        carol.stop().await;
         let (bh, bn) = (bob.home.clone(), bob.name.clone());
-        let joining = tokio::task::spawn_local(async move { crate::cli::call(&bh, &bn, Request::Join { link: inv.link() }).await });
+        let joining = tokio::task::spawn_local(async move { crate::cli::call(&bh, &bn, Request::Join { link }).await });
         tokio::time::sleep(Duration::from_millis(200)).await;
         let t1 = std::time::Instant::now();
         bob.cmd(&["groups"]).await.unwrap();

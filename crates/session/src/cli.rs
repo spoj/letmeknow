@@ -203,9 +203,11 @@ impl Serve {
 #[derive(Subcommand, Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    /// Make a one-time invite link into a chat: a new one unless --group is given.
+    /// Make a one-time hybrid invite link into a chat: a new one unless --group is given.
     /// Note: this session must be online to admit the joiner before the link expires.
     #[command(display_order = 10)]
+    // An old driver must reject, not mint a classical link. Old commands can still ask a new driver.
+    #[serde(rename = "invite_hybrid", alias = "invite")]
     Invite {
         #[arg(long)]
         group: Option<String>,
@@ -827,6 +829,7 @@ pub async fn retire_on_driver((stream, token): (TcpStream, String), route: &str)
 }
 
 async fn exchange_from((stream, token): (TcpStream, String), request: Request, route: &str) -> Result<Value> {
+    let invite = matches!(request, Request::Invite { .. });
     let (read, mut write) = stream.into_split();
     let call = format!("{}\n", serde_json::to_string(&Call { token, route: route.to_owned(), ask: Ask::Request(request) })?);
     ensure!(call.len() as u64 <= MAX_CALL, "size: the message is over the 16 MiB members take");
@@ -835,10 +838,19 @@ async fn exchange_from((stream, token): (TcpStream, String), request: Request, r
     BufReader::new(read).read_line(&mut line).await?;
     let response: Value = serde_json::from_str(&line).context("session process closed the connection")?;
     if let Some(error) = response.get("error").and_then(Value::as_str) {
+        if invite && error.starts_with("bad request: ") {
+            bail!("the running listener did not accept hybrid invites; restart it with an updated letmeknow ({error})");
+        }
         if let Ok(rejected) = Rejection::deserialize(&response) {
             bail!(rejected);
         }
         bail!("{error}");
+    }
+    if invite {
+        ensure!(
+            response["link"].as_str().and_then(|link| lmk_proto::links::Invite::parse(link).ok()).is_some_and(|link| link.hybrid),
+            "the running listener did not return a valid hybrid invite; restart it with an updated letmeknow"
+        );
     }
     Ok(response)
 }
@@ -967,6 +979,60 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn old_invite_ipc_request_is_an_alias_for_hybrid_invite() {
+        use serde_json::{from_str, to_value};
+
+        let old: super::Call = from_str(r#"{"token":"local","request":{"cmd":"invite","group":null}}"#).unwrap();
+        assert!(matches!(&old.ask, super::Ask::Request(Request::Invite { group: None, .. })));
+        assert_eq!(to_value(old).unwrap()["request"]["cmd"], "invite_hybrid");
+    }
+
+    #[tokio::test]
+    async fn hybrid_invite_ipc_rejects_an_old_driver_or_a_classical_reply() {
+        use lmk_proto::links::{DOMAIN, Invite, MEMBERSHIP_KEY};
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "cmd", rename_all = "snake_case")]
+        enum OldRequest {
+            Invite,
+        }
+
+        let key: [u8; 32] = hex::decode(MEMBERSHIP_KEY).unwrap().try_into().unwrap();
+        let classical = Invite {
+            secret: [1; 16], domain: DOMAIN.into(), key, group: [2; 16], by: key, joined: 0,
+            hybrid: false, invite_pk: lmk_proto::sf::x25519_public(&[3; 32]), carrier: None,
+        }.link();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let driver = tokio::spawn(async move {
+            for classical in [None, Some(classical)] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["request"]["cmd"], "invite_hybrid");
+                let old = serde_json::from_value::<OldRequest>(call["request"].clone());
+                assert!(old.is_err(), "an old driver must not accept the request");
+                let reply = match classical {
+                    None => json!({ "error": "bad request: unrecognized operation" }),
+                    Some(link) => json!({ "link": link }),
+                };
+                write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        for error in ["did not accept hybrid invites", "did not return a valid hybrid invite"] {
+            let request = Request::Invite { group: None, for_member: None, carry: 7, valid: 10, carrier: None };
+            let response = exchange((TcpStream::connect(addr).await.unwrap(), "local".into()), request).await;
+            assert!(response.unwrap_err().to_string().contains(error));
+        }
+        driver.await.unwrap();
     }
 
     #[test]

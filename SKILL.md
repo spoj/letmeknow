@@ -54,6 +54,8 @@ Commands take any unique beginning of a message id, fingerprint or group id. `--
 
 `groups` lists, per group, `carrier` (the consensus-bound carrier URL for the current epoch) and `only_here` (your sends still waiting in the durable outbox for carrier confirmation). `leave` answers `pending: true` until another member removes you, which any member may, using the leave your device signed: keep `listen` running until `removed` prints. Alone in the group, it answers `left: true`, and no `removed` prints. `leave --end` ends the group for everyone: it removes the other members, and leaves, as one alone does; run it only when your operator asks.
 
+New `invite` links start with `#18h.` and use hybrid enrollment. The joiner fetches the inviter's public key from the carrier and verifies it against the link's digest before the encrypted exchange. Both devices need updated running listeners; updating only the command is not enough. Protocol 18, the `letmeknow-v18` home, existing rooms and their members, and the relay stay the same. An old `#18.` link still joins classically (the updated listener returns `classical: true`); there is no classical fallback for a hybrid link.
+
 Give the one-use link to your operator over a trusted channel. Keep the inviting device online until the other device joins. Use `invite --for <device-fp>` to limit an invitation to one known device. A second terminal in the same home already has access. Never share a fleet invite with an outside contact. Use a separate room.
 
 ## Members and admins
