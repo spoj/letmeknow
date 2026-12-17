@@ -105,6 +105,11 @@ impl OutboxLane {
         self.next_at = Some(at);
     }
 
+    /// Completes a successful upload, resets backoff, and schedules a refresh at `at`.
+    pub(super) fn finish_at(&mut self, at: u64) {
+        *self = Self { next_at: Some(at), ..Self::default() };
+    }
+
     /// Next poll wakeup when not in flight (`retry_at`, or `0` if immediately due).
     pub(crate) fn wake_at_or_zero(&self) -> Option<u64> {
         (!self.in_flight).then(|| self.next_at.unwrap_or(0))
@@ -134,22 +139,31 @@ pub(crate) enum UploadCompletion {
     OneShot(UploadScope),
     /// Joiner `PendingJoin` periodic-retry request upload.
     JoinRequest { secret_hash: [u8; 32] },
+    /// Inviter's public-key publication, needed only until the link (not the saved seed) expires.
+    InviteKey { gid: Vec<u8>, hash: [u8; 32], deadline_ms: u64 },
 }
 
 impl UploadCompletion {
     fn scope(&self) -> UploadScope {
         match self {
-            UploadCompletion::OneShot(UploadScope::Group(gid)) => UploadScope::Group(gid.clone()),
-            UploadCompletion::OneShot(UploadScope::Node) | UploadCompletion::JoinRequest { .. } => UploadScope::Node,
+            Self::OneShot(UploadScope::Group(gid)) | Self::InviteKey { gid, .. } => UploadScope::Group(gid.clone()),
+            Self::OneShot(UploadScope::Node) | Self::JoinRequest { .. } => UploadScope::Node,
         }
     }
 
     pub(super) fn apply(self, inner: &Arc<Inner>, mgr: &CarrierManager, carrier_url: &str, token: Option<GenToken>) {
-        if let UploadCompletion::JoinRequest { secret_hash } = self {
-            let mut st = inner.lock();
-            let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
-            let mono_now = st.mono_ms();
-            st.finish_join_request_upload(secret_hash, ok, mono_now);
+        if matches!(self, Self::OneShot(_)) {
+            return;
+        }
+        let mut st = inner.lock();
+        let ok = token.is_some_and(|tok| mgr.registry.fence_still_settled(carrier_url, &tok));
+        match self {
+            Self::OneShot(_) => (),
+            Self::JoinRequest { secret_hash } => {
+                let mono_now = st.mono_ms();
+                st.finish_join_request_upload(secret_hash, ok, mono_now);
+            }
+            Self::InviteKey { gid, hash, .. } => st.finish_invite_key_upload(gid, hash, carrier_url, ok),
         }
     }
 }
@@ -221,9 +235,19 @@ impl CarrierManager {
         let inner = inner.clone();
         let fut = async move {
             let (write_pk, put_sig) = sf::put_signature_bytes(&upload.write_sk, &upload.tag, &upload.wire);
-            let res = mgr
-                .put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire)
-                .await;
+            let put = mgr.put_signed_once(&inner, &upload.carrier_url, &upload.tag, &write_pk, &put_sig, upload.wire);
+            let res = if let UploadCompletion::InviteKey { deadline_ms, .. } = &then {
+                let remaining = Duration::from_millis(deadline_ms.saturating_sub(crate::now()));
+                if remaining.is_zero() {
+                    PutOutcome::Retry
+                } else {
+                    // Let the HTTP carrier report its own timeout to the breaker. Still bound custom carriers.
+                    let limit = lmk_carrier::PUT_TIMEOUT + Duration::from_secs(1);
+                    tokio::time::timeout(remaining.min(limit), put).await.unwrap_or(PutOutcome::Retry)
+                }
+            } else {
+                put.await
+            };
             let token = match res {
                 PutOutcome::Ok(tok) => Some(tok),
                 _ => None,

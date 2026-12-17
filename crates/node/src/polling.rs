@@ -99,8 +99,14 @@ impl State {
         for pending in self.pending_joins.values() {
             bump_wait(pending.expiry_local_ms().saturating_sub(wall_now));
         }
-        for sk in self.invite_sks.values() {
+        for ((gid, _), sk) in &self.invite_sks {
             bump_wait(sk.expiry_local_ms().saturating_sub(wall_now));
+            if let Some(wait) = sk.key_publication_wait(wall_now, mono_now)
+                && gid.len() == 16
+                && self.groups.get(gid).is_some_and(|g| g.mls.active())
+            {
+                bump_wait(wait);
+            }
         }
         if !self.notifications_replayed {
             bump_wait(1_000);
@@ -110,8 +116,8 @@ impl State {
 }
 
 impl Inner {
-    /// Background polling loop: sweeps expired joins/invite secrets, drives `PendingJoin` retries, advances waiting
-    /// `EvictPull`s on backoff/deadline, opens buffered ciphertexts, and runs per-epoch pull-gated `give_up()`.
+    /// Background polling loop: sweeps expired joins/invite secrets, retries joins and public-key publications,
+    /// advances waiting `EvictPull`s, opens buffered ciphertexts, and runs per-epoch pull-gated `give_up()`.
     pub(crate) async fn polling(self: Arc<Self>) {
         loop {
             let poked = self.poke.notified();
@@ -154,6 +160,7 @@ impl Inner {
         if let Err(error) = st.poll_pending_joins(mono_now) {
             tracing::warn!("polling pending joins: {error:#}");
         }
+        st.poll_invite_keys(mono_now);
         let gids: Vec<Vec<u8>> = st.groups.keys().cloned().collect();
         for gid in &gids {
             if let Err(error) = self.poll_group(st, gid, mono_now) {

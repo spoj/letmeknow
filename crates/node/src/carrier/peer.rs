@@ -10,6 +10,7 @@ use lmk_core::provider::SqliteProvider;
 use lmk_proto::Bytes;
 use lmk_proto::group::Carrier;
 use lmk_proto::head::Head;
+use lmk_proto::hybrid;
 use lmk_proto::peer::{INTRO, Intro, MAX_INTRO, MAX_ROUTES, Shown, Signed};
 use lmk_proto::sf::{self, CarrierKeys, EpochMoved};
 use serde::{Deserialize, Serialize};
@@ -20,9 +21,11 @@ use super::keys::{
     cursor_epoch_prefix, epoch_key, epoch_prefix, outbox_meta_prefix, parse_invite_sk_key,
     quota_epoch_prefix,
 };
-use super::uplink::{CarrierOp, UploadCompletion, UploadScope};
+use super::uplink::{CarrierOp, OutboxLane, UploadCompletion, UploadScope};
+use super::OUTBOX_RETRY_BACKOFF_MS;
 #[cfg(test)]
 use super::SIGNED_INTRO;
+use crate::admission::JOIN_PENDING_TTL_MS;
 use crate::sending::OutboxMeta;
 use crate::{G, Node, State, now, put};
 
@@ -141,18 +144,42 @@ impl EpochCarrier {
     }
 }
 
+/// Legacy rows keep the 0.29 `sk`/`pk` fields; hybrid rows omit both so 0.29 cannot interpret them as legacy.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum InviteKeys {
+    Hybrid { seed: [u8; 32], pin: [u8; 32] },
+    Legacy { sk: [u8; 32], pk: [u8; 32] },
+}
+
+impl Drop for InviteKeys {
+    fn drop(&mut self) {
+        match self {
+            Self::Hybrid { seed, .. } => seed.zeroize(),
+            Self::Legacy { sk, .. } => sk.zeroize(),
+        }
+    }
+}
+
 /// Persisted inviter-only local invite secret key (`node/invite_sk/<gid>/<hash>`), bound to a single rendezvous URL.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SavedInviteSk {
-    pub sk: [u8; 32],
-    pub pk: [u8; 32],
+    #[serde(flatten)]
+    pub keys: InviteKeys,
     pub carrier_url: String,
     #[serde(default)]
     pub expires: u64,
     /// Machine-local wall-clock expiry deadline (`clock::now() + valid + JOIN_PENDING_TTL_MS`).
     #[serde(default)]
     pub expires_local_ms: u64,
+    /// The persisted hybrid row itself is the durable publication job; timing and single-flight are process-local.
+    #[serde(skip)]
+    pub publication: OutboxLane,
 }
+
+// Below the carrier's minimum supported TTL (1 hour), with time to retry on failure. A PUT renews live rows on
+// current relays and reinserts expired rows even when the relay doesn't renew on deduplication.
+const INVITE_KEY_REFRESH_MS: u64 = 45 * 60 * 1_000;
 
 impl SavedInviteSk {
     pub(crate) fn expiry_local_ms(&self) -> u64 {
@@ -166,13 +193,51 @@ impl SavedInviteSk {
     pub(crate) fn is_expired(&self, now_local: u64) -> bool {
         now_local >= self.expiry_local_ms()
     }
-}
 
-impl Drop for SavedInviteSk {
-    fn drop(&mut self) {
-        self.sk.zeroize();
+    fn publication_deadline(&self) -> u64 {
+        // Retain the seed for re-replies, but no new joiner needs the public key after link expiry.
+        self.expires_local_ms.saturating_sub(JOIN_PENDING_TTL_MS)
+    }
+
+    fn key_publication_live(&self, wall_now: u64) -> bool {
+        matches!(self.keys, InviteKeys::Hybrid { .. }) && wall_now < self.publication_deadline()
+    }
+
+    pub(crate) fn key_publication_wait(&self, wall_now: u64, mono_now: u64) -> Option<u64> {
+        if !self.key_publication_live(wall_now) {
+            return None;
+        }
+        let wait = self.publication.wake_at_or_zero()?.saturating_sub(mono_now);
+        (wait < self.publication_deadline().saturating_sub(wall_now)).then_some(wait)
+    }
+
+    fn finish_key_publication(&mut self, mono_now: u64, ok: bool) {
+        if ok {
+            self.publication.finish_at(mono_now.saturating_add(INVITE_KEY_REFRESH_MS));
+        } else {
+            self.publication.finish_always_advance(mono_now, &OUTBOX_RETRY_BACKOFF_MS);
+        }
     }
 }
+
+fn key_publication(sk: &mut SavedInviteSk, gid: &[u8], hash: [u8; 32], wall_now: u64, mono_now: u64) -> Option<CarrierOp> {
+    if !sk.key_publication_live(wall_now) || !sk.publication.is_due(mono_now) {
+        return None;
+    }
+    let InviteKeys::Hybrid { seed, pin } = &sk.keys else { return None };
+    let keys = hybrid::key_keys(gid.try_into().ok()?, &hash, pin);
+    sk.publication.begin();
+    Some(CarrierOp::upload(
+        keys.tag,
+        keys.write_sk,
+        hybrid::key_wire(seed),
+        sk.carrier_url.clone(),
+        UploadCompletion::InviteKey { gid: gid.to_vec(), hash, deadline_ms: sk.publication_deadline() },
+    ))
+}
+
+#[cfg(test)]
+mod invite_key_tests;
 
 impl G {
     /// The group's intros, each with its body.
@@ -300,6 +365,58 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// Queues the hybrid public key in the same committed step that stores the invite seed.
+    pub(crate) fn publish_invite_key(&mut self, gid: &[u8], hash: [u8; 32]) {
+        if !self.groups.get(gid).is_some_and(|g| g.mls.active()) {
+            return;
+        }
+        let mono_now = self.mono_ms();
+        let Some(sk) = self.invite_sks.get_mut(&(gid.to_vec(), hash)) else { return };
+        if let Some(op) = key_publication(sk, gid, hash, now(), mono_now) {
+            self.carrier_out.push(op);
+        }
+    }
+
+    /// Replays durable public-key publications as soon as the node starts.
+    pub(crate) fn resume_invite_keys(&mut self) {
+        self.poll_invite_keys(self.mono_ms());
+    }
+
+    /// Re-arms publications at their original rendezvous URL after a store wipe or carrier recovery.
+    pub(crate) fn republish_invite_keys(&mut self, url: &str) {
+        self.queue_invite_keys(self.mono_ms(), Some(url));
+    }
+
+    pub(crate) fn poll_invite_keys(&mut self, mono_now: u64) {
+        self.queue_invite_keys(mono_now, None);
+    }
+
+    fn queue_invite_keys(&mut self, mono_now: u64, rearm_url: Option<&str>) {
+        let wall_now = now();
+        for ((gid, hash), sk) in &mut self.invite_sks {
+            if !self.groups.get(gid).is_some_and(|g| g.mls.active()) {
+                continue;
+            }
+            if let Some(url) = rearm_url {
+                if sk.carrier_url != url || !sk.key_publication_live(wall_now) {
+                    continue;
+                }
+                sk.publication.rearm();
+            }
+            if let Some(op) = key_publication(sk, gid, *hash, wall_now, mono_now) {
+                self.carrier_out.push(op);
+            }
+        }
+    }
+
+    pub(super) fn finish_invite_key_upload(&mut self, gid: Vec<u8>, hash: [u8; 32], url: &str, ok: bool) {
+        let mono_now = self.mono_ms();
+        let Some(sk) = self.invite_sks.get_mut(&(gid, hash)).filter(|sk| sk.carrier_url == url) else {
+            return;
+        };
+        sk.finish_key_publication(mono_now, ok);
     }
 
     /// Ingests an `SF_KIND_INTRO` payload, verifying size, membership, version, per-member rate limit, and signature.
