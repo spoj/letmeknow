@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E test: letmeknow 0.29 works end-to-end through a strict corporate HTTP CONNECT proxy
+"""E2E test: letmeknow works end-to-end through a strict corporate HTTP CONNECT proxy
 that explicitly rejects WebSocket upgrades (403), proving both Plane 1 and Plane 2 run over
 standard HTTPS tunnels with zero WebSockets."""
 import hashlib, os, socket
@@ -103,7 +103,7 @@ def main():
         alice, bob = h.listen("alice"), h.listen("bob")
 
         invite = h.run("alice", "invite")
-        check(invite["link"].startswith("https://letmeknow.dev/i#18."), "alice creates #18. invite via HTTP CONNECT proxy")
+        check(invite["link"].startswith("https://letmeknow.dev/i#18h."), "alice creates #18h. invite via HTTP CONNECT proxy")
         joined = h.run("bob", "join", invite["link"])
         check(joined["group"] == invite["group"], "bob joins through HTTP CONNECT proxy")
         alice.expect("joined", lambda e: e["member"] == bob.fp)

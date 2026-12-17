@@ -169,11 +169,11 @@ class Server:
         self.stderr.close()
 
 
-def serve(tmp, bin_path, env=None):
+def serve(tmp, bin_path, env=None, *, cert_bin_path=None):
     """Start a local dual-plane `letmeknow serve` with a self-signed certificate."""
     env = BASE_ENV if env is None else env
     cert, key = os.path.join(tmp, "cert.pem"), os.path.join(tmp, "key.pem")
-    generate_self_signed(cert, key, bin_path)
+    generate_self_signed(cert, key, cert_bin_path or bin_path)
     https = free_port()
     args = [
         bin_path, "serve", "--domain", "localhost", "--https-port", str(https),
@@ -320,15 +320,15 @@ class Harness:
         self._closables.append(closable)
         return closable
 
-    def serve(self, configure_env=True):
-        self.server = serve(self.tmp, self.bin, self.base_env)
+    def serve(self, configure_env=True, *, bin_path=None):
+        self.server = serve(self.tmp, bin_path or self.bin, self.base_env, cert_bin_path=self.bin)
         if configure_env:
             self.env.update(LETMEKNOW_CA=self.server.cert, LETMEKNOW_MEMBERSHIP=self.server.domain)
         return self.server
 
-    def listen(self, session, *, env=None, extra_args=(), listen_args=("--device",)):
+    def listen(self, session, *, env=None, extra_args=(), listen_args=("--device",), bin_path=None):
         listener = Listener(
-            session, self.tmp, self.env if env is None else env, self.bin,
+            session, self.tmp, self.env if env is None else env, bin_path or self.bin,
             fps=self.fps, extra_args=extra_args, expect_timeout=self.expect_timeout,
             listen_args=listen_args,
         )
