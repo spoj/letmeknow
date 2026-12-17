@@ -401,6 +401,10 @@ impl CarrierManager {
                     }
                     if allow_expensive_reenqueue {
                         let _ = st.reenqueue_pending_joins_for_url(url);
+                    } else {
+                        // The cooldown can span the whole invite lifetime. A joining device
+                        // has no request to retry until it has received this public key.
+                        st.republish_invite_keys(url);
                     }
                     reset_guard.finish(&mut st);
                     st.carrier_out.push(CarrierOp::SyncSubscriptions);

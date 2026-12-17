@@ -97,6 +97,15 @@ impl OutboxLane {
         self.next_at = None;
     }
 
+    /// A relay can change store epoch on every RPC. Bring a periodic refresh forward
+    /// without clearing failure backoff, creating a second in-flight PUT, or allowing a
+    /// stream of resets to postpone an already scheduled refresh.
+    pub(super) fn refresh_by(&mut self, deadline: u64) {
+        if self.step == 0 && let Some(next) = &mut self.next_at {
+            *next = (*next).min(deadline);
+        }
+    }
+
     /// Completes an in-flight upload, advancing `step` along `ladder` (used by `PendingJoin` periodic retries).
     pub(crate) fn finish_always_advance(&mut self, now_ms: u64, ladder: &[u64]) {
         self.in_flight = false;

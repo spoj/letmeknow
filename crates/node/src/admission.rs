@@ -124,6 +124,9 @@ pub(crate) fn joining_key(secret_hash: &[u8; 32]) -> Vec<u8> {
 /// Joiner-side durable state persisted at `node/joining/<sha256(secret)>` BEFORE uploading `SfJoinRequest`.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PendingJoin {
+    /// Shared by callers of this attempt, never by another link for the same room.
+    #[serde(skip)]
+    pub completion: Arc<std::sync::OnceLock<Result<(), String>>>,
     pub secret: [u8; 16],
     pub domain: String,
     pub service_key: [u8; 32],
@@ -406,14 +409,7 @@ impl State {
         let keys: Vec<[u8; 32]> = self.pending_joins.keys().copied().collect();
         for secret_hash in keys {
             let pending = self.pending_joins[&secret_hash].clone();
-            if self.groups.contains_key(pending.group.as_slice()) {
-                self.pending_joins.remove(&secret_hash);
-                self.joining_retry.remove(&secret_hash);
-                self.provider.delete(&joining_key(&secret_hash))?;
-                self.scrub = true;
-                continue;
-            }
-            if pending.is_expired(now_local) {
+            if self.groups.contains_key(pending.group.as_slice()) || pending.is_expired(now_local) {
                 self.cancel_pending_join(&secret_hash)?;
                 continue;
             }
@@ -427,6 +423,8 @@ impl State {
     /// Seals and enqueues `SfJoinRequest` (with fresh random 24-byte nonce) for a persisted `PendingJoin`.
     pub(crate) fn enqueue_join_request(&mut self, secret_hash: [u8; 32], pending: &PendingJoin) -> Result<()> {
         if pending.awaiting_key() {
+            // The publication watcher owns retries until the first request exists.
+            self.joining_retry.remove(&secret_hash);
             return Ok(());
         }
         let op = seal_join_request(secret_hash, pending)?;
@@ -437,7 +435,7 @@ impl State {
 
     /// Handles post-PUT completion for an outbound `SfJoinRequest`.
     pub(crate) fn finish_join_request_upload(&mut self, secret_hash: [u8; 32], ok: bool, now_ms: u64) {
-        if !self.pending_joins.contains_key(&secret_hash) {
+        if self.pending_joins.get(&secret_hash).is_none_or(PendingJoin::awaiting_key) {
             self.joining_retry.remove(&secret_hash);
             self.quiet = true;
             return;
@@ -484,6 +482,7 @@ impl State {
             .iter()
             .filter(|(h, p)| {
                 !p.is_expired(now_local)
+                    && !p.awaiting_key()
                     && p.carrier_url == url
                     && !self.joining_retry.get(*h).is_some_and(|r| r.is_in_flight())
             })
@@ -561,10 +560,9 @@ impl Inner {
         let invited = Invited::new(Bytes(link.by.to_vec()), link.joined, &link.secret);
         let invite_hash: [u8; 32] = invited.hash(&link.group).0.as_slice().try_into()?;
 
-        {
+        let completion = {
             let mut st = self.lock();
             ensure!(!st.groups.contains_key(link.group.as_slice()), "this session is in that group already");
-            self.join_refusals.lock().unwrap().remove(&secret_hash);
             let now_local = now();
             let reusable = match st.pending_joins.get(&secret_hash).cloned() {
                 Some(existing) if !existing.is_expired(now_local) => Some(existing),
@@ -605,6 +603,7 @@ impl Inner {
                                 )
                             };
                             PendingJoin {
+                                completion: Default::default(),
                                 secret: link.secret,
                                 domain: link.domain.clone(),
                                 service_key: link.key,
@@ -630,24 +629,27 @@ impl Inner {
                 })();
                 resolve_savepoint(sp, "persisting a pending join", body_res)?
             };
+            let completion = pending.completion.clone();
             st.pending_joins.insert(secret_hash, pending);
             if let Some(op) = op {
                 st.joining_retry.entry(secret_hash).or_default().begin_fresh();
                 st.carrier_out.push(op);
             }
             st.carrier_out.push(CarrierOp::SyncSubscriptions);
-        }
+            completion
+        };
 
         let deadline = Instant::now() + limit;
         loop {
             let notified = self.join_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.read_state().groups.contains_key(link.group.as_slice()) {
+            if let Some(result) = completion.get() {
+                if let Err(reason) = result {
+                    bail!("refused: {reason}");
+                }
+                ensure!(self.read_state().groups.contains_key(link.group.as_slice()), "no longer in the joined group");
                 return Ok(Bytes(link.group.to_vec()));
-            }
-            if let Some(reason) = self.join_refusals.lock().unwrap().remove(&secret_hash) {
-                bail!("refused: {reason}");
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -720,7 +722,7 @@ impl Inner {
                         tracing::warn!("cancelling refused pending join failed: {error:#}");
                         return JoinRespAction::StorageError;
                     }
-                    self.join_refusals.lock().unwrap().insert(secret_hash, refused);
+                    let _ = pending.completion.set(Err(refused));
                     self.join_notify.notify_waiters();
                 }
                 JoinRespAction::Done
@@ -736,14 +738,11 @@ impl Inner {
             st.pending_joins.get(&secret_hash).is_some_and(|p| p.join_resp_tag == pending.join_resp_tag),
             "no matching pending join"
         );
-        if st.groups.contains_key(pending.group.as_slice()) {
-            st.provider.delete(&joining_key(&secret_hash))?;
-            st.pending_joins.remove(&secret_hash);
-            st.joining_retry.remove(&secret_hash);
-            st.scrub = true;
-            let uses_directory = matches!(st.effective_carrier(&pending.group), Some(Carrier::Directory));
-            return Ok((pending.group.to_vec(), uses_directory));
-        }
+        ensure!(!st.groups.contains_key(pending.group.as_slice()), "already joined via another invitation");
+        let competing: Vec<_> = st.pending_joins.iter()
+            .filter(|(hash, other)| **hash != secret_hash && other.group == pending.group)
+            .map(|(hash, other)| (*hash, other.key_package.clone()))
+            .collect();
         let admission = lmk_core::group::Admission {
             welcome: admitted.welcome.0,
             memberships: admitted.memberships,
@@ -755,7 +754,7 @@ impl Inner {
         // Newly welcomed groups start unfenced=false (`head_ready = false`) so delayed Welcomes verify log head first.
         let gid = st.add_group_atomic(
             |provider, _| {
-                Group::join(
+                let group = Group::join(
                     provider,
                     &admitted.commit.0,
                     &admission,
@@ -763,7 +762,14 @@ impl Inner {
                     &pending.group,
                     &pending.domain,
                     &pending.service_key,
-                )
+                )?;
+                for (hash, package) in &competing {
+                    if package != &pending.key_package {
+                        delete_key_package(provider, &package.0)?;
+                    }
+                    provider.delete(&joining_key(hash))?;
+                }
+                Ok(group)
             },
             Rec { stirred: true, created: now(), ..Rec::default() },
             false,
@@ -773,6 +779,13 @@ impl Inner {
         let uses_directory = matches!(st.effective_carrier(&gid), Some(Carrier::Directory));
         st.pending_joins.remove(&secret_hash);
         st.joining_retry.remove(&secret_hash);
+        for (hash, _) in competing {
+            if let Some(other) = st.pending_joins.remove(&hash) {
+                let _ = other.completion.set(Err("joined this group through a different invitation".into()));
+            }
+            st.joining_retry.remove(&hash);
+        }
+        let _ = pending.completion.set(Ok(()));
         st.scrub = true;
         Ok((gid, uses_directory))
     }
@@ -1061,6 +1074,87 @@ mod tests {
             "expires": t, "expires_local_ms": 0, "issued_local_only": true,
         })).unwrap();
         assert!(!legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET - 1) && legacy_sk.is_expired(t + lmk_proto::clock::MAX_OFFSET));
+    }
+
+    /// Receipt of a substituted key must not release even a classical request. Restart while
+    /// waiting, then fail the SQLite transition once: no PUT until durable encapsulation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hybrid_waits_for_pinned_key_and_durable_attempt_across_restart() {
+        let net = TestNet::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bob.db");
+        let mock = MockCarrier::wrap(net.carrier.clone());
+        mock.set_puts_blocked(true);
+        let alice = net.start_mock(1, mock.clone()).await.0;
+        let gid = alice.create(net.settings()).unwrap();
+        let link = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        let hash = Invited::new(Bytes(link.by.to_vec()), link.joined, &link.secret).hash(&link.group).0.try_into().unwrap();
+        let key = hybrid::key_keys(&link.group, &hash, &link.invite_pk);
+        let req = hybrid::request_keys(&link.group, &hash, &link.invite_pk);
+        let old = sf::join_req_keys(&link.group, &hash);
+        net.carrier.put(&key.tag, &key.write_sk, hybrid::key_wire(&[0x55; 32])).await.unwrap();
+        let bob = net.start_db(&db, 2).await.0;
+        let wait = Duration::from_millis(300);
+        assert!(bob.inner.join_link(&link, None, wait).await.unwrap_err().to_string().contains("timed out"));
+        let secret_hash: [u8; 32] = Sha256::digest(link.secret).into();
+        assert!(bob.inner.read_state().pending_joins[&secret_hash].awaiting_key());
+        assert_eq!(net.carrier.tag_item_count(&req.tag) + net.carrier.tag_item_count(&old.tag), 0);
+        let changed = Invite { hybrid: false, ..link.clone() };
+        assert!(bob.inner.join_link(&changed, None, wait).await.unwrap_err().to_string().contains("different invitation"));
+        let redirect = Invite { carrier: Some("https://other.example".into()), ..link.clone() };
+        assert!(bob.inner.join_link(&redirect, None, wait).await.unwrap_err().to_string().contains("different invitation"));
+        bob.shutdown().await.unwrap();
+
+        exec_sql(&db, "CREATE TRIGGER block_attempt BEFORE INSERT ON lmk WHEN substr(NEW.key,1,13) = CAST('node/joining/' AS BLOB) BEGIN SELECT RAISE(ABORT, 'attempt failure'); END;");
+        let bob = net.start_db(&db, 2).await.0;
+        assert!(bob.inner.read_state().pending_joins[&secret_hash].awaiting_key());
+        {
+            let mut st = bob.inner.lock();
+            st.reenqueue_pending_joins_for_url(&net.default_url()).unwrap();
+            assert!(!st.joining_retry.contains_key(&secret_hash), "a waiting join must not spin on poll");
+        }
+        mock.set_puts_blocked(false);
+        eventually("valid publication after the substitute", Duration::from_secs(5), || net.carrier.tag_item_count(&key.tag) == 2).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(bob.inner.read_state().pending_joins[&secret_hash].awaiting_key());
+        assert_eq!(net.carrier.tag_item_count(&req.tag) + net.carrier.tag_item_count(&old.tag), 0);
+        exec_sql(&db, "DROP TRIGGER block_attempt;");
+        eventually("retry pinned publication without reopening the link", Duration::from_secs(8), || bob.groups().contains(&gid)).await;
+        assert_eq!(net.carrier.tag_item_count(&old.tag), 0);
+        assert_eq!(net.carrier.tag_item_count(&req.tag), 1);
+        shutdown_all([alice, bob]).await;
+    }
+
+    /// A legacy Welcome is not a success for a concurrent hybrid command on the same room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn winning_link_retires_competing_attempt_and_its_key_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bob.db");
+        let net = TestNet::new();
+        let (alice, bob) = (net.start_mem(1).await.0, net.start_db(&db, 2).await.0);
+        let gid = alice.create(net.settings()).unwrap();
+        let mut legacy = alice.invite(&gid.0, crate::INVITE_VALID, None).await.unwrap();
+        let hash = Invited::new(Bytes(legacy.by.to_vec()), legacy.joined, &legacy.secret).hash(&legacy.group).0.try_into().unwrap();
+        let (sk, pk) = sf::x25519_keypair();
+        legacy.hybrid = false;
+        legacy.invite_pk = pk;
+        {
+            let mut st = alice.inner.lock();
+            st.invite_sks.get_mut(&(gid.0.clone(), hash)).unwrap().keys = InviteKeys::Legacy { sk: *sk, pk };
+            st.carrier_out.push(CarrierOp::SyncSubscriptions);
+        }
+        let stalled = Invite { hybrid: true, secret: [17; 16], ..legacy.clone() };
+        let b = bob.clone();
+        let task = tokio::spawn(async move { b.join(&stalled, None).await });
+        eventually("hybrid join waiting for publication", Duration::from_secs(5), || !bob.inner.read_state().pending_joins.is_empty()).await;
+        assert_eq!(bob.join(&legacy, None).await.unwrap(), gid);
+        let error = timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap_err();
+        assert!(error.to_string().contains("different invitation"), "{error:#}");
+        assert!(bob.inner.read_state().pending_joins.is_empty());
+        assert!(bob.inner.read_state().provider.list_prefix(joining_prefix()).unwrap().is_empty());
+        let count: i64 = rusqlite::Connection::open(&db).unwrap().query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        shutdown_all([alice, bob]).await;
     }
 
     /// Dropped one-shot `Admitted` PUT recovers on a live inviter via `PendingJoin` random-nonce retry past

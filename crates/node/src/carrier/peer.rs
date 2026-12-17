@@ -403,7 +403,7 @@ impl State {
                 if sk.carrier_url != url || !sk.key_publication_live(wall_now) {
                     continue;
                 }
-                sk.publication.rearm();
+                sk.publication.refresh_by(mono_now.saturating_add(OUTBOX_RETRY_BACKOFF_MS[0]));
             }
             if let Some(op) = key_publication(sk, gid, *hash, wall_now, mono_now) {
                 self.carrier_out.push(op);

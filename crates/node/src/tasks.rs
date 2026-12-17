@@ -56,7 +56,6 @@ impl Node {
             evict_wait_ms: std::sync::atomic::AtomicU64::new(crate::reading::EVICT_WAIT_MS),
             advanced: tokio::sync::Notify::new(),
             join_notify: tokio::sync::Notify::new(),
-            join_refusals: Mutex::default(),
             admitting_inflight: Mutex::default(),
             join_req_times: Mutex::new(SlidingWindowLimiter::new(60_000, MAX_JOIN_REQUESTS_PER_MIN)),
             join_refusal_times: Mutex::new(SlidingWindowLimiter::new(60_000, MAX_JOIN_REFUSALS_PER_MIN)),

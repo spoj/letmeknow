@@ -495,6 +495,7 @@ pub(crate) fn dummy_pending_join(
 ) -> crate::admission::PendingJoin {
     let (sk, pk) = lmk_proto::sf::x25519_keypair();
     crate::admission::PendingJoin {
+        completion: Default::default(),
         secret: [0x11; 16],
         domain: domain.to_owned(),
         service_key: [0x22; 32],

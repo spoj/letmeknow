@@ -622,8 +622,6 @@ pub(crate) struct Inner {
     pub(crate) advanced: tokio::sync::Notify,
     /// Woken whenever a pending join completes or receives an authenticated refusal.
     pub(crate) join_notify: tokio::sync::Notify,
-    /// Authenticated join refusal reasons keyed by `sha256(secret)`.
-    pub(crate) join_refusals: Mutex<HashMap<[u8; 32], String>>,
     /// In-flight join request dedup set `(gid, invite_hash, joiner_eph_pk)` on admitter side.
     pub(crate) admitting_inflight: Mutex<HashSet<AdmittingInflightKey>>,
     /// Per-`(gid, invite_hash)` sliding-window timestamps for inbound join request throttling.

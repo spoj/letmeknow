@@ -78,6 +78,14 @@ fn invite_key_publication_is_single_flight_public_only_and_stops_at_link_expiry(
     saved.finish_key_publication(retry_at, true);
     assert_eq!(saved.key_publication_wait(retry_at + 1, retry_at), Some(INVITE_KEY_REFRESH_MS));
     assert_eq!(saved.key_publication_wait(LINK_DEADLINE - 1, retry_at), None);
+    let mut wiped = saved.clone();
+    wiped.publication.refresh_by(retry_at + 2_000);
+    wiped.publication.refresh_by(retry_at + 2_500);
+    assert_eq!(wiped.key_publication_wait(1, retry_at), Some(2_000));
+    wiped.finish_key_publication(retry_at + 2_000, false);
+    wiped.finish_key_publication(retry_at + 4_000, false);
+    wiped.publication.refresh_by(retry_at + 6_000);
+    assert_eq!(wiped.key_publication_wait(1, retry_at + 4_000), Some(OUTBOX_RETRY_BACKOFF_MS[1]));
     let refresh_at = retry_at + INVITE_KEY_REFRESH_MS;
     assert!(key_publication(&mut saved, &GID, HASH, refresh_at + 1, refresh_at).is_some());
 
