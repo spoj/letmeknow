@@ -71,6 +71,8 @@ pub const SF_TTL_SECS: u64 = 7 * 86_400;
 pub const SF_VERSION_V1: u8 = 0x01;
 /// Outer envelope version `0x02` (ephemeral X25519 DH, used on invite `join_req_tag` / `join_resp_tag`).
 pub const SF_VERSION_V2: u8 = 0x02;
+/// Outer envelope version `0x03` (X-Wing invite publication and boxes).
+pub const SF_VERSION_V3: u8 = 0x03;
 
 /// Total v1 framing overhead: `1` (ver) + `24` (nonce) + `16` (Poly1305 tag) + `1` (kind) + `4` (inner_len).
 pub const SF_OVERHEAD_V1: usize = 46;
@@ -102,13 +104,16 @@ pub const SF_KIND_JOIN_RESPONSE: u8 = 6;
 
 /// Minimum wire bucket for a v1 envelope carrying `inner_len` bytes, or `None` if it exceeds the top bucket.
 pub fn canonical_bucket(inner_len: usize) -> Option<usize> {
-    let needed = inner_len.checked_add(SF_OVERHEAD_V1)?;
-    SF_BUCKETS.iter().copied().find(|&b| needed <= b)
+    bucket_with_overhead(inner_len, SF_OVERHEAD_V1)
 }
 
 /// Minimum wire bucket for a v2 envelope carrying `inner_len` bytes, or `None` if it exceeds the top bucket.
 pub fn canonical_bucket_v2(inner_len: usize) -> Option<usize> {
-    let needed = inner_len.checked_add(SF_OVERHEAD_V2)?;
+    bucket_with_overhead(inner_len, SF_OVERHEAD_V2)
+}
+
+pub(crate) fn bucket_with_overhead(inner_len: usize, overhead: usize) -> Option<usize> {
+    let needed = inner_len.checked_add(overhead)?;
     SF_BUCKETS.iter().copied().find(|&b| needed <= b)
 }
 
@@ -220,7 +225,7 @@ impl fmt::Debug for InviteChannelKeys {
     }
 }
 
-fn derive_channel_keys(salt: &[u8], ikm: &[u8]) -> InviteChannelKeys {
+pub(crate) fn derive_channel_keys(salt: &[u8], ikm: &[u8]) -> InviteChannelKeys {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut seed = Zeroizing::new([0u8; 32]);
     hk.expand(SF_WRITE_KEY_INFO, &mut *seed).expect("32-byte HKDF expand");
@@ -288,7 +293,7 @@ fn detnonce(nonce_key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> [u8; 24] {
     digest[..24].try_into().expect("sha256 >= 24 bytes")
 }
 
-fn pack_envelope_plaintext(pt_len: usize, kind: u8, inner: &[u8]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn pack_envelope_plaintext(pt_len: usize, kind: u8, inner: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut plaintext = Zeroizing::new(vec![0u8; pt_len]);
     plaintext[0] = kind;
     plaintext[1..5].copy_from_slice(&(inner.len() as u32).to_be_bytes());
@@ -296,10 +301,10 @@ fn pack_envelope_plaintext(pt_len: usize, kind: u8, inner: &[u8]) -> Zeroizing<V
     plaintext
 }
 
-fn unpack_envelope_plaintext(
+pub(crate) fn unpack_envelope_plaintext(
     plaintext: &[u8],
     bucket: usize,
-    canonical_fn: fn(usize) -> Option<usize>,
+    canonical_fn: impl FnOnce(usize) -> Option<usize>,
     version: &str,
 ) -> Result<(u8, Vec<u8>)> {
     ensure!(plaintext.len() >= 5, "truncated S&F {version} plaintext");

@@ -7,6 +7,7 @@ pub mod entry;
 pub mod group;
 pub mod head;
 pub mod held;
+pub mod hybrid;
 pub mod links;
 pub mod membership;
 pub mod peer;
