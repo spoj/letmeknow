@@ -16,7 +16,8 @@ pub const DOMAIN: &str = "relay.letmeknow.dev";
 /// letmeknow.dev's membership service key, hex. Its routes are at `DOMAIN`.
 pub const MEMBERSHIP_KEY: &str = "4b0be3befd0c240033aa446df4d24b69ff758fa93593123e525c98f7c46ae046";
 
-/// `https://letmeknow.dev/i#18h.<secret>.<domain>.<key>.<group>.<by>.<joined>.<invite_pk>[.<carrier_url>]`.
+/// `https://letmeknow.dev/i#18h.<secret>.<domain>.<key>.<group>.<by>.<joined||pin>[.<carrier_url>]`.
+/// The 40-byte hybrid field cannot be parsed as a legacy epoch if the 'h' is stripped.
 /// `18h` is hybrid; `18` is classical. All following fields are unpadded base64url. The domain and key identify the
 /// group's membership service, `by` identifies the inviter, and `joined` is its membership epoch (8 bytes big-endian).
 /// Without a carrier field the rendezvous is `https://<domain>`.
@@ -50,11 +51,13 @@ impl Invite {
             &self.key,
             &self.group,
             &self.by,
-            &joined,
-            &self.invite_pk,
         ];
-        let version = if self.hybrid { "18h" } else { "18" };
-        let mut link = format!("{INVITE_PREFIX}{version}.{}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
+        let (version, tail) = if self.hybrid {
+            ("18h", URL_SAFE_NO_PAD.encode([&joined[..], &self.invite_pk].concat()))
+        } else {
+            ("18", format!("{}.{}", URL_SAFE_NO_PAD.encode(joined), URL_SAFE_NO_PAD.encode(self.invite_pk)))
+        };
+        let mut link = format!("{INVITE_PREFIX}{version}.{}.{tail}", fields.map(|field| URL_SAFE_NO_PAD.encode(field)).join("."));
         if let Some(url) = &self.carrier {
             link.push('.');
             link.push_str(&URL_SAFE_NO_PAD.encode(url.as_bytes()));
@@ -113,11 +116,16 @@ impl Invite {
         let by: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter")?)?.try_into().ok().context("an inviter's key is 32 bytes")?;
         let by_vk = VerifyingKey::from_bytes(&by).context("invalid inviter key")?;
         ensure!(!by_vk.is_weak(), "weak inviter key");
-        let joined = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter's epoch")?)?.try_into().ok().context("an inviter's epoch is 8 bytes")?;
-        let invite_pk: [u8; 32] = URL_SAFE_NO_PAD.decode(fields.next().context("no invite public key")?)?.try_into().ok().context("an invite public key is 32 bytes")?;
-        if !hybrid {
-            ensure!(sf::is_valid_x25519_public(&invite_pk), "low-order X25519 invite public key");
-        }
+        let epoch = URL_SAFE_NO_PAD.decode(fields.next().context("no inviter's epoch")?)?;
+        let (joined, invite_pk) = if hybrid {
+            ensure!(epoch.len() == 40, "a hybrid invite carries an 8-byte epoch and a 32-byte pin");
+            (epoch[..8].try_into()?, epoch[8..].try_into()?)
+        } else {
+            let joined = epoch.try_into().ok().context("an inviter's epoch is 8 bytes")?;
+            let pk = URL_SAFE_NO_PAD.decode(fields.next().context("no invite public key")?)?.try_into().ok().context("an invite public key is 32 bytes")?;
+            ensure!(sf::is_valid_x25519_public(&pk), "low-order X25519 invite public key");
+            (joined, pk)
+        };
 
         let carrier = match fields.next() {
             None => None,
@@ -214,26 +222,30 @@ mod tests {
 
     #[test]
     fn hybrid_link_pins_a_full_digest_and_stays_short() {
-        let invite = Invite { hybrid: true, invite_pk: [0; 32], ..sample_invite(DOMAIN) };
+        let invite = Invite { hybrid: true, ..sample_invite(DOMAIN) };
         let link = invite.link();
         assert!(link.starts_with("https://letmeknow.dev/i#18h."));
-        assert_eq!(link.len(), 244);
+        assert_eq!(link.len(), 243);
         assert_eq!(Invite::parse(&link).unwrap(), invite);
-        // The same digest bytes must not bypass classical low-order checks under the classical prefix.
-        assert!(Invite::parse(&link.replacen("#18h.", "#18.", 1)).unwrap_err().to_string().contains("low-order"));
+        // Fail on a profile-only substitution, even with a digest that's also a valid X25519 key.
+        assert!(Invite::parse(&link.replacen("#18h.", "#18.", 1)).is_err());
+        let old = sample_invite(DOMAIN).link();
+        assert!(Invite::parse(&old.replacen("#18.", "#18h.", 1)).is_err());
+        let zero_pin = Invite { invite_pk: [0; 32], ..invite.clone() };
+        assert_eq!(Invite::parse(&zero_pin.link()).unwrap(), zero_pin);
 
         let domain = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(56));
         let url = format!("https://{domain}");
         assert_eq!(url.len(), carrier::MAX_CARRIER_URL_LEN);
         let explicit = Invite { domain, carrier: Some(url), ..invite.clone() };
-        assert_eq!(explicit.link().len(), 892);
+        assert_eq!(explicit.link().len(), 891);
         assert_eq!(Invite::parse(&explicit.link()).unwrap(), explicit);
 
         let (prefix, digest) = link.rsplit_once('.').unwrap();
         for bad_digest in [
             String::new(),
-            URL_SAFE_NO_PAD.encode([0; 31]),
-            URL_SAFE_NO_PAD.encode([0; 33]),
+            URL_SAFE_NO_PAD.encode([0; 39]),
+            URL_SAFE_NO_PAD.encode([0; 41]),
             format!("{digest}="),
             format!("{}B", &digest[..digest.len() - 1]),
         ] {

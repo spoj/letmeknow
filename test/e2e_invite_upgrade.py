@@ -121,14 +121,20 @@ def main():
         after = max(i for i, _, _ in carrier_items(h))
         hybrid = alice.run("invite", "--group", group)["link"]
         check(hybrid.startswith(LINK + "18h.") and len(hybrid) < 512, "new invitation uses a short hybrid #18h. link")
-        pin = base64.urlsafe_b64decode(hybrid.split("#", 1)[1].split(".")[7] + "=")
-        key_tags = {tag for _, tag, wire in carrier_items(h, after, prefix_bytes=1217)
+        pin = base64.urlsafe_b64decode(hybrid.split("#", 1)[1].split(".")[6] + "==")[8:]
+
+        def published():
+            return {tag for _, tag, wire in carrier_items(h, after, prefix_bytes=1217)
                     if wire[:1] == b"\x03" and len(wire) == 1217
                     and hashlib.sha256(b"letmeknow hybrid invite public key v3\0" + wire[1:]).digest() == pin}
+
+        key_tags = until(published, bool)
         check(len(key_tags) == 1, "the invite pins the public X-Wing key published to the old relay")
         dave = h.listen("dave", bin_path=legacy)
         refusal = dave.run("join", hybrid, ok=False, timeout=5)
         check("another version" in refusal and not groups(dave), "0.29.3 rejects the hybrid link cleanly")
+        stripped = hybrid.replace("#18h.", "#18.", 1)
+        check("epoch" in dave.run("join", stripped, ok=False, timeout=5), "0.29.3 rejects a stripped hybrid prefix")
         check(dave.run("join", unused_link)["group"] == group,
               "old joiner consumes an outstanding classical link after the inviter upgrades")
 
